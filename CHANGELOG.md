@@ -5,6 +5,12 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- Input validation now refuses a main-tier internal bullet that ends at or
+  before its start (E362), as it already refused such a terminal bullet and
+  as CLAN CHECK does. A transcript holding one, which every command used to
+  accept, is now refused before any work is done; fix the bullet's offsets.
+  This comes from the Chatter pin. Nothing else about accepted input
+  changes.
 - `align` no longer drops the time a `%wor` gives an untranscribed stretch
   when it refreshes a transcript that already has `%wor`. A timed `xxx`,
   `yyy` or `www` (`one 0_100 xxx 100_200 two 250_300 .`) used to vanish from
