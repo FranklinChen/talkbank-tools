@@ -1058,7 +1058,7 @@ pub struct WordTimingRemovalTrace {
 pub enum RemovalEffectTrace {
     /// Fitting the existing word timing to the submitted main bullet.
     KeptBulletFit {
-        /// The submitted extent, empty bullet, or preserved absence.
+        /// The submitted extent, or the preserved absence.
         bound: KeptFitBoundTrace,
     },
     /// Pass 1: the utterance's measured start came after the next accepted
@@ -1158,11 +1158,6 @@ pub enum KeptFitBoundTrace {
         /// End of the submitted bullet.
         end_ms: u64,
     },
-    /// The source supplied a zero-length bullet.
-    Empty {
-        /// Position of the zero-length bullet.
-        at_ms: u64,
-    },
     /// Exact mode preserved the absence of a submitted bullet.
     Absent,
 }
@@ -1223,12 +1218,6 @@ impl std::fmt::Display for WordTimingRemovalTrace {
                     write!(
                         f,
                         " removed to fit the kept main bullet {start_ms}-{end_ms}"
-                    )
-                }
-                KeptFitBoundTrace::Empty { at_ms } => {
-                    write!(
-                        f,
-                        " removed because the kept main bullet is empty at {at_ms}"
                     )
                 }
                 KeptFitBoundTrace::Absent => {

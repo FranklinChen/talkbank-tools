@@ -1372,14 +1372,6 @@ export interface components {
              */
             start_ms: number;
         } | {
-            /**
-             * Format: int64
-             * @description Position of the zero-length bullet.
-             */
-            at_ms: number;
-            /** @enum {string} */
-            kind: "empty";
-        } | {
             /** @enum {string} */
             kind: "absent";
         };
@@ -1881,7 +1873,7 @@ export interface components {
          *     effects also retain the neighbouring utterance and its boundary.
          */
         RemovalEffectTrace: {
-            /** @description The submitted extent, empty bullet, or preserved absence. */
+            /** @description The submitted extent, or the preserved absence. */
             bound: components["schemas"]["KeptFitBoundTrace"];
             /** @enum {string} */
             kind: "kept_bullet_fit";

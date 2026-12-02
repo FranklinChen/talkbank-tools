@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use talkbank_model::alignment::WorSlotMembershipPolicy;
 use talkbank_model::model::{Line, Utterance};
-use talkbank_model::{UtteranceIdx, WordIdx};
+use talkbank_model::{UtteranceIdx, WordIdx, WrittenTiming};
 
 /// Captured by input admission, shared across retries without copying labels.
 /// One entry per source utterance, in order.
@@ -63,10 +63,10 @@ enum ObligedPresence {
     },
 }
 
-/// A bullet's two endpoints, compared exactly.
+/// A bullet's two endpoints as written, compared exactly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BulletExtent {
-    Parsed { start_ms: u64, end_ms: u64 },
+    Parsed(WrittenTiming),
     Rejected(String),
 }
 
@@ -80,10 +80,7 @@ impl BulletExtent {
         }
     }
     const fn of(bullet: &talkbank_model::model::Bullet) -> Self {
-        Self::Parsed {
-            start_ms: bullet.timing.start_ms,
-            end_ms: bullet.timing.end_ms,
-        }
+        Self::Parsed(bullet.timing)
     }
 }
 
@@ -620,7 +617,10 @@ struct UtteranceProjection {
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 struct WordProjection {
     text: String,
-    interval: Option<WrittenEndpoints>,
+    /// Literal output coordinates, in any order: the census is also taken
+    /// of an output not yet validated. Provenance is not recoverable from a
+    /// CHAT bullet.
+    interval: Option<WrittenTiming>,
     #[serde(skip)]
     purpose: WorSlotPurpose,
 }
@@ -629,13 +629,6 @@ struct WordProjection {
 enum WorSlotPurpose {
     Required,
     Other,
-}
-
-/// Literal output coordinates. Provenance is not recoverable from a CHAT bullet.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
-struct WrittenEndpoints {
-    start_ms: u64,
-    end_ms: u64,
 }
 
 impl UtteranceProjection {
@@ -658,10 +651,7 @@ impl UtteranceProjection {
                         } else {
                             WorSlotPurpose::Other
                         },
-                        interval: word.inline_bullet.as_ref().map(|bullet| WrittenEndpoints {
-                            start_ms: bullet.timing.start_ms,
-                            end_ms: bullet.timing.end_ms,
-                        }),
+                        interval: word.inline_bullet.as_ref().map(|bullet| bullet.timing),
                     })
                     .collect()
             }),
@@ -687,7 +677,7 @@ impl UtteranceProjection {
             if !slot
                 .interval
                 .as_ref()
-                .is_some_and(|interval| interval.start_ms < interval.end_ms)
+                .is_some_and(|interval| interval.try_admit().is_ok())
             {
                 missing.push(WordIdx::new(seen));
             }
@@ -784,7 +774,7 @@ impl DurableFaTimingCensus {
                     let Some(interval) = slot
                         .interval
                         .as_ref()
-                        .filter(|interval| interval.start_ms < interval.end_ms)
+                        .filter(|interval| interval.try_admit().is_ok())
                     else {
                         return Slot::Untimed;
                     };

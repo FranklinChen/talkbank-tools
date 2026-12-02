@@ -1967,17 +1967,21 @@ window. So
 `MainBulletAuthority::bind` runs at the single parse in the align dispatch,
 before UTR, and the result travels with the model (`FaWorkingDocument`, then
 whichever route it takes: `CompleteWor` or `ActiveAlignment`). Each
-input bullet is classified as a `GivenMainBullet`: `Extent` and `Empty` are
-kept (`KeptBullet`); `Backward` refuses the file with `GivenBulletError::Backward`.
-Recovered, unparsed source is refused as `GivenBulletError::Unparsed`; it
-cannot enter kept numeric timing. Later verification likewise refuses unparsed
+input bullet is admitted as Chatter's `MediaTiming` (start before end, by
+construction) and kept as a `KeptBullet` holding it. Input validation (E362)
+refuses an empty or backward main-tier bullet, so admission at the binding
+cannot fail for an admitted document; if it ever does, the file fails with
+`GivenBulletError::NonPositive`, an internal fault naming the utterance, its
+line and the written offsets, never a bullet read as some other interval.
+Recovered, unparsed source is the same kind of fault,
+`GivenBulletError::Unparsed`; it cannot enter kept numeric timing. Later verification likewise refuses unparsed
 working bullets, including where the input required a kept absence.
 `FaProjection::new` pairs the authority with the `FaProjectionPolicy` (which
 does not itself carry the main-bullet choice).
 
 ```mermaid
 flowchart TD
-    parse["align dispatch: single parse"] --> bind["MainBulletAuthority::bind<br/>(classify each input bullet;<br/>Backward or unparsed refuses the file)"]
+    parse["align dispatch: single parse"] --> bind["MainBulletAuthority::bind<br/>(admit each input bullet as MediaTiming;<br/>a failure is an internal fault)"]
     bind --> utr["UTR pre-pass, rescue, filler expansion<br/>(may widen bullets for grouping)"]
     utr --> resolve["Resolve primary FA observations"]
     resolve --> apply["Project the resolved groups<br/>Kept main bullets grant no write target"]

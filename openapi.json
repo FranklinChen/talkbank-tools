@@ -1976,28 +1976,6 @@
             "type": "object"
           },
           {
-            "description": "The source supplied a zero-length bullet.",
-            "properties": {
-              "at_ms": {
-                "description": "Position of the zero-length bullet.",
-                "format": "int64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "kind": {
-                "enum": [
-                  "empty"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "at_ms",
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
             "description": "Exact mode preserved the absence of a submitted bullet.",
             "properties": {
               "kind": {
@@ -3051,7 +3029,7 @@
             "properties": {
               "bound": {
                 "$ref": "#/components/schemas/KeptFitBoundTrace",
-                "description": "The submitted extent, empty bullet, or preserved absence."
+                "description": "The submitted extent, or the preserved absence."
               },
               "kind": {
                 "enum": [

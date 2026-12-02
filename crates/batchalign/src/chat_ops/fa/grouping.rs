@@ -765,12 +765,18 @@ fn group_with_policy(
                 .and_then(talkbank_model::BulletState::as_parsed)
                 && let Some(previous) = pending.take()
             {
-                let (start, end) = (bullet.timing.start_ms, bullet.timing.end_ms);
-                let bound = if start < end && end <= total_audio_ms {
-                    TrailingBound::Before(FileMs::new(start))
-                } else {
-                    TrailingBound::Unknown
-                };
+                // The one window admission decides it: positive extent,
+                // inside the recording.
+                let start = FileMs::new(bullet.timing.start_ms);
+                let bound =
+                    match FaWindow::within(recording, start, FileMs::new(bullet.timing.end_ms)) {
+                        Ok(_) => TrailingBound::Before(start),
+                        Err(
+                            WindowFault::Inverted { .. }
+                            | WindowFault::Empty { .. }
+                            | WindowFault::PastRecording { .. },
+                        ) => TrailingBound::Unknown,
+                    };
                 groups.push(previous.finish(bound));
             }
             continue;

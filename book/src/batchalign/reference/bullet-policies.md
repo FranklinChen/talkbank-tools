@@ -103,8 +103,9 @@ optional retry cache miss leaves accepted primary partial output intact.
 Kept authority is captured at admission, before provisional grouping edits.
 It takes precedence over rebuilding, repair, and overlap projection. A kept
 conflict is recorded rather than silently moving the supplied boundary, and
-final validation may refuse output. The internal ability to represent an empty
-kept extent is not a promise that complete CHAT admission accepts it.
+final validation may refuse output. A kept bullet is an admitted interval that
+starts before it ends: input validation (E362) refuses an empty or backward
+main-tier bullet, terminal or internal, so none reaches the binding.
 An off-record `[+ diary]` utterance is not aligned; only `keep`/`exact` may
 restore its supplied main bullet, without manufacturing word timing.
 

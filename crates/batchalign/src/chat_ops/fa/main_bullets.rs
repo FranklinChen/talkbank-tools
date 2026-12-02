@@ -17,9 +17,10 @@
 //! # The graph
 //!
 //! ```text
-//! input bullet --classify--> GivenMainBullet::{Extent, Empty, Backward}
-//!     Backward: bind refuses the file (GivenBulletError)
-//!     Extent | Empty: KeptBullet, read-only for the run
+//! input bullet --admit (Chatter's MediaTiming: start < end)--> KeptBullet,
+//!     read-only for the run. Input validation (E362) refuses an empty or
+//!     backward bullet, so admission cannot fail for an admitted document;
+//!     a failure is an internal fault (GivenBulletError), never kept.
 //! utterance not in the recording ([+ diary]), with or without a bullet:
 //!     Given::OffRecord, no bullet during the run (input admission removed
 //!     it), skipped by impose, restored by restore_and_verify, last
@@ -54,8 +55,8 @@ use std::fmt::Write as _;
 
 use crate::types::traces::{KeptFitBoundTrace, RemovalEffectTrace, WordTimingRemovalTrace};
 use batchalign_transform::decisions::{DecisionRecord, DecisionStrategy, FaStrategy};
-use talkbank_model::UtteranceIdx;
 use talkbank_model::model::{Bullet, ChatFile, Utterance};
+use talkbank_model::{MediaTiming, NonPositiveTiming, UtteranceIdx};
 
 mod fit_reviews;
 use fit_reviews::{KeptFitCuts, KeptFitReviewTrace, LocatedKeptFit};
@@ -67,70 +68,31 @@ use super::{
     FaProjectionPolicy, MainBulletPolicy, TimeSpan, utterances_indexed, utterances_indexed_mut,
 };
 
-/// What one input bullet is, before the run decides what to do with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GivenMainBullet {
-    /// A positive extent: kept exactly.
-    Extent { start_ms: u64, end_ms: u64 },
-    /// Start equals end. Kept exactly as written, with every word untimed
-    /// (nothing fits in no time), and recorded.
-    Empty { at_ms: u64 },
-    /// End before start. No word can be placed against it and it cannot be
-    /// kept "exactly" as a valid bullet, so the file is refused at bind.
-    Backward { start_ms: u64, end_ms: u64 },
-}
-
-impl GivenMainBullet {
-    fn classify(bullet: &Bullet) -> Self {
-        let (start_ms, end_ms) = (bullet.timing.start_ms, bullet.timing.end_ms);
-        match start_ms.cmp(&end_ms) {
-            std::cmp::Ordering::Less => Self::Extent { start_ms, end_ms },
-            std::cmp::Ordering::Equal => Self::Empty { at_ms: start_ms },
-            std::cmp::Ordering::Greater => Self::Backward { start_ms, end_ms },
-        }
-    }
-}
-
-/// A given bullet the run keeps: the two admissible [`GivenMainBullet`] nodes.
+/// A given bullet the run keeps: the input's bullet, admitted as an interval.
 ///
 /// Built only by [`MainBulletAuthority::bind`], so a value is always a bullet
-/// read off the input. `Backward` has no variant here, which is what makes a
-/// kept backward bullet unrepresentable rather than merely checked for. The
-/// variants live in the private [`Kept`], so the sibling phases that receive a
-/// `KeptBullet` can read it but cannot build one from raw milliseconds.
+/// read off the input. It holds Chatter's [`MediaTiming`], whose constructors
+/// refuse an empty or backward pair, so a kept bullet always has a positive
+/// extent and no reader re-checks its order. The field is private, so the
+/// sibling phases that receive a `KeptBullet` can read it but cannot build
+/// one from raw milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct KeptBullet(Kept);
-
-/// The two shapes of a [`KeptBullet`]; private to this module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kept {
-    /// A positive extent.
-    Extent { start_ms: u64, end_ms: u64 },
-    /// A zero-length bullet, kept as written.
-    Empty { at_ms: u64 },
-}
+pub(super) struct KeptBullet(MediaTiming);
 
 impl KeptBullet {
     /// Start, in milliseconds.
     pub(super) const fn start_ms(self) -> u64 {
-        match self.0 {
-            Kept::Extent { start_ms, .. } => start_ms,
-            Kept::Empty { at_ms } => at_ms,
-        }
+        self.0.start_ms()
     }
 
-    /// End, in milliseconds.
+    /// End, in milliseconds; always after the start.
     pub(super) const fn end_ms(self) -> u64 {
-        match self.0 {
-            Kept::Extent { end_ms, .. } => end_ms,
-            Kept::Empty { at_ms } => at_ms,
-        }
+        self.0.end_ms()
     }
 
-    /// The span words are clamped into. Empty for an `Empty` bullet, so every
-    /// timed word falls outside it.
+    /// The span words are clamped into.
     const fn span(self) -> TimeSpan {
-        TimeSpan::new(self.start_ms(), self.end_ms())
+        TimeSpan::new(self.0.start_ms(), self.0.end_ms())
     }
 
     /// The bullet as written back; `Bullet::new` serializes the same pair.
@@ -142,14 +104,9 @@ impl KeptBullet {
         )
     }
 
-    /// Whether the live bullet is exactly this one.
-    const fn is_live(self, live: Option<&Bullet>) -> bool {
-        match live {
-            Some(bullet) => {
-                bullet.timing.start_ms == self.start_ms() && bullet.timing.end_ms == self.end_ms()
-            }
-            None => false,
-        }
+    /// Whether the live bullet is exactly this one, offset for offset.
+    fn is_live(self, live: Option<&Bullet>) -> bool {
+        live.is_some_and(|bullet| bullet.timing == self.0.written())
     }
 }
 
@@ -258,26 +215,37 @@ pub(super) enum BulletMutability {
     Revisable,
 }
 
-/// A source bullet cannot enter the kept numeric-timing state.
+/// A source bullet the binding could not admit as a kept interval.
+///
+/// Both variants are internal faults, never the input's: Chatter's admission
+/// of the input refuses each (E362, and recovered bullet syntax), so the file
+/// fails rather than keeping a bullet nobody admitted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GivenBulletError {
-    /// Parsed numeric timing runs backwards.
-    #[error(
-        "--main-bullets keep: utterance {utterance_ordinal} (line {line_idx}) has a backward bullet {start_ms}_{end_ms}; a backward bullet cannot be kept"
-    )]
-    Backward {
-        /// Utterance ordinal.
-        utterance_ordinal: usize,
-        /// Model line index.
-        line_idx: usize,
-        /// Observed start.
-        start_ms: u64,
-        /// Observed end.
-        end_ms: u64,
-    },
-    /// Unparsed bullet syntax reached the binding: an internal fault.
+    /// A parsed bullet that is not an interval survived admission.
+    #[error(transparent)]
+    NonPositive(#[from] NonPositiveGivenBullet),
+    /// Unparsed bullet syntax reached the binding.
     #[error(transparent)]
     Unparsed(#[from] UnparsedBullet),
+}
+
+/// Internal invariant: input validation (E362) refuses a main-tier bullet
+/// that ends at or before its start, so every parsed bullet of an admitted
+/// transcript admits as a [`MediaTiming`]. If one does not, it is a tool
+/// fault, reported with where it is and what was written, never read as
+/// some other interval.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "internal fault: utterance {utterance_idx} (line {line_idx}) holds a bullet admission refuses: {reason}"
+)]
+pub struct NonPositiveGivenBullet {
+    /// Utterance ordinal.
+    utterance_idx: usize,
+    /// Model line index.
+    line_idx: usize,
+    /// Why the written offsets are not an interval, with the offsets.
+    reason: NonPositiveTiming,
 }
 
 /// Internal invariant: an admitted transcript, and every working copy made
@@ -308,6 +276,27 @@ fn parsed_bullet(
             utterance_idx: utterance_idx.raw(),
             source_text: unparsed.source().to_owned(),
         }),
+    }
+}
+
+/// The one admission of an input bullet: parsed, then admitted as an
+/// interval. Both refusals are internal faults (see [`GivenBulletError`]).
+fn admitted_given_bullet(
+    line_idx: usize,
+    utterance_idx: UtteranceIdx,
+    state: Option<&talkbank_model::BulletState>,
+) -> Result<Option<KeptBullet>, GivenBulletError> {
+    let Some(bullet) = parsed_bullet(utterance_idx, state)? else {
+        return Ok(None);
+    };
+    match bullet.timing.try_admit() {
+        Ok(timing) => Ok(Some(KeptBullet(timing))),
+        Err(reason) => Err(NonPositiveGivenBullet {
+            utterance_idx: utterance_idx.raw(),
+            line_idx,
+            reason,
+        }
+        .into()),
     }
 }
 
@@ -446,13 +435,10 @@ impl MainBulletAuthority {
                 let Some(GivenSlot::Kept(kept)) = self.slot(index)? else {
                     continue;
                 };
-                let Kept::Extent { start_ms, end_ms } = kept.0 else {
-                    continue;
-                };
                 let Ok(window) = super::coordinates::FaWindow::within(
                     recording,
-                    super::coordinates::FileMs::new(start_ms),
-                    super::coordinates::FileMs::new(end_ms),
+                    super::coordinates::FileMs::new(kept.start_ms()),
+                    super::coordinates::FileMs::new(kept.end_ms()),
                 ) else {
                     continue;
                 };
@@ -491,9 +477,9 @@ impl MainBulletAuthority {
     /// Bind the policy to the input document AS PARSED, before any pre-pass.
     ///
     /// The one place [`MainBulletPolicy`] is read for the projection. The
-    /// default reads nothing and cannot fail; `keep` and `exact` classify
-    /// every input bullet and refuse a backward one, and differ only in what
-    /// an utterance WITHOUT a bullet becomes.
+    /// default reads nothing and cannot fail; `keep` and `exact` admit every
+    /// input bullet ([`admitted_given_bullet`]), and differ only in what an
+    /// utterance WITHOUT a bullet becomes.
     pub fn bind(policy: MainBulletPolicy, input: &ChatFile) -> Result<Self, GivenBulletError> {
         let absence = match policy {
             MainBulletPolicy::DeriveFromWords => return Ok(Self::DeriveFromWords),
@@ -502,33 +488,18 @@ impl MainBulletAuthority {
         };
         let by_utterance = utterances_indexed(input)
             .map(|(line_idx, utterance_idx, utterance)| {
-                let kept =
-                    match parsed_bullet(utterance_idx, utterance.main.content.bullet.as_ref())?
-                        .map(GivenMainBullet::classify)
-                    {
-                        None => None,
-                        Some(GivenMainBullet::Extent { start_ms, end_ms }) => {
-                            Some(KeptBullet(Kept::Extent { start_ms, end_ms }))
-                        }
-                        Some(GivenMainBullet::Empty { at_ms }) => {
-                            Some(KeptBullet(Kept::Empty { at_ms }))
-                        }
-                        Some(GivenMainBullet::Backward { start_ms, end_ms }) => {
-                            return Err(GivenBulletError::Backward {
-                                utterance_ordinal: utterance_idx.raw(),
-                                line_idx,
-                                start_ms,
-                                end_ms,
-                            });
-                        }
-                    };
+                let kept = admitted_given_bullet(
+                    line_idx,
+                    utterance_idx,
+                    utterance.main.content.bullet.as_ref(),
+                )?;
                 Ok(match (RecordingPresence::of(utterance), kept) {
                     (RecordingPresence::NotInRecording(_), kept) => Given::OffRecord(kept),
                     (RecordingPresence::InRecording, None) => Given::Unbulleted,
                     (RecordingPresence::InRecording, Some(kept)) => Given::Kept(kept),
                 })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, GivenBulletError>>()?;
         Ok(Self::Keep(GivenMainBullets {
             by_utterance,
             absence,
@@ -808,7 +779,7 @@ impl OwnedImposedBullets {
 }
 
 /// The decision reason for one kept utterance, or `None` when nothing needs
-/// saying (a positive-extent bullet whose words already fitted).
+/// saying (its words already fitted).
 enum KeptFitAssessment {
     SingleEdgeTrims(String),
     ReviewRequired(String),
@@ -819,18 +790,15 @@ impl KeptFitAssessment {
         let mut reason = String::new();
         let two_edge_trims = fit.review_count();
         let clamped = fit.edits();
-        match kept.0 {
-            Kept::Extent { start_ms, end_ms } => {
-                if clamped.trimmed.is_empty() && clamped.dropped.is_empty() {
-                    return None;
-                }
-                let _ = write!(reason, "kept_main_bullet={start_ms}_{end_ms}");
-            }
-            // An empty bullet always gets a review record.
-            Kept::Empty { at_ms } => {
-                let _ = write!(reason, "kept_empty_main_bullet={at_ms}_{at_ms}");
-            }
+        if clamped.trimmed.is_empty() && clamped.dropped.is_empty() {
+            return None;
         }
+        let _ = write!(
+            reason,
+            "kept_main_bullet={}_{}",
+            kept.start_ms(),
+            kept.end_ms()
+        );
         let _ = write!(
             reason,
             " words_trimmed={} words_dropped={} ",
@@ -842,8 +810,7 @@ impl KeptFitAssessment {
         if two_edge_trims > 0 {
             let _ = write!(reason, " words_trimmed_at_both_edges={two_edge_trims}");
         }
-        if matches!(kept.0, Kept::Empty { .. }) || !clamped.dropped.is_empty() || two_edge_trims > 0
-        {
+        if !clamped.dropped.is_empty() || two_edge_trims > 0 {
             Some(Self::ReviewRequired(reason))
         } else {
             Some(Self::SingleEdgeTrims(reason))
@@ -928,9 +895,9 @@ struct KeptUtteranceCut {
 
 impl From<KeptBullet> for KeptFitBoundTrace {
     fn from(kept: KeptBullet) -> Self {
-        match kept.0 {
-            Kept::Extent { start_ms, end_ms } => Self::Extent { start_ms, end_ms },
-            Kept::Empty { at_ms } => Self::Empty { at_ms },
+        Self::Extent {
+            start_ms: kept.start_ms(),
+            end_ms: kept.end_ms(),
         }
     }
 }

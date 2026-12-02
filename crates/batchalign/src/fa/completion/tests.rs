@@ -269,13 +269,7 @@ fn unprinted_main_word_timings_cannot_certify_written_completion() {
 #[derive(Debug, PartialEq, serde::Serialize)]
 struct WrittenWord {
     text: String,
-    interval: Option<WrittenInterval>,
-}
-
-#[derive(Debug, PartialEq, serde::Serialize)]
-struct WrittenInterval {
-    start_ms: u64,
-    end_ms: u64,
+    interval: Option<talkbank_model::WrittenTiming>,
 }
 
 fn written_words(file: &talkbank_model::ChatFile) -> Vec<WrittenWord> {
@@ -288,10 +282,7 @@ fn written_words(file: &talkbank_model::ChatFile) -> Vec<WrittenWord> {
         })
         .map(|word| WrittenWord {
             text: word.cleaned_text().to_owned(),
-            interval: word.inline_bullet.as_ref().map(|bullet| WrittenInterval {
-                start_ms: bullet.timing.start_ms,
-                end_ms: bullet.timing.end_ms,
-            }),
+            interval: word.inline_bullet.as_ref().map(|bullet| bullet.timing),
         })
         .collect()
 }

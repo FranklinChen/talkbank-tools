@@ -19,58 +19,6 @@ const CLAMPED: DecisionStrategy = DecisionStrategy::Fa(FaStrategy::WordsClampedT
 // Binding and the runtime check
 // ---------------------------------------------------------------------------
 
-/// An empty bullet (start equals end) is kept exactly as written, its words
-/// are all untimed, and the run says so.
-#[test]
-fn empty_given_bullet_is_kept_exactly_with_its_words_untimed() {
-    let input = two_speaker_transcript(
-        "*CHI:\thello . \u{15}1000_2000\u{15}\n*CHI:\tthere . \u{15}3000_3000\u{15}\n",
-    );
-    let given = parse_chat(&input);
-    let mut chat = parse_chat(&input);
-    let keep = bound_projection(
-        &chat,
-        EndOverlapPolicy::ClampAllAdjacent,
-        MainBulletPolicy::KeepGiven,
-    );
-    let (records, _) = align_one_group(
-        &mut chat,
-        keep,
-        vec![fa_word(0, 0, "hello"), fa_word(1, 0, "there")],
-        &[0, 1],
-        &[(1100, 1900), (2900, 3400)],
-        true,
-        BulletRepairPolicy::Disabled,
-    );
-
-    assert_given_bullets_held(&given, &chat);
-    assert_eq!(get_utterance_bullet(&chat, 1), Some((3000, 3000)));
-    let clamps = records_with(&records, CLAMPED);
-    assert_eq!(clamps.len(), 1);
-    assert!(
-        clamps[0]
-            .reason
-            .starts_with("kept_empty_main_bullet=3000_3000"),
-        "{}",
-        clamps[0].reason
-    );
-    assert!(clamps[0].needs_review);
-}
-
-/// A backward bullet cannot be kept, so binding refuses the file.
-#[test]
-fn backward_given_bullet_refuses_the_file_at_bind() {
-    let chat = parse_chat(&two_speaker_transcript(
-        "*CHI:\thello . \u{15}3000_2000\u{15}\n",
-    ));
-    assert!(MainBulletAuthority::bind(MainBulletPolicy::KeepGiven, &chat).is_err());
-    assert_eq!(
-        MainBulletAuthority::bind(MainBulletPolicy::DeriveFromWords, &chat),
-        Ok(MainBulletAuthority::DeriveFromWords),
-        "the default refers to no given bullet, so it has nothing to refuse"
-    );
-}
-
 /// The runtime check itself: a kept bullet changed after binding fails it.
 /// Guards: After binding `keep`, editing a kept bullet's end or removing it makes `verify_held` report Drifted for that utterance, while an untouched bullet counts as held.
 /// Kind: policy

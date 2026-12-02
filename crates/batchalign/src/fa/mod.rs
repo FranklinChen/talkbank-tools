@@ -592,12 +592,12 @@ pub(super) fn kept_bullets_failed(error: crate::chat_ops::fa::KeptBulletError) -
     }
 }
 
-/// A source bullet refused at binding. A backward bullet is the input's
-/// fault; unparsed bullet syntax after admission is the tool's.
+/// A source bullet the binding could not admit: the tool's fault either
+/// way, since input admission refuses both.
 pub(super) fn given_bullets_failed(error: crate::chat_ops::fa::GivenBulletError) -> ServerError {
     match error {
-        crate::chat_ops::fa::GivenBulletError::Backward { .. } => {
-            ServerError::Validation(error.to_string())
+        crate::chat_ops::fa::GivenBulletError::NonPositive(bullet) => {
+            crate::error::AlignmentSourceBindingFailure::from(bullet).into()
         }
         crate::chat_ops::fa::GivenBulletError::Unparsed(unparsed) => {
             crate::error::AlignmentSourceBindingFailure::from(unparsed).into()

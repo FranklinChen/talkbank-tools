@@ -64,7 +64,7 @@ pub(crate) use self::grouping::{
 };
 pub use self::main_bullets::{
     FaProjection, GivenBulletError, KeptBulletError, KeptBulletsHeld, MainBulletAuthority,
-    UnparsedBullet,
+    NonPositiveGivenBullet, UnparsedBullet,
 };
 pub(crate) use self::main_bullets::{KeptWordCuts, SuppliedRetrySource, SuppliedRetrySources};
 pub use self::orchestrate::{

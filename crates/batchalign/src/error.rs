@@ -576,6 +576,10 @@ pub enum AlignmentSourceBindingFailure {
     /// admission refuses it, so this is a tool fault, never the input's.
     #[error(transparent)]
     UnparsedBullet(#[from] crate::chat_ops::fa::UnparsedBullet),
+    /// A main-tier bullet of the admitted input is not an interval:
+    /// Chatter's admission refuses it (E362), so this is a tool fault.
+    #[error(transparent)]
+    NonPositiveBullet(#[from] crate::chat_ops::fa::NonPositiveGivenBullet),
     /// UTR correspondence evidence belongs to another admitted source.
     #[error("utterance-timing evidence belongs to a different source document")]
     UtrEvidenceFromDifferentSource,

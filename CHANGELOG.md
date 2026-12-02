@@ -11,6 +11,12 @@ design; this file records how it changed.
   accept, is now refused before any work is done; fix the bullet's offsets.
   This comes from the Chatter pin. Nothing else about accepted input
   changes.
+- `align --main-bullets keep` and `exact` hold each kept bullet as an
+  admitted interval. An empty or backward input bullet could never reach
+  them (validation refuses it), so the states that described one are gone:
+  the debug evidence's kept-fit bound no longer has an `empty` kind, and a
+  bullet the binding cannot admit is reported as an internal fault rather
+  than as a problem with the input. Output is unchanged.
 - `align` no longer drops the time a `%wor` gives an untranscribed stretch
   when it refreshes a transcript that already has `%wor`. A timed `xxx`,
   `yyy` or `www` (`one 0_100 xxx 100_200 two 250_300 .`) used to vanish from

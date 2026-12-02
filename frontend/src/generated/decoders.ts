@@ -278,11 +278,6 @@ export type KeptFitBoundTrace = {
 } & {
   readonly [x: string]: Schema.Json;
 } | {
-  readonly "at_ms": number;
-  readonly "kind": "empty";
-} & {
-  readonly [x: string]: Schema.Json;
-} | {
   readonly "kind": "absent";
 } & {
   readonly [x: string]: Schema.Json;
@@ -303,17 +298,6 @@ export const KeptFitBoundTrace: Schema.Codec<KeptFitBoundTrace> = Schema.Union([
   })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
     "expected": "a value greater than or equal to 0"
   }))
-}), [Schema.Record(Schema.String, Schema.Json.annotate({
-  "expected": "JSON value"
-}))]), Schema.StructWithRest(Schema.Struct({
-  "at_ms": Schema.Number.annotate({
-    "format": "int64"
-  }).check(Schema.isInt().annotate({
-    "expected": "an integer"
-  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
-    "expected": "a value greater than or equal to 0"
-  })),
-  "kind": Schema.Literal("empty")
 }), [Schema.Record(Schema.String, Schema.Json.annotate({
   "expected": "JSON value"
 }))]), Schema.StructWithRest(Schema.Struct({
