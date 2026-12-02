@@ -2405,6 +2405,36 @@
             "type": "object"
           },
           {
+            "description": "`--retokenize` rewrote the words of some utterances that had a `%wor`\ntier, and the `%wor` of each was removed: its timings belonged to the\nold words, and timings for the new ones are unknown until align\nregenerates them. Each keeps its utterance bullet and its new `%mor`.",
+            "properties": {
+              "first_utterances": {
+                "description": "The first of them, in transcript order, at most\n[`FileOutputDiagnostics::FIRST_FINDINGS`], each with its position\namong the file's utterances.",
+                "items": {
+                  "$ref": "#/components/schemas/StoredUtteranceLocation"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "word_timing_removed"
+                ],
+                "type": "string"
+              },
+              "utterances": {
+                "description": "How many utterances lost their `%wor`, at least one.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "utterances",
+              "first_utterances",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Secondary morphology retained placeholders for requested spans.",
             "properties": {
               "first_spans": {
@@ -2604,6 +2634,7 @@
           "mapping_failed",
           "misaligned",
           "retokenization_failed",
+          "authored_tier_blocks_rewrite",
           "worker_failed"
         ],
         "type": "string"

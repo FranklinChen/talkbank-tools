@@ -14,6 +14,7 @@ use crate::inject::{MisalignmentClass, MisalignmentDiagnostic};
 
 mod response_admission;
 mod retokenization_annotations;
+mod retokenization_word_tiers;
 
 pub fn parse_chat(text: &str) -> ChatFile {
     let parser = TreeSitterParser::new().expect("parser init");

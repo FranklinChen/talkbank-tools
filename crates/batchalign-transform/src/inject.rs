@@ -21,8 +21,8 @@ use talkbank_model::alignment::helpers::{
     MorAlignableWordCount, MorItemCount, PositionalDomain, count_tier_positions,
 };
 use talkbank_model::model::{
-    DependentTier, GraTier, GrammaticalRelation, Mor, MorTier, TierContentItems, Utterance,
-    UtteranceContent,
+    DependentTier, GraTier, GrammaticalRelation, MainTier, Mor, MorTier, SemanticEq,
+    TierContentItems, Utterance, UtteranceContent,
 };
 
 use crate::extract::collect_utterance_content;
@@ -130,9 +130,10 @@ pub fn inject_morphosyntax(
 /// relation with every `%mor` chunk.
 ///
 /// Built only by [`admit_morphosyntax`] (against the utterance's own content)
-/// or [`admit_rewrite`] (against the content that will replace it), neither of
-/// which modifies anything, and written only by [`AdmittedMorphology::write`],
-/// which cannot fail and writes the utterance it was admitted for. Every
+/// or, inside an [`AdmittedRewrite`], by [`admit_rewrite`] (against the
+/// content that will replace it), neither of which modifies anything, and
+/// written only by [`AdmittedMorphology::write`] or [`AdmittedRewrite::write`],
+/// which cannot fail and write the utterance they were admitted for. Every
 /// refusal therefore happens before the one write, admitted tiers cannot be
 /// written to another utterance, and rewritten content and its tiers are
 /// installed together: a caller that declines one utterance leaves it exactly
@@ -140,7 +141,6 @@ pub fn inject_morphosyntax(
 #[must_use = "admitted morphology does nothing until it is written"]
 pub struct AdmittedMorphology<'u> {
     utterance: &'u mut Utterance,
-    rewrite: Option<Vec<UtteranceContent>>,
     tiers: Admitted,
 }
 
@@ -157,18 +157,11 @@ enum Admitted {
 }
 
 impl AdmittedMorphology<'_> {
-    /// Install the rewritten content, if any, and the admitted tiers. A tier
-    /// the admission did not produce is removed rather than left beside new
-    /// ones: a `%gra` from an earlier run indexes the earlier `%mor`'s items.
+    /// Install the admitted tiers. A tier the admission did not produce is
+    /// removed rather than left beside new ones: a `%gra` from an earlier run
+    /// indexes the earlier `%mor`'s items.
     pub fn write(self) {
-        let Self {
-            utterance,
-            rewrite,
-            tiers,
-        } = self;
-        if let Some(content) = rewrite {
-            utterance.edit_tiers().main.content.content = TierContentItems::new(content);
-        }
+        let Self { utterance, tiers } = self;
         let tiers_of = &mut utterance.edit_tiers().dependent_tiers;
         match tiers {
             Admitted::Nothing => {
@@ -186,6 +179,276 @@ impl AdmittedMorphology<'_> {
             }
         }
     }
+}
+
+/// A rewrite of one utterance's main tier, admitted with the morphology that
+/// annotates the new words and with what the rewrite does to the utterance's
+/// other word-aligned tiers.
+///
+/// A rewrite is legitimate only if every tier aligned to the main tier's
+/// words can follow it. [`admit_rewrite`] decides that once, for every tier
+/// the utterance carries ([`WordAlignment`]): `%mor` and `%gra` follow by
+/// being replaced with this admission's own tiers; a `%wor` whose words the
+/// rewrite changes follows by being removed, so align regenerates it (word
+/// timings below the utterance bullet are unknown after a split or merge and
+/// are never invented); an authored tier (`%pho`, `%mod`, `%sin`) whose words
+/// the rewrite changes cannot follow, so the rewrite is refused
+/// ([`RewriteRefused::AuthoredTiers`]).
+///
+/// The decision travels in this value and [`AdmittedRewrite::write`] is the
+/// only way to install the new main tier, so new words cannot be written
+/// beside a `%wor` that still times the old ones: a stale word-aligned tier is
+/// not a state the output path can reach.
+#[must_use = "an admitted rewrite does nothing until it is written"]
+pub struct AdmittedRewrite<'u> {
+    morphology: AdmittedMorphology<'u>,
+    /// The utterance's main tier with the rewritten content: the old tier's
+    /// speaker, linkers, terminator, postcodes and utterance bullet are kept.
+    main: MainTier,
+    word_timing: RewrittenWordTiming,
+}
+
+impl AdmittedRewrite<'_> {
+    /// Install the rewritten main tier, apply the word-timing decision made at
+    /// admission, and install the admitted morphology. Returns that decision,
+    /// which the caller must report: a removed `%wor` means align owes the
+    /// utterance its word timing.
+    pub fn write(self) -> RewrittenWordTiming {
+        let Self {
+            morphology,
+            main,
+            word_timing,
+        } = self;
+        let tiers = morphology.utterance.edit_tiers();
+        tiers.main = main;
+        match word_timing {
+            RewrittenWordTiming::Unaffected => {}
+            RewrittenWordTiming::Removed => tiers.dependent_tiers.retain(|entry| {
+                !matches!(WordAlignment::of(&entry.tier), WordAlignment::DerivedTiming)
+            }),
+        }
+        morphology.write();
+        word_timing
+    }
+}
+
+/// What a written rewrite did to the utterance's word timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a removed %wor must be reported: align owes the utterance its word timing"]
+pub enum RewrittenWordTiming {
+    /// No `%wor` changed: the utterance had none, or the rewrite left the
+    /// words it times exactly as they were.
+    Unaffected,
+    /// The rewrite changed the words a `%wor` timed, so the `%wor` was
+    /// removed. The utterance bullet is kept; running align regenerates the
+    /// word timing.
+    Removed,
+}
+
+/// Why an admitted rewrite was refused. The utterance is left exactly as it
+/// was in either case.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum RewriteRefused {
+    /// The morphology does not align with the rewritten words, or the
+    /// rewrite itself could not be built.
+    #[error(transparent)]
+    Misaligned(#[from] MisalignmentDiagnostic),
+    /// The rewrite changes words that authored tiers annotate.
+    #[error(transparent)]
+    AuthoredTiers(#[from] AuthoredTiersWouldGoStale),
+}
+
+/// The rewrite changes the words that these authored tiers annotate. They
+/// were written by a person against the old words and no tool regenerates
+/// them, so following the rewrite would leave them describing words the
+/// main tier no longer has.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("authored_tiers={}", self.labels())]
+pub struct AuthoredTiersWouldGoStale {
+    /// The tiers, each once, in the order the utterance carries them.
+    tiers: Vec<AuthoredWordTier>,
+}
+
+impl AuthoredTiersWouldGoStale {
+    /// The tiers, each once, in the order the utterance carries them.
+    #[must_use]
+    pub fn tiers(&self) -> &[AuthoredWordTier] {
+        &self.tiers
+    }
+
+    /// The tier labels joined by commas, as in `%pho,%mod`.
+    fn labels(&self) -> String {
+        self.tiers
+            .iter()
+            .map(|tier| tier.label())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+/// An authored dependent tier aligned to the main tier's words by position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthoredWordTier {
+    /// `%pho`, actual phonology, aligned in Chatter's Pho domain.
+    Pho,
+    /// `%mod`, model phonology, aligned in the same Pho domain as `%pho`.
+    Mod,
+    /// `%sin`, gesture and sign, aligned in Chatter's Sin domain.
+    Sin,
+}
+
+impl AuthoredWordTier {
+    /// The tier's CHAT label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pho => "%pho",
+            Self::Mod => "%mod",
+            Self::Sin => "%sin",
+        }
+    }
+
+    /// The positional domain the tier aligns in: which main-tier units it
+    /// pairs its items with.
+    const fn domain(self) -> PositionalDomain {
+        match self {
+            Self::Pho | Self::Mod => PositionalDomain::Pho,
+            Self::Sin => PositionalDomain::Sin,
+        }
+    }
+}
+
+/// What one dependent tier is to the main tier's words, for deciding whether
+/// a rewrite of those words can be followed.
+///
+/// The classification matches Chatter's tier enum exhaustively, with no
+/// catch-all, so a tier Chatter adds must be classified here before this
+/// crate compiles again. Chatter's `AlignmentSet` is the reference for which
+/// tiers align to the main tier: `%mor` (and `%gra` through it), `%pho`,
+/// `%mod`, `%sin` and the `%wor` timing sidecar. The Phon companions
+/// (`%modsyl`, `%phosyl`, `%phoaln`, `%phoint`) align to the words of `%mod`
+/// and `%pho`, not to the main tier, and a rewrite never touches those.
+enum WordAlignment {
+    /// `%mor` and `%gra`: replaced by the admission's own tiers.
+    Morphology,
+    /// `%wor`: generated by align from the main tier and the recording, so
+    /// it can be removed and regenerated.
+    DerivedTiming,
+    /// Written by a person against the words; nothing regenerates it.
+    Authored(AuthoredWordTier),
+    /// Not aligned to the main tier's words.
+    Independent,
+}
+
+impl WordAlignment {
+    /// The one classification of a dependent tier. A recovered (unparsed)
+    /// tier is classified as its parsed form would be.
+    const fn of(tier: &DependentTier) -> Self {
+        match tier {
+            DependentTier::Mor(_)
+            | DependentTier::UnparsedMor(_)
+            | DependentTier::Gra(_)
+            | DependentTier::UnparsedGra(_) => Self::Morphology,
+            DependentTier::Wor(_) | DependentTier::UnparsedWor(_) => Self::DerivedTiming,
+            DependentTier::Pho(_) | DependentTier::UnparsedPho(_) => {
+                Self::Authored(AuthoredWordTier::Pho)
+            }
+            DependentTier::Mod(_) | DependentTier::UnparsedMod(_) => {
+                Self::Authored(AuthoredWordTier::Mod)
+            }
+            DependentTier::Sin(_) | DependentTier::UnparsedSin(_) => {
+                Self::Authored(AuthoredWordTier::Sin)
+            }
+            DependentTier::Modsyl(_)
+            | DependentTier::UnparsedModsyl(_)
+            | DependentTier::Phosyl(_)
+            | DependentTier::UnparsedPhosyl(_)
+            | DependentTier::Phoaln(_)
+            | DependentTier::UnparsedPhoaln(_)
+            | DependentTier::Phoint(_)
+            | DependentTier::UnparsedPhoint(_)
+            | DependentTier::UnreadableText(_)
+            | DependentTier::Act(_)
+            | DependentTier::Cod(_)
+            | DependentTier::Add(_)
+            | DependentTier::Com(_)
+            | DependentTier::Exp(_)
+            | DependentTier::Gpx(_)
+            | DependentTier::Int(_)
+            | DependentTier::Sit(_)
+            | DependentTier::Spa(_)
+            | DependentTier::Alt(_)
+            | DependentTier::Coh(_)
+            | DependentTier::Def(_)
+            | DependentTier::Eng(_)
+            | DependentTier::Err(_)
+            | DependentTier::Fac(_)
+            | DependentTier::Flo(_)
+            | DependentTier::Gls(_)
+            | DependentTier::Ort(_)
+            | DependentTier::Par(_)
+            | DependentTier::Tim(_)
+            | DependentTier::UserDefined(_)
+            | DependentTier::Unsupported(_) => Self::Independent,
+        }
+    }
+}
+
+/// Decide, once, what the rewrite from `before` to `after` does to the
+/// utterance's word-aligned tiers. Each comparison runs in the domain the
+/// tier aligns in, because Chatter's domains admit different words: `%wor`
+/// times a replaced word by its original (`gonna [: going to]`) while `%mor`
+/// annotates the replacement, and `%pho` counts units `%mor` skips.
+fn word_tier_disposition(
+    tiers: &[talkbank_model::model::DependentTierEntry],
+    before: &MainTier,
+    after: &MainTier,
+) -> Result<RewrittenWordTiming, AuthoredTiersWouldGoStale> {
+    let mut stale = Vec::new();
+    let mut timed = false;
+    for entry in tiers {
+        match WordAlignment::of(&entry.tier) {
+            WordAlignment::Morphology | WordAlignment::Independent => {}
+            WordAlignment::DerivedTiming => timed = true,
+            WordAlignment::Authored(tier) => {
+                if !stale.contains(&tier) && positional_words_differ(before, after, tier.domain()) {
+                    stale.push(tier);
+                }
+            }
+        }
+    }
+    if !stale.is_empty() {
+        return Err(AuthoredTiersWouldGoStale { tiers: stale });
+    }
+    // `%wor` membership belongs to Chatter's projection, the one generation
+    // and timing recovery both read: the words still line up exactly when
+    // the `%wor` each main tier generates is the same.
+    let timing_differs = timed
+        && !before
+            .wor_projection()
+            .generate_tier()
+            .semantic_eq(&after.wor_projection().generate_tier());
+    Ok(if timing_differs {
+        RewrittenWordTiming::Removed
+    } else {
+        RewrittenWordTiming::Unaffected
+    })
+}
+
+/// Whether the two main tiers' units in a positional domain differ in number
+/// or in text.
+fn positional_words_differ(before: &MainTier, after: &MainTier, domain: PositionalDomain) -> bool {
+    let words = |main: &MainTier| {
+        let mut words = Vec::new();
+        collect_utterance_content(&main.content.content, domain, &mut words);
+        words
+    };
+    let (before, after) = (words(before), words(after));
+    before.len() != after.len()
+        || before
+            .iter()
+            .zip(&after)
+            .any(|(old, new)| old.text.as_str() != new.text.as_str())
 }
 
 /// Admit Mor items and GRA relations against the utterance's own main-tier
@@ -206,31 +469,34 @@ pub fn admit_morphosyntax(
         terminator,
         gra_relations,
     )?;
-    Ok(AdmittedMorphology {
-        utterance,
-        rewrite: None,
-        tiers,
-    })
+    Ok(AdmittedMorphology { utterance, tiers })
 }
 
-/// Admit Mor items and GRA relations against `content`, the main-tier content
-/// that will replace the utterance's own when the admission is written.
+/// Admit a rewrite of the utterance's main-tier content to `content`, with
+/// the Mor items and GRA relations that annotate it, and decide what the
+/// rewrite does to the utterance's other word-aligned tiers. Modifies
+/// nothing.
 ///
 /// # Errors
 ///
-/// The [`MisalignmentDiagnostic`] of [`admit_tiers`].
+/// [`RewriteRefused::Misaligned`] with the diagnostic of [`admit_tiers`], or
+/// [`RewriteRefused::AuthoredTiers`] when the rewrite changes words an
+/// authored tier annotates.
 pub fn admit_rewrite(
     utterance: &mut Utterance,
     content: Vec<UtteranceContent>,
     mors: Vec<Mor>,
     terminator: talkbank_model::Terminator,
     gra_relations: Vec<GrammaticalRelation>,
-) -> Result<AdmittedMorphology<'_>, MisalignmentDiagnostic> {
+) -> Result<AdmittedRewrite<'_>, RewriteRefused> {
     let tiers = admit_tiers(&content, mors, terminator, gra_relations)?;
-    Ok(AdmittedMorphology {
-        utterance,
-        rewrite: Some(content),
-        tiers,
+    let mut main = utterance.main.clone();
+    main.content.content = TierContentItems::new(content);
+    let word_timing = word_tier_disposition(&utterance.dependent_tiers, &utterance.main, &main)?;
+    Ok(AdmittedRewrite {
+        morphology: AdmittedMorphology { utterance, tiers },
+        main,
+        word_timing,
     })
 }
 

@@ -1,7 +1,7 @@
 # Morphotag Retokenization
 
 **Status:** Current
-**Last updated:** 2026-11-11 22:44 EST
+**Last updated:** 2026-12-01 22:16 EST
 
 ## Purpose and audience
 
@@ -141,6 +141,44 @@ each UD word is its own CHAT word, and each UD word gets its own MOR item.
   and is attached to the first as `FIXED`. Every `%gra` index and head is
   renumbered, the terminator's relation included.
 
+### What happens to the other word-aligned tiers
+
+A rewrite of the main tier is legitimate only if every tier aligned to the
+main tier's words can follow it. `admit_rewrite` in
+`crates/batchalign-transform/src/inject.rs` decides this once per
+utterance, before anything is written, by classifying each dependent tier
+exhaustively against Chatter's tier enum (`WordAlignment`). Chatter's
+`AlignmentSet` is the reference for which tiers align to the main tier's
+words: `%mor` (and `%gra` through it), `%pho`, `%mod`, `%sin` and `%wor`.
+
+| Tier | Kind | When the rewrite changes its words |
+| --- | --- | --- |
+| `%mor`, `%gra` | derived | Replaced by the new morphology, as always. |
+| `%wor` | derived (made by `align` from the main tier and the recording) | Removed. The utterance bullet is kept. Timings for the new words are unknown (a split word's sub-word timing was never measured), so none are invented; the utterance owes `align` its word timing. |
+| `%pho`, `%mod`, `%sin` | authored | The rewrite is refused. The utterance is declined (`authored_tier_blocks_rewrite`, detail `authored_tiers=%pho`) and left exactly as it was, main tier and tiers alike. |
+| `%modsyl`, `%phosyl`, `%phoaln`, `%phoint` | authored, aligned to `%mod`/`%pho` words rather than the main tier | Kept: a rewrite never touches the tiers they align to. |
+| every other tier | not word-aligned | Kept. |
+
+"Changes its words" is measured per tier, in the domain the tier aligns in:
+`%wor` by comparing the `%wor` Chatter's projection generates from the old
+and new main tiers, `%pho` and `%mod` by the Pho-domain units, `%sin` by
+the Sin-domain units. A rewrite whose tokens are the transcript's own words
+changes nothing, so a timed or phonologically transcribed utterance keeps
+its `%wor` and its `%pho` and still gets its `%mor`.
+
+The decision travels in the admitted rewrite (`AdmittedRewrite`), and its
+`write()` is the only way to install the new main tier: it applies the
+decision and returns it (`RewrittenWordTiming`), so new words cannot be
+written beside a `%wor` that still times the old ones. The injection
+collects the utterances whose `%wor` was removed (`InjectionParts::align_owed`),
+and the job reports them as a `word_timing_removed` shortfall: the count,
+and the first utterances with their positions and main tiers, under the
+review line "word timing removed: --retokenize rewrote the words of N
+utterance(s) and removed their %wor; run align to regenerate it".
+
+So `--retokenize` naturally precedes `align`. Run after `align`, it costs an
+`align` rerun for every utterance whose words it rewrote.
+
 We chose this split because the two goals, "preserve the transcript" and
 "produce UD-shaped morphology", are legitimate for different downstream
 tasks. CLAN-style workflows want Preserve; UD-trained parsers and treebank
@@ -219,7 +257,7 @@ flowchart TD
 
     Serial --> Out["CHAT file with %mor / %gra"]
 
-    Retok -.->|"on refusal"| Refuse["Restore original main tier\nReturn injection failure\n(batchalign-transform/src/retokenize.rs)"]
+    Retok -.->|"on refusal"| Refuse["Utterance left as it was\nDeclined and reported\n(batchalign-transform/src/retokenize.rs)"]
 ```
 
 Both branches end with `inject_morphosyntax()`: the tier-insertion machinery is mode-agnostic.
@@ -404,13 +442,16 @@ What BA3 got wrong that BA2 got right (or at least, did simply):
 
 ## Known limitations
 
-- **`%wor` bullets become invalid after retokenize.** `%wor` timing is
-  per-CHAT-word; if a CHAT word is split, per-word timing does not survive
-  cleanly. Retokenize-mode output should be re-aligned with `align` before
-  `%wor` is trusted. See [`reference/wor-tier.md`](./wor-tier.md).
-- **`%wor` validation breaks on re-transcription.** Files re-transcribed
-  after a main-tier rewrite will fail downstream `%wor` count checks. This
-  is a deliberate invariant: the old `%wor` is stale.
+- **Retokenizing removes `%wor` from the utterances it rewrites.** `%wor`
+  timing is per CHAT word, and a split or merged word has no measured
+  timing, so its `%wor` is removed and the job reports the utterance as
+  owing `align` (see "What happens to the other word-aligned tiers" above
+  and [`reference/wor-tier.md`](./wor-tier.md)). Run `--retokenize` before
+  `align`.
+- **Authored phonology blocks retokenization.** An utterance with `%pho`,
+  `%mod` or `%sin` whose words the model would split or merge gets no
+  `%mor` under `--retokenize`; it is declined and reported. `--keeptokens`
+  analyses it without rewriting.
 - **Phrasal-verb MWTs.** Cases like `wake@s up@s` produce
   `verb|wake part|up` with `COMPOUND-PRT` GRA deprel: the L2 merge writes
   a word the secondary attached `compound:prt` to a VERB as PART
@@ -440,6 +481,13 @@ Rust unit tests (inline `#[cfg(test)]` blocks):
 - `crates/batchalign-transform/src/retokenize/rebuild.rs`: a merged token
   never crosses other main-tier content
   (`a_merged_token_never_crosses_other_main_tier_content`).
+- `crates/batchalign-transform/src/morphosyntax/tests/retokenization_word_tiers.rs`:
+  a split of timed Mandarin words removes `%wor` and owes `align`, an
+  authored `%pho` refuses the rewrite, and a rewrite that keeps the words
+  keeps `%wor` and `%pho`.
+- `crates/batchalign/src/pipeline/morphosyntax/tests.rs`
+  (`a_removed_wor_is_reported_as_owing_align`): the removed `%wor` reaches
+  the job record and the review lines.
 
 Rust ML golden tests:
 

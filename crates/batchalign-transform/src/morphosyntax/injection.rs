@@ -45,6 +45,8 @@ fn enrich_diagnostic(
 /// let fabricated = InjectionResult {
 ///     retokenization_traces: Vec::new(),
 ///     l2: Default::default(),
+///     declined: Vec::new(),
+///     align_owed: Vec::new(),
 /// };
 /// ```
 #[derive(Debug, Clone)]
@@ -58,6 +60,8 @@ pub struct InjectionResult {
     /// Utterances whose morphology was declined, each left exactly as it
     /// was, in batch order.
     declined: Vec<DeclinedUtterance>,
+    /// Utterances whose rewrite removed their `%wor`, in batch order.
+    align_owed: Vec<super::payload::UtteranceAddress>,
 }
 
 /// A completed injection's parts, by name.
@@ -69,6 +73,10 @@ pub struct InjectionParts {
     pub l2: L2Extraction,
     /// Utterances whose morphology was declined, each left as it was.
     pub declined: Vec<DeclinedUtterance>,
+    /// Utterances whose `--retokenize` rewrite changed the words their
+    /// `%wor` timed, so the `%wor` was removed: align owes each of them its
+    /// word timing. Each keeps its utterance bullet and its new `%mor`.
+    pub align_owed: Vec<super::payload::UtteranceAddress>,
 }
 
 /// Why one utterance's morphology was declined. The utterance is left exactly
@@ -84,6 +92,10 @@ pub enum DeclineCause {
     Misaligned,
     /// The model's tokens could not be written back onto the utterance's words.
     RetokenizationFailed,
+    /// Retokenizing would change words that an authored tier (`%pho`, `%mod`,
+    /// `%sin`) annotates; no tool regenerates such a tier, so it cannot
+    /// follow the rewrite.
+    AuthoredTierBlocksRewrite,
     /// The worker reported a failure for this utterance alone.
     WorkerFailed,
 }
@@ -97,6 +109,7 @@ impl DeclineCause {
             Self::MappingFailed => "mapping_failed",
             Self::Misaligned => "misaligned",
             Self::RetokenizationFailed => "retokenization_failed",
+            Self::AuthoredTierBlocksRewrite => "authored_tier_blocks_rewrite",
             Self::WorkerFailed => "worker_failed",
         }
     }
@@ -134,6 +147,7 @@ impl InjectionResult {
             retokenization_traces: self.retokenization_traces,
             l2: self.l2,
             declined: self.declined,
+            align_owed: self.align_owed,
         }
     }
 }
@@ -145,6 +159,7 @@ struct InjectionProgress {
     retokenization_traces: Vec<RetokenizationInfo>,
     l2: L2Extraction,
     declined: Vec<DeclinedUtterance>,
+    align_owed: Vec<super::payload::UtteranceAddress>,
 }
 
 /// A batch cannot establish completed morphology for its destination.
@@ -421,6 +436,7 @@ impl BoundMorphosyntaxResponses<'_> {
             retokenization_traces: result.retokenization_traces,
             l2: result.l2,
             declined: result.declined,
+            align_owed: result.align_owed,
         })
     }
 }
@@ -706,8 +722,28 @@ impl UtteranceInjection<'_, '_> {
             // File-level absorption: the typed diagnostic becomes a
             // `MisalignmentBug` outcome with its own strategy label, loud
             // rather than silently absorbed.
-            Err(diag) => self.misalignment(diag, &tokens, DeclineCause::RetokenizationFailed),
-            Ok(()) => {
+            Err(crate::inject::RewriteRefused::Misaligned(diag)) => {
+                self.misalignment(diag, &tokens, DeclineCause::RetokenizationFailed)
+            }
+            // The rewrite is legitimate only if every word-aligned tier can
+            // follow it, and an authored one cannot: the utterance is
+            // declined and keeps its transcript and its tiers.
+            Err(crate::inject::RewriteRefused::AuthoredTiers(stale)) => Err(Declined {
+                cause: DeclineCause::AuthoredTierBlocksRewrite,
+                reason: stale.to_string(),
+            }),
+            Ok(word_timing) => {
+                match word_timing {
+                    crate::inject::RewrittenWordTiming::Unaffected => {}
+                    crate::inject::RewrittenWordTiming::Removed => {
+                        tracing::warn!(
+                            line = self.address.line().raw(),
+                            "retokenization changed the words this utterance's %wor timed; \
+                             the %wor was removed and align owes it word timing"
+                        );
+                        self.result.align_owed.push(self.address);
+                    }
+                }
                 self.result.retokenization_traces.push(trace);
                 let placement = ItemPlacement::Retokenized(RetokenizedItems {
                     mapped: &token_items,

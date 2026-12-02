@@ -467,8 +467,9 @@ impl<D: AnalysisScope> Analysis<Inferred, D> {
                     retokenization_traces,
                     l2,
                     declined,
+                    align_owed,
                 } = injection.into_parts();
-                applied.declined_primary(declined);
+                applied.primary_outcome(declined, align_owed);
                 let deferred = if options.l2.should_analyze() {
                     applied.secondary_positions(l2)
                 } else {

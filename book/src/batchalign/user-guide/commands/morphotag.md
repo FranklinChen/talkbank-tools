@@ -220,9 +220,21 @@ See [Language Routing](../../../architecture/language-and-multilingual/language-
 ## `--retokenize` warning
 
 `--retokenize` allows Stanza to split or merge words on the main tier to match
-UD tokenization (e.g. expanding "don't" → "do n't"). This may invalidate
-existing `%wor` timing bullets. If the file has already been aligned, re-run
-`align` after retokenizing.
+UD tokenization (e.g. expanding "don't" → "do n't"). What that does to the
+utterance's other tiers:
+
+- `%wor`: when the words it times change, it is removed (the utterance
+  bullet stays) and the job reports "word timing removed ... run align to
+  regenerate it", naming the utterances. Run `--retokenize` before `align`;
+  run after it, it costs an `align` rerun for the rewritten utterances.
+- `%pho`, `%mod`, `%sin`: these are written by a person and nothing
+  regenerates them, so an utterance carrying one whose words would change is
+  not rewritten. It is left as it was, without new `%mor`, and reported as
+  declined ("retokenizing would change words its %pho, %mod or %sin
+  annotates").
+- An utterance whose words the model leaves as they are keeps every tier.
+
+See [the retokenization reference](../../reference/morphotag-retokenization.md#what-happens-to-the-other-word-aligned-tiers).
 
 ## Reading the server log
 

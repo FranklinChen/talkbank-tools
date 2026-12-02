@@ -253,8 +253,9 @@ pub(crate) async fn process_morphosyntax_incremental(
                 retokenization_traces,
                 l2,
                 declined,
+                align_owed,
             } = injection_result.into_parts();
-            applied.declined_primary(declined);
+            applied.primary_outcome(declined, align_owed);
             let l2_deferred = if params.policy.l2.should_analyze() {
                 applied.secondary_positions(l2)
             } else {

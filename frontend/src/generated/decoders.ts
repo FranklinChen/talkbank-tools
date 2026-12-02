@@ -115,9 +115,29 @@ export type SecondaryExtractionFailure = "language_unresolved" | "alignment" | "
 export const SecondaryExtractionFailure: Schema.Codec<SecondaryExtractionFailure> = Schema.Literals(["language_unresolved", "alignment", "tokenization_disagrees", "split_word", "unmapped_word"]).annotate({
   "identifier": "SecondaryExtractionFailure"
 });
-export type PrimaryMorphologyDeclineCause = "no_analysis" | "mapping_failed" | "misaligned" | "retokenization_failed" | "worker_failed";
-export const PrimaryMorphologyDeclineCause: Schema.Codec<PrimaryMorphologyDeclineCause> = Schema.Literals(["no_analysis", "mapping_failed", "misaligned", "retokenization_failed", "worker_failed"]).annotate({
+export type PrimaryMorphologyDeclineCause = "no_analysis" | "mapping_failed" | "misaligned" | "retokenization_failed" | "authored_tier_blocks_rewrite" | "worker_failed";
+export const PrimaryMorphologyDeclineCause: Schema.Codec<PrimaryMorphologyDeclineCause> = Schema.Literals(["no_analysis", "mapping_failed", "misaligned", "retokenization_failed", "authored_tier_blocks_rewrite", "worker_failed"]).annotate({
   "identifier": "PrimaryMorphologyDeclineCause"
+});
+export type StoredUtteranceLocation = {
+  readonly "main_tier"?: string | null;
+  readonly "utterance": number;
+} & {
+  readonly [x: string]: Schema.Json;
+};
+export const StoredUtteranceLocation: Schema.Codec<StoredUtteranceLocation> = Schema.StructWithRest(Schema.Struct({
+  "main_tier": Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])),
+  "utterance": Schema.Number.annotate({
+    "format": "int64"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]).annotate({
+  "identifier": "StoredUtteranceLocation"
 });
 export type SecondaryMorphologyFailureKind = "invalid_language" | "worker" | "response_count" | "empty_analysis" | "merge" | "splice";
 export const SecondaryMorphologyFailureKind: Schema.Codec<SecondaryMorphologyFailureKind> = Schema.Literals(["invalid_language", "worker", "response_count", "empty_analysis", "merge", "splice"]).annotate({
@@ -168,26 +188,6 @@ export const SecondaryMorphologySpan: Schema.Codec<SecondaryMorphologySpan> = Sc
 export type OptionalStage = "utterance_segmentation" | "morphosyntax";
 export const OptionalStage: Schema.Codec<OptionalStage> = Schema.Literals(["utterance_segmentation", "morphosyntax"]).annotate({
   "identifier": "OptionalStage"
-});
-export type StoredUtteranceLocation = {
-  readonly "main_tier"?: string | null;
-  readonly "utterance": number;
-} & {
-  readonly [x: string]: Schema.Json;
-};
-export const StoredUtteranceLocation: Schema.Codec<StoredUtteranceLocation> = Schema.StructWithRest(Schema.Struct({
-  "main_tier": Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])),
-  "utterance": Schema.Number.annotate({
-    "format": "int64"
-  }).check(Schema.isInt().annotate({
-    "expected": "an integer"
-  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
-    "expected": "a value greater than or equal to 0"
-  }))
-}), [Schema.Record(Schema.String, Schema.Json.annotate({
-  "expected": "JSON value"
-}))]).annotate({
-  "identifier": "StoredUtteranceLocation"
 });
 export type WindowSeamRecord = {
   readonly "main_tier"?: string | null;
@@ -1965,6 +1965,12 @@ export type OutputShortfallRecord = {
 } & {
   readonly [x: string]: Schema.Json;
 } | {
+  readonly "first_utterances": ReadonlyArray<StoredUtteranceLocation>;
+  readonly "kind": "word_timing_removed";
+  readonly "utterances": number;
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
   readonly "first_spans": ReadonlyArray<SecondaryMorphologyFailure>;
   readonly "kind": "secondary_morphology_incomplete";
   readonly "spans": number;
@@ -2039,6 +2045,18 @@ export const OutputShortfallRecord: Schema.Codec<OutputShortfallRecord> = Schema
 }))]), Schema.StructWithRest(Schema.Struct({
   "first_utterances": Schema.Array(PrimaryMorphologyDeclinedUtterance),
   "kind": Schema.Literal("primary_morphology_incomplete"),
+  "utterances": Schema.Number.annotate({
+    "format": "int64"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "first_utterances": Schema.Array(StoredUtteranceLocation),
+  "kind": Schema.Literal("word_timing_removed"),
   "utterances": Schema.Number.annotate({
     "format": "int64"
   }).check(Schema.isInt().annotate({

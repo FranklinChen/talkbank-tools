@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use talkbank_model::model::{GrammaticalRelation, Mor, Utterance};
 
 use crate::extract::ExtractedWord;
-use crate::inject::MisalignmentDiagnostic;
+use crate::inject::{MisalignmentDiagnostic, RewriteRefused, RewrittenWordTiming};
 
 mod parse_helpers;
 mod rebuild;
@@ -208,6 +208,16 @@ fn span_join(
 /// `mapping` is the caller's mapping of `original_words` to `stanza_tokens`
 /// ([`build_word_token_mapping`]), the one it also placed items by, so the
 /// rebuild and the placement read the same mapping.
+///
+/// Returns what the rewrite did to the utterance's `%wor`
+/// ([`crate::inject::AdmittedRewrite`] decides it), which the caller reports.
+///
+/// # Errors
+///
+/// [`RewriteRefused::Misaligned`] when the rebuild or the morphology cannot
+/// be placed on the words, and [`RewriteRefused::AuthoredTiers`] when the
+/// rewrite would change words an authored tier annotates. The utterance is
+/// unchanged either way.
 #[expect(
     clippy::too_many_arguments,
     reason = "the rebuild consumes the utterance, its words, the tokens, their mapping and the three injected parts"
@@ -221,7 +231,7 @@ pub fn retokenize_utterance(
     mors: Vec<Mor>,
     terminator: talkbank_model::Terminator,
     gra_relations: Vec<GrammaticalRelation>,
-) -> Result<(), MisalignmentDiagnostic> {
+) -> Result<RewrittenWordTiming, RewriteRefused> {
     // Render typed terminator to its CHAT surface form for retokenization
     // diagnostics that compare against the source bytes.
     let terminator_surface = terminator.to_string();
@@ -254,7 +264,7 @@ pub fn retokenize_utterance(
         for warning in &ctx.diagnostics {
             tracing::warn!("retokenize: {warning}");
         }
-        return Err(MisalignmentDiagnostic {
+        return Err(RewriteRefused::Misaligned(MisalignmentDiagnostic {
             chat_words: original_words
                 .iter()
                 .map(|word| word.text.as_str().to_owned())
@@ -265,7 +275,7 @@ pub fn retokenize_utterance(
             actual: talkbank_model::alignment::helpers::MorItemCount::new(mors.len()),
             stanza_tokens_after_mapping: stanza_tokens.to_vec(),
             suspected_class,
-        });
+        }));
     }
 
     tracing::debug!(
@@ -276,9 +286,12 @@ pub fn retokenize_utterance(
         "retokenize_utterance: about to inject"
     );
     // Admitted against the rebuilt content, and written with it: the
-    // content and its tiers are installed together or not at all.
-    crate::inject::admit_rewrite(utterance, new_content, mors, terminator, gra_relations)?.write();
-    Ok(())
+    // content, its tiers and the decision about the utterance's other
+    // word-aligned tiers are installed together or not at all.
+    Ok(
+        crate::inject::admit_rewrite(utterance, new_content, mors, terminator, gra_relations)?
+            .write(),
+    )
 }
 
 #[cfg(test)]

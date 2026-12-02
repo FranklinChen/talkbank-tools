@@ -66,12 +66,14 @@ impl SpanAddress {
     }
 }
 
-/// Utterances whose primary morphology was declined, by index in the document
-/// the report describes. Each is left exactly as it was; the report is what
-/// says so.
+/// What primary injection left owing, by index in the document the report
+/// describes: utterances whose morphology was declined (each left exactly as
+/// it was), and utterances whose `--retokenize` rewrite removed their `%wor`
+/// (each owing align its word timing). The report is what says so.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrimaryReport {
     declined: Vec<DeclinedPrimary>,
+    align_owed: Vec<UtteranceIdx>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,13 +88,16 @@ impl PrimaryReport {
     pub(crate) const fn none() -> Self {
         Self {
             declined: Vec::new(),
+            align_owed: Vec::new(),
         }
     }
 
-    /// Record the utterances one injection declined.
-    pub(crate) fn declined(
+    /// Record what one injection left owing: the utterances it declined and
+    /// the utterances whose rewrite removed their `%wor`.
+    pub(crate) fn record(
         &mut self,
         declined: Vec<batchalign_transform::morphosyntax::DeclinedUtterance>,
+        align_owed: Vec<batchalign_transform::morphosyntax::UtteranceAddress>,
     ) {
         self.declined
             .extend(declined.into_iter().map(|utterance| DeclinedPrimary {
@@ -100,10 +105,18 @@ impl PrimaryReport {
                 cause: utterance.cause.into(),
                 detail: utterance.reason.chars().take(500).collect(),
             }));
+        self.align_owed
+            .extend(align_owed.into_iter().map(|address| address.utterance()));
     }
 
     pub(crate) fn extend(&mut self, other: Self) {
         self.declined.extend(other.declined);
+        self.align_owed.extend(other.align_owed);
+    }
+
+    /// Nothing is owing: no utterance was declined and no `%wor` removed.
+    const fn is_complete(&self) -> bool {
+        self.declined.is_empty() && self.align_owed.is_empty()
     }
 
     /// Write a `%xbatchalign` note on every declined utterance of `chat`,
@@ -131,31 +144,46 @@ impl PrimaryReport {
         replace_notes(chat, NoteCommand::Morphotag, notes)
     }
 
-    /// The shortfall, located against `chat`, when any utterance was declined.
-    fn into_record(
+    /// The shortfalls, located against `chat`: one for the declined
+    /// utterances and one for the utterances owing align, each only when it
+    /// has any.
+    fn into_records(
         mut self,
         chat: &crate::chat_ops::ChatFile,
-    ) -> Result<Option<OutputShortfallRecord>, UtteranceNotInDocument> {
-        if self.declined.is_empty() {
-            return Ok(None);
-        }
-        self.declined.sort_by_key(|declined| declined.utterance);
+    ) -> Result<Vec<OutputShortfallRecord>, UtteranceNotInDocument> {
         let limit = crate::api::FileOutputDiagnostics::FIRST_FINDINGS;
-        Ok(Some(OutputShortfallRecord::PrimaryMorphologyIncomplete {
-            utterances: self.declined.len() as u64,
-            first_utterances: self
-                .declined
-                .iter()
-                .take(limit)
-                .map(|declined| {
-                    Ok(PrimaryMorphologyDeclinedUtterance {
-                        location: UtteranceLocator::of(chat, declined.utterance)?.into(),
-                        cause: declined.cause,
-                        detail: declined.detail.clone(),
+        let mut records = Vec::new();
+        if !self.declined.is_empty() {
+            self.declined.sort_by_key(|declined| declined.utterance);
+            records.push(OutputShortfallRecord::PrimaryMorphologyIncomplete {
+                utterances: self.declined.len() as u64,
+                first_utterances: self
+                    .declined
+                    .iter()
+                    .take(limit)
+                    .map(|declined| {
+                        Ok(PrimaryMorphologyDeclinedUtterance {
+                            location: UtteranceLocator::of(chat, declined.utterance)?.into(),
+                            cause: declined.cause,
+                            detail: declined.detail.clone(),
+                        })
                     })
-                })
-                .collect::<Result<_, UtteranceNotInDocument>>()?,
-        }))
+                    .collect::<Result<_, UtteranceNotInDocument>>()?,
+            });
+        }
+        if !self.align_owed.is_empty() {
+            self.align_owed.sort_unstable();
+            records.push(OutputShortfallRecord::WordTimingRemoved {
+                utterances: self.align_owed.len() as u64,
+                first_utterances: self
+                    .align_owed
+                    .iter()
+                    .take(limit)
+                    .map(|&utterance| Ok(UtteranceLocator::of(chat, utterance)?.into()))
+                    .collect::<Result<_, UtteranceNotInDocument>>()?,
+            });
+        }
+        Ok(records)
     }
 }
 
@@ -398,8 +426,7 @@ impl MorphologyReport {
         chat: &crate::chat_ops::ChatFile,
     ) -> Result<(Vec<OutputShortfallRecord>, Vec<OutputExclusionRecord>), UtteranceNotInDocument>
     {
-        let mut shortfalls: Vec<OutputShortfallRecord> =
-            self.primary.into_record(chat)?.into_iter().collect();
+        let mut shortfalls = self.primary.into_records(chat)?;
         let (secondary, exclusions) = self.secondary.into_records(chat)?;
         shortfalls.extend(secondary);
         shortfalls.extend(self.provenance.into_record());
@@ -476,7 +503,7 @@ impl<D> MorphosyntaxOutput<D> {
     /// Consumers without L2 or prior-reuse reporting cannot silently discard
     /// either report if their policy changes later.
     pub(crate) fn without_reports(self) -> Result<D, crate::error::ServerError> {
-        if self.report.primary.declined.is_empty()
+        if self.report.primary.is_complete()
             && self.report.secondary.failures.is_empty()
             && self.report.secondary.exclusions.is_empty()
             && self.report.secondary.unplaced.is_empty()

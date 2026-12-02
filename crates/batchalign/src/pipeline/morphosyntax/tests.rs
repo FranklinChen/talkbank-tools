@@ -1497,3 +1497,92 @@ fn an_analysis_that_adds_a_finding_outside_the_held_out_utterances_is_refused() 
         "{rendered}"
     );
 }
+
+/// Guards: an utterance whose `--retokenize` rewrite removed its `%wor`
+///   reaches the job record and the operator's review lines as owing align:
+///   one `word_timing_removed` shortfall naming the utterance's position and
+///   its rewritten main tier, with the headline telling the reader to run
+///   align, and the written document keeps the bullet but has no `%wor`.
+/// Kind: transcript
+/// Not a type: the report travels as values the compiler forces each
+///   injection consumer to pass on (`InjectionParts` is destructured whole),
+///   but the words a reader sees and the record's located utterance are
+///   produced by the real apply, postcheck, serialize and finish chain.
+/// State: an authored English transcript with a timed utterance and a
+///   synthetic worker response that splits its one word in two.
+/// Concurrency: none; the pool spawns no worker and the cache is a no-op.
+#[tokio::test]
+async fn a_removed_wor_is_reported_as_owing_align() {
+    let chat = "@UTF8\n@Begin\n@Languages:\teng\n\
+                @Participants:\tCHI Target_Child\n\
+                @ID:\teng|test|CHI|||||Target_Child|||\n\
+                @Media:\tretok, audio\n\
+                *CHI:\tbigdog . \u{15}0_900\u{15}\n\
+                %wor:\tbigdog \u{15}0_900\u{15} .\n@End\n";
+    let cache = UtteranceCache::noop();
+    let pool = WorkerPool::new(PoolConfig::for_tests());
+    let services = PipelineServices::new(&pool, &cache);
+    let mwt = MwtDict::default();
+    let params = test_params(&mwt);
+    let options = RunOptions::new(services, &params);
+    let ParsedFile::Analyze(parsed) =
+        ParsedFile::parse(chat, params.policy.ca_policy, &test_registry()).expect("parse")
+    else {
+        panic!("lexical CHAT requires analysis");
+    };
+    let response = serde_json::from_str(
+        r#"{"sentences":[{"words":[
+        {"id":1,"text":"big","lemma":"big","upos":"ADJ","head":2,"deprel":"amod"},
+        {"id":2,"text":"dog","lemma":"dog","upos":"NOUN","head":0,"deprel":"root"},
+        {"id":3,"text":".","lemma":".","upos":"PUNCT","head":2,"deprel":"punct"}
+    ]}]}"#,
+    )
+    .expect("synthetic Stanza response");
+    let finished = parsed
+        .collect(&options)
+        .expect("admitted fixture language context")
+        .with_responses(vec![AdmittedMorphosyntaxResponse::for_test(
+            response, "9.9.9", "eng",
+        )])
+        .expect("one response for one utterance")
+        .apply(&options)
+        .await
+        .expect("the rewrite is applied")
+        .postcheck(&options)
+        .expect("the utterance without %wor is valid CHAT")
+        .serialize()
+        .finish()
+        .expect("the report locates its utterance");
+
+    let lines =
+        crate::api::FileOutputDiagnostics::of_findings(Vec::new(), finished.shortfalls.clone())
+            .lines();
+    assert_eq!(
+        lines,
+        vec![
+            "word timing removed: --retokenize rewrote the words of 1 utterance(s) and \
+             removed their %wor; run align to regenerate it"
+                .to_owned(),
+            "  *CHI:\tbig dog .".to_owned(),
+        ]
+    );
+    let [
+        crate::api::OutputShortfallRecord::WordTimingRemoved {
+            utterances: 1,
+            first_utterances,
+        },
+    ] = finished.shortfalls.as_slice()
+    else {
+        panic!("one word-timing shortfall: {:?}", finished.shortfalls);
+    };
+    assert_eq!(first_utterances[0].utterance(), 1);
+    let written = finished
+        .document
+        .document()
+        .unvalidated_text()
+        .into_unvalidated_string();
+    assert!(
+        written.contains("*CHI:\tbig dog . \u{15}0_900\u{15}\n") && !written.contains("%wor"),
+        "{written}"
+    );
+}

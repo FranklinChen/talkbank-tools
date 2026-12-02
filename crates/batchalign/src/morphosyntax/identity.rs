@@ -291,12 +291,15 @@ impl AppliedAnalyses {
         self.secondary.extend(other.secondary);
     }
 
-    /// Record the utterances an injection declined, each left as it was.
-    pub(crate) fn declined_primary(
+    /// Record what an injection left owing: the utterances it declined,
+    /// each left as it was, and the utterances whose rewrite removed their
+    /// `%wor`, each owing align its word timing.
+    pub(crate) fn primary_outcome(
         &mut self,
         declined: Vec<batchalign_transform::morphosyntax::DeclinedUtterance>,
+        align_owed: Vec<batchalign_transform::morphosyntax::UtteranceAddress>,
     ) {
-        self.primary.declined(declined);
+        self.primary.record(declined, align_owed);
     }
 
     /// Mark this run's localized shortfalls in `chat`: a `%xbatchalign`

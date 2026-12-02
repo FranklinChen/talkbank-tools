@@ -5,6 +5,16 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- `morphotag --retokenize` no longer leaves a `%wor` that times the old
+  words. When the rewrite splits or merges the words of an utterance with a
+  `%wor` (Mandarin `我想吃苹果` becoming `我 想 吃 苹果`), the `%wor` is
+  removed, the utterance bullet is kept, and the job reports "word timing
+  removed ... run align to regenerate it" with the utterances named
+  (`word_timing_removed` in the job record). An utterance with `%pho`,
+  `%mod` or `%sin` whose words would change is not rewritten: it is left as
+  it was, without new `%mor`, and reported as declined
+  (`authored_tier_blocks_rewrite`). An utterance whose words the model
+  leaves unchanged keeps every tier. Run `--retokenize` before `align`.
 - BA3 now uses Chatter 0.35. What users see change:
   - Chatter 0.35 refuses some transcripts that 0.34 accepted, and BA3
     refuses them too, before any work: an old-style `@Media: name, missing`

@@ -1584,6 +1584,20 @@ export interface components {
              */
             utterances: number;
         } | {
+            /**
+             * @description The first of them, in transcript order, at most
+             *     [`FileOutputDiagnostics::FIRST_FINDINGS`], each with its position
+             *     among the file's utterances.
+             */
+            first_utterances: components["schemas"]["StoredUtteranceLocation"][];
+            /** @enum {string} */
+            kind: "word_timing_removed";
+            /**
+             * Format: int64
+             * @description How many utterances lost their `%wor`, at least one.
+             */
+            utterances: number;
+        } | {
             /** @description Transcript-ordered, bounded examples with producer causes. */
             first_spans: components["schemas"]["SecondaryMorphologyFailure"][];
             /** @enum {string} */
@@ -1669,7 +1683,7 @@ export interface components {
          * @description Why an utterance's primary morphology was declined.
          * @enum {string}
          */
-        PrimaryMorphologyDeclineCause: "no_analysis" | "mapping_failed" | "misaligned" | "retokenization_failed" | "worker_failed";
+        PrimaryMorphologyDeclineCause: "no_analysis" | "mapping_failed" | "misaligned" | "retokenization_failed" | "authored_tier_blocks_rewrite" | "worker_failed";
         /** @description One utterance whose primary morphology was declined. */
         PrimaryMorphologyDeclinedUtterance: components["schemas"]["StoredUtteranceLocation"] & {
             /** @description Why it was declined. */

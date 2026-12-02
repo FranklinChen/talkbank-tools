@@ -662,6 +662,19 @@ pub enum OutputShortfallRecord {
         /// [`FileOutputDiagnostics::FIRST_FINDINGS`], with why.
         first_utterances: Vec<PrimaryMorphologyDeclinedUtterance>,
     },
+    /// `--retokenize` rewrote the words of some utterances that had a `%wor`
+    /// tier, and the `%wor` of each was removed: its timings belonged to the
+    /// old words, and timings for the new ones are unknown until align
+    /// regenerates them. Each keeps its utterance bullet and its new `%mor`.
+    WordTimingRemoved {
+        /// How many utterances lost their `%wor`, at least one.
+        utterances: u64,
+        /// The first of them, in transcript order, at most
+        /// [`FileOutputDiagnostics::FIRST_FINDINGS`], each with its position
+        /// among the file's utterances.
+        #[cfg_attr(feature = "server", schema(value_type = Vec<StoredUtteranceLocation>))]
+        first_utterances: Vec<StoredUtteranceLocation>,
+    },
     /// Secondary morphology retained placeholders for requested spans.
     SecondaryMorphologyIncomplete {
         /// Number of spans whose requested analysis was not installed.
@@ -762,6 +775,10 @@ impl OutputShortfallRecord {
                 utterances,
                 first_utterances,
             } => listed(first_utterances, *utterances, "declined utterance(s)"),
+            Self::WordTimingRemoved {
+                utterances,
+                first_utterances,
+            } => listed(first_utterances, *utterances, "utterance(s) without %wor"),
             Self::SecondaryMorphologyUnplaced {
                 utterances,
                 first_utterances,
@@ -872,6 +889,9 @@ pub enum PrimaryMorphologyDeclineCause {
     Misaligned,
     /// The model's tokens could not be written back onto the words.
     RetokenizationFailed,
+    /// Retokenizing would change words an authored `%pho`, `%mod` or `%sin`
+    /// annotates, so the rewrite was refused.
+    AuthoredTierBlocksRewrite,
     /// The worker reported a failure for this utterance alone.
     WorkerFailed,
 }
@@ -885,6 +905,9 @@ impl PrimaryMorphologyDeclineCause {
             Self::MappingFailed => "analysis could not be mapped",
             Self::Misaligned => "analysis does not match the words",
             Self::RetokenizationFailed => "tokens could not be placed on the words",
+            Self::AuthoredTierBlocksRewrite => {
+                "retokenizing would change words its %pho, %mod or %sin annotates"
+            }
             Self::WorkerFailed => "the worker could not analyse this utterance",
         }
     }
@@ -898,6 +921,7 @@ impl From<batchalign_transform::morphosyntax::DeclineCause> for PrimaryMorpholog
             DeclineCause::MappingFailed => Self::MappingFailed,
             DeclineCause::Misaligned => Self::Misaligned,
             DeclineCause::RetokenizationFailed => Self::RetokenizationFailed,
+            DeclineCause::AuthoredTierBlocksRewrite => Self::AuthoredTierBlocksRewrite,
             DeclineCause::WorkerFailed => Self::WorkerFailed,
         }
     }
@@ -1643,6 +1667,14 @@ impl std::fmt::Display for OutputShortfallRecord {
                 "morphology incomplete: {utterances} utterance(s) were left without %mor and \
                  %gra; every other utterance is analysed"
             ),
+            Self::WordTimingRemoved {
+                utterances,
+                first_utterances: _,
+            } => write!(
+                f,
+                "word timing removed: --retokenize rewrote the words of {utterances} \
+                 utterance(s) and removed their %wor; run align to regenerate it"
+            ),
             Self::SecondaryMorphologyUnplaced {
                 utterances,
                 words,
@@ -1955,6 +1987,7 @@ impl FileOutputDiagnostics {
             match shortfall {
                 OutputShortfallRecord::SecondaryMorphologyIncomplete { .. }
                 | OutputShortfallRecord::PrimaryMorphologyIncomplete { .. }
+                | OutputShortfallRecord::WordTimingRemoved { .. }
                 | OutputShortfallRecord::UtrUnavailable { .. }
                 | OutputShortfallRecord::MorphologyProvenanceIncomplete { .. }
                 | OutputShortfallRecord::SecondaryMorphologyUnplaced { .. } => {

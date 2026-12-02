@@ -258,12 +258,11 @@ skip `WordKind::Retrace` copies and land on the "real" first word.
   per-language fix that needs to split inside an annotation must
   first lift this constraint.
 
-- **Stale `%wor` after retokenize**: per
-  `architecture/asr-token-pipeline.md`, `%wor` is a timing-
-  annotation tier; re-tokenizing the main tier invalidates its
-  bullet alignment. Today this is documented and accepted. A
-  stricter retokenization program might need to regenerate `%wor`
-  or surface a warning.
+- **Stale `%wor` after retokenize**: resolved. A rewrite that
+  changes the words a `%wor` times removes the `%wor` and reports the
+  utterance as owing `align`; an authored `%pho`, `%mod` or `%sin`
+  refuses the rewrite. See
+  [the retokenization reference](./morphotag-retokenization.md#what-happens-to-the-other-word-aligned-tiers).
 
 - **Hebrew 1-to-n mismatch:** Stanza's Hebrew MWT fires under our
   postprocessor, producing 1-to-2 or 1-to-3 UD-word splits for
