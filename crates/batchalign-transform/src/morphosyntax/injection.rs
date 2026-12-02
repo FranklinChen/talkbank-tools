@@ -98,6 +98,11 @@ pub enum DeclineCause {
     AuthoredTierBlocksRewrite,
     /// The worker reported a failure for this utterance alone.
     WorkerFailed,
+    /// The utterance's main tier has no terminator (a CA transcript may leave
+    /// an utterance unterminated). `%mor` and `%gra` end with the utterance's
+    /// own terminator and none is invented, so no morphology can be written;
+    /// decided at collection, before any model sees the utterance.
+    NoMainTierTerminator,
 }
 
 impl DeclineCause {
@@ -111,6 +116,7 @@ impl DeclineCause {
             Self::RetokenizationFailed => "retokenization_failed",
             Self::AuthoredTierBlocksRewrite => "authored_tier_blocks_rewrite",
             Self::WorkerFailed => "worker_failed",
+            Self::NoMainTierTerminator => "no_main_tier_terminator",
         }
     }
 }
@@ -124,6 +130,19 @@ pub struct DeclinedUtterance {
     pub cause: DeclineCause,
     /// The producer's structured explanation.
     pub reason: String,
+}
+
+impl DeclinedUtterance {
+    /// The utterance at `address` has words but no main-tier terminator, so
+    /// it is declined before analysis. The one constructor of this decline,
+    /// shared by full collection and incremental selection.
+    pub(super) fn unterminated(address: super::payload::UtteranceAddress) -> Self {
+        Self {
+            address,
+            cause: DeclineCause::NoMainTierTerminator,
+            reason: "main_tier_terminator=absent".into(),
+        }
+    }
 }
 
 impl InjectionResult {
@@ -413,6 +432,7 @@ impl BoundMorphosyntaxResponses<'_> {
                 address,
                 item: collected.item(),
                 words: collected.words(),
+                terminator: collected.terminator(),
                 result: &mut result,
             }
             .inject(ud_resp, tokenization_mode, mwt);
@@ -451,6 +471,9 @@ struct UtteranceInjection<'a, 'u> {
     address: super::payload::UtteranceAddress,
     item: &'a super::payload::MorphosyntaxBatchItem,
     words: &'a [crate::extract::ExtractedWord],
+    /// The utterance's own main-tier terminator, admitted at collection: the
+    /// only terminator the `%mor` and `%gra` written here can end with.
+    terminator: &'a crate::inject::MainTierTerminator,
     result: &'a mut InjectionProgress,
 }
 
@@ -519,7 +542,7 @@ impl UtteranceInjection<'_, '_> {
             return match crate::inject::inject_morphosyntax(
                 self.utt,
                 mors,
-                self.item.terminator.clone(),
+                self.terminator.clone(),
                 gras,
             ) {
                 Err(diag) => self.misalignment(diag, &[], DeclineCause::Misaligned),
@@ -623,8 +646,7 @@ impl UtteranceInjection<'_, '_> {
             )
             .map_err(|error| self.mapping_failure(error))?;
         }
-        match crate::inject::inject_morphosyntax(self.utt, mors, self.item.terminator.clone(), gras)
-        {
+        match crate::inject::inject_morphosyntax(self.utt, mors, self.terminator.clone(), gras) {
             // Per-utterance injection failure: the 1-to-1 invariant (CHAT
             // alignable-word count == Mor count after mapping) was violated.
             // Refuse the file rather than publishing missing annotations.
@@ -716,7 +738,7 @@ impl UtteranceInjection<'_, '_> {
             &tokens,
             &by_text,
             mors,
-            self.item.terminator.clone(),
+            self.terminator.clone(),
             gras,
         ) {
             // File-level absorption: the typed diagnostic becomes a

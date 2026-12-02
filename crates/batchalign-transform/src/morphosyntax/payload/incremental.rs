@@ -7,15 +7,15 @@ use talkbank_model::model::{ChatFile, DependentTier, GraTier, LanguageCode, MorT
 use talkbank_model::{DeclaredLanguagesRef, LanguageDeclarationError};
 
 use super::{
-    CollectedUtterance, MorphologyInput, MultilingualPolicy, UtteranceAddress, declared_languages,
-    needs_payload,
+    CollectedUtterance, MorphologyInput, MorphologyPreparation, MultilingualPolicy,
+    UtteranceAddress, declared_languages, needs_payload,
 };
 use crate::AdmittedSourceChat;
 use crate::dependent_tiers::replace_or_add_tier;
 use crate::diff::UtteranceDelta;
 use crate::morphosyntax::{
-    AdmittedUdResponse, InjectionError, InjectionResult, MatchedMorphosyntaxResponses, MwtDict,
-    TokenizationMode,
+    AdmittedUdResponse, DeclinedUtterance, InjectionError, InjectionResult,
+    MatchedMorphosyntaxResponses, MwtDict, TokenizationMode,
 };
 
 /// The exact admitted prior that contributed installed morphology.
@@ -38,9 +38,25 @@ impl<'prior> PriorMorphologyUse<'prior> {
     }
 }
 
+/// What one incremental selection walk decided: the prior that contributed
+/// reused morphology, the plan for the rest, and the utterances declined
+/// because their main tier has no terminator. Named, because the three come
+/// from one walk and each has its own consumer.
+pub struct IncrementalSelection<'prior> {
+    /// The admitted prior, when at least one utterance reused its tiers.
+    pub reused: Option<PriorMorphologyUse<'prior>>,
+    /// The working document, ready or with work outstanding.
+    pub plan: IncrementalMorphology,
+    /// Utterances with words but no main-tier terminator. Neither reused nor
+    /// sent to a model: a `%mor` on such an utterance is invalid, whatever
+    /// produced it. In utterance order.
+    pub declined: Vec<DeclinedUtterance>,
+}
+
 /// Reuse selection over an owned working document.
 pub enum IncrementalMorphology {
-    /// All applicable morphology is already present. No worker is needed.
+    /// No worker is needed: every owed analysis was reused from the prior,
+    /// or declined ([`IncrementalSelection::declined`]).
     Ready(ChatFile),
     /// Work is outstanding and still owns its collected document.
     Inference(PendingIncrementalMorphology),
@@ -125,6 +141,9 @@ enum Selection {
     NeedsAnalysis(CollectedUtterance),
     ReusedWhileOwed(CollectedUtterance),
     NoAnalysis,
+    /// Morphology is owed, but the main tier has no terminator: declined,
+    /// and no prior pair is installed either.
+    Unterminated,
 }
 
 fn select(
@@ -138,12 +157,15 @@ fn select(
     if prior.is_none() && !needs_payload {
         return Selection::NoAnalysis;
     }
-    let Some(input) = MorphologyInput::from_utterance(current, current_languages) else {
-        return Selection::NoAnalysis;
+    let input = match MorphologyInput::from_utterance(current, current_languages) {
+        MorphologyPreparation::Ready(input) => input,
+        MorphologyPreparation::NoWords => return Selection::NoAnalysis,
+        MorphologyPreparation::Unterminated => return Selection::Unterminated,
     };
     if let Some(prior) = prior
-        && MorphologyInput::from_utterance(prior.utterance, prior_languages)
-            .is_some_and(|previous| previous.equivalent_to(&input))
+        && let MorphologyPreparation::Ready(previous) =
+            MorphologyInput::from_utterance(prior.utterance, prior_languages)
+        && previous.equivalent_to(&input)
     {
         let has_morphology = !prior.mor.items().is_empty();
         if !needs_payload || has_morphology {
@@ -173,7 +195,7 @@ pub fn select_incremental_morphology<'prior>(
     deltas: &[UtteranceDelta],
     primary_language: &LanguageCode,
     policy: MultilingualPolicy,
-) -> Result<(Option<PriorMorphologyUse<'prior>>, IncrementalMorphology), LanguageDeclarationError> {
+) -> Result<IncrementalSelection<'prior>, LanguageDeclarationError> {
     let prior_languages = declared_languages(prior.document(), primary_language)?;
     let current_languages = declared_languages(&after, primary_language)?;
     let before_utterances: Vec<_> = prior.document().utterances().collect();
@@ -199,6 +221,7 @@ pub fn select_incremental_morphology<'prior>(
         .collect();
     let mut reused = 0;
     let mut work = Vec::new();
+    let mut declined = Vec::new();
     let rows = after
         .lines_mut()
         .as_mut_slice()
@@ -229,8 +252,8 @@ pub fn select_incremental_morphology<'prior>(
                 reused += 1;
                 work.push(item);
             }
-
             Selection::NoAnalysis => {}
+            Selection::Unterminated => declined.push(DeclinedUtterance::unterminated(address)),
         }
     }
     let selection = if work.is_empty() {
@@ -241,11 +264,12 @@ pub fn select_incremental_morphology<'prior>(
             work,
         })
     };
-    Ok((
-        NonZeroUsize::new(reused).map(|copied| PriorMorphologyUse {
+    Ok(IncrementalSelection {
+        reused: NonZeroUsize::new(reused).map(|copied| PriorMorphologyUse {
             source: prior.document(),
             copied,
         }),
-        selection,
-    ))
+        plan: selection,
+        declined,
+    })
 }

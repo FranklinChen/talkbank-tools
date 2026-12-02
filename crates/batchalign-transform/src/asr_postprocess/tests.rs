@@ -1100,6 +1100,14 @@ fn split_pipeline_matches_monolithic_simple() {
 /// In `tengo 25 años` nothing says whether `25` was said in English or in
 /// Spanish; `twenty five` in a Spanish utterance, or `veinticinco` in an
 /// English one, would be words the speaker may not have said.
+///
+/// Guards: Under a code-switched language the numeral and percent stay as recognized, while the
+///   same elements under English alone are written out (now as separate words, `twenty five`).
+/// Kind: policy
+/// Not a type: `AsrTextLanguage` already names the two cases; whether a numeral is expanded is a
+///   chosen rule over ASR text, visible only in the words post-processing emits.
+/// State: One in-memory ASR monologue post-processed under each language choice.
+/// Concurrency: none
 #[test]
 fn code_switched_text_keeps_numerals_rather_than_guessing_their_language() {
     let output = AsrOutput {
@@ -1124,7 +1132,7 @@ fn code_switched_text_keeps_numerals_rather_than_guessing_their_language() {
 
     assert_eq!(
         texts(AsrTextLanguage::One("eng")),
-        vec!["tengo", "twenty-five", "años", "eighty", "percent"]
+        vec!["tengo", "twenty", "five", "años", "eighty", "percent"]
     );
 
     let switched = texts(AsrTextLanguage::CodeSwitched { primary: "eng" });

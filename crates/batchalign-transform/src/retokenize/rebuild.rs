@@ -38,7 +38,9 @@ use talkbank_model::alignment::helpers::{
 };
 use talkbank_model::model::ContentAnnotation;
 use talkbank_model::model::content::BracketedItems;
-use talkbank_model::model::{BracketedItem, Mor, UtteranceContent, Word};
+use talkbank_model::model::{
+    BracketedItem, EmptyCollection, Mor, NonEmptyVec, UtteranceContent, Word,
+};
 
 use crate::extract::ExtractedWord;
 
@@ -63,8 +65,10 @@ pub(super) struct RetokenizeContext<'a> {
     pub original_words: &'a [ExtractedWord],
     /// Parsed morphosyntax items from the NLP pipeline.
     pub mors: &'a [Mor],
-    /// Expected utterance terminator for parse validation.
-    pub expected_terminator: Option<&'a str>,
+    /// The utterance's own main-tier terminator, in its CHAT surface form:
+    /// a model token of ending punctuation is compared with it and dropped.
+    /// Always present, since only a terminated utterance is analysed.
+    pub expected_terminator: &'a str,
     /// Current position in the original word list.
     pub word_counter: usize,
     /// Current position in the MOR list.
@@ -165,30 +169,40 @@ pub(super) fn rebuild_content(
                 )));
             }
             UtteranceContent::Group(mut group) => {
-                rebuild_nested(&mut group.content.content, ctx);
-                new_content.push(UtteranceContent::Group(group));
+                if let Some(items) = rebuild_nested(group.content.content, ctx) {
+                    group.content.content = items;
+                    new_content.push(UtteranceContent::Group(group));
+                }
             }
             UtteranceContent::AnnotatedGroup(mut annotated) => {
                 // An excluded container contributed NO words to the list sent
                 // to Stanza, so descending would count words that are not
                 // there. chatter's `descent` returns `Excluded` for exactly
                 // this case.
-                if !excluded_from_mor(&annotated.scoped_annotations) {
-                    rebuild_nested(&mut annotated.inner.content.content, ctx);
+                if excluded_from_mor(&annotated.scoped_annotations) {
+                    new_content.push(UtteranceContent::AnnotatedGroup(annotated));
+                } else if let Some(items) = rebuild_nested(annotated.inner.content.content, ctx) {
+                    annotated.inner.content.content = items;
+                    new_content.push(UtteranceContent::AnnotatedGroup(annotated));
                 }
-                new_content.push(UtteranceContent::AnnotatedGroup(annotated));
             }
             UtteranceContent::PhoGroup(mut pho) => {
-                rebuild_nested(&mut pho.content.content, ctx);
-                new_content.push(UtteranceContent::PhoGroup(pho));
+                if let Some(items) = rebuild_nested(pho.content.content, ctx) {
+                    pho.content.content = items;
+                    new_content.push(UtteranceContent::PhoGroup(pho));
+                }
             }
             UtteranceContent::SinGroup(mut sin) => {
-                rebuild_nested(&mut sin.content.content, ctx);
-                new_content.push(UtteranceContent::SinGroup(sin));
+                if let Some(items) = rebuild_nested(sin.content.content, ctx) {
+                    sin.content.content = items;
+                    new_content.push(UtteranceContent::SinGroup(sin));
+                }
             }
             UtteranceContent::Quotation(mut quot) => {
-                rebuild_nested(&mut quot.content.content, ctx);
-                new_content.push(UtteranceContent::Quotation(quot));
+                if let Some(items) = rebuild_nested(quot.content.content, ctx) {
+                    quot.content.content = items;
+                    new_content.push(UtteranceContent::Quotation(quot));
+                }
             }
             // A CONTAINER, not a passthrough, and the distinction is
             // load-bearing: chatter's `walk_words` descends into
@@ -202,10 +216,12 @@ pub(super) fn rebuild_content(
                 // to Stanza, so descending would count words that are not
                 // there. chatter's `descent` returns `Excluded` for exactly
                 // this case.
-                if !excluded_from_mor(&annotated.scoped_annotations) {
-                    rebuild_nested(&mut annotated.inner.content.content, ctx);
+                if excluded_from_mor(&annotated.scoped_annotations) {
+                    new_content.push(UtteranceContent::AnnotatedQuotation(annotated));
+                } else if let Some(items) = rebuild_nested(annotated.inner.content.content, ctx) {
+                    annotated.inner.content.content = items;
+                    new_content.push(UtteranceContent::AnnotatedQuotation(annotated));
                 }
-                new_content.push(UtteranceContent::AnnotatedQuotation(annotated));
             }
             UtteranceContent::Separator(ref sep) if is_tag_marker_separator(sep) => {
                 ctx.word_counter += 1;
@@ -312,18 +328,38 @@ fn handle_word_retokenize(
     }
 }
 
-/// Rebuild one container's items in place.
+/// Rebuild one container's items, or `None` when the rewrite left the
+/// container with nothing to enclose.
 ///
 /// The container's edges are other main-tier content. Its opening edge was
 /// checked before descending (the container is not a retokenized word); this
 /// checks its closing edge, so every container on either walk checks both
 /// edges and none can forget the second.
-fn rebuild_nested(items: &mut BracketedItems, ctx: &mut RetokenizeContext<'_>) {
-    let old_items = items.take();
+///
+/// A container empties only when every word in it was merged into a token
+/// that a word before it already wrote, which is a merge across the
+/// container's opening edge. CHAT has no empty group, so that rewrite is
+/// refused with [`RebuildRefusal::EmptiedContainer`] beside the crossing,
+/// and the caller leaves the container out of content that a refusal
+/// discards anyway.
+///
+/// [`RebuildRefusal::EmptiedContainer`]: super::refusal::RebuildRefusal::EmptiedContainer
+fn rebuild_nested(
+    items: BracketedItems,
+    ctx: &mut RetokenizeContext<'_>,
+) -> Option<BracketedItems> {
+    let old_items = items.into_vec();
     let mut new_items = Vec::with_capacity(old_items.len());
     rebuild_bracketed_content(old_items, ctx, &mut new_items);
-    *items = BracketedItems::new(new_items);
     ctx.at_boundary();
+    match NonEmptyVec::try_from(new_items) {
+        Ok(items) => Some(BracketedItems::from(items)),
+        Err(EmptyCollection) => {
+            ctx.diagnostics
+                .push(super::refusal::RebuildRefusal::EmptiedContainer);
+            None
+        }
+    }
 }
 
 fn rebuild_bracketed_content(
@@ -352,27 +388,37 @@ fn rebuild_bracketed_content(
                 )));
             }
             BracketedItem::Group(mut group) => {
-                rebuild_nested(&mut group.content.content, ctx);
-                new_items.push(BracketedItem::Group(group));
+                if let Some(items) = rebuild_nested(group.content.content, ctx) {
+                    group.content.content = items;
+                    new_items.push(BracketedItem::Group(group));
+                }
             }
             BracketedItem::AnnotatedGroup(mut annotated) => {
                 // Excluded: see the utterance-level twin above.
-                if !excluded_from_mor(&annotated.scoped_annotations) {
-                    rebuild_nested(&mut annotated.inner.content.content, ctx);
+                if excluded_from_mor(&annotated.scoped_annotations) {
+                    new_items.push(BracketedItem::AnnotatedGroup(annotated));
+                } else if let Some(items) = rebuild_nested(annotated.inner.content.content, ctx) {
+                    annotated.inner.content.content = items;
+                    new_items.push(BracketedItem::AnnotatedGroup(annotated));
                 }
-                new_items.push(BracketedItem::AnnotatedGroup(annotated));
             }
             BracketedItem::PhoGroup(mut pho) => {
-                rebuild_nested(&mut pho.content.content, ctx);
-                new_items.push(BracketedItem::PhoGroup(pho));
+                if let Some(items) = rebuild_nested(pho.content.content, ctx) {
+                    pho.content.content = items;
+                    new_items.push(BracketedItem::PhoGroup(pho));
+                }
             }
             BracketedItem::SinGroup(mut sin) => {
-                rebuild_nested(&mut sin.content.content, ctx);
-                new_items.push(BracketedItem::SinGroup(sin));
+                if let Some(items) = rebuild_nested(sin.content.content, ctx) {
+                    sin.content.content = items;
+                    new_items.push(BracketedItem::SinGroup(sin));
+                }
             }
             BracketedItem::Quotation(mut quot) => {
-                rebuild_nested(&mut quot.content.content, ctx);
-                new_items.push(BracketedItem::Quotation(quot));
+                if let Some(items) = rebuild_nested(quot.content.content, ctx) {
+                    quot.content.content = items;
+                    new_items.push(BracketedItem::Quotation(quot));
+                }
             }
             // Containers, both of them, for the same reason the utterance-level
             // `AnnotatedQuotation` arm above is: chatter's bracketed walk lists
@@ -381,10 +427,12 @@ fn rebuild_bracketed_content(
             // desynchronise `word_counter` from the list sent to Stanza.
             BracketedItem::AnnotatedQuotation(mut annotated) => {
                 // Excluded: see the utterance-level twin above.
-                if !excluded_from_mor(&annotated.scoped_annotations) {
-                    rebuild_nested(&mut annotated.inner.content.content, ctx);
+                if excluded_from_mor(&annotated.scoped_annotations) {
+                    new_items.push(BracketedItem::AnnotatedQuotation(annotated));
+                } else if let Some(items) = rebuild_nested(annotated.inner.content.content, ctx) {
+                    annotated.inner.content.content = items;
+                    new_items.push(BracketedItem::AnnotatedQuotation(annotated));
                 }
-                new_items.push(BracketedItem::AnnotatedQuotation(annotated));
             }
             BracketedItem::Separator(ref sep) if is_tag_marker_separator(sep) => {
                 ctx.word_counter += 1;
@@ -541,7 +589,7 @@ mod tests {
             stanza_tokens: &[],
             original_words: &[],
             mors: &[],
-            expected_terminator: None,
+            expected_terminator: ".",
             word_counter: 0,
             mor_cursor: 0,
             diagnostics: Vec::new(),
@@ -594,7 +642,7 @@ mod tests {
             stanza_tokens: &tokens,
             original_words: &words,
             mors: &[],
-            expected_terminator: Some("."),
+            expected_terminator: ".",
             word_counter: 0,
             mor_cursor: 0,
             diagnostics: Vec::new(),
@@ -612,7 +660,19 @@ mod tests {
     /// model sees `b` and the corrected `c` as neighbours and can join them.
     /// Writing that token where `b` stood would put the retrace after its own
     /// correction. Each crossing shape is refused; merges of true neighbours,
-    /// on either side of the same retrace, are not.
+    /// on either side of the same retrace, are not. A crossing that swallows
+    /// a group's only word would leave the group empty, which CHAT cannot
+    /// write, and says so as well.
+    ///
+    /// Guards: A model token joining words across a retrace, pause, event or bracket edge refuses
+    ///   the rewrite (the Cantonese reordering report), merges of true neighbours do not, and a
+    ///   group emptied by such a merge is refused rather than written as `<>`.
+    /// Kind: policy
+    /// Not a type: The token-to-word mapping arrives from the model at run time; whether a merge
+    ///   crosses other content depends on where it lands in the parsed utterance.
+    /// State: Each case parses an authored utterance, extracts its words and maps the given
+    ///   tokens through the real extractor and walk.
+    /// Concurrency: none
     #[test]
     fn a_merged_token_never_crosses_other_main_tier_content() {
         for (body, tokens) in [
@@ -635,6 +695,11 @@ mod tests {
                 "{body:?} with {tokens:?} must be refused, got {refused:?}"
             );
         }
+        let emptied = rebuild_diagnostics("a <b> [!] c .", &["ab", "c"]);
+        assert!(
+            emptied.contains(&super::super::refusal::RebuildRefusal::EmptiedContainer),
+            "a merge that takes the group's only word must refuse the empty group, got {emptied:?}"
+        );
         for (body, tokens) in [
             ("a b <c d> [/] c d e .", &["ab", "cd", "e"][..]),
             ("a b (.) c d .", &["ab", "cd"][..]),

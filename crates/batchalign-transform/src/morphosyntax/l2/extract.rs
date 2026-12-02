@@ -383,7 +383,7 @@ impl ItemPlacement<'_> {
                         self.head_item(&aligned, alignment)?,
                     ),
                     word: word.text().clone(),
-                    terminator: item.terminator.clone(),
+                    terminator: item.terminator().clone(),
                 })
             })
             .collect()

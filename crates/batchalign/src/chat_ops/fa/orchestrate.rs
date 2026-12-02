@@ -8,11 +8,12 @@ use talkbank_model::alignment::helpers::{WordItem, WordItemMut, walk_words, walk
 use talkbank_model::alignment::{
     WorTimingBinding, WorTimingCorrespondence, bind_wor_timing, corroborate_wor_timing,
 };
+use talkbank_model::model::content::BracketedItems;
 use talkbank_model::model::dependent_tier::{WorItem, WorTier};
 use talkbank_model::model::{
     BracketedItem, Bullet, ChatFile, DependentTier, Line, Utterance, UtteranceContent, Word,
 };
-use talkbank_model::model::{ContainerMut, TierContentItems};
+use talkbank_model::model::{ContainerMut, NonEmptyVec, RetraceContent, TierContentItems};
 
 use super::EndOverlapPolicy;
 use super::boundary_evidence::{
@@ -2433,16 +2434,46 @@ pub(super) fn strip_internal_bullet_tokens(items: &mut TierContentItems) {
 }
 
 fn strip_enclosed_bullet_tokens(container: Option<ContainerMut<'_>>) {
-    let content = match container {
+    let items = match container {
         None => return,
-        Some(ContainerMut::Group(group)) => group.into_parts().2,
-        Some(ContainerMut::Retrace(content)) => content,
+        Some(ContainerMut::Group(group)) => &mut group.into_parts().2.content,
+        Some(ContainerMut::Retrace(RetraceContent::Group(content))) => &mut content.content,
+        // A bare retrace scopes over exactly one item, so it has no run to
+        // drop a bullet from; a retrace of a bullet alone is refused by
+        // validation (E378) and stays as written. Descend into the item.
+        Some(ContainerMut::Retrace(RetraceContent::Single(item))) => {
+            strip_enclosed_bullet_tokens(item.container_mut());
+            return;
+        }
     };
-    content
-        .content
-        .retain(|item| !matches!(item, BracketedItem::InternalBullet(_)));
-    for item in content.content.as_mut_slice() {
+    drop_enclosed_bullets(items);
+    for item in items.as_mut_slice() {
         strip_enclosed_bullet_tokens(item.container_mut());
+    }
+}
+
+/// Drop the internal bullets from one bracketed run, keeping the rest in
+/// order.
+///
+/// CHAT has no empty group, so a run is rebuilt only when something besides
+/// bullets remains. A run of nothing but bullets times no material, which
+/// validation already refuses (E378 under a retrace, E770 elsewhere); it is
+/// left as written for the output validation gate to report, since emptying
+/// it would make a group the model cannot hold.
+fn drop_enclosed_bullets(items: &mut BracketedItems) {
+    let is_bullet = |item: &BracketedItem| matches!(item, BracketedItem::InternalBullet(_));
+    // Most runs carry no bullet: leave them untouched rather than copy them.
+    if !items.iter().any(is_bullet) {
+        return;
+    }
+    let kept: Vec<BracketedItem> = items
+        .iter()
+        .filter(|item| !is_bullet(item))
+        .cloned()
+        .collect();
+    // Nothing but bullets: left as written (see above).
+    if let Ok(kept) = NonEmptyVec::try_from(kept) {
+        *items = BracketedItems::from(kept);
     }
 }
 

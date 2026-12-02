@@ -110,7 +110,10 @@ accuracy. Existing source data must not be silently rewritten in place.
 
 When the option genuinely remains necessary, `--ca-policy analyze` is the
 current explicit way to request morphology without deleting its declaration.
-That override affects morphology only. It does not override NoAlign or the
+The missing-terminator waiver still matters there: an utterance the waiver let
+go unterminated gets no `%mor` or `%gra` and is reported as declined
+(`no_main_tier_terminator`), because morphology ends with the utterance's own
+terminator and none is invented. That override affects morphology only. It does not override NoAlign or the
 current FA-side CA suppression of `%wor`.
 
 ## Implementation and related references

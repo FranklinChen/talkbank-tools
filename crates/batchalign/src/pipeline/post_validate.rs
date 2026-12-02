@@ -1930,59 +1930,6 @@ mod tests {
         );
     }
 
-    /// Checked construction must reject an invalid manually assembled word.
-    /// This is constructor-boundary evidence, not CHAT corpus coverage.
-    /// Guards: Whitespace fails typed word construction and retains its exact output finding.
-    /// Kind: transcript
-    /// Not a type: Actual text can contain illegal whitespace and reporting can lose the original evidence.
-    /// State: Malformed word and checked output cases exercise model and output admission.
-    /// Concurrency: Only local text and diagnostics are observed.
-    #[test]
-    fn whitespace_cannot_be_smuggled_through_a_typed_word() {
-        use talkbank_model::model::{TierContentItems, UtteranceContent, Word};
-
-        let mut file = parse(VALID);
-        for line in file.lines_mut() {
-            if let Line::Utterance(utt) = line {
-                utt.edit_tiers().main.content.content =
-                    TierContentItems::new(vec![UtteranceContent::Word(Box::new(Word::new(
-                        talkbank_model::Location::Unlocated,
-                        talkbank_model::WordText::new("F B I").expect("nonempty fixture word"),
-                    )))]);
-            }
-        }
-
-        let failure = PostValidated::gate(&file, ReleasedCommand::Utseg)
-            .expect_err("a manually assembled illegal word cannot authorize output");
-        assert!(failure.to_string().contains("E243"));
-        let first = failure.findings.first();
-        assert_eq!(
-            first.code.as_deref(),
-            Some("E243"),
-            "the code is a field of the finding"
-        );
-        assert_eq!(
-            first.level,
-            crate::api::FindingLevel::Construction,
-            "a construction diagnostic is not graded at a gate level it was never checked at"
-        );
-        insta::assert_snapshot!(first.to_string(), @"E243 Word contains illegal whitespace characters");
-        let error = failure.into_server_error();
-        assert!(matches!(
-            &error,
-            crate::error::ServerError::OutputAdmission { .. }
-        ));
-        assert_eq!(
-            crate::runner::util::classify_server_error(&error),
-            crate::scheduling::FailureCategory::System
-        );
-        use axum::response::IntoResponse;
-        assert_eq!(
-            error.into_response().status(),
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR
-        );
-    }
-
     /// A transcribe-shaped generated document with one ASR token the CHAT
     /// rules refuse (`b2`, a digit inside a word). Built the way transcription
     /// builds it: a model, not a parse of text that could carry recovery.
@@ -2010,7 +1957,8 @@ mod tests {
     /// RED FIRST (2026-10-06): output our own producer generated is written
     /// with its diagnostics, not refused. Before this, one ASR token made the
     /// whole transcript vanish behind a file error.
-    /// Guards: Clean production is admitted while flawed production keeps its findings and a strict consumer refuses them.
+    /// Guards: Clean production is admitted while flawed production keeps its findings, and a strict
+    ///   consumer refuses them as construction findings that reach the server as a system failure (500).
     /// Kind: transcript
     /// Not a type: A produced model can still carry invalid word content and the consumption policy selects the verdict.
     /// State: Clean and flawed generated models plus the strict gate over the same flawed input.
@@ -2024,12 +1972,29 @@ mod tests {
         let file = generated_with_invalid_word();
         let failure = PostValidated::gate(&file, ReleasedCommand::Morphotag)
             .expect_err("a strict gate refuses the same document");
-        assert!(
-            failure
-                .findings
-                .errors()
-                .any(|error| error.code.as_deref() == Some("E220")),
-            "{failure}"
+        let refused_word = failure
+            .findings
+            .errors()
+            .find(|error| error.code.as_deref() == Some("E220"))
+            .unwrap_or_else(|| panic!("the refusal names the word's code: {failure}"));
+        assert_eq!(
+            refused_word.level,
+            crate::api::FindingLevel::Construction,
+            "a construction diagnostic is not graded at a gate level it was never checked at"
+        );
+        let error = failure.into_server_error();
+        assert!(matches!(
+            &error,
+            crate::error::ServerError::OutputAdmission { .. }
+        ));
+        assert_eq!(
+            crate::runner::util::classify_server_error(&error),
+            crate::scheduling::FailureCategory::System
+        );
+        use axum::response::IntoResponse;
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
         );
         let produced = PostValidated::produced(file, ReleasedCommand::Transcribe);
         let OutputReport::Diagnosed(report) = OutputReport::of(&produced, &[]) else {

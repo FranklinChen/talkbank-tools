@@ -51,7 +51,7 @@ use crate::pipeline::morphosyntax::{
 };
 use crate::pipeline::post_validate::PostValidated;
 use batchalign_transform::morphosyntax::{
-    IncrementalMorphology, PriorMorphologyUse, select_incremental_morphology,
+    IncrementalMorphology, IncrementalSelection, PriorMorphologyUse, select_incremental_morphology,
 };
 #[cfg(test)]
 use batchalign_transform::parse::is_dummy;
@@ -180,7 +180,11 @@ pub(crate) async fn process_morphosyntax_incremental(
         "Incremental morphosyntax diff"
     );
 
-    let (reused, plan) = select_incremental_morphology(
+    let IncrementalSelection {
+        reused,
+        plan,
+        declined,
+    } = select_incremental_morphology(
         &before,
         after_file,
         &deltas,
@@ -197,9 +201,19 @@ pub(crate) async fn process_morphosyntax_incremental(
 
     let retokenize = params.tokenization_mode == TokenizationMode::StanzaRetokenize;
     let (after_file, analysis) = match plan {
-        IncrementalMorphology::Ready(document) => (document, IncrementalAnalysis::ReusedOnly),
+        IncrementalMorphology::Ready(document) if declined.is_empty() => {
+            (document, IncrementalAnalysis::ReusedOnly)
+        }
+        // No model ran, but utterances were declined for want of a main-tier
+        // terminator: this run reports them and owns their notes.
+        IncrementalMorphology::Ready(document) => {
+            let mut applied = identity::AppliedAnalyses::none();
+            applied.primary_outcome(declined, Vec::new());
+            (document, IncrementalAnalysis::Ran(applied))
+        }
         IncrementalMorphology::Inference(pending) => {
             let mut applied = identity::AppliedAnalyses::none();
+            applied.primary_outcome(declined, Vec::new());
             let work = pending.work();
             info!(
                 total_utterances = summary.total(),
@@ -300,13 +314,15 @@ pub(crate) async fn process_morphosyntax_incremental(
 /// What an incremental run did besides reusing prior morphology.
 ///
 /// The two cases differ in who owns the file's morphotag notes. A run that
-/// analysed something replaces them with its own. A run that only reused prior
-/// tiers analysed nothing, so the notes already in the submitted file still
-/// describe those tiers and must stay.
+/// analysed or declined something replaces them with its own. A run that only
+/// reused prior tiers decided nothing new, so the notes already in the
+/// submitted file still describe those tiers and must stay.
 enum IncrementalAnalysis {
-    /// Every utterance kept its prior tiers; no model ran.
+    /// Every utterance kept its prior tiers; no model ran and none was
+    /// declined.
     ReusedOnly,
-    /// At least one utterance went to a model; these are its results.
+    /// At least one utterance went to a model or was declined; these are the
+    /// results.
     Ran(identity::AppliedAnalyses),
 }
 
@@ -386,14 +402,15 @@ mod tests {
         };
         let deltas = batchalign_transform::diff::diff_chat(before.document(), after.document());
         let input = after.into_incremental();
-        select_incremental_morphology(
+        let selection = select_incremental_morphology(
             before,
             input.chat,
             &deltas,
             &input.language,
             MultilingualPolicy::ProcessAll,
         )
-        .expect("fixture language declarations admitted")
+        .expect("fixture language declarations admitted");
+        (selection.reused, selection.plan)
     }
 
     fn incremental_selection(before_text: &str, after_text: &str) -> (usize, Vec<usize>, String) {

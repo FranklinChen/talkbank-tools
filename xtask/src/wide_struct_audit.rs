@@ -229,6 +229,16 @@ const WIDE_STRUCT_ALLOWANCES: &[WideStructAllowance] = &[
         reason: "the ten CoNLL-U columns; the format fixes the width, so it cannot grow",
     },
     WideStructAllowance {
+        path: "crates/batchalign-transform/src/pairing/tests.rs",
+        struct_name: "PairCounts",
+        max_fields: 13,
+        max_bool_fields: 0,
+        disposition: WideStructDisposition::TransportRecord,
+        reason: "test-only mirror of one research scorer row in the parity fixture: every \
+                 column the research pipeline reports is compared field for field with the \
+                 port, so the fixture's row format fixes the width",
+    },
+    WideStructAllowance {
         path: "crates/batchalign-transform/src/morphosyntax/ud_types.rs",
         struct_name: "UdWordAnalysis",
         max_fields: 10,

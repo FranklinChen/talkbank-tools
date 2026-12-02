@@ -19,12 +19,14 @@ use crate::decisions::LineIdx;
 use crate::extract::{self, ExtractedWord};
 use talkbank_model::GoverningMarkKind;
 
+use super::DeclinedUtterance;
 use super::outcome::{MorOutcome, MorOutcomeKind, classify_not_applicable};
 use super::types::MultilingualPolicy;
+use crate::inject::MainTierTerminator;
 
 mod incremental;
 pub use incremental::{
-    IncrementalMorphology, PendingIncrementalMorphology, PriorMorphologyUse,
+    IncrementalMorphology, IncrementalSelection, PendingIncrementalMorphology, PriorMorphologyUse,
     select_incremental_morphology,
 };
 
@@ -154,9 +156,12 @@ pub struct MorphosyntaxBatchItem {
     /// Where a tokenizer may merge the words: runs with nothing between
     /// them (`retokenize::WordRuns`). Partitions `words` exactly.
     runs: crate::retokenize::WordRuns,
-    /// Utterance terminator. Serializes to its CHAT surface form (`.`, `?`,
-    /// `!`, etc.) over the IPC boundary.
-    pub terminator: talkbank_model::Terminator,
+    /// The terminator the model is given as the sentence-final signal: the
+    /// main-tier terminator of the utterance the words come from. Model input
+    /// only; serializes to its CHAT surface form (`.`, `?`, `!`, etc.) over
+    /// the IPC boundary. The `%mor` writer never reads it: it takes the
+    /// utterance's [`MainTierTerminator`] from the [`CollectedUtterance`].
+    terminator: talkbank_model::Terminator,
     /// Language code for this utterance (ISO 639-3).
     pub lang: talkbank_model::model::LanguageCode,
 }
@@ -199,6 +204,13 @@ impl MorphosyntaxBatchItem {
     #[must_use]
     pub fn words(&self) -> &[BatchWord] {
         &self.words
+    }
+
+    /// The terminator the model is given (see the field): input to the
+    /// model, never to the `%mor` writer.
+    #[must_use]
+    pub const fn terminator(&self) -> &talkbank_model::Terminator {
+        &self.terminator
     }
 }
 
@@ -289,35 +301,6 @@ impl schemars::JsonSchema for MorphosyntaxBatchItem {
     }
 }
 
-/// The terminator to hand Stanza for `utt`.
-///
-/// The terminator is an INPUT to the model, not decoration: Stanza's models
-/// are trained on sentences that end in punctuation and change their analysis
-/// without one. The Italian model reads `dammela` as an ADJ and declines to
-/// MWT-expand it when the terminator is missing, and produces the correct
-/// `dare` + me + la when it is present.
-///
-/// CA-mode utterances may legitimately lack a main-tier terminator, and Stanza
-/// needs a sentence-final signal regardless, so a Period is synthesized for
-/// that case only. That matches the BA2 default. It is NOT a sentinel: it is
-/// the canonical Stanza-input default explicitly chosen for the ambiguous
-/// case, not a stand-in for a parse failure.
-///
-/// One owner, deliberately. The secondary L2 dispatch path needs exactly this
-/// answer, and when it had no way to ask for it, it hardcoded a Period for
-/// every span instead, which told Stanza that every question was a statement.
-pub fn stanza_input_terminator(
-    utt: &talkbank_model::model::Utterance,
-) -> talkbank_model::Terminator {
-    utt.main
-        .content
-        .terminator
-        .clone()
-        .unwrap_or(talkbank_model::Terminator::Period {
-            location: Location::Unlocated,
-        })
-}
-
 fn serialize_terminator_ref_as_chat_str<S: serde::Serializer>(
     terminator: &&talkbank_model::Terminator,
     serializer: S,
@@ -379,15 +362,19 @@ impl UtteranceAddress {
 }
 
 /// One utterance of a file collected for the worker: where it is, the item
-/// sent for it, and the words its analysis is injected into.
+/// sent for it, the words its analysis is injected into, and the main-tier
+/// terminator its `%mor` and `%gra` end with.
 ///
 /// Built by the collection walk, so its address names an utterance of the
-/// file it was collected from.
+/// file it was collected from, and only for an utterance that has a
+/// terminator: an unterminated one is declined at collection
+/// ([`MorphologyPreparation::Unterminated`]) and never reaches a model.
 #[derive(Clone)]
 pub struct CollectedUtterance {
     address: UtteranceAddress,
     item: MorphosyntaxBatchItem,
     words: Vec<ExtractedWord>,
+    terminator: MainTierTerminator,
 }
 
 impl CollectedUtterance {
@@ -426,6 +413,12 @@ impl CollectedUtterance {
     pub fn words(&self) -> &[ExtractedWord] {
         &self.words
     }
+
+    /// The utterance's main-tier terminator: the one its `%mor` and `%gra`
+    /// are written with.
+    pub(crate) const fn terminator(&self) -> &MainTierTerminator {
+        &self.terminator
+    }
 }
 
 impl AsRef<MorphosyntaxBatchItem> for CollectedUtterance {
@@ -461,6 +454,11 @@ pub struct PayloadCollection {
     pub batch_items: Vec<CollectedUtterance>,
     /// Utterances that had zero Mor-alignable content.
     pub not_applicable: Vec<MorOutcome>,
+    /// Utterances with words but no main-tier terminator: declined here,
+    /// before any model sees them, since no `%mor` can be written for them
+    /// ([`super::DeclineCause::NoMainTierTerminator`]). Reported through the same
+    /// route as the declines injection makes. In utterance order.
+    pub declined: Vec<DeclinedUtterance>,
     /// Total number of utterance lines in the file.
     pub total_utterances: usize,
 }
@@ -473,17 +471,33 @@ pub struct MorphologyInput<'source> {
     utterance: &'source talkbank_model::model::Utterance,
     words: Vec<ExtractedWord>,
     item: MorphosyntaxBatchItem,
+    terminator: MainTierTerminator,
+}
+
+/// What one utterance offers morphology, decided once from its main tier.
+pub enum MorphologyPreparation<'source> {
+    /// Words to analyse, and the main-tier terminator their `%mor` ends with.
+    Ready(MorphologyInput<'source>),
+    /// No `%mor` word: there is nothing to analyse or to write.
+    NoWords,
+    /// Words, but no main-tier terminator (a CA transcript may leave an
+    /// utterance unterminated). `%mor` and `%gra` need the utterance's own
+    /// terminator and none is invented, so the utterance is declined before
+    /// any model sees it.
+    Unterminated,
 }
 
 impl<'source> MorphologyInput<'source> {
-    /// Prepare one analyzable utterance, irrespective of its existing tiers.
+    /// Prepare one utterance, irrespective of its existing tiers.
     ///
-    /// `None` when the utterance has no `%mor` words.
+    /// The words are checked before the terminator: an utterance with no
+    /// `%mor` word gets no `%mor` whether or not it is terminated, so it is
+    /// [`MorphologyPreparation::NoWords`], never a decline.
     #[must_use]
     pub fn from_utterance(
         utterance: &'source talkbank_model::model::Utterance,
         declared_languages: talkbank_model::DeclaredLanguagesRef<'_>,
-    ) -> Option<Self> {
+    ) -> MorphologyPreparation<'source> {
         let lang = match &utterance.main.content.language_code {
             Some(precode) => precode.code.clone(),
             None => declared_languages.primary().clone(),
@@ -493,8 +507,13 @@ impl<'source> MorphologyInput<'source> {
         let mor_runs = extract::collect_mor_runs(&utterance.main.content.content);
         let words: Vec<ExtractedWord> = mor_runs.words().cloned().collect();
         if words.is_empty() {
-            return None;
+            return MorphologyPreparation::NoWords;
         }
+        // The one place an utterance's terminator is admitted for morphology:
+        // the model is given it, and the writer later takes this proof.
+        let Some(terminator) = MainTierTerminator::of(utterance) else {
+            return MorphologyPreparation::Unterminated;
+        };
         let batch_word = |word: &ExtractedWord| {
             // Dispatch and governing-mark resolution share exactly one language.
             // Own and span marks override utterance language; utterance marks do
@@ -517,13 +536,14 @@ impl<'source> MorphologyInput<'source> {
         let item = MorphosyntaxBatchItem::from_mor_runs(
             &mor_runs,
             batch_word,
-            stanza_input_terminator(utterance),
+            terminator.as_terminator().clone(),
             lang.clone(),
         );
-        Some(Self {
+        MorphologyPreparation::Ready(Self {
             utterance,
             words,
             item,
+            terminator,
         })
     }
 
@@ -532,6 +552,7 @@ impl<'source> MorphologyInput<'source> {
             address,
             item: self.item,
             words: self.words,
+            terminator: self.terminator,
         }
     }
 
@@ -541,11 +562,9 @@ impl<'source> MorphologyInput<'source> {
     pub fn equivalent_to(&self, other: &Self) -> bool {
         self.item.lang == other.item.lang
             && self
-                .utterance
-                .main
-                .content
                 .terminator
-                .semantic_eq(&other.utterance.main.content.terminator)
+                .as_terminator()
+                .semantic_eq(other.terminator.as_terminator())
             && self.item.words.len() == other.item.words.len()
             && self
                 .item
@@ -579,6 +598,7 @@ pub fn collect_payloads(
 ) -> PayloadCollection {
     let mut batch_items: Vec<CollectedUtterance> = Vec::new();
     let mut not_applicable: Vec<MorOutcome> = Vec::new();
+    let mut declined: Vec<DeclinedUtterance> = Vec::new();
     let mut utt_idx = 0usize;
 
     for (line_idx, line) in chat_file.lines().iter().enumerate() {
@@ -588,16 +608,21 @@ pub fn collect_payloads(
         };
 
         if needs_payload(utt, primary_lang, multilingual_policy) {
+            let address = UtteranceAddress::from_walk(line_idx, utt_idx);
             match MorphologyInput::from_utterance(utt, declared_languages) {
-                Some(input) => batch_items
-                    .push(input.into_collected(UtteranceAddress::from_walk(line_idx, utt_idx))),
-                None => not_applicable.push(MorOutcome {
+                MorphologyPreparation::Ready(input) => {
+                    batch_items.push(input.into_collected(address));
+                }
+                MorphologyPreparation::NoWords => not_applicable.push(MorOutcome {
                     line_idx,
                     speaker: SpeakerCode::new(utt.main.speaker.as_str()),
                     kind: MorOutcomeKind::NotApplicable {
                         reason: classify_not_applicable(utt),
                     },
                 }),
+                MorphologyPreparation::Unterminated => {
+                    declined.push(DeclinedUtterance::unterminated(address));
+                }
             }
         }
 
@@ -607,6 +632,7 @@ pub fn collect_payloads(
     PayloadCollection {
         batch_items,
         not_applicable,
+        declined,
         total_utterances: utt_idx,
     }
 }

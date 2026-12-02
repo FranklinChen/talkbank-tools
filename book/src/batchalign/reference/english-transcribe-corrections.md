@@ -1,7 +1,7 @@
 # English Transcribe Corrections
 
 **Status:** Current
-**Last updated:** 2026-11-03 14:16 EST
+**Last updated:** 2026-12-02 00:53 EST
 
 BA3 applies three orthographic corrections to English ASR output
 before CHAT assembly. Each rule ships silent-mutation (no
@@ -93,7 +93,12 @@ Implementation: `crates/batchalign-transform/src/asr_postprocess/cleanup.rs::app
   rather than on a false-start repetition.
 - Empty strings and pure-punctuation tokens.
 
-Idempotent (already-capitalized first words pass through).
+Idempotent (already-capitalized first words pass through). A word whose
+capital CHAT reserves for a mark keeps its spelling: Greek `ϋ`, `ἡ` and `ᾑ`
+capitalize to `Ϋ`, `Ἡ` and `ἩΙ`, which CHAT reads as transcription marks,
+so writing the capital would write the mark. The decision is
+`initial_capital` in `asr_postprocess/english_caps.rs`, shared by both
+passes below.
 
 The same rule, through the same slot decision (`initial_cap_slot` in
 `cleanup.rs`), is applied to every non-first child of a post-CHAT utterance

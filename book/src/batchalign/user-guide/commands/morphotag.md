@@ -173,6 +173,18 @@ processing provenance. The parsed header and submitted policy make this
 choice; per-utterance CA notation does not independently disable morphology.
 `--ca-policy analyze` selects normal analysis while retaining the header.
 
+A CA transcript may leave an utterance without a terminator. `%mor` and `%gra`
+end with the utterance's own terminator, so under `--ca-policy analyze` an
+utterance whose main tier has no terminator gets no `%mor` or `%gra`: it is
+not sent to the model, it is left exactly as it was, and it is reported as
+declined ("the main tier has no terminator, and %mor and %gra need one";
+`no_main_tier_terminator` in the job record), with a
+[`%xbatchalign` note](../../reference/xbatchalign-notes.md) on the utterance.
+No terminator is ever invented for it. Every terminated utterance is analysed
+as usual, and its `%mor` ends with its own terminator (`?`, `!`, `+...` and
+so on), never a substituted period. The default `honor` policy is
+unchanged: the transcript passes through as submitted.
+
 This is current compatibility behavior, not a claim that CA-marked speech
 cannot benefit from morphology. CA notation alone does not require this option.
 For a reconstruction that does not need its format exceptions, do not add it

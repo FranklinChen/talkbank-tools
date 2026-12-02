@@ -23,8 +23,10 @@ pub enum RebuildRefusal {
     WordUnmapped { word: usize },
     /// A scoped word (annotated or replacement) could not be expanded.
     ScopedExpansion(ExpansionRefusal),
-    /// A replacement (`[: ...]`) has no words to expand.
-    ReplacementWithoutWords,
+    /// Every word in a group or quotation merged into a token an earlier
+    /// word wrote, which would leave the container empty; CHAT has no empty
+    /// group.
+    EmptiedContainer,
     /// A model token is not valid CHAT word syntax.
     NotAWord { token: String },
     /// The model's terminator token differs from the transcript's.
@@ -38,7 +40,7 @@ impl RebuildRefusal {
             Self::MergeCrossesContent { .. } => MisalignmentClass::MergeCrossesContent,
             Self::WordUnmapped { .. }
             | Self::ScopedExpansion(_)
-            | Self::ReplacementWithoutWords
+            | Self::EmptiedContainer
             | Self::NotAWord { .. }
             | Self::TerminatorDiffers { .. } => MisalignmentClass::Unknown,
         }
@@ -61,9 +63,11 @@ impl fmt::Display for RebuildRefusal {
             Self::ScopedExpansion(refused) => {
                 write!(f, "retokenize scoped word: {refused}; keeping original")
             }
-            Self::ReplacementWithoutWords => {
-                write!(f, "replacement has no admitted words; keeping original")
-            }
+            Self::EmptiedContainer => write!(
+                f,
+                "a group's words all merged into an earlier word's token, leaving the \
+                 group empty; keeping original"
+            ),
             Self::NotAWord { token } => write!(
                 f,
                 "token {token:?} is not valid CHAT word syntax; keeping original word"

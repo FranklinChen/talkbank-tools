@@ -5,6 +5,34 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- English numbers that ASR post-processing writes out now spell a tens
+  and units compound (21 to 99) as two words, cardinal and ordinal alike:
+  `24` becomes `twenty four` and `21st` becomes `twenty first`, where they
+  were `twenty-four` and `twenty-first`. The same holds inside larger
+  numbers: `2024` is `two thousand twenty four`, four main-tier words.
+  Other languages, and English numbers with no such compound (`seventeen`,
+  `one hundred`), are unchanged. This comes from the Chatter pin, which now
+  writes English compounds this way.
+- The English utterance-initial capital is no longer written where CHAT
+  reserves the capital letter for a transcription mark: an utterance (or a
+  split child) that begins with Greek `ϋ`, `ἡ` or `ᾑ` keeps that spelling.
+  It used to be capitalized to `Ϋ`, `Ἡ` or `ἩΙ`, characters CHAT reads as
+  marks rather than letters.
+- `morphotag --ca-policy analyze` no longer writes `%mor` and `%gra` for an
+  utterance whose main tier has no terminator (which a CA transcript allows).
+  Such an utterance used to get a `%mor` ending in an invented `.`, a
+  terminator the transcript does not have; it is now left exactly as it
+  was, not sent to the model,
+  and reported as declined ("the main tier has no terminator, and %mor and
+  %gra need one"; `no_main_tier_terminator` in the job record), with a
+  `%xbatchalign` note on the utterance. Terminated utterances in the same
+  file are analysed as before, each `%mor` ending with the utterance's own
+  terminator. The default `--ca-policy honor` is unchanged.
+- `morphotag` writes CLAN's `%mor` items for the two tag-marker
+  separators: the vocative marker `‡` is now `beg|beg` and the tag marker `„`
+  is now `end|end`, in every language. They were written `punct|‡` and
+  `punct|„` (`cm|‡` and `cm|„` in Japanese). Their `%gra` relation is
+  unchanged.
 - `morphotag --retokenize` no longer leaves a `%wor` that times the old
   words. When the rewrite splits or merges the words of an utterance with a
   `%wor` (Mandarin `我想吃苹果` becoming `我 想 吃 苹果`), the `%wor` is

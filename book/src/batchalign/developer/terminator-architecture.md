@@ -1,7 +1,7 @@
 # Terminator Architecture
 
 **Status:** Current
-**Last updated:** 2026-11-11 22:44 EST
+**Last updated:** 2026-12-02 00:53 EST
 
 This document is a comprehensive reference for how CHAT terminators are created,
 stored, defaulted, validated, and propagated through every batchalign3 pipeline.
@@ -175,7 +175,8 @@ the plan rebuilds each earlier child with that end on its main tier and its
 own post-split terminator step and its cut-count refusal are deleted.
 `finish_child` keeps the other half: the English utterance-initial capital
 the file's language asks for, which is this pipeline's orthography, not a
-CHAT-format fact.
+CHAT-format fact. It takes the pre-CHAT pass's `initial_capital` decision, so
+a capital CHAT reserves for a mark is declined in both passes alike.
 
 ### 4. CHAT building from ASR
 
@@ -188,25 +189,64 @@ utterance ends.
 
 ## Stanza Input and MOR/GRA Output
 
-`stanza_input_terminator` in
-`crates/batchalign-transform/src/morphosyntax/payload.rs` is the single owner
-of the model-input policy. It copies an existing main-tier terminator; for an
-utterance without one, it supplies an unlocated period as Stanza's
-sentence-final input signal. This is a deliberate inference policy, not a
-claim that the source contained a period. Primary and secondary-language
-analysis use the same helper.
+`%mor` and `%gra` end with the utterance's own terminator: Chatter's `MorTier`
+holds a required `Terminator`, `MorGraTerminatorSlot` pairs it with the final
+`PUNCT` relation, and an utterance whose main tier has none carries no
+`%mor` or `%gra` (Chatter flags them there; ruled for CA files, where such
+utterances occur). So morphotag writes morphology only for an utterance that
+has a terminator, and never invents one.
+
+The evidence is a type. `MainTierTerminator` (in
+`crates/batchalign-transform/src/inject.rs`) is minted only by
+`MainTierTerminator::of(&Utterance)`, which reads `main.content.terminator`;
+there is no conversion from a bare `Terminator`. Every writer takes it:
+`inject_morphosyntax`, `admit_morphosyntax`, `admit_rewrite` and
+`retokenize_utterance`. The `%mor` an L2 splice edits was written by one of
+them, so it already ends with the same terminator.
+
+```mermaid
+flowchart LR
+    utt["Utterance main tier"] --> prep{"MorphologyInput::from_utterance"}
+    prep -->|"no %mor words"| none["NoWords: not applicable"]
+    prep -->|"words, no terminator"| decl["Unterminated: declined,<br/>no_main_tier_terminator"]
+    prep -->|"words and terminator"| ready["Ready: MainTierTerminator"]
+    ready --> item["MorphosyntaxBatchItem<br/>(terminator as model input)"]
+    item --> model["Stanza"]
+    ready --> coll["CollectedUtterance"]
+    model --> inject["inject / retokenize"]
+    coll --> inject
+    inject --> tiers["%mor and %gra ending<br/>with the main-tier terminator"]
+```
+
+The decision is made once, at collection
+(`MorphologyInput::from_utterance` returns `MorphologyPreparation`), before
+any model sees the utterance: each utterance is its own model sentence, so
+declining one changes no other utterance's input, and no inference is spent
+on output that cannot be written. The declines travel beside the batch
+(`PayloadCollection::declined`, `IncrementalSelection::declined`) and are
+recorded through the same `PrimaryReport` route as the declines injection
+makes, so the job record and the `%xbatchalign` notes name them.
+
+The terminator is still an input to the model: Stanza's models change their
+analysis without sentence-final punctuation (the Italian model reads `dammela`
+as an adjective and declines to expand it when the terminator is missing).
+The batch item carries a copy of the main-tier terminator for that purpose,
+serialized to its CHAT surface form; L2 positions carry the same copy for the
+secondary model. A copy is a bare `Terminator`, which no writer accepts.
+Because unterminated utterances never reach the model, no terminator is
+synthesized for model input either (the period BA2 supplied is gone).
 
 Morphotag normally honors `@Options: CA` by passing the document through
-without analysis. The explicit analyze policy opts into morphology. The
-injected MOR tier receives the payload's typed terminator, and its matching
-GRA relation is admitted with it through `MorGraTerminatorSlot` and
-`try_align_mor_gra`. The mapper's extra PUNCT relation belongs to that explicit
-slot, not to a guessed content word. Empty or inconsistent morphology is
-handled by the command's typed completion and refusal policy.
+without analysis. The explicit analyze policy opts into morphology, and is
+where an unterminated utterance can reach collection. The mapper's extra
+PUNCT relation belongs to the explicit terminator slot, not to a guessed
+content word. Empty or inconsistent morphology is handled by the command's
+typed completion and refusal policy.
 
 There is no morphology inference cache that could collide on missing versus
-present terminators. Incremental equivalence compares the actual optional
-main-tier terminator among its reuse inputs.
+present terminators. Incremental equivalence compares the two utterances'
+`MainTierTerminator`s; an unterminated current utterance is declined and no
+prior pair is installed on it.
 
 ## Admission and Preservation
 

@@ -67,7 +67,7 @@ pub use chunking::{
 pub use cleanup::DroppedAsrToken;
 pub(crate) use cleanup::{InitialCapSlot, initial_cap_slot};
 pub use compounds::merge_compounds;
-pub(crate) use english_caps::capitalize_first;
+pub(crate) use english_caps::{InitialCapital, initial_capital};
 pub use expand::write_word_forms;
 pub use han_script::{AlignedNormalization, HanScriptNormalization, NormalizationChangedLength};
 pub use num2text::expand_number;

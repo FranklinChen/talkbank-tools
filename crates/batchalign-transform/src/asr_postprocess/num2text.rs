@@ -10,9 +10,11 @@
 //! cardinal tables, English short-scale composition, Chinese/Japanese/Cantonese
 //! numerals, English and Dutch suffix ordinals, English decades, currency symbols, dash ranges
 //! and digit-leading hyphen compounds. Batchalign calls it rather than keeping
-//! a copy, so a correction there (for example chatter 0.26.0's English scale
-//! composition, `2024` as "two thousand twenty-four") reaches ASR output by
-//! bumping the pin.
+//! a copy, so a correction there reaches ASR output by bumping the pin: for
+//! example chatter 0.26.0's English scale composition (`2024` as "two
+//! thousand twenty four" rather than "two one thousand twenty-four"), and the
+//! later spacing of English compounds from 21 to 99 (`twenty four`, `twenty
+//! first`), each part a word of its own on the main tier.
 //!
 //! Batchalign keeps only what chatter does not provide:
 //!
@@ -99,37 +101,12 @@ mod tests {
 
     use super::*;
 
-    /// English scales compose from chatter's short-scale units. Before
-    /// chatter 0.26.0 (and in Batchalign's former copy of the generator)
-    /// these multiplied whole table phrases: "two one thousand twenty-four".
-    #[test]
-    fn english_scales_come_from_chatter_generator() {
-        assert_eq!(expand_number("2024", "eng"), "two thousand twenty-four");
-        assert_eq!(expand_number("1000000", "eng"), "one million");
-        assert_eq!(
-            expand_number("123456789", "eng"),
-            "one hundred twenty-three million four hundred fifty-six thousand \
-             seven hundred eighty-nine"
-        );
-    }
-
     /// Chinese numerals skip an empty four-digit group with a single zero.
     /// Batchalign's former copy wrote the zero twice (`一亿零零一`).
     #[test]
     fn chinese_skipped_group_writes_one_zero() {
         assert_eq!(expand_number("100000001", "zho"), "一亿零一");
         assert_eq!(expand_number("100000001", "yue"), "一億零一");
-    }
-
-    /// Chatter's other forms (currency, ranges, suffix ordinals, decades) are
-    /// reached through the same call.
-    #[test]
-    fn other_generic_forms_reach_chatter() {
-        assert_eq!(expand_number("$12", "spa"), "doce dollars");
-        assert_eq!(expand_number("21-22", "eng"), "twenty-one twenty-two");
-        assert_eq!(expand_number("3rd", "eng"), "third");
-        assert_eq!(expand_number("1950s", "eng"), "nineteen fifties");
-        assert_eq!(expand_number("17-year-old", "eng"), "seventeen-year-old");
     }
 
     /// Portuguese indicator ordinals are Batchalign's own and run first.

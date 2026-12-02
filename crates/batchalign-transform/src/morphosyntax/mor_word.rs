@@ -99,27 +99,20 @@ impl TagMarker {
     }
 
     /// The `%mor` item written for this marker: the ONE place its spelling
-    /// lives.
+    /// lives. The vocative marker `‡` is `beg|beg` and the tag marker `„` is
+    /// `end|end`, in every language.
     ///
-    /// PENDING O5a (the maintainer's open decision): today the marker is written as
-    /// `punct|‡` and `punct|„`, and in Japanese as `cm|‡` and `cm|„`, which is
-    /// exactly what the generic word path produced for a `PUNCT` token before
-    /// this type existed (the Japanese branch writes every `PUNCT` token's
-    /// category as `cm`). CLAN's convention is `beg|beg` for `‡` and `end|end`
-    /// for `„` (Chatter's `is_tag_marker_separator` names it). This function
-    /// keeps the current spelling so that O5a changes exactly one function,
-    /// and nothing else, when it is decided.
-    ///
-    /// # Errors
-    /// [`MappingError::RefusedStem`] if Chatter refuses the marker as a stem,
-    /// which would be a defect in this table, reported, never written.
-    pub fn mor(self, ctx: &MappingContext) -> Result<MorWord, MappingError> {
-        let category = match lang2(&ctx.lang) {
-            "ja" => MorPos::JapaneseComma,
-            _ => MorPos::Upos(UniversalPos::Punct),
-        };
-        let stem = admit_stem(self.chat_text(), self.chat_text())?;
-        Ok(MorWord::new(category.category(), stem))
+    /// CLAN's items, decided by the maintainer (B24) on the precedent of A19
+    /// (the comma's `cm|cm`); the book's morphosyntax reference records why.
+    /// Built by [`self_named_mor_word`], so it cannot fail and depends on the
+    /// marker alone: no language, nothing from the model's token.
+    #[must_use]
+    pub fn mor(self) -> MorWord {
+        use talkbank_model::model::AsciiLowercase::{B, D, E, G, N};
+        match self {
+            Self::Vocative => self_named_mor_word(talkbank_model::pos_category!("beg"), B, [E, G]),
+            Self::Tag => self_named_mor_word(talkbank_model::pos_category!("end"), E, [N, D]),
+        }
     }
 }
 
@@ -159,7 +152,7 @@ pub enum Classified<'a> {
 /// [`TagMarker::mor`], every other token through the generic word path.
 pub fn map_ud_word(ud: &UdWord, ctx: &MappingContext) -> Result<Mor, MappingError> {
     match TagMarker::classify(ud) {
-        Classified::Marker(marker) => Ok(Mor::new(marker.mor(ctx)?)),
+        Classified::Marker(marker) => Ok(Mor::new(marker.mor())),
         Classified::Lexical(word) => map_ud_mor_word(word, ctx).map(Mor::new),
     }
 }
@@ -232,14 +225,24 @@ pub(crate) fn admit_stem(word: &str, lemma: &str) -> Result<MorStem, MappingErro
 
 /// The `%mor` word for a comma the model analysed as a word: `cm|cm`.
 fn comma_mor_word() -> MorWord {
-    use talkbank_model::model::{AsciiLowercase, AsciiLowercaseText};
-    MorWord::new(
-        MorPos::JapaneseComma.category(),
-        MorStem::from(AsciiLowercaseText::from_letters(
-            AsciiLowercase::C,
-            [AsciiLowercase::M],
-        )),
-    )
+    use talkbank_model::model::AsciiLowercase::{C, M};
+    self_named_mor_word(MorPos::JapaneseComma.literal(), C, [M])
+}
+
+/// A fixed separator item whose stem repeats its category (`cm|cm`,
+/// `beg|beg`, `end|end`): the one construction for the three.
+///
+/// Infallible by its inputs: the category is a literal Chatter admitted when
+/// this crate compiled (`pos_category!`), and a stem of typed ASCII lowercase
+/// letters is one every stem admits. That the letters spell the category is
+/// the caller's to get right; the rendered-bytes tests pin each item.
+fn self_named_mor_word(
+    category: talkbank_model::model::PosCategoryLiteral,
+    first: talkbank_model::model::AsciiLowercase,
+    rest: impl IntoIterator<Item = talkbank_model::model::AsciiLowercase>,
+) -> MorWord {
+    let stem = talkbank_model::model::AsciiLowercaseText::from_letters(first, rest);
+    MorWord::new(PosCategory::from(category), MorStem::from(stem))
 }
 
 /// Clean a UD lemma for use as a CHAT `%mor` stem.
@@ -422,62 +425,42 @@ mod tests {
         out
     }
 
-    /// PENDING O5a: the spelling written for each marker today, pinned so
-    /// the decision (`beg|beg` / `end|end` versus `punct|`) changes this
-    /// test and `TagMarker::mor` together, and nothing else. Japanese writes
-    /// `cm|`, as the generic path did for every `PUNCT` token there.
-    /// Guards: The %mor spelling of the vocative and tag markers (`punct|` in English, `cm|` in Japanese) stays fixed until the pending O5a decision changes it, and the classifier still sorts the two marker characters from a comma.
+    /// The English mapping context the separator tests map under.
+    fn english() -> MappingContext {
+        MappingContext {
+            lang: talkbank_model::model::LanguageCode::new("eng")
+                .expect("valid test language code"),
+        }
+    }
+
+    /// A model token for `text` tagged `SYM`, not `PUNCT`: what a model that
+    /// did not recognise the mark as punctuation would echo.
+    fn sym_row(text: &str) -> UdWord {
+        let mut token = marker_token(1, text, 0);
+        token.upos = UdPunctable::Value(UniversalPos::Sym);
+        token
+    }
+
+    /// The two markers as the model echoes them, through the real mapping
+    /// path: classified by their text, written `beg|beg` and `end|end`
+    /// (decision B24), while a comma is not a marker and goes to the generic
+    /// path. The model token is tagged `SYM`, not `PUNCT`, to show the
+    /// written category does not come from the model's tag. That the item is
+    /// the same in every language needs no assertion: `TagMarker::mor` takes
+    /// no language.
+    /// Guards: A model token whose text is the vocative marker is written `beg|beg` and one whose text is the tag marker `end|end`, whatever the model tagged it, and a comma token is not classified as a marker.
     /// Kind: wire
-    /// Not a type: TagMarker closes the set of markers, but the bytes written for each are an open spelling decision that only rendering shows.
+    /// Not a type: TagMarker closes the set of markers and fixes each one's item, but that the two typed letter sequences spell the CLAN items is only visible in the rendered bytes.
     /// State: none
     /// Concurrency: none
     #[test]
-    fn tag_marker_spelling_is_pending_o5a() {
-        let lang = |code: &str| MappingContext {
-            lang: talkbank_model::model::LanguageCode::new(code).expect("valid test language code"),
+    fn tag_markers_are_written_beg_and_end() {
+        let eng = english();
+        let written = |text: &str| {
+            rendered(&map_ud_word(&sym_row(text), &eng).expect("a tag marker is a %mor item"))
         };
-        let (eng, jpn) = (lang("eng"), lang("jpn"));
-        assert_eq!(
-            rendered(&Mor::new(
-                TagMarker::Vocative
-                    .mor(&eng)
-                    .expect("tag markers have admitted stems")
-            )),
-            "punct|\u{2021}"
-        );
-        assert_eq!(
-            rendered(&Mor::new(
-                TagMarker::Tag
-                    .mor(&eng)
-                    .expect("tag markers have admitted stems")
-            )),
-            "punct|\u{201E}"
-        );
-        assert_eq!(
-            rendered(&Mor::new(
-                TagMarker::Vocative
-                    .mor(&jpn)
-                    .expect("tag markers have admitted stems")
-            )),
-            "cm|\u{2021}"
-        );
-        assert_eq!(
-            rendered(&Mor::new(
-                TagMarker::Tag
-                    .mor(&jpn)
-                    .expect("tag markers have admitted stems")
-            )),
-            "cm|\u{201E}"
-        );
-        assert_eq!(TagMarker::of_text("\u{2021}"), Some(TagMarker::Vocative));
-        assert!(matches!(
-            TagMarker::classify(&marker_token(1, "\u{2021}", 0)),
-            Classified::Marker(TagMarker::Vocative)
-        ));
-        assert!(matches!(
-            TagMarker::classify(&marker_token(1, "\u{201E}", 0)),
-            Classified::Marker(TagMarker::Tag)
-        ));
+        assert_eq!(written("\u{2021}"), "beg|beg");
+        assert_eq!(written("\u{201E}"), "end|end");
         assert!(matches!(
             TagMarker::classify(&marker_token(1, ",", 0)),
             Classified::Lexical(_)
@@ -491,22 +474,14 @@ mod tests {
     /// Concurrency: Pure function over local values.
     #[test]
     fn a_terminator_tagged_as_a_word_is_refused_and_a_comma_is_cm() {
-        let ctx = MappingContext {
-            lang: talkbank_model::model::LanguageCode::new("eng")
-                .expect("valid test language code"),
-        };
-        let row = |text: &str| {
-            let mut token = marker_token(1, text, 0);
-            token.upos = UdPunctable::Value(UniversalPos::Sym);
-            token
-        };
+        let ctx = english();
         for mark in [".", "!", "?"] {
             assert!(matches!(
-                map_ud_word(&row(mark), &ctx),
+                map_ud_word(&sym_row(mark), &ctx),
                 Err(MappingError::TerminatorAsWord { lemma, .. }) if lemma == mark
             ));
         }
-        let comma = map_ud_word(&row(","), &ctx).expect("a comma is a %mor item");
+        let comma = map_ud_word(&sym_row(","), &ctx).expect("a comma is a %mor item");
         assert_eq!(rendered(&comma), "cm|cm");
     }
 

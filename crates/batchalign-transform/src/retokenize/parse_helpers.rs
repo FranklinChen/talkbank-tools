@@ -10,7 +10,7 @@ use talkbank_model::GoverningMarkKind;
 pub fn try_parse_token_as_utterance_content(
     parser: &talkbank_parser::TreeSitterParser,
     text: &str,
-    expected_terminator: Option<&str>,
+    expected_terminator: &str,
     diagnostics: &mut Vec<super::refusal::RebuildRefusal>,
 ) -> Option<UtteranceContent> {
     use talkbank_model::Location;
@@ -41,7 +41,7 @@ pub fn try_parse_token_as_utterance_content(
 pub fn try_parse_token_as_bracketed_item(
     parser: &talkbank_parser::TreeSitterParser,
     text: &str,
-    expected_terminator: Option<&str>,
+    expected_terminator: &str,
     diagnostics: &mut Vec<super::refusal::RebuildRefusal>,
 ) -> Option<BracketedItem> {
     use talkbank_model::Location;
@@ -90,19 +90,17 @@ pub fn is_ending_punct(text: &str) -> bool {
 /// skipped during retokenization.
 pub fn handle_ending_punct_skip(
     text: &str,
-    expected_terminator: Option<&str>,
+    expected_terminator: &str,
     diagnostics: &mut Vec<super::refusal::RebuildRefusal>,
 ) -> bool {
     if !is_ending_punct(text) {
         return false;
     }
 
-    if let Some(expected) = expected_terminator
-        && text != expected
-    {
+    if text != expected_terminator {
         diagnostics.push(super::refusal::RebuildRefusal::TerminatorDiffers {
             model: text.to_owned(),
-            transcript: expected.to_owned(),
+            transcript: expected_terminator.to_owned(),
         });
     }
     true

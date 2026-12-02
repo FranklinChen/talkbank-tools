@@ -1,7 +1,7 @@
 # Number Expansion in ASR Post-Processing
 
 **Status:** Current
-**Last updated:** 2026-10-13 08:08 EDT
+**Last updated:** 2026-12-02 00:53 EST
 
 This page is the **single source of truth** for how batchalign3 turns
 ASR-emitted number tokens (`"3"`, `"$5"`, `"1950s"`, `"3rd"`,
@@ -81,7 +81,10 @@ is what makes such a change visible: adopting chatter 0.26.0 corrected
 English scale composition (`2024` had been `two one thousand
 twenty-four`) and the Chinese zero between skipped four-digit groups
 (`100000001` had been `一亿零零一`), both of which Batchalign carried in
-its former copy of the generator until that copy was deleted.
+its former copy of the generator until that copy was deleted. A later
+pin spaced English compounds from 21 to 99, cardinal and ordinal alike
+(`twenty four`, `twenty first`, where they had been `twenty-four` and
+`twenty-first`), so each part is a word of its own on the main tier.
 
 After per-word expansion, `write_word_forms` widens
 multi-token expansions (`"100"` becomes `"one hundred"`) into separate
@@ -226,7 +229,7 @@ given token routes to. Update in lock-step with code changes.
 
 | Lang | Wire token | Expander | Source |
 |------|------------|----------|--------|
-| `eng` | `"3"`, `"2024"` | chatter English short-scale composition (`two thousand twenty-four`) | chatter `num_words` |
+| `eng` | `"3"`, `"2024"` | chatter English short-scale composition (`two thousand twenty four`) | chatter `num_words` |
 | `eng` | `"3rd"` | chatter English ordinal | chatter `num_words` |
 | `eng` | `"1950s"` | chatter English decade | chatter `num_words` |
 | `eng` | `"1950"` (year context) | chatter cardinal; year-form expansion only fires for the decade-suffixed shape | chatter `num_words` |

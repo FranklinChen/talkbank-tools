@@ -1,7 +1,7 @@
 # Number Expansion
 
 **Status:** Current
-**Last updated:** 2026-10-13 08:08 EDT
+**Last updated:** 2026-12-02 00:53 EST
 
 ASR engines emit digit-bearing tokens (`"3"`, `"$5"`, `"1950s"`,
 `"3rd"`, `"80%"`) that the CHAT format does not allow on the main
@@ -24,7 +24,7 @@ forms before they reach validation.
 | `"3"` (zho / cmn) | `"三"` |
 | `"3"` (jpn / yue) | `"三"` (traditional script) |
 | `"3rd"` (eng) | `"third"` |
-| `"21st"` (eng) | `"twenty-first"` |
+| `"21st"` (eng) | `"twenty first"` |
 | `"1950s"` (eng) | `"nineteen fifties"` |
 | `"54ª"` (por) | `"quinquagésima quarta"` |
 | `"1.º"` (por) | `"primeiro"` |
@@ -34,7 +34,7 @@ forms before they reach validation.
 | `"$12"` (any) | `"twelve dollars"` |
 | `"€50"` (any) | `"fifty euros"` |
 | `"80%"` (eng) | `"eighty percent"` |
-| `"21-22"` (eng) | `"twenty-one twenty-two"` |
+| `"21-22"` (eng) | `"twenty one twenty two"` |
 | `"3"` (cym / vie / nan / min / hak) | `"3"` (validator allows digits inline) |
 
 Expansion is fully deterministic, no ML model, no audio context.
@@ -71,8 +71,8 @@ checklist's number-expansion section.
 
 Beyond cardinals (every covered language), English also has:
 
-- **Ordinals**: `"3rd"` → `"third"`, `"21st"` → `"twenty-first"`,
-  `"1234th"` → `"one thousand two hundred and thirty-fourth"`.
+- **Ordinals**: `"3rd"` → `"third"`, `"21st"` → `"twenty first"`,
+  `"1234th"` → `"one thousand two hundred and thirty fourth"`.
 - **Decades**: `"1950s"` → `"nineteen fifties"`, `"80s"` → `"eighties"`.
 - **Years** (when surrounded by year-form context): handled by the
   ordinal/year/decade composer.

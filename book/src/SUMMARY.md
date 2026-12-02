@@ -198,6 +198,7 @@
 - [Overlap-Aware Alignment Improvements](batchalign/developer/backchannel-aware-alignment.md)
 - [Worker Protocol V2](batchalign/developer/worker-protocol-v2.md)
 - [FA Preparation and Adaptive Admission](batchalign/developer/adaptive-fa-admission.md)
+- [Transcript and Recording Pairing Check](batchalign/developer/transcript-recording-pairing.md)
 - [Host Facts Pipeline](batchalign/developer/host-facts.md)
 - [Rust CLI and Server](batchalign/developer/rust-cli-and-server.md)
 - [HTTP Request Body Limits](batchalign/developer/http-body-limits.md)

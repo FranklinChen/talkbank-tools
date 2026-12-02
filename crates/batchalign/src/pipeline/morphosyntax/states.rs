@@ -12,7 +12,7 @@ use crate::morphosyntax::infer_batch;
 use crate::pipeline::post_validate::{DiagnosedOutput, LocalizedDiagnosis, PostValidated};
 use crate::stanza_registry::{Admitted as AdmittedLanguage, Morphosyntax, StanzaRegistryLookup};
 use crate::{error::ServerError, pipeline::PipelineServices};
-use batchalign_transform::morphosyntax::MatchedMorphosyntaxResponses;
+use batchalign_transform::morphosyntax::{DeclinedUtterance, MatchedMorphosyntaxResponses};
 use talkbank_model::model::{ChatOptionFlag, Header, TranscriptName};
 use talkbank_model::validation::ValidChatFile;
 use talkbank_parser::ReplacementTiers;
@@ -167,6 +167,10 @@ impl AnalysisScope for OutsideHeldOut {
 pub struct Admitted;
 pub(super) struct Collected {
     items: Vec<CollectedUtterance>,
+    /// Utterances the scope analyzes that collection declined before any
+    /// model saw them (a main tier with no terminator). Recorded with the
+    /// injection's own declines once the batch is admitted.
+    declined: Vec<DeclinedUtterance>,
     hints: HintPlan,
 }
 pub(super) struct Inferred {
@@ -386,12 +390,23 @@ impl<D: AnalysisScope> Analysis<Admitted, D> {
             .into_iter()
             .filter(|item| self.scope.analyzes(item.utt_ordinal()))
             .collect();
+        // A held-out utterance is outside this run, so is not reported as
+        // declined by it either.
+        let declined = collected
+            .declined
+            .into_iter()
+            .filter(|declined| self.scope.analyzes(declined.address.utterance().raw()))
+            .collect();
         // Per-file reporting of collected.not_applicable remains a separate concern.
         Ok(Analysis {
             chat: self.chat,
             language: self.language,
             scope: self.scope,
-            state: Collected { items, hints },
+            state: Collected {
+                items,
+                declined,
+                hints,
+            },
         })
     }
 }
@@ -424,9 +439,13 @@ impl<D: AnalysisScope> Analysis<Collected, D> {
         self,
         responses: Vec<AdmittedMorphosyntaxResponse>,
     ) -> Result<Analysis<Inferred, D>, ServerError> {
-        let (responses, applied) = AppliedAnalyses::take_applied(responses);
+        let (responses, mut applied) = AppliedAnalyses::take_applied(responses);
         let batch = MatchedMorphosyntaxResponses::from_admitted(self.state.items, responses)
             .map_err(batchalign_transform::morphosyntax::InjectionError::from)?;
+        // Collection's declines take the route injection's do, so the job
+        // record and the `%xbatchalign` notes name them, even when no
+        // utterance was left to send.
+        applied.primary_outcome(self.state.declined, Vec::new());
         let work = if batch.items().is_empty() {
             InferenceWork::NoWork
         } else {

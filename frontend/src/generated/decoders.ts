@@ -115,8 +115,8 @@ export type SecondaryExtractionFailure = "language_unresolved" | "alignment" | "
 export const SecondaryExtractionFailure: Schema.Codec<SecondaryExtractionFailure> = Schema.Literals(["language_unresolved", "alignment", "tokenization_disagrees", "split_word", "unmapped_word"]).annotate({
   "identifier": "SecondaryExtractionFailure"
 });
-export type PrimaryMorphologyDeclineCause = "no_analysis" | "mapping_failed" | "misaligned" | "retokenization_failed" | "authored_tier_blocks_rewrite" | "worker_failed";
-export const PrimaryMorphologyDeclineCause: Schema.Codec<PrimaryMorphologyDeclineCause> = Schema.Literals(["no_analysis", "mapping_failed", "misaligned", "retokenization_failed", "authored_tier_blocks_rewrite", "worker_failed"]).annotate({
+export type PrimaryMorphologyDeclineCause = "no_analysis" | "mapping_failed" | "misaligned" | "retokenization_failed" | "authored_tier_blocks_rewrite" | "worker_failed" | "no_main_tier_terminator";
+export const PrimaryMorphologyDeclineCause: Schema.Codec<PrimaryMorphologyDeclineCause> = Schema.Literals(["no_analysis", "mapping_failed", "misaligned", "retokenization_failed", "authored_tier_blocks_rewrite", "worker_failed", "no_main_tier_terminator"]).annotate({
   "identifier": "PrimaryMorphologyDeclineCause"
 });
 export type StoredUtteranceLocation = {

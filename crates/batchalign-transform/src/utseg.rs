@@ -45,14 +45,14 @@ use talkbank_model::alignment::helpers::PositionalDomain;
 use talkbank_model::model::Retrace;
 use talkbank_model::model::{
     ChatFile, ContentStructure, DependentTier, Line, Utterance, UtteranceContent, Word,
-    WordContent, WordText,
+    WordContent, WordText, WordTextRefusal,
 };
 use talkbank_transform::utterance_split::{
     BoundaryTerminator as ChildEnding, EarlierChildEndings, InvalidatedTier, SplitOutcome,
     UtteranceSplitPlan,
 };
 
-use crate::asr_postprocess::{InitialCapSlot, capitalize_first, initial_cap_slot};
+use crate::asr_postprocess::{InitialCapSlot, InitialCapital, initial_cap_slot, initial_capital};
 use crate::extract;
 use talkbank_model::SpeakerCode;
 
@@ -390,6 +390,21 @@ pub enum UtsegApplyRefusal {
     /// never collected for it.
     #[error("segmentation references utterance {0}, which the split was not given")]
     UnknownUtterance(usize),
+    /// A child's utterance-initial capital is not word text although every
+    /// character of it is in the model's word-segment class. The capital is
+    /// judged by that class first (a capital outside it is declined, and the
+    /// word keeps its spelling), so this names a disagreement between the
+    /// class and the word text constructor, never anything in the transcript.
+    #[error(
+        "utterance {utterance_ordinal}: the initial capital of a split child is not word text: {source}"
+    )]
+    InitialCapital {
+        /// The original source ordinal.
+        utterance_ordinal: usize,
+        /// The model's refusal of the capitalized text.
+        #[source]
+        source: WordTextRefusal,
+    },
 }
 
 /// Whether the new children of a split take an utterance-initial capital.
@@ -702,7 +717,11 @@ fn split_source<'source>(
                 .into_iter()
                 .enumerate()
                 .map(|(index, child)| finish_child(child, index, orthography))
-                .collect();
+                .collect::<Result<_, _>>()
+                .map_err(|source| UtsegApplyRefusal::InitialCapital {
+                    utterance_ordinal: ordinal,
+                    source,
+                })?;
             Ok(FinishedSplit::Split { children, losses })
         }
     }
@@ -725,20 +744,22 @@ fn finish_child(
     mut child: Utterance,
     index: usize,
     orthography: SplitChildOrthography,
-) -> Utterance {
+) -> Result<Utterance, WordTextRefusal> {
     match orthography {
-        SplitChildOrthography::EnglishInitial if index > 0 => capitalize_child_initial(&mut child),
+        SplitChildOrthography::EnglishInitial if index > 0 => {
+            capitalize_child_initial(&mut child)?;
+        }
         SplitChildOrthography::EnglishInitial | SplitChildOrthography::AsSpoken => {}
     }
-    child
+    Ok(child)
 }
 
 /// Capitalize the first word of a child that owns the utterance-initial
 /// slot, under the pre-CHAT pass's rule, on the main tier and on the `%wor`
 /// word that corroborates it (corroboration compares spellings exactly).
-fn capitalize_child_initial(child: &mut Utterance) {
+fn capitalize_child_initial(child: &mut Utterance) -> Result<(), WordTextRefusal> {
     let Some(content_index) = initial_cap_target(&child.main.content.content) else {
-        return;
+        return Ok(());
     };
     // The `%wor` slot of that content item, read from the projection the
     // partition itself used, before the main tier is changed; only a child
@@ -758,25 +779,29 @@ fn capitalize_child_initial(child: &mut Utterance) {
         .as_mut_slice()
         .get_mut(content_index)
     {
-        capitalize_content_word(item);
+        capitalize_content_word(item)?;
     }
     let Some(Some(wor_slot)) = wor_slot else {
-        return;
+        return Ok(());
     };
     for tier in child.edit_tiers().dependent_tiers.iter_mut() {
         if let DependentTier::Wor(wor) = &mut tier.tier {
             // `rewrite_words` is the one in-place change of a tier's lexical
-            // words; count them to reach the slot to capitalize.
+            // words; count them to reach the slot to capitalize. Its rewrite
+            // cannot fail, so the slot's outcome is carried out of it.
             let mut lexical = 0usize;
+            let mut capitalized = Ok(());
             wor.rewrite_words(|mut word| {
                 if lexical == wor_slot {
-                    capitalize_word(&mut word);
+                    capitalized = capitalize_word(&mut word);
                 }
                 lexical += 1;
                 word
             });
+            capitalized?;
         }
     }
+    Ok(())
 }
 
 /// The index of the content item whose word takes the utterance-initial
@@ -810,46 +835,47 @@ fn initial_cap_target(content: &[UtteranceContent]) -> Option<usize> {
 /// Capitalize the word a content item holds: the three word spellings
 /// [`initial_cap_target`] can name (the model has no mutable counterpart of
 /// `structure`), and nothing else.
-fn capitalize_content_word(item: &mut UtteranceContent) {
+fn capitalize_content_word(item: &mut UtteranceContent) -> Result<(), WordTextRefusal> {
     if let UtteranceContent::Word(word) = item {
-        capitalize_word(word);
+        capitalize_word(word)
     } else if let UtteranceContent::AnnotatedWord(annotated) = item {
-        capitalize_word(&mut annotated.inner);
+        capitalize_word(&mut annotated.inner)
     } else if let UtteranceContent::ReplacedWord(replaced) = item {
-        capitalize_word(&mut replaced.word);
+        capitalize_word(&mut replaced.word)
+    } else {
+        Ok(())
     }
 }
 
-/// Uppercase the first character of a word's leading text element, the way
-/// `capitalize_first` treats the pre-CHAT pass's surfaces: a word whose
-/// spelling opens with anything but plain text (a shortening, a prosody
-/// mark) is left as it is.
-fn capitalize_word(word: &mut Word) {
+/// Uppercase the first character of a word's leading text element under the
+/// pre-CHAT pass's rule ([`initial_capital`]): a word whose spelling opens with
+/// anything but plain text (a shortening, a prosody mark), or whose capital
+/// CHAT reserves for a mark, is left as it is.
+///
+/// # Errors
+///
+/// The model's refusal when it will not hold a capital its own word-segment
+/// class admits, which leaves the word unchanged; see
+/// [`UtsegApplyRefusal::InitialCapital`].
+fn capitalize_word(word: &mut Word) -> Result<(), WordTextRefusal> {
     let Some(WordContent::Text(leading)) = word.content().first() else {
-        return;
+        return Ok(());
     };
-    // Already capitalized (or uncased): nothing to rebuild.
-    if capitalize_first(AsRef::<str>::as_ref(leading)) == AsRef::<str>::as_ref(leading) {
-        return;
-    }
+    let capitalized = match initial_capital(AsRef::<str>::as_ref(leading)) {
+        InitialCapital::Capitalized(capitalized) => capitalized,
+        InitialCapital::AsWritten | InitialCapital::Reserved(_) => return Ok(()),
+    };
+    // Admitted before the word changes, so a refusal leaves it as it was.
+    let mut capitalized = Some(WordText::new(capitalized)?);
     // The leading element is a text run, so it is the first run `map_runs`
-    // visits; every later run is kept as written. `capitalize_first` of an
-    // admitted run changes only a letter's case, so `WordText::new` refuses
-    // nothing it admitted before; if it ever did, the run stays as it was.
-    let mut first = true;
+    // visits and takes the capital; every later run is kept as written.
     let contents = word.contents().map_runs(
-        |text| {
-            let leading = std::mem::replace(&mut first, false);
-            if !leading {
-                return text.clone();
-            }
-            WordText::new(capitalize_first(AsRef::<str>::as_ref(text)))
-                .unwrap_or_else(|_| text.clone())
-        },
+        |text| capitalized.take().unwrap_or_else(|| text.clone()),
         Clone::clone,
         Clone::clone,
     );
     word.replace_content(contents);
+    Ok(())
 }
 
 /// The shared CHAT owner also provides the morphology-domain content projection.

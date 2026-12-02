@@ -11,7 +11,7 @@
 //! and wraps them in CHAT retrace notation (`<word word> [/] word word`).
 
 use super::{
-    AsrNormalizedText, AsrWord, ENDING_PUNCT, MOR_PUNCT, Utterance, WordKind,
+    AsrNormalizedText, AsrWord, ENDING_PUNCT, InitialCapital, MOR_PUNCT, Utterance, WordKind,
     is_punct_or_terminator,
 };
 use serde::{Deserialize, Serialize};
@@ -639,12 +639,16 @@ fn apply_utterance_initial_capitalization(utterances: &mut [Utterance]) {
                 InitialCapSlot::NotOwner => continue,
                 InitialCapSlot::Letters => break,
                 InitialCapSlot::Owner => {
-                    // First real word: capitalize it via the local helper (a
-                    // no-op if it already starts with an uppercase or
-                    // non-letter character), then stop: one capitalization
-                    // per utterance.
-                    let capitalized = super::english_caps::capitalize_first(word.text.as_str());
-                    word.text = AsrNormalizedText::new(capitalized);
+                    // First real word: capitalize it, then stop: one
+                    // capitalization per utterance. A word that already
+                    // starts uppercase, starts with a non-letter, or whose
+                    // capital CHAT reserves for a mark keeps its spelling.
+                    match super::initial_capital(word.text.as_str()) {
+                        InitialCapital::Capitalized(capitalized) => {
+                            word.text = AsrNormalizedText::new(capitalized);
+                        }
+                        InitialCapital::AsWritten | InitialCapital::Reserved(_) => {}
+                    }
                     break;
                 }
             }
@@ -712,7 +716,7 @@ fn is_letter_form(text: &str) -> bool {
 ///
 /// # KNOWN DEFECT, ours, and it is not fixed here
 ///
-/// Taking the slot is necessary and not sufficient. `capitalize_first` uppercases
+/// Taking the slot is necessary and not sufficient. `initial_capital` uppercases
 /// the first CHARACTER only when it is lowercase, so an apostrophe-initial
 /// surface gets no capital at all:
 ///
@@ -736,7 +740,8 @@ fn is_letter_form(text: &str) -> bool {
 /// belongs in `capitalize_first`, which is chatter's, and this call site gets
 /// it on the next tag bump; do not reimplement it locally". That is now
 /// impossible advice: chatter deleted the whole `capitalize` module on
-/// 2026-08-19, `capitalize_first` is this crate's own `english_caps.rs`, and no
+/// 2026-08-19, the capital is this crate's own `initial_capital` in
+/// `english_caps.rs`, and no
 /// tag bump will ever deliver anything. Waiting on it would defer the fix
 /// forever.
 ///

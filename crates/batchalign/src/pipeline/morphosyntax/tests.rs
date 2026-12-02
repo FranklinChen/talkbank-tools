@@ -1586,3 +1586,215 @@ async fn a_removed_wor_is_reported_as_owing_align() {
         "{written}"
     );
 }
+
+// Test state ca-unterminated: an authored CA transcript whose first utterance
+// ends in its own `?` and whose second (`yes` plus a CA intonation arrow) has
+// no main-tier terminator; parsed in memory with a registry double, and no
+// worker or cache that does anything.
+// Test concurrency ca-unterminated: none; each test parses its own copy of the
+// constant and owns every value it inspects.
+
+/// A CA transcript with one terminated and one unterminated utterance. The
+/// arrow after `yes` is CA intonation notation, content rather than a
+/// terminator, so that utterance's main tier has none.
+const CA_UNTERMINATED_CHAT: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
+@Participants:\tCHI Target_Child\n@Options:\tCA\n\
+@ID:\teng|test|CHI||female|||Target_Child|||\n\
+*CHI:\thello ?\n*CHI:\tyes \u{2192}\n@End\n";
+
+/// Under `--ca-policy analyze`, an utterance whose main tier has no
+/// terminator is declined before the model: the batch holds only the
+/// terminated utterance (one response admits it), the unterminated one is
+/// written with no `%mor` or `%gra`, and the job record and review lines name
+/// it with the cause `no_main_tier_terminator`. The terminated CA utterance
+/// is tagged with its own `?`, never a period.
+///
+/// Guards: an unterminated CA utterance under analyze gets no `%mor`/`%gra`
+///   and is reported declined with `NoMainTierTerminator` at its own
+///   utterance, while a terminated one in the same file keeps its own
+///   terminator in `%mor`.
+/// Kind: transcript
+/// Not a type: `MainTierTerminator` already makes an invented terminator
+///   unwritable and `MorphologyPreparation` forces collection to decide; what
+///   remains is that the decline reaches this command's report and that the
+///   written transcript is what CA analysis should produce, which only the
+///   real collect, apply, postcheck and finish chain shows.
+/// State: [ca-unterminated] with one synthetic response for `hello ?`.
+/// Concurrency: [ca-unterminated]
+#[tokio::test]
+async fn ca_analysis_declines_an_unterminated_utterance_before_the_model() {
+    let cache = UtteranceCache::noop();
+    let pool = WorkerPool::new(PoolConfig::for_tests());
+    let mwt = MwtDict::default();
+    let mut params = test_params(&mwt);
+    params.policy.ca_policy = crate::options::CaMorphotagPolicy::Analyze;
+    let options = RunOptions::new(PipelineServices::new(&pool, &cache), &params);
+    let ParsedFile::Analyze(parsed) = ParsedFile::parse(
+        CA_UNTERMINATED_CHAT,
+        params.policy.ca_policy,
+        &test_registry(),
+    )
+    .expect("valid CA transcript") else {
+        panic!("analyze must analyze a CA transcript");
+    };
+    let response = serde_json::from_str(
+        r#"{"sentences":[{"words":[
+        {"id":1,"text":"hello","lemma":"hello","upos":"INTJ","head":0,"deprel":"root"},
+        {"id":2,"text":"?","lemma":"?","upos":"PUNCT","head":1,"deprel":"punct"}
+    ]}]}"#,
+    )
+    .expect("synthetic Stanza response");
+    let finished = parsed
+        .collect(&options)
+        .expect("admitted fixture language context")
+        // One response: only the terminated utterance was collected for the
+        // model, or response admission would refuse the count.
+        .with_responses(vec![AdmittedMorphosyntaxResponse::for_test(
+            response, "9.9.9", "eng",
+        )])
+        .expect("one response for the one utterance sent")
+        .apply(&options)
+        .await
+        .expect("the terminated utterance is injected")
+        .postcheck(&options)
+        .expect("output without morphology on the unterminated utterance is valid")
+        .serialize()
+        .finish()
+        .expect("the report locates its utterance");
+
+    let [
+        crate::api::OutputShortfallRecord::PrimaryMorphologyIncomplete {
+            utterances: 1,
+            first_utterances,
+        },
+    ] = finished.shortfalls.as_slice()
+    else {
+        panic!("one primary shortfall: {:?}", finished.shortfalls);
+    };
+    // Located utterances count from 1: the second utterance.
+    assert_eq!(first_utterances[0].location.utterance(), 2);
+    assert_eq!(
+        first_utterances[0].cause,
+        crate::api::PrimaryMorphologyDeclineCause::NoMainTierTerminator
+    );
+    let wire = serde_json::to_value(&finished.shortfalls).expect("record serializes");
+    assert_eq!(
+        wire[0]["first_utterances"][0]["cause"],
+        "no_main_tier_terminator"
+    );
+
+    let written = finished
+        .document
+        .document()
+        .unvalidated_text()
+        .into_unvalidated_string();
+    assert!(
+        written.contains("*CHI:\thello ?\n%mor:\tintj|hello ?\n%gra:\t1|0|ROOT 2|1|PUNCT\n"),
+        "{written}"
+    );
+    // The unterminated utterance's block runs from its main tier to `@End`:
+    // a note, and no morphology.
+    let unterminated = written
+        .split("*CHI:\tyes \u{2192}\n")
+        .nth(1)
+        .expect("the unterminated utterance is written");
+    assert!(
+        !unterminated.contains("%mor:\t") && !unterminated.contains("%gra:\t"),
+        "{written}"
+    );
+    assert!(
+        unterminated.starts_with("%xbatchalign:\t") && unterminated.contains("no terminator"),
+        "{written}"
+    );
+}
+
+/// The default `--ca-policy honor` is unchanged by the decline: the same CA
+/// transcript passes through exactly as submitted, with no morphology, no
+/// note and no report.
+///
+/// Guards: honor still passes a CA transcript through byte for byte, so the
+///   unterminated-utterance decline is reachable only under analyze.
+/// Kind: policy
+/// Not a type: the CA option is a header value read at admission and the
+///   policy a command option; that their pairing selects pass-through is a
+///   decision the command makes, observable only by running it.
+/// State: [ca-unterminated] run through the whole command.
+/// Concurrency: [ca-unterminated] and the command returns before inspection.
+#[tokio::test]
+async fn ca_honor_still_passes_an_unterminated_utterance_through() {
+    let cache = UtteranceCache::noop();
+    let pool = WorkerPool::new(PoolConfig::for_tests());
+    let mwt = MwtDict::default();
+    let output = run_morphosyntax_pipeline(
+        CA_UNTERMINATED_CHAT,
+        PipelineServices::new(&pool, &cache),
+        &test_params(&mwt),
+    )
+    .await
+    .expect("honored CA needs no worker")
+    // `into_text` refuses any report, so nothing was declined.
+    .into_text();
+    assert_eq!(output, CA_UNTERMINATED_CHAT);
+}
+
+/// The incremental route declines an unterminated utterance too, even when
+/// no utterance is left for a model: the run reports it and notes it.
+///
+/// Guards: incremental morphotag under analyze reports an unterminated
+///   utterance as declined with `NoMainTierTerminator` and writes it no
+///   `%mor`, when selection leaves no work for a model.
+/// Kind: transcript
+/// Not a type: `IncrementalSelection` hands the declines to the runner as a
+///   named field, but that the runner reports them when the plan is ready
+///   without inference, rather than treating the run as reuse only, is a
+///   branch of the incremental command shown by running it.
+/// State: [ca-unterminated] with `hello` replaced by the untranscribed `xxx`,
+///   as both the prior and the current revision, so no worker is needed.
+/// Concurrency: [ca-unterminated] and the registry pool spawns no worker.
+#[tokio::test]
+async fn incremental_ca_analysis_declines_an_unterminated_utterance_without_inference() {
+    let chat = CA_UNTERMINATED_CHAT.replace("hello ?", "xxx ?");
+    let cache = UtteranceCache::noop();
+    let pool = registry_pool();
+    let mwt = MwtDict::default();
+    let mut params = test_params(&mwt);
+    params.policy.ca_policy = crate::options::CaMorphotagPolicy::Analyze;
+    let (written, report) = crate::morphosyntax::process_morphosyntax_incremental(
+        &chat,
+        &chat,
+        PipelineServices::new(&pool, &cache),
+        &params,
+    )
+    .await
+    .expect("nothing needs a model")
+    .into_parts();
+    let (shortfalls, exclusions) = report
+        .into_records(written.document())
+        .expect("the report locates its utterance");
+    assert!(exclusions.is_empty());
+    let [
+        crate::api::OutputShortfallRecord::PrimaryMorphologyIncomplete {
+            utterances: 1,
+            first_utterances,
+        },
+    ] = shortfalls.as_slice()
+    else {
+        panic!("one primary shortfall: {shortfalls:?}");
+    };
+    assert_eq!(
+        (
+            first_utterances[0].location.utterance(),
+            first_utterances[0].cause
+        ),
+        // The second utterance; located utterances count from 1.
+        (
+            2,
+            crate::api::PrimaryMorphologyDeclineCause::NoMainTierTerminator
+        )
+    );
+    assert!(
+        !written.as_str().contains("%mor:\t") && !written.as_str().contains("%gra:\t"),
+        "{}",
+        written.as_str()
+    );
+}

@@ -2,7 +2,8 @@ use super::BuildChatError;
 use talkbank_model::Location;
 use talkbank_model::model::{
     BracketedContent, BracketedItem, ComTier, CommentContent, DependentTier, Header, LanguageCode,
-    Line, Retrace, RetraceKind, Separator, Utterance, UtteranceContent, Word,
+    Line, NonEmptyVec, Retrace, RetraceContent, RetraceKind, Separator, Utterance,
+    UtteranceContent, Word,
 };
 use talkbank_parser::TreeSitterParser;
 
@@ -298,10 +299,11 @@ fn build_word_utterance(
                 content.push(UtteranceContent::Separator(separator.clone()));
                 index += 1;
             }
-            asr_postprocess::ChatWordContent::Word(_)
+            asr_postprocess::ChatWordContent::Word(first)
                 if word.kind == asr_postprocess::WordKind::Retrace =>
             {
-                index = push_retrace_run(words, index, &mut content, &mut span, sources);
+                let first = timed_word(first, word, &mut span, sources);
+                index = push_retrace_run(first, words, index + 1, &mut content, &mut span, sources);
             }
             asr_postprocess::ChatWordContent::Word(parsed) => {
                 content.push(UtteranceContent::Word(Box::new(timed_word(
@@ -368,67 +370,61 @@ fn unwritten_utterance_comments(
         .collect()
 }
 
-/// Push the run of retrace words starting at `start_index` (a separator
-/// ends the run: it is not a word, so it cannot be retraced) and return the
-/// index after it.
+/// Push the run of retrace words that begins with `first` and continues
+/// from `rest_index` (a separator ends the run: it is not a word, so it
+/// cannot be retraced) and return the index after it. The caller has already
+/// timed `first`, so the run is nonempty by construction.
 fn push_retrace_run(
+    first: Word,
     words: &[WordDesc],
-    start_index: usize,
+    rest_index: usize,
     content: &mut Vec<UtteranceContent>,
     span: &mut UtteranceSpan,
     sources: &mut UtteranceWordRecorder<'_>,
 ) -> usize {
-    let mut parsed: Vec<Word> = Vec::new();
-    let mut end_index = start_index;
+    let mut rest: Vec<Word> = Vec::new();
+    let mut end_index = rest_index;
     while let Some(retrace_word) = words.get(end_index)
         && retrace_word.kind == asr_postprocess::WordKind::Retrace
         && let asr_postprocess::ChatWordContent::Word(word) = retrace_word.text.content()
     {
-        parsed.push(timed_word(word, retrace_word, span, sources));
+        rest.push(timed_word(word, retrace_word, span, sources));
         end_index += 1;
     }
 
-    push_retrace_content(parsed, content);
+    push_retrace_content(NonEmptyVec::new(first, rest), content);
     end_index
 }
 
-fn push_retrace_content(parsed: Vec<Word>, content: &mut Vec<UtteranceContent>) {
-    if parsed.is_empty() {
-        return;
-    }
+/// Push one retrace run: a run of one word, or of the same word repeated,
+/// becomes one `word [/]` per word; a run of differing words becomes one
+/// `<w1 w2> [/]` group.
+fn push_retrace_content(parsed: NonEmptyVec<Word>, content: &mut Vec<UtteranceContent>) {
+    let first_text = parsed.first().cleaned_text();
+    let single_word_repeated = parsed
+        .rest()
+        .iter()
+        .all(|word| word.cleaned_text().eq_ignore_ascii_case(first_text));
 
-    let first_text = parsed[0].cleaned_text();
-    let all_same_text = parsed.len() > 1
-        && parsed
-            .iter()
-            .skip(1)
-            .all(|word| word.cleaned_text().eq_ignore_ascii_case(first_text));
+    let push = |content: &mut Vec<UtteranceContent>, retraced: RetraceContent| {
+        let retrace = Retrace::new(
+            Location::Unlocated,
+            Location::Unlocated,
+            retraced,
+            RetraceKind::Repetition,
+        );
+        content.push(UtteranceContent::Retrace(Box::new(retrace)));
+    };
 
-    if parsed.len() == 1 || all_same_text {
+    if single_word_repeated {
         for word in parsed {
-            let bracketed = BracketedContent::new(vec![BracketedItem::Word(Box::new(word))]);
-            let retrace = Retrace::new(
-                Location::Unlocated,
-                Location::Unlocated,
-                bracketed,
-                RetraceKind::Repetition,
+            push(
+                content,
+                RetraceContent::Single(BracketedItem::Word(Box::new(word))),
             );
-            content.push(UtteranceContent::Retrace(Box::new(retrace)));
         }
-        return;
+    } else {
+        let items = parsed.map(|word| BracketedItem::Word(Box::new(word)));
+        push(content, RetraceContent::Group(BracketedContent::new(items)));
     }
-
-    let items: Vec<BracketedItem> = parsed
-        .into_iter()
-        .map(|word| BracketedItem::Word(Box::new(word)))
-        .collect();
-    let bracketed = BracketedContent::new(items);
-    let retrace = Retrace::new(
-        Location::Unlocated,
-        Location::Unlocated,
-        bracketed,
-        RetraceKind::Repetition,
-    )
-    .as_group();
-    content.push(UtteranceContent::Retrace(Box::new(retrace)));
 }

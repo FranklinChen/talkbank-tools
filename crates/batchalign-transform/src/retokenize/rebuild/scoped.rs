@@ -2,8 +2,8 @@
 
 use talkbank_model::model::annotation::ReplacementWords;
 use talkbank_model::model::{
-    Annotated, BracketedContent, BracketedItem, Group, ReplacedWord, UtteranceContent, Word,
-    WordContent,
+    Annotated, BracketedContent, BracketedItem, Group, NonEmptyVec, ReplacedWord, UtteranceContent,
+    Word, WordContent,
 };
 
 use super::{RetokenizeContext, excluded_from_mor, should_retokenize};
@@ -197,10 +197,11 @@ pub(super) fn rebuild_annotated_word(
             scoped_annotations,
         )))
     } else {
-        let items = std::iter::once(expansion.first)
-            .chain(expansion.rest)
-            .map(|word| BracketedItem::Word(Box::new(word)))
-            .collect();
+        let as_item = |word: Word| BracketedItem::Word(Box::new(word));
+        let items = NonEmptyVec::new(
+            as_item(expansion.first),
+            expansion.rest.into_iter().map(as_item),
+        );
         let group = Group::new(location, BracketedContent::new(items));
         RebuiltScopedWord::Group(Annotated::new(location, group, scoped_annotations))
     }
@@ -213,15 +214,12 @@ pub(super) fn rebuild_replaced_word(
     if excluded_from_mor(replaced.scoped_annotations.as_slice()) {
         return replaced;
     }
-    let mut original = replaced.replacement.words.clone().into_vec().into_iter();
-    let Some(first) = original.next() else {
-        ctx.diagnostics
-            .push(crate::retokenize::refusal::RebuildRefusal::ReplacementWithoutWords);
-        return replaced;
-    };
-    let mut rewritten = expand_word(first, ctx).into_replacement_words();
-    for word in original {
-        for expanded in expand_word(word, ctx).into_replacement_words() {
+    // A replacement is non-empty by type: its first word starts the rewrite
+    // and every later word extends it, so no "empty replacement" case exists.
+    let words = &replaced.replacement.words;
+    let mut rewritten = expand_word(words.first().clone(), ctx).into_replacement_words();
+    for word in words.rest() {
+        for expanded in expand_word(word.clone(), ctx).into_replacement_words() {
             rewritten.push(expanded);
         }
     }
@@ -272,7 +270,7 @@ mod tests {
                 stanza_tokens: &tokens,
                 original_words: original,
                 mors: &[],
-                expected_terminator: Some("."),
+                expected_terminator: ".",
                 word_counter: 0,
                 mor_cursor: 0,
                 diagnostics: Vec::new(),

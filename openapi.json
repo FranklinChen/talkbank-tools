@@ -2635,7 +2635,8 @@
           "misaligned",
           "retokenization_failed",
           "authored_tier_blocks_rewrite",
-          "worker_failed"
+          "worker_failed",
+          "no_main_tier_terminator"
         ],
         "type": "string"
       },

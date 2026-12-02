@@ -340,55 +340,6 @@ fn sanitize_mor_text_passthroughs_clean_text() {
     assert_eq!(sanitize_mor_text("ふす"), "ふす");
 }
 
-/// CA-prosody terminators on the main tier must be substituted with
-/// Period in the morphotag payload so synthesized `%mor` is valid CHAT.
-/// Guards: A CA prosody terminator such as `→` reaches the Stanza payload as a period, so the `%mor` synthesized from it ends in a terminator the `%mor` grammar accepts.
-/// Kind: policy
-/// Not a type: The payload terminator shares the model's full `Terminator` type; a narrower payload terminator type would move this mapping into its constructor, but which CA form becomes which ordinary terminator stays a choice someone made.
-/// State: none
-/// Concurrency: none
-#[test]
-fn ca_arrow_terminator_must_normalize_to_period_in_morphotag_payload() {
-    use crate::morphosyntax::payload::{collect_payloads, declared_languages};
-    use crate::morphosyntax::types::MultilingualPolicy;
-    let parser = TreeSitterParser::new().unwrap();
-    let chat = "@UTF8\n\
-                @Begin\n\
-                @Languages:\teng\n\
-                @Participants:\tPAR Participant\n\
-                @ID:\teng|test|PAR|||||Participant|||\n\
-                @Options:\tCA\n\
-                *PAR:\tyes →\n\
-                @End\n";
-    let chat_file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
-        .expect("fixture parses without errors")
-        .into_document();
-
-    let primary = LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary).expect("admitted fixture language context");
-    let items = collect_payloads(
-        &chat_file,
-        &primary,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-
-    assert_eq!(
-        items.len(),
-        1,
-        "expected one batch item for the single utterance"
-    );
-    let item = items[0].item();
-
-    assert!(
-        matches!(item.terminator, talkbank_model::Terminator::Period { .. }),
-        "got: {:?}",
-        item.terminator,
-    );
-}
-
 /// `@s` in a `cat,spa` document with `primary_lang="eng"` (the job-level
 /// fallback the dispatch layer fabricates when the job's language is
 /// `WorkerLanguage::Unspecified`) must resolve to the file's secondary

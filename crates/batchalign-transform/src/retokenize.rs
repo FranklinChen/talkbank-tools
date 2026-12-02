@@ -229,13 +229,14 @@ pub fn retokenize_utterance(
     stanza_tokens: &[String],
     mapping: &WordTokenMapping,
     mors: Vec<Mor>,
-    terminator: talkbank_model::Terminator,
+    terminator: crate::inject::MainTierTerminator,
     gra_relations: Vec<GrammaticalRelation>,
 ) -> Result<RewrittenWordTiming, RewriteRefused> {
-    // Render typed terminator to its CHAT surface form for retokenization
-    // diagnostics that compare against the source bytes.
-    let terminator_surface = terminator.to_string();
-    let expected_terminator = Some(terminator_surface.as_str());
+    // The utterance's own terminator in its CHAT surface form: a model token
+    // of ending punctuation is compared with it (and dropped, since the
+    // terminator is not a word), never written as one.
+    let terminator_surface = terminator.as_terminator().to_string();
+    let expected_terminator = terminator_surface.as_str();
 
     let mut ctx = RetokenizeContext {
         parser,

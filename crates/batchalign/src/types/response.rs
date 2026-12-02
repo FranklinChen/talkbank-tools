@@ -894,6 +894,11 @@ pub enum PrimaryMorphologyDeclineCause {
     AuthoredTierBlocksRewrite,
     /// The worker reported a failure for this utterance alone.
     WorkerFailed,
+    /// The utterance's main tier has no terminator (possible in a CA
+    /// transcript under `--ca-policy analyze`). `%mor` and `%gra` end with
+    /// the utterance's own terminator and none is invented, so the utterance
+    /// was not sent for analysis.
+    NoMainTierTerminator,
 }
 
 impl PrimaryMorphologyDeclineCause {
@@ -909,6 +914,9 @@ impl PrimaryMorphologyDeclineCause {
                 "retokenizing would change words its %pho, %mod or %sin annotates"
             }
             Self::WorkerFailed => "the worker could not analyse this utterance",
+            Self::NoMainTierTerminator => {
+                "the main tier has no terminator, and %mor and %gra need one"
+            }
         }
     }
 }
@@ -923,6 +931,7 @@ impl From<batchalign_transform::morphosyntax::DeclineCause> for PrimaryMorpholog
             DeclineCause::RetokenizationFailed => Self::RetokenizationFailed,
             DeclineCause::AuthoredTierBlocksRewrite => Self::AuthoredTierBlocksRewrite,
             DeclineCause::WorkerFailed => Self::WorkerFailed,
+            DeclineCause::NoMainTierTerminator => Self::NoMainTierTerminator,
         }
     }
 }

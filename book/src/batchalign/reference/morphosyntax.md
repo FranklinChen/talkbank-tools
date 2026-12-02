@@ -102,7 +102,10 @@ policy.
 
 The current default `--ca-policy honor` passes valid `@Options: CA` transcripts
 through without regenerating `%mor` / `%gra`. `--ca-policy analyze` explicitly
-runs morphology while preserving that header. `NoAlign` governs forced
+runs morphology while preserving that header. Under it, an utterance whose
+main tier has no terminator is declined at collection, before the model
+(`DeclineCause::NoMainTierTerminator`): `%mor` and `%gra` end with the
+utterance's own terminator and none is invented. `NoAlign` governs forced
 alignment and does not independently disable morphology.
 
 These are application policies, not empirical evidence that CA-originated
@@ -522,15 +525,16 @@ so it cannot be given a marker and no second spelling of one can arise there
 `MappingError::TagMarkerAsClitic`, and fails that utterance's mapping). This
 classifies the model's echo of our token; the resting shape is the role
 decided where the word is born, as special forms are (`WordRole`), which
-needs Chatter's extractor to carry the separator kind on the extracted word. The spelling itself is `punct|‡` and `punct|„` today (`cm|‡`
-and `cm|„` in Japanese, where the generic path wrote every `PUNCT` token's
-category as `cm`), PENDING the maintainer's decision (O5a) between that and CLAN's
-`beg|beg` / `end|end`; whichever is chosen edits that one function and the
-test that pins it (`tag_marker_spelling_is_pending_o5a`). One difference
-from before: the generic path took the category from the model's UPOS for the
-marker token, so a model that tagged a marker `SYM` or `X` would have written
-`x|‡`; the marker's category no longer depends on what the model called it. The marker keeps the relation the
-model gave it in `%gra`. The comma, also a tag-marker separator in CHAT, is
+needs Chatter's extractor to carry the separator kind on the extracted word.
+
+The spelling is CLAN's: `‡` is written `beg|beg` and `„` is written
+`end|end`, in every language (decision B24, on the precedent of A19, which
+chose CLAN's `cm|cm` for the comma over `punct|,`; CLAN's lexicon defines only
+these items for the two markers, and Chatter counts `beg` and `end` as
+punctuation categories). `TagMarker::mor` builds them, as `cm|cm` is built,
+from a compile-time admitted category and a stem of typed ASCII letters, so it
+takes no language, cannot fail, and reads nothing from the model's token. The
+marker keeps the relation the model gave it in `%gra`. The comma, also a tag-marker separator in CHAT, is
 written `cm|cm` by the punctuation branch and is not a `TagMarker`.
 
 A feature handler emits `Suffix` values, and a `Suffix` is one of: a feature
@@ -1170,11 +1174,16 @@ from the file's primary language are skipped.  Language codes: file language is 
 This flag is only about utterance-level `[- lang]` routing. Per-word `@s`
 secondary dispatch is controlled separately by `--no-l2-morphotag`.
 
-### `BracketedItems` is a Newtype
+### A group is never empty
 
-`BracketedContent.content` is `BracketedItems(Vec<BracketedItem>)`, a newtype that does
-not implement `Default`.  Use `std::mem::replace(&mut field, BracketedItems(Vec::new()))`
-instead of `std::mem::take()`.
+`BracketedContent.content` is `BracketedItems`, which holds a
+`NonEmptyVec<BracketedItem>`: CHAT has no empty group, so the model cannot
+hold one, and it has no `Default` or `take()`. The retokenize rebuild moves a
+container's items out by value (`into_vec`), rebuilds them, and puts back
+`BracketedItems::from(NonEmptyVec::try_from(items)?)`. When a rewrite would
+leave a group empty (every word in it merged into a token an earlier word
+wrote), the rewrite is refused with `RebuildRefusal::EmptiedContainer` and the
+utterance keeps its transcript.
 
 ### Uppercase Untranscribed Markers (XXX, YYY, WWW)
 

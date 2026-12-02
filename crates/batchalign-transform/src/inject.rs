@@ -102,6 +102,50 @@ impl MisalignmentClass {
     }
 }
 
+/// Evidence that an utterance's main tier ends in a terminator, carrying that
+/// terminator: the one a `%mor` written for the utterance must end with, and
+/// that its `%gra`'s final `PUNCT` relation annotates.
+///
+/// `%mor` and `%gra` require a terminator (Chatter's `MorTier` holds one, and
+/// `MorGraTerminatorSlot` pairs it with its relation), and an utterance whose
+/// main tier has none (a CA transcript may leave one unterminated) carries no
+/// `%mor` or `%gra`: Chatter flags them there. So morphology is written only for an
+/// utterance that has its own terminator, and never with one invented for it.
+///
+/// The only constructor is [`MainTierTerminator::of`], which reads the
+/// utterance's main tier; there is no conversion from a bare `Terminator`.
+/// Every writer here ([`inject_morphosyntax`], [`admit_morphosyntax`],
+/// [`admit_rewrite`] and, through it, `retokenize_utterance`) takes this
+/// value, so the only route for an unterminated utterance is to be declined
+/// before its morphology is analysed, and no caller can hand the writer a
+/// terminator the transcript does not have.
+///
+/// A terminator invented for an utterance cannot be passed:
+/// ```compile_fail
+/// use batchalign_transform::inject::MainTierTerminator;
+/// let invented = MainTierTerminator(talkbank_model::Terminator::Period {
+///     location: talkbank_model::Location::Unlocated,
+/// });
+/// ```
+#[derive(Debug, Clone)]
+pub struct MainTierTerminator(talkbank_model::Terminator);
+
+impl MainTierTerminator {
+    /// The terminator of `utterance`'s main tier, or `None` when it has none.
+    #[must_use]
+    pub fn of(utterance: &Utterance) -> Option<Self> {
+        utterance.main.content.terminator.clone().map(Self)
+    }
+
+    /// The terminator itself, to read: as the sentence-final input a model
+    /// is given, or to compare. A copy taken from here is a bare
+    /// `Terminator`, which no writer accepts.
+    #[must_use]
+    pub const fn as_terminator(&self) -> &talkbank_model::Terminator {
+        &self.0
+    }
+}
+
 /// Inject parsed Mor items and GRA relations into an utterance: admit them
 /// against its content ([`admit_morphosyntax`]), then write them. Atomic by
 /// construction: on a refusal the utterance is unchanged.
@@ -117,7 +161,7 @@ impl MisalignmentClass {
 pub fn inject_morphosyntax(
     utterance: &mut Utterance,
     mors: Vec<Mor>,
-    terminator: talkbank_model::Terminator,
+    terminator: MainTierTerminator,
     gra_relations: Vec<GrammaticalRelation>,
 ) -> Result<(), MisalignmentDiagnostic> {
     admit_morphosyntax(utterance, mors, terminator, gra_relations)?.write();
@@ -460,7 +504,7 @@ fn positional_words_differ(before: &MainTier, after: &MainTier, domain: Position
 pub fn admit_morphosyntax(
     utterance: &mut Utterance,
     mors: Vec<Mor>,
-    terminator: talkbank_model::Terminator,
+    terminator: MainTierTerminator,
     gra_relations: Vec<GrammaticalRelation>,
 ) -> Result<AdmittedMorphology<'_>, MisalignmentDiagnostic> {
     let tiers = admit_tiers(
@@ -486,7 +530,7 @@ pub fn admit_rewrite(
     utterance: &mut Utterance,
     content: Vec<UtteranceContent>,
     mors: Vec<Mor>,
-    terminator: talkbank_model::Terminator,
+    terminator: MainTierTerminator,
     gra_relations: Vec<GrammaticalRelation>,
 ) -> Result<AdmittedRewrite<'_>, RewriteRefused> {
     let tiers = admit_tiers(&content, mors, terminator, gra_relations)?;
@@ -533,7 +577,7 @@ pub fn admit_rewrite(
 fn admit_tiers(
     content: &[UtteranceContent],
     mors: Vec<Mor>,
-    terminator: talkbank_model::Terminator,
+    terminator: MainTierTerminator,
     gra_relations: Vec<GrammaticalRelation>,
 ) -> Result<Admitted, MisalignmentDiagnostic> {
     tracing::info!(
@@ -596,11 +640,11 @@ fn admit_tiers(
         return Ok(Admitted::Mor(MorTier::new_mor(
             Location::Unlocated,
             mors,
-            terminator,
+            terminator.0,
         )));
     };
     let slot = talkbank_model::alignment::MorGraTerminatorSlot {
-        terminator,
+        terminator: terminator.0,
         relation: terminator_relation,
     };
     match talkbank_model::alignment::try_align_mor_gra(
@@ -755,15 +799,9 @@ mod tests {
         let output_before = chat.unvalidated_text().into_unvalidated_string();
 
         let utt = get_utterance(&mut chat, 0);
-        let refused = inject_morphosyntax(
-            utt,
-            Vec::new(),
-            talkbank_model::Terminator::Period {
-                location: Location::Unlocated,
-            },
-            Vec::new(),
-        )
-        .expect_err("one word, no items");
+        let terminator = MainTierTerminator::of(utt).expect("`hello .` is terminated");
+        let refused = inject_morphosyntax(utt, Vec::new(), terminator, Vec::new())
+            .expect_err("one word, no items");
         assert_eq!((refused.expected.get(), refused.actual.get()), (1, 0));
         assert_eq!(refused.chat_words, vec!["hello".to_owned()]);
         assert_eq!(

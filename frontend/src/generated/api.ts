@@ -1683,7 +1683,7 @@ export interface components {
          * @description Why an utterance's primary morphology was declined.
          * @enum {string}
          */
-        PrimaryMorphologyDeclineCause: "no_analysis" | "mapping_failed" | "misaligned" | "retokenization_failed" | "authored_tier_blocks_rewrite" | "worker_failed";
+        PrimaryMorphologyDeclineCause: "no_analysis" | "mapping_failed" | "misaligned" | "retokenization_failed" | "authored_tier_blocks_rewrite" | "worker_failed" | "no_main_tier_terminator";
         /** @description One utterance whose primary morphology was declined. */
         PrimaryMorphologyDeclinedUtterance: components["schemas"]["StoredUtteranceLocation"] & {
             /** @description Why it was declined. */
