@@ -169,14 +169,24 @@ when it queues, a warning every minute (`QUEUED_LEASE_REPORT_INTERVAL`)
 naming the lease, how long it has waited and the host's last refusal, and the
 file it serves shows "Waiting for host memory" (`waiting_for_host_memory`,
 through the same task-local observer that shows a saturated pool). Dropping
-the wait (a cancelled job) ends it and takes no lease. After each refusal the
-wait asks its `MemoryReclaim` for room: the pool's
-(`idle_eviction::IdleWorkers`) retires its largest idle worker, whose leases
-and memory go with it, and the request is tried again at once; when nothing
-is idle it polls. A process with no pool (a one-off `replay`) passes
-`NoIdleWorkers`. Every route to a queued wait names its reclaim: the model
-load through `LoadAdmission`, the startup lease through
-`WorkerHandle::spawn` and `spawn_tcp_daemon`.
+the wait (a cancelled job) ends it and takes no lease. Each congestion
+carries its `Relief`, decided once in `final_or_congestion`. A refusal for
+room (`CapacityRejected`) is relieved by released memory, so the wait asks
+its `MemoryReclaim` for room: the pool's (`idle_eviction::IdleWorkers`)
+retires its largest idle worker, whose leases and memory go with it, and the
+request is tried again at once; when nothing is idle it polls. A refusal for
+a turn (a busy startup slot, a held test lock) is relieved only by its
+holder's release, so the wait polls and retires nothing: a startup slot ends
+when its startup reaches ready, so no idle worker holds one, and retiring a
+ready worker for it would discard that worker and free nothing. A process
+with no pool (a one-off `replay`) passes `NoIdleWorkers`. Every route to a
+queued wait names its reclaim: the model load through `LoadAdmission`, the
+startup lease through `WorkerHandle::spawn` and `spawn_tcp_daemon`.
+
+Within one process, spawns are serialized by a semaphore taken before the
+startup lease. `SpawnPermit` releases the lease before the semaphore (its
+field order is its drop order), so the next spawn never finds the previous,
+finished startup still holding the slot.
 
 **What can never fit.** A wait is only worth having for memory that can be
 released. Two quantities, each computed in one place, decide it:

@@ -38,8 +38,24 @@ fn batch_request(task: InferTask, items: Vec<Value>) -> BatchInferRequest {
     }
 }
 
-fn test_pool(python: String) -> WorkerPool {
+/// An echo pool on the declared test host, deciding admission on a
+/// host-memory ledger and worker registry in `ledger_dir`, which the caller
+/// owns.
+///
+/// The declared host's default ledger is shared by every test in this
+/// binary, so another test's leases could refuse this pool's worker startups,
+/// and a startup refused for room retires the pool's idle workers. A ledger
+/// only this test writes holds nothing but this pool's own serialized
+/// startups, so no other test can make the pool retire a worker this test
+/// holds an identity for.
+fn test_pool(python: String, ledger_dir: &std::path::Path) -> WorkerPool {
+    let host = batchalign::host_facts::HostSnapshot::for_tests_in(
+        &batchalign::config::ServerConfig::default(),
+        ledger_dir.join("host-memory.json"),
+    );
     WorkerPool::new(PoolConfig {
+        runtime: batchalign::worker::handle::WorkerRuntimeConfig::for_tests_on(&host),
+        worker_registry_path: Some(ledger_dir.join("workers.json")),
         health_check_interval_s: batchalign::api::PositiveSeconds::literal::<600>(), // disable periodic health checks
         startup_stall: batchalign::worker::LoadingStall::new(
             batchalign::api::PositiveSeconds::literal::<30>(),
@@ -123,12 +139,17 @@ IFS= read -r unused
 /// Kind: journey
 /// Not a type: A native exit can invalidate a checked-in worker while other
 /// groups remain usable. The kernel and real pipes witness recovery.
-/// State: Two private live echo groups, one signal and typed pool snapshots.
+/// State: Two private live echo groups on a ledger only this test writes, one
+/// signal and typed pool snapshots. The private ledger is why the victim is
+/// still live when it is signaled: nothing but this pool's own startups can
+/// refuse a startup, so nothing retires the idle victim first.
 /// Concurrency: Wait for the victim to exit before the replacement dispatch.
 #[cfg(unix)]
 #[tokio::test]
 async fn pool_recovers_after_worker_crash() {
-    let pool = test_pool(crate::prerequisite::worker_test_python());
+    // Declared before the pool, so it is dropped after the pool's leases.
+    let ledger = tempfile::tempdir().expect("private host-memory ledger");
+    let pool = test_pool(crate::prerequisite::worker_test_python(), ledger.path());
     let lang = LanguageCode3::eng();
     let dispatch = |task, marker: &'static str| {
         let pool = &pool;

@@ -966,8 +966,9 @@ pub enum Reclaimed {
 /// A queued request asks for room directly rather than waiting for idle
 /// workers to leave on their own: the worker pool retires its largest idle
 /// worker, and a process with no pool ([`NoIdleWorkers`]) has nothing to
-/// retire. Called after each refusal, so a request that needs several
-/// workers' memory retires them one by one, and stops retiring once granted.
+/// retire. Called after each refusal whose [`Relief`] is `Room`, so a
+/// request that needs several workers' memory retires them one by one, and
+/// stops retiring once granted.
 #[async_trait::async_trait]
 pub trait MemoryReclaim: Send + Sync {
     /// Retire one idle worker, if there is one.
@@ -1100,8 +1101,9 @@ impl HostMemoryCoordinator {
     /// it says so: one log line when it queues, a warning every
     /// [`QUEUED_LEASE_REPORT_INTERVAL`] naming what it waits for, how long it
     /// has waited and the host's last refusal, and `observer` told when it
-    /// starts and stops waiting. After each refusal it asks `reclaim` to
-    /// retire one idle worker, and tries again at once when one was.
+    /// starts and stops waiting. After a refusal whose [`Relief`] is `Room`
+    /// it asks `reclaim` to retire one idle worker, and tries again at once
+    /// when one was; after any other refusal it polls.
     ///
     /// Each attempt (which takes the ledger's file lock) runs alone on the
     /// blocking pool and the wait between attempts is a `tokio` sleep, so a
@@ -1158,7 +1160,7 @@ impl HostMemoryCoordinator {
                 Err(error) => error,
             };
             match after_queued_attempt(error, &mut last_reason) {
-                LeaseStep::Retry => {
+                LeaseStep::Retry(relief) => {
                     if queued.is_none() {
                         tracing::info!(
                             lease = %request.label,
@@ -1180,12 +1182,15 @@ impl HostMemoryCoordinator {
                         );
                         next_report += report_every;
                     }
-                    // A retired worker (the reclaim logs which) frees its
-                    // leases at once, so the request is tried again
-                    // without waiting out the poll.
-                    match reclaim.reclaim_one().await {
-                        Reclaimed::Retired => {}
-                        Reclaimed::NothingIdle => tokio::time::sleep(poll).await,
+                    match relief {
+                        // A retired worker (the reclaim logs which) frees its
+                        // leases at once, so the request is tried again
+                        // without waiting out the poll.
+                        Relief::Room => match reclaim.reclaim_one().await {
+                            Reclaimed::Retired => {}
+                            Reclaimed::NothingIdle => tokio::time::sleep(poll).await,
+                        },
+                        Relief::Turn => tokio::time::sleep(poll).await,
                     }
                 }
                 LeaseStep::Stop(error) => return Err(QueuedLeaseFailure::Refused(error)),
@@ -1238,7 +1243,7 @@ impl HostMemoryCoordinator {
                     // Dropping the admission future stops polling. At most
                     // one ledger transaction remains; it cannot start a
                     // worker, and an unreceived plan releases its lease.
-                    LeaseStep::Retry => tokio::time::sleep(poll_interval).await,
+                    LeaseStep::Retry(()) => tokio::time::sleep(poll_interval).await,
                     LeaseStep::Stop(error) => return Err(LeaseFailure::Refused(error)),
                 },
             }
@@ -1347,7 +1352,7 @@ impl HostMemoryCoordinator {
                 Ok(lease) => return Ok(lease),
                 Err(error) => {
                     match after_bounded_attempt(error, &request.label, &wait, &mut last_reason) {
-                        LeaseStep::Retry => std::thread::sleep(poll_interval),
+                        LeaseStep::Retry(()) => std::thread::sleep(poll_interval),
                         LeaseStep::Stop(error) => return Err(error),
                     }
                 }
@@ -1777,12 +1782,13 @@ fn plan_job_reservation(
     None
 }
 
-/// What a failed lease attempt leads to: try again, or stop with `R`, the
-/// stop type of the wait that is asking.
-enum LeaseStep<R> {
+/// What a failed lease attempt leads to: try again with `W`, what the wait
+/// that is asking needs to know to wait (a queued wait: the [`Relief`]; a
+/// bounded wait, which only polls: nothing), or stop with `R`, its stop type.
+enum LeaseStep<R, W> {
     /// The refusal may clear (and a bounded wait is inside its window): wait
     /// and try again.
-    Retry,
+    Retry(W),
     /// Stop: no further waiting can change the outcome.
     Stop(R),
 }
@@ -1804,16 +1810,43 @@ impl BoundedWait {
     }
 }
 
+/// What frees a congestion, and so what a waiting request may do about it.
+#[derive(Debug, Clone, Copy)]
+enum Relief {
+    /// Room: the ledger's reservations leave none for this request. Released
+    /// memory frees it, so a queued wait retires an idle worker.
+    Room,
+    /// A turn: another holder has the host's only turns (every worker startup
+    /// slot, or the ML test lock). Only that holder's release frees it. No
+    /// idle worker holds a turn (a startup slot ends at ready), so retiring
+    /// one would discard a ready worker and free nothing this request waits
+    /// for.
+    Turn,
+}
+
+/// A refusal that waiting can clear, with what clears it. Made only by
+/// [`final_or_congestion`], so the relief is the refusal's own.
+struct Congestion {
+    relief: Relief,
+    refusal: HostMemoryError,
+}
+
 /// The one classification of a failed attempt, by the refusal's own type:
-/// final (no waiting changes it), or a congestion the caller may wait out.
-fn final_or_congestion(error: HostMemoryError) -> Result<FinalRefusal, HostMemoryError> {
-    match error {
-        HostMemoryError::NeverFits(never) => Ok(FinalRefusal::NeverFits(never)),
-        HostMemoryError::Unusable(unusable) => Ok(FinalRefusal::Unusable(unusable)),
-        congestion @ (HostMemoryError::CapacityRejected { .. }
-        | HostMemoryError::MlTestLockBusy { .. }
-        | HostMemoryError::StartupSlotsBusy { .. }) => Err(congestion),
-    }
+/// final (no waiting changes it), or a congestion the caller may wait out,
+/// with the relief that clears it.
+fn final_or_congestion(error: HostMemoryError) -> Result<FinalRefusal, Congestion> {
+    let relief = match error {
+        HostMemoryError::NeverFits(never) => return Ok(FinalRefusal::NeverFits(never)),
+        HostMemoryError::Unusable(unusable) => return Ok(FinalRefusal::Unusable(unusable)),
+        HostMemoryError::CapacityRejected { .. } => Relief::Room,
+        HostMemoryError::MlTestLockBusy { .. } | HostMemoryError::StartupSlotsBusy { .. } => {
+            Relief::Turn
+        }
+    };
+    Err(Congestion {
+        relief,
+        refusal: error,
+    })
 }
 
 /// A queued wait (worker startups and model loads) retries every congestion
@@ -1821,12 +1854,12 @@ fn final_or_congestion(error: HostMemoryError) -> Result<FinalRefusal, HostMemor
 fn after_queued_attempt(
     error: HostMemoryError,
     last_reason: &mut String,
-) -> LeaseStep<FinalRefusal> {
+) -> LeaseStep<FinalRefusal, Relief> {
     match final_or_congestion(error) {
         Ok(refusal) => LeaseStep::Stop(refusal),
-        Err(congestion) => {
-            *last_reason = congestion.to_string();
-            LeaseStep::Retry
+        Err(Congestion { relief, refusal }) => {
+            *last_reason = refusal.to_string();
+            LeaseStep::Retry(relief)
         }
     }
 }
@@ -1838,13 +1871,13 @@ fn after_bounded_attempt(
     label: &str,
     wait: &BoundedWait,
     last_reason: &mut String,
-) -> LeaseStep<BoundedRefusal> {
+) -> LeaseStep<BoundedRefusal, ()> {
     match final_or_congestion(error) {
         Ok(refusal) => LeaseStep::Stop(BoundedRefusal::Final(refusal)),
-        Err(congestion) => {
-            *last_reason = congestion.to_string();
+        Err(Congestion { refusal, .. }) => {
+            *last_reason = refusal.to_string();
             if !wait.timeout.is_zero() && Instant::now() < wait.deadline {
-                LeaseStep::Retry
+                LeaseStep::Retry(())
             } else {
                 LeaseStep::Stop(BoundedRefusal::TimedOut(WaitExpired {
                     label: label.to_owned(),
@@ -2071,6 +2104,61 @@ mod tests {
         granted.release();
     }
 
+    /// Guards: A worker startup queued behind another startup's slot retires
+    /// no idle worker while it waits, and is granted when that slot is
+    /// released, with the idle worker still held.
+    /// Kind: policy
+    /// Not a type: `Relief` makes every congestion name what frees it, and
+    /// the queued wait matches it exhaustively, but which relief a busy
+    /// startup slot gets is a semantic choice the same types would admit
+    /// reversed.
+    /// State: A private ledger file with a one-slot startup limit on the
+    /// declared test host. The idle-worker double holds a real 500 MB lease,
+    /// so a retirement would show as its lease gone; memory never refuses.
+    /// Concurrency: The test owns its ledger and coordinator and drives the
+    /// wait in its own task with a 20 ms poll; no other holder exists.
+    #[tokio::test]
+    async fn a_startup_waiting_for_a_slot_retires_no_idle_worker() {
+        let (_dir, config) =
+            test_runtime_config_with_startups(crate::config::WorkerStartupLimit::literal::<1>());
+        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let startup = || {
+            super::WorkerLeaseRequest::worker_startup(
+                crate::worker::WorkerProfile::Io,
+                &crate::api::WorkerLanguage::from(crate::api::LanguageCode3::eng()),
+                "",
+            )
+        };
+        let starting = coordinator
+            .try_acquire_lease(startup().0)
+            .expect("the first startup takes the only slot");
+        let idle = OneIdleWorker(std::sync::Mutex::new(Some(
+            coordinator
+                .try_acquire_lease(other_worker_load(500).0)
+                .expect("the idle worker's lease fits"),
+        )));
+        let observer = RecordingObserver::default();
+        let waiting = coordinator.queue_for_lease_every(startup(), &observer, &idle, POLL, POLL);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(POLL * 10, &mut waiting).await.is_err(),
+            "the startup must wait while the only slot is taken"
+        );
+        assert!(
+            idle.0.lock().expect("lock").is_some(),
+            "a busy startup slot retired an idle worker"
+        );
+
+        starting.release();
+        let granted = waiting.await.expect("granted once the slot is free");
+        assert_eq!(observer.seen(), vec!["queued", "dequeued"]);
+        assert!(
+            idle.0.lock().expect("lock").is_some(),
+            "the idle worker survives the whole wait"
+        );
+        granted.release();
+    }
+
     /// A cancelled job drops its queued wait: the wait ends, says so, and
     /// takes no lease, even once the host could fit it.
     #[tokio::test]
@@ -2217,13 +2305,17 @@ mod tests {
     }
 
     fn test_runtime_config() -> (TempDir, HostMemoryRuntimeConfig) {
+        test_runtime_config_with_startups(crate::config::WorkerStartupLimit::literal::<4>())
+    }
+
+    /// [`test_runtime_config`] with `startups` worker startup slots.
+    fn test_runtime_config_with_startups(
+        startups: crate::config::WorkerStartupLimit,
+    ) -> (TempDir, HostMemoryRuntimeConfig) {
         let dir = TempDir::new().expect("tmp dir for host-memory test");
         let coordinator_path: PathBuf = dir.path().join("ledger.json");
-        let config = HostMemoryRuntimeConfig::from_sources(
-            coordinator_path,
-            MemoryMb(8_000),
-            crate::config::WorkerStartupLimit::literal::<4>(),
-        );
+        let config =
+            HostMemoryRuntimeConfig::from_sources(coordinator_path, MemoryMb(8_000), startups);
         (dir, config)
     }
 

@@ -95,9 +95,16 @@ impl From<QueuedLeaseFailure> for MemoryGuardError {
 }
 
 /// Combined local+host guard that protects one worker startup window.
+///
+/// Field order is drop order, and it is load-bearing: the host lease (this
+/// startup's slot in the ledger) is released before the process's spawn
+/// permit. The next spawn in this process takes the permit and then asks the
+/// ledger for a startup slot; were the permit released first, that request
+/// could find this finished startup still holding the slot and be refused
+/// as if another startup were under way.
 pub struct SpawnPermit {
-    _local_permit: tokio::sync::SemaphorePermit<'static>,
     host_lease: HostMemoryLease,
+    _local_permit: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl SpawnPermit {
@@ -147,8 +154,10 @@ pub fn available_spawn_permits() -> usize {
 /// a host that is merely full (see the module docs); a cancelled job stops
 /// the wait by dropping this future.
 ///
-/// While queued it retires idle workers through `reclaim` (the pool's, or
-/// [`crate::host_memory::NoIdleWorkers`] for a process with no pool).
+/// While queued for room it retires idle workers through `reclaim` (the
+/// pool's, or [`crate::host_memory::NoIdleWorkers`] for a process with no
+/// pool); while queued for a startup slot it polls (see the coordinator's
+/// `Relief`).
 ///
 /// Returns a permit guard. The caller holds the guard through the spawn's
 /// ready handshake, so the next spawn's admission sees this one's baseline
@@ -175,8 +184,8 @@ pub async fn acquire_spawn_permit(
         .await?;
 
     Ok(SpawnPermit {
-        _local_permit: permit,
         host_lease,
+        _local_permit: permit,
     })
 }
 

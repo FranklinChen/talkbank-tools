@@ -5,6 +5,14 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- A worker startup waiting for a host startup slot (another startup on the
+  host not yet ready) no longer retires the pool's idle workers. It used to
+  retire one after each refusal, though no idle worker holds a startup slot,
+  so a busy slot could discard ready workers and their loaded models for
+  nothing. It now waits for the slot. A startup or model load waiting for
+  memory still retires idle workers as before. Within one process, a
+  finished startup now gives back its slot before the next spawn asks for
+  one, so consecutive spawns no longer wait a poll for each other.
 - Input validation now refuses a main-tier internal bullet that ends at or
   before its start (E362), as it already refused such a terminal bullet and
   as CLAN CHECK does. A transcript holding one, which every command used to
