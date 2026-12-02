@@ -226,7 +226,7 @@ pub(crate) async fn process_translate_file(
         TextBatchHooks {
             command: crate::api::ReleasedCommand::Translate,
             collect: collect_translate_payloads,
-            apply: apply_translate_file,
+            apply: crate::pipeline::text_infer::TextBatchApply::InPlace(apply_translate_file),
             provenance: translation_provenance,
         },
         async |items| infer_batch(pool, items, &route, cancellation).await,

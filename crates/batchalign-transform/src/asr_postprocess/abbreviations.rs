@@ -207,11 +207,12 @@ fn longest_known_prefix(letters: &[Letter], candidate: &mut String) -> Option<us
 fn merged_word(span: &[Letter]) -> Option<AsrWord> {
     let union = covering_all_timed(span.iter().map(|letter| letter.word.timed_interval()))?;
     let text: String = span.iter().map(|letter| letter.letter).collect();
-    Some(AsrWord::new(
-        text,
-        Some(union.start_ms()),
-        Some(union.end_ms()),
-    ))
+    Some(AsrWord {
+        ancestry: super::PreparedTokenAncestry::join(
+            span.iter().map(|letter| &letter.word.ancestry),
+        ),
+        ..AsrWord::new(text, Some(union.start_ms()), Some(union.end_ms()))
+    })
 }
 
 #[cfg(test)]

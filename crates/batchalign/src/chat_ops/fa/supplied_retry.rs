@@ -3,9 +3,8 @@
 use std::collections::BTreeMap;
 
 use batchalign_transform::decisions::{DecisionRecord, DecisionStrategy, FaStrategy};
-use talkbank_model::alignment::helpers::{
-    TierDomain, WordItem, WordItemMut, counts_for_tier, walk_words, walk_words_mut,
-};
+use talkbank_model::alignment::WorSlotMembershipPolicy;
+use talkbank_model::alignment::helpers::{WordItem, WordItemMut, walk_words, walk_words_mut};
 use talkbank_model::model::{ChatFile, Utterance};
 
 use super::injection::{TimingCursor, project_timing_for_word};
@@ -103,11 +102,13 @@ impl<'a, P> SuppliedRetrySession<'a, P> {
                         open_start = slots.len();
                         preceding_end = preceding_end.max(span.end_ms);
                     }
-                    None if counts_for_tier(word, TierDomain::Wor) => slots.push(MissingSlot {
-                        ordinal,
-                        lower_ms: preceding_end,
-                        upper_ms: source.window().end().get(),
-                    }),
+                    None if WorSlotMembershipPolicy::FilteredLexicalV1.admits(word) => {
+                        slots.push(MissingSlot {
+                            ordinal,
+                            lower_ms: preceding_end,
+                            upper_ms: source.window().end().get(),
+                        })
+                    }
                     None => {}
                 }
                 ordinal += 1;
@@ -221,12 +222,13 @@ fn apply_answer(
         SuppliedRetryAnswer::Timings { timings, source }
             if timings.len() == target.source.words().len() =>
         {
+            let retry = imposed.retain_retry_window(target.source.window(), &source);
             let mut slots = target.slots.into_iter().peekable();
-            let mut cursor = TimingCursor::with_offset(&timings, 0);
+            let mut cursor = TimingCursor::new(timings);
             let mut ordinal = 0;
             let mut last_filled_end = target.source.window().audio_start().get();
             walk_words_mut(
-                utterance.main.content.content.as_mut_slice(),
+                utterance.edit_tiers().main.content.content.as_mut_slice(),
                 None,
                 &mut |item| {
                     let word = match item {
@@ -244,6 +246,7 @@ fn apply_answer(
                         word.inline_bullet = Some(timing.bullet());
                         last_filled_end = timing.end_ms;
                         filled.push(format!("word {ordinal}: {timing:?}"));
+                        imposed.retry_word(target.source.index(), ordinal, timing, retry.as_ref());
                     }
                     ordinal += 1;
                 },

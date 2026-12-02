@@ -819,11 +819,11 @@ pub enum ReviewLevel {
 /// Called by every pipeline serialization path so legacy scaffolding cannot
 /// survive into new output.
 pub fn strip_decision_tiers(chat_file: &mut ChatFile) {
-    for line in &mut chat_file.lines {
+    for line in chat_file.lines_mut() {
         let Line::Utterance(utt) = line else {
             continue;
         };
-        utt.dependent_tiers.retain(|tier| {
+        utt.edit_tiers().dependent_tiers.retain(|tier| {
             !matches!(
                 &tier.tier,
                 DependentTier::UserDefined(t)
@@ -836,13 +836,14 @@ pub fn strip_decision_tiers(chat_file: &mut ChatFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use talkbank_model::WriteChat;
+
     use talkbank_parser::TreeSitterParser;
-    use talkbank_parser_tests::test_error::ParseProductTestExt;
 
     fn parse_chat(text: &str) -> ChatFile {
         let parser = TreeSitterParser::new().expect("parser init");
-        parser.parse_chat_file(text).expect_built()
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
     #[test]
@@ -947,6 +948,16 @@ mod tests {
     /// Running a pipeline command removes legacy review scaffolding and does
     /// not replace it with fresh CHAT tiers. The decisions remain available in
     /// the structured run evidence tested by the orchestration layer.
+    ///
+    /// Guards: `strip_decision_tiers` removes the `%xalign` and `%xrev` tiers
+    ///   an older batchalign wrote, as the parser actually labels them, so a
+    ///   rerun over its own earlier output leaves none behind.
+    /// Kind: policy
+    /// Not a type: the tiers arrive as user-defined tiers whose label is
+    ///   parsed text; matching them is a string comparison against the
+    ///   parser's label form, which only a parsed file can confirm.
+    /// State: none; one authored utterance carrying both legacy tiers.
+    /// Concurrency: none; strips a document owned by this test.
     #[test]
     fn decision_tier_policy_strips_legacy_tiers() {
         let chat_text = "\
@@ -964,7 +975,7 @@ mod tests {
 
         strip_decision_tiers(&mut chat);
 
-        let output = chat.to_chat_string();
+        let output = chat.unvalidated_text().into_unvalidated_string();
         assert!(!output.contains("%xalign:"), "output:\n{output}");
         assert!(!output.contains("%xrev:"), "output:\n{output}");
     }

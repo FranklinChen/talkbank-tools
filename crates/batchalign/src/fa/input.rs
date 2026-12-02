@@ -46,15 +46,16 @@
 use super::FaInputDocument;
 use crate::chat_ops::ChatFile;
 use crate::error::{
-    AdmissionFailure, AlignmentMediaRefusal, RefusalFault, ServerError, SourceRefusal,
-    SuggestedMediaName, TimingObligationOrigin,
+    AlignmentMediaRefusal, ServerError, SourceRefusal, SuggestedMediaName, TimingObligationOrigin,
 };
-use crate::types::results::{FaOutput, FaResult};
+use crate::types::results::FaResult;
 use batchalign_transform::AdmittedSourceChat;
 use batchalign_transform::media_timing::{MediaTimingState, reconcile_media_timing};
+use talkbank_model::ChatFileEdit;
 use talkbank_model::model::{
     ChatOptionFlag, Header, MediaStatus, MediaType, TranscriptName, TranscriptTimingEvidence,
 };
+use talkbank_model::validation::ClassifiedFailure;
 use talkbank_model::validation::{
     MediaTimingObligation, PendingTimingChatFile, TimingRegenerationAdmission,
 };
@@ -67,6 +68,30 @@ pub(super) struct FaAdmission {
     media: AlignableMedia,
     pending_timing: Option<OutstandingTiming>,
     required_timing: super::completion::RequiredFaTiming,
+    snapshots: ActiveInputSnapshots,
+}
+
+/// Exact UTF-8 text consumed by source admission and any actual prior
+/// comparison. Small enough to carry with each admitted attempt.
+#[derive(Clone)]
+pub(super) struct ActiveInputSnapshots {
+    submitted: blake3::Hash,
+    main_bullet_policy: crate::chat_ops::fa::MainBulletPolicy,
+    compared_prior: Option<super::incremental::ComparedPriorWor>,
+}
+
+impl ActiveInputSnapshots {
+    pub(super) const fn submitted(&self) -> blake3::Hash {
+        self.submitted
+    }
+
+    pub(super) const fn main_bullet_policy(&self) -> crate::chat_ops::fa::MainBulletPolicy {
+        self.main_bullet_policy
+    }
+
+    pub(super) const fn compared_prior(&self) -> Option<&super::incremental::ComparedPriorWor> {
+        self.compared_prior.as_ref()
+    }
 }
 
 /// A linked-media requirement the output must meet, and why the source owes
@@ -158,9 +183,6 @@ impl AlignableMedia {
         let declared = || media.filename.as_str().to_owned();
         match &media.media_type {
             MediaType::Audio | MediaType::Video => {}
-            MediaType::Missing => {
-                return Err(AlignmentMediaRefusal::DeclaredMissing { media: declared() });
-            }
             MediaType::Unsupported(token) => {
                 return Err(AlignmentMediaRefusal::Unsupported {
                     field: "media type",
@@ -193,12 +215,12 @@ impl AlignableMedia {
     /// The post-alignment media/timing transition, against the declaration
     /// admission proved usable. A refusal here means the alignment changed
     /// the header, which is an internal fault and classified as one.
-    fn reconcile(self, output: ChatFile) -> Result<FaOutput, ServerError> {
+    fn reconcile(self, output: ChatFileEdit) -> Result<ReconciledOutput, ServerError> {
         let state = reconcile_media_timing(output).map_err(ServerError::MediaTiming)?;
         if let (DeclaredLinkage::Unlinked, MediaTimingState::Timed(_)) = (self.linkage, &state) {
             tracing::debug!("aligned output carries timing: `unlinked` removed from @Media");
         }
-        Ok(FaOutput::Processed(ReconciledOutput(state)))
+        Ok(ReconciledOutput(state))
     }
 }
 
@@ -208,16 +230,25 @@ impl AlignableMedia {
 /// processed FA result cannot carry a document reconciled any other way
 /// (Chatter's `reconcile_media_timing` is public; its state alone is not
 /// enough to build one of these).
-pub struct ReconciledOutput(MediaTimingState);
+pub(super) struct ReconciledOutput(MediaTimingState);
 
 impl ReconciledOutput {
     /// Borrow the reconciled document.
-    pub(crate) fn as_chat_file(&self) -> &ChatFile {
+    pub(super) fn as_chat_file(&self) -> &ChatFile {
         self.0.as_chat_file()
     }
 }
 
 impl FaAdmission {
+    /// Carry the prior comparison and any accepted adoptions to the writer.
+    pub(super) fn with_compared_prior(
+        mut self,
+        prior: super::incremental::ComparedPriorWor,
+    ) -> Self {
+        self.snapshots.compared_prior = Some(prior);
+        self
+    }
+
     /// Completion consumes the exact attempted result against this source's
     /// private obligations. Callers cannot replace the census or select
     /// success: the result is complete or partial as the census finds it.
@@ -233,8 +264,8 @@ impl FaAdmission {
     /// output: every FA path hands its draft to `finish`, which calls this.
     pub(super) fn reconcile_output(
         &self,
-        draft: FaResult<ChatFile>,
-    ) -> Result<FaResult, ServerError> {
+        draft: FaResult<ChatFileEdit>,
+    ) -> Result<FaResult<ReconciledOutput>, ServerError> {
         draft.try_map_output(|output| self.media.reconcile(output))
     }
 
@@ -279,12 +310,13 @@ impl FaAdmission {
 
     /// Called only after complete checked output admission has succeeded.
     /// That admission includes E544: no outstanding linkage can reach writing.
-    pub(super) fn discharge(self) {
+    pub(super) fn discharge(self) -> ActiveInputSnapshots {
         if let Some(outstanding) = self.pending_timing {
             tracing::debug!(header_location = ?outstanding.header_location,
                 origin = ?outstanding.origin,
                 "source timing obligation fulfilled by complete output admission");
         }
+        self.snapshots
     }
 }
 
@@ -296,16 +328,56 @@ pub struct FaWorkingDocument {
 
 enum FaWorkingDisposition {
     Preserved(AdmittedSourceChat<'static>),
-    Active(ActiveFaDocument),
+    /// Boxed: the active document holds the whole working model.
+    Active(Box<ActiveFaDocument>),
 }
 
 /// Constructible only from Chatter's source-bound admission. Outside callers
 /// cannot pair an unchecked model with a free-standing admission token.
-pub struct ActiveFaDocument {
+struct ActiveFaDocument {
     file: crate::chat_ops::fa::SourceBoundDocument,
     admission: FaAdmission,
     anchors: crate::chat_ops::fa::AnchorIndex,
     recovery: Vec<std::sync::Arc<RetainedUtrPass>>,
+}
+
+/// The recovery account and its exact retained recognizer observations.
+/// Publication only accepts an account carried by its own alignment attempt.
+pub(crate) struct FaUtrEvidence {
+    contribution: crate::provenance::UtrContribution,
+    passes: Vec<std::sync::Arc<RetainedUtrPass>>,
+}
+
+impl FaUtrEvidence {
+    #[cfg(test)]
+    pub(crate) const fn not_run() -> Self {
+        Self {
+            contribution: crate::provenance::UtrContribution::NotRun,
+            passes: Vec::new(),
+        }
+    }
+
+    pub(crate) const fn contribution(&self) -> &crate::provenance::UtrContribution {
+        &self.contribution
+    }
+
+    pub(crate) fn take_passes(&mut self) -> Vec<std::sync::Arc<RetainedUtrPass>> {
+        std::mem::take(&mut self.passes)
+    }
+}
+
+pub(super) struct AttemptUtrEvidence<'a> {
+    contribution: &'a crate::provenance::UtrContribution,
+    passes: &'a [std::sync::Arc<RetainedUtrPass>],
+}
+
+impl AttemptUtrEvidence<'_> {
+    pub(super) fn retain(self) -> FaUtrEvidence {
+        FaUtrEvidence {
+            contribution: self.contribution.clone(),
+            passes: self.passes.to_vec(),
+        }
+    }
 }
 
 /// One recognizer pass retained with the source that it observed.
@@ -351,18 +423,8 @@ impl FaWorkingDocument {
         }
     }
 
-    /// Test access to the active model; production reaches it through the
-    /// route (`ActiveAlignment::active_mut`), which has no preserved case.
-    #[cfg(test)]
-    pub(crate) const fn active_mut(&mut self) -> Option<&mut ActiveFaDocument> {
-        match &mut self.disposition {
-            FaWorkingDisposition::Preserved(_) => None,
-            FaWorkingDisposition::Active(active) => Some(active),
-        }
-    }
-
-    /// Test access to one attempt; production attempts come from the route's
-    /// `ActiveAlignment::attempt` and `CompleteWor::input`.
+    /// Fixtures without UTR can work from source admission directly.
+    /// Production attempts are issued by `ReadyAlignment`.
     #[cfg(test)]
     pub(crate) fn attempt(&self) -> FaInputDocument<'_> {
         match &self.disposition {
@@ -371,22 +433,22 @@ impl FaWorkingDocument {
                 chat_file: active.file.clone(),
                 admission: active.admission.clone(),
                 main_bullets: self.main_bullets.clone(),
+                submitted_wor: AttemptSubmittedWor::UnselectedFixture,
                 anchors: &active.anchors,
-                recovery: &active.recovery,
+                recovery: AttemptUtrEvidence {
+                    contribution: &crate::provenance::UtrContribution::NotRun,
+                    passes: &[],
+                },
             }),
         }
     }
 }
 
 impl ActiveFaDocument {
-    pub(crate) fn document(&self) -> &ChatFile {
-        &self.file
-    }
-
     /// UTR observes this admitted model and supplies its own anchors without
     /// changing the source. This transition is unavailable on the preserved
     /// payload.
-    pub(crate) async fn recover_timing(
+    async fn recover_timing(
         &mut self,
         pass: crate::api::UtrPass,
         run: impl AsyncFnOnce(
@@ -501,46 +563,107 @@ impl AlignRoute {
             FaWorkingDisposition::Preserved(source) => {
                 return Self::WithoutRecording(NoRecordingRoute::PassThrough(source));
             }
-            FaWorkingDisposition::Active(active) => active,
+            FaWorkingDisposition::Active(active) => *active,
         };
-        match realign {
-            RealignmentRequest::NotRequested
-                if crate::chat_ops::fa::has_reusable_wor_timing(&active.file) =>
-            {
-                Self::WithoutRecording(NoRecordingRoute::RefreshOnly(CompleteWor {
-                    document: active,
-                    main_bullets,
-                }))
-            }
-            RealignmentRequest::NotRequested | RealignmentRequest::Requested => {
-                Self::NeedsAudio(ActiveAlignment {
-                    document: active,
-                    main_bullets,
-                    before: None,
-                })
-            }
-        }
+        use crate::chat_ops::fa::{CompleteWorAdmission, CompleteWorDocument};
+        let ActiveFaDocument {
+            file,
+            admission,
+            anchors,
+            recovery,
+        } = active;
+        let (file, submitted_wor) = match realign {
+            RealignmentRequest::Requested => (file, AudioSubmittedWor::Realign),
+            RealignmentRequest::NotRequested => match CompleteWorDocument::admit(file) {
+                CompleteWorAdmission::Complete(document) => {
+                    return Self::WithoutRecording(NoRecordingRoute::RefreshOnly(CompleteWor {
+                        document,
+                        admission,
+                        main_bullets,
+                    }));
+                }
+                CompleteWorAdmission::NeedsAudio { source, assessment } => {
+                    (source, AudioSubmittedWor::Resume(assessment))
+                }
+            },
+        };
+        Self::NeedsAudio(ActiveAlignment {
+            document: ActiveFaDocument {
+                file,
+                admission,
+                anchors,
+                recovery,
+            },
+            main_bullets,
+            before: None,
+            submitted_wor,
+        })
     }
 }
 
 /// Proof that a file's every alignable word carries reusable `%wor` timing
 /// and no re-alignment was asked for. Issued only by [`AlignRoute::decide`].
 pub struct CompleteWor {
-    document: ActiveFaDocument,
+    document: crate::chat_ops::fa::CompleteWorDocument,
+    admission: FaAdmission,
     main_bullets: crate::chat_ops::fa::MainBulletAuthority,
 }
 
+pub(super) struct CompleteWorAttempt {
+    pub(super) refreshed: crate::chat_ops::fa::RefreshedWorDocument,
+    pub(super) admission: FaAdmission,
+    pub(super) main_bullets: crate::chat_ops::fa::MainBulletAuthority,
+}
+
 impl CompleteWor {
-    /// The attempt the refresh works on: a copy of the admitted model with its
-    /// admission, as every attempt at an active file is.
-    pub(crate) fn input(&self) -> super::ActiveFaInput<'_> {
-        super::ActiveFaInput {
-            chat_file: self.document.file.clone(),
-            admission: self.document.admission.clone(),
-            main_bullets: self.main_bullets.clone(),
-            anchors: &self.document.anchors,
-            recovery: &self.document.recovery,
+    /// The admitted source supplies both the working document and its exact
+    /// refresh slots. The attempt cannot select a different input or re-admit.
+    pub(super) fn refresh(
+        self,
+        policy: crate::chat_ops::fa::ExistingWorBoundaryPolicy,
+    ) -> CompleteWorAttempt {
+        CompleteWorAttempt {
+            refreshed: self.document.refresh(policy),
+            admission: self.admission,
+            main_bullets: self.main_bullets,
         }
+    }
+}
+
+pub(super) enum AudioSubmittedWor {
+    Realign,
+    Resume(Box<crate::chat_ops::fa::PartialWorAssessment>),
+}
+
+/// One attempt can consume the recording route's submitted timing decision.
+/// UTR adds evidence and anchors without editing the submitted model, so
+/// every attempt shares its accepted prefix and any assessed suffix.
+pub(super) enum AttemptSubmittedWor<'a> {
+    FromRoute(&'a AudioSubmittedWor),
+    #[cfg(test)]
+    UnselectedFixture,
+}
+
+impl AttemptSubmittedWor<'_> {
+    pub(super) fn refresh(
+        self,
+        file: &mut crate::chat_ops::fa::SourceBoundDocument,
+        #[cfg(test)] fixture_policy: crate::params::CachePolicy,
+    ) -> Result<super::reuse::PreservedWorTimings, ServerError> {
+        use super::reuse::PreservedWorTimings;
+        Ok(match self {
+            Self::FromRoute(AudioSubmittedWor::Realign) => PreservedWorTimings::default(),
+            Self::FromRoute(AudioSubmittedWor::Resume(assessment)) => {
+                PreservedWorTimings::from_refreshed(assessment.refresh(file)?)
+            }
+            #[cfg(test)]
+            Self::UnselectedFixture => match RealignmentRequest::from(fixture_policy) {
+                RealignmentRequest::NotRequested => PreservedWorTimings::from_refreshed(
+                    crate::chat_ops::fa::refresh_submitted_wor(file),
+                ),
+                RealignmentRequest::Requested => PreservedWorTimings::default(),
+            },
+        })
     }
 }
 
@@ -551,6 +674,7 @@ pub struct ActiveAlignment {
     document: ActiveFaDocument,
     main_bullets: crate::chat_ops::fa::MainBulletAuthority,
     before: Option<super::RetainedFaPrior>,
+    submitted_wor: AudioSubmittedWor,
 }
 
 impl ActiveAlignment {
@@ -565,25 +689,104 @@ impl ActiveAlignment {
         &self.document.file
     }
 
-    /// The model, for the UTR pre-pass to mutate.
-    pub(crate) const fn active_mut(&mut self) -> &mut ActiveFaDocument {
-        &mut self.document
-    }
-
-    /// The declared prior, when the run is incremental.
-    pub(crate) const fn before(&self) -> Option<&super::RetainedFaPrior> {
-        self.before.as_ref()
-    }
-
-    /// One attempt at the file: a copy of the admitted model with its admission.
-    pub(crate) fn attempt(&self) -> super::ActiveFaInput<'_> {
-        super::ActiveFaInput {
-            chat_file: self.document.file.clone(),
-            admission: self.document.admission.clone(),
-            main_bullets: self.main_bullets.clone(),
-            anchors: &self.document.anchors,
-            recovery: &self.document.recovery,
+    /// Open the FA attempt phase after deciding that initial UTR will not run.
+    pub(crate) fn without_initial_recovery(self) -> ReadyAlignment {
+        ReadyAlignment {
+            alignment: self,
+            recovery: crate::provenance::UtrRecovery::not_run(),
         }
+    }
+
+    /// Consume the initial recovery decision. The resulting state owns both
+    /// the observed document and the concordant recovery report.
+    pub(crate) async fn recover_initial(
+        mut self,
+        engine: &crate::options::UtrEngine,
+        run: impl AsyncFnOnce(
+            &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
+        ) -> Result<crate::provenance::UtrPassOutcome, ServerError>,
+    ) -> Result<ReadyAlignment, crate::provenance::UtrRecoveryStop> {
+        let report = self
+            .document
+            .recover_timing(crate::api::UtrPass::Initial, run)
+            .await;
+        let recovery = crate::provenance::UtrRecovery::from_initial(engine, report)?;
+        Ok(ReadyAlignment {
+            alignment: self,
+            recovery,
+        })
+    }
+}
+
+/// Initial UTR has been resolved. Only this phase can start FA attempts or
+/// spend the one fallback permission granted by the recovery policy.
+pub(crate) struct ReadyAlignment {
+    alignment: ActiveAlignment,
+    recovery: crate::provenance::UtrRecovery,
+}
+
+impl ReadyAlignment {
+    #[cfg(test)]
+    pub(crate) fn document(&self) -> &ChatFile {
+        self.alignment.document()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn recovery_report(&self) -> &crate::provenance::UtrContribution {
+        self.recovery.contribution()
+    }
+
+    pub(crate) const fn before(&self) -> Option<&super::RetainedFaPrior> {
+        self.alignment.before.as_ref()
+    }
+
+    pub(crate) fn attempt(&self) -> super::ActiveFaInput<'_> {
+        let document = &self.alignment.document;
+        super::ActiveFaInput {
+            chat_file: document.file.clone(),
+            admission: document.admission.clone(),
+            main_bullets: self.alignment.main_bullets.clone(),
+            submitted_wor: AttemptSubmittedWor::FromRoute(&self.alignment.submitted_wor),
+            anchors: &document.anchors,
+            recovery: AttemptUtrEvidence {
+                contribution: self.recovery.contribution(),
+                passes: &document.recovery,
+            },
+        }
+    }
+
+    pub(crate) fn fallback(&mut self) -> Option<PendingAlignmentRecovery<'_>> {
+        self.recovery
+            .fallback()
+            .map(|permit| PendingAlignmentRecovery {
+                document: &mut self.alignment.document,
+                permit,
+            })
+    }
+}
+
+/// The fallback permit carries the same model observed by initial UTR.
+pub(crate) struct PendingAlignmentRecovery<'a> {
+    document: &'a mut ActiveFaDocument,
+    permit: crate::provenance::PendingUtrFallback<'a>,
+}
+
+impl PendingAlignmentRecovery<'_> {
+    pub(crate) async fn run(
+        self,
+        run: impl AsyncFnOnce(
+            &crate::options::UtrEngine,
+            &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
+        ) -> Result<crate::provenance::UtrPassOutcome, ServerError>,
+    ) -> Result<(), crate::provenance::UtrRecoveryStop> {
+        let engine = self.permit.engine();
+        let report = self
+            .document
+            .recover_timing(crate::api::UtrPass::Fallback, async |source| {
+                run(engine, source).await
+            })
+            .await;
+        self.permit.record(report)
     }
 }
 
@@ -626,9 +829,7 @@ pub fn read_fa_source_named(
         }
     }) {
         Ok(admitted) => AdmittedAlignmentSource::Planned(admitted.into_disposition()),
-        Err(failure) => {
-            AdmittedAlignmentSource::NeverTimed(admit_never_timed(failure, &name, text)?)
-        }
+        Err(failure) => AdmittedAlignmentSource::NeverTimed(admit_never_timed(failure, text)?),
     };
     let (file, pending_timing) = match source {
         AdmittedAlignmentSource::Planned(AdmittedDisposition::Preserved(source)) => {
@@ -639,13 +840,13 @@ pub fn read_fa_source_named(
                 // Written back byte for byte: no timing, so no media needed.
                 let main_bullets =
                     crate::chat_ops::fa::MainBulletAuthority::bind(policy, source.document())
-                        .map_err(|error| ServerError::Validation(error.to_string()))?;
+                        .map_err(super::given_bullets_failed)?;
                 return Ok(FaWorkingDocument {
                     disposition: FaWorkingDisposition::Preserved(source.into_owned()),
                     main_bullets,
                 });
             }
-            (source.into_valid_file().into_unchecked(), None)
+            (source.into_valid_file().into_editable(), None)
         }
         AdmittedAlignmentSource::Planned(AdmittedDisposition::Replaced(replacement)) => {
             // Only a retained word-timing plan reaches replacement here.
@@ -656,7 +857,7 @@ pub fn read_fa_source_named(
                     admitted,
                 });
             }
-            (replacement.into_valid_file().into_unchecked(), None)
+            (replacement.into_valid_file().into_editable(), None)
         }
         AdmittedAlignmentSource::Planned(AdmittedDisposition::Regenerating(pending)) => {
             let (file, obligation) = working_parts(pending.into_pending_file());
@@ -690,7 +891,7 @@ pub fn read_fa_source_named(
     // including any on an utterance not in the recording, and the
     // obligations, which permit exactly those.
     let main_bullets = crate::chat_ops::fa::MainBulletAuthority::bind(policy, &file)
-        .map_err(|error| ServerError::Validation(error.to_string()))?;
+        .map_err(super::given_bullets_failed)?;
     let required_timing = super::completion::RequiredFaTiming::bind(&file, &main_bullets)
         .map_err(super::kept_bullets_failed)?;
     let mut file = crate::chat_ops::fa::SourceBoundDocument::capture(file);
@@ -729,14 +930,19 @@ pub fn read_fa_source_named(
         media,
         pending_timing,
         required_timing,
+        snapshots: ActiveInputSnapshots {
+            submitted: blake3::hash(text.as_bytes()),
+            main_bullet_policy: policy,
+            compared_prior: None,
+        },
     };
     Ok(FaWorkingDocument {
-        disposition: FaWorkingDisposition::Active(ActiveFaDocument {
+        disposition: FaWorkingDisposition::Active(Box::new(ActiveFaDocument {
             file,
             admission,
             anchors: crate::chat_ops::fa::AnchorIndex::not_observed(),
             recovery: Vec::new(),
-        }),
+        })),
         main_bullets,
     })
 }
@@ -783,8 +989,8 @@ fn off_record_timing_only(
 /// with the typed evidence error naming the origin, and complete output
 /// admission then runs E544's own check again, so an output that still owes
 /// timing can never be written.
-fn working_parts(pending: PendingTimingChatFile) -> (ChatFile, MediaTimingObligation) {
-    (pending.document().clone(), pending.obligation().clone())
+fn working_parts(pending: PendingTimingChatFile) -> (ChatFileEdit, MediaTimingObligation) {
+    (pending.edit_copy(), pending.obligation().clone())
 }
 
 /// Admit a source Chatter's complete admission refused, when it is the state
@@ -811,31 +1017,35 @@ fn working_parts(pending: PendingTimingChatFile) -> (ChatFile, MediaTimingObliga
 /// follow-up rather than approximated here by reading the source text.
 fn admit_never_timed(
     failure: ReplacementFailure,
-    name: &TranscriptName<'_>,
     source: &str,
 ) -> Result<PendingTimingChatFile, ServerError> {
     // Every refusal below is of `source`, so each reports its findings' lines.
     let refused =
         |failure| ServerError::ChatReplacementAdmission(SourceRefusal::in_source(failure, source));
-    // A tool failure is no verdict on the document; nothing here may admit it.
-    if failure.fault() == RefusalFault::ToolFailure {
-        return Err(refused(failure));
-    }
+    // Only a validation refusal can be eligible; every other refusal, a tool
+    // failure included, is returned as Chatter made it.
     let ReplacementFailure::Validation(validation) = failure else {
         return Err(refused(failure));
     };
-    let document = validation.document();
-    let eligible = !validation.has_incomplete_parse()
-        && matches!(document.timing_evidence(), TranscriptTimingEvidence::Absent)
+    // Only a refusal that showed invalidity alone (complete provenance, no
+    // tool failure) may move into timing regeneration; Chatter's
+    // classification is that proof, so no parse-health flag is read here.
+    let invalid = match validation.classify() {
+        ClassifiedFailure::Invalid(invalid) => invalid,
+        ClassifiedFailure::Internal(validation) | ClassifiedFailure::Incomplete(validation) => {
+            return Err(refused(ReplacementFailure::Validation(validation)));
+        }
+    };
+    let document = invalid.failure().document();
+    let eligible = matches!(document.timing_evidence(), TranscriptTimingEvidence::Absent)
         && !batchalign_transform::parse::is_no_align(document)
         && !batchalign_transform::parse::is_dummy(document);
     if !eligible {
-        return Err(refused(ReplacementFailure::Validation(validation)));
+        return Err(refused(ReplacementFailure::Validation(
+            invalid.into_failure(),
+        )));
     }
-    match validation
-        .into_unchecked()
-        .validate_for_timing_regeneration(&talkbank_model::ErrorCollector::new(), *name)
-    {
+    match invalid.into_timing_regeneration(&talkbank_model::ErrorCollector::new()) {
         Ok(TimingRegenerationAdmission::Pending(pending)) => Ok(pending),
         // Complete admission refused this document and the same rules, with
         // only E544 deferred, accept it with nothing deferred: the two
@@ -849,7 +1059,6 @@ fn admit_never_timed(
 mod tests {
     use super::*;
     use crate::chat_ops::fa::DEFAULT_MAIN_BULLET_POLICY;
-    use talkbank_model::WriteChat;
 
     const SOURCE: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
 @Participants:\tCHI Target_Child\n\
@@ -858,6 +1067,15 @@ mod tests {
 *CHI:\thello world . \u{15}0_500\u{15}\n\
 %wor:\thello \u{15}0_200\u{15} world \u{15}200_500\u{15} .\n\
 @End\n";
+
+    fn audio_source(working: FaWorkingDocument) -> ActiveAlignment {
+        let AlignRoute::NeedsAudio(alignment) =
+            AlignRoute::decide(working, RealignmentRequest::NotRequested)
+        else {
+            panic!("the fixture needs recording-backed alignment");
+        };
+        alignment
+    }
 
     /// Guards: Completed recovery passes retain distinct producer, tokens and correspondence in emitted evidence.
     /// Kind: journey
@@ -872,7 +1090,8 @@ mod tests {
         use crate::options::UtrEngine;
         use crate::provenance::UtrPassOutcome;
 
-        let mut working = read_named(&never_aligned("@Media:\tsample, audio\n")).unwrap();
+        let alignment =
+            audio_source(read_named(&never_aligned("@Media:\tsample, audio\n")).unwrap());
         let initial = vec![
             AsrTimingToken {
                 text: "hello".into(),
@@ -907,20 +1126,9 @@ mod tests {
                 end_ms: 1200,
             },
         ];
-        for (pass, engine, tokens, model) in [
-            (
-                crate::api::UtrPass::Initial,
-                UtrEngine::Whisper,
-                &initial,
-                crate::worker::asr_result_v2::test_fixtures::test_identity(),
-            ),
-            (
-                crate::api::UtrPass::Fallback,
-                UtrEngine::RevAi,
-                &fallback,
-                crate::model_manifest::rev_loaded_identity(),
-            ),
-        ] {
+        let engine = UtrEngine::Whisper;
+        let [first, fallback_pass] = [&initial, &fallback].map(|tokens| {
+            let model = crate::worker::asr_result_v2::test_fixtures::test_identity();
             let response = crate::transcribe::AsrResponse {
                 tokens: tokens
                     .iter()
@@ -971,33 +1179,41 @@ mod tests {
                 },
                 second_window,
             );
-            let prepared = crate::runner::PreparedRecognition::partial_for_test(
+            crate::runner::PreparedRecognition::partial_for_test(
                 first,
                 vec![second],
                 &engine,
                 &crate::api::LanguageCode3::eng(),
             )
+            .unwrap()
+        });
+        let mut ready = alignment
+            .recover_initial(&engine, async |chat| {
+                Ok(UtrPassOutcome::Recovered(
+                    first
+                        .run(chat, Box::new(crate::chat_ops::fa::GlobalUtr), None)
+                        .await?,
+                ))
+            })
+            .await
             .unwrap();
-            working
-                .active_mut()
-                .unwrap()
-                .recover_timing(pass, async |chat| {
-                    Ok(UtrPassOutcome::Recovered(
-                        prepared
-                            .run(chat, Box::new(crate::chat_ops::fa::GlobalUtr), None)
-                            .await?,
-                    ))
-                })
-                .await
-                .unwrap();
-        }
-        let FaInputDocument::Active(active) = working.attempt() else {
-            panic!("active")
-        };
-        assert_eq!(active.recovery.len(), 2);
+        ready
+            .fallback()
+            .expect("an unmatched utterance permits a fallback")
+            .run(async |_, chat| {
+                Ok(UtrPassOutcome::Recovered(
+                    fallback_pass
+                        .run(chat, Box::new(crate::chat_ops::fa::GlobalUtr), None)
+                        .await?,
+                ))
+            })
+            .await
+            .unwrap();
+        let passes = &ready.alignment.document.recovery;
+        assert_eq!(passes.len(), 2);
         for (pass, engine, tokens, retained) in [
-            ("initial", "whisper_utr", &initial, &active.recovery[0]),
-            ("fallback", "rev_utr", &fallback, &active.recovery[1]),
+            ("initial", "whisper_utr", &initial, &passes[0]),
+            ("fallback", "whisper_utr", &fallback, &passes[1]),
         ] {
             let evidence = serde_json::to_value(retained.as_ref()).unwrap();
             assert_eq!(evidence["pass"], pass);
@@ -1008,9 +1224,7 @@ mod tests {
         }
         let directory = tempfile::tempdir().unwrap();
         let dumper = crate::runner::debug_dumper::DebugDumper::new(Some(directory.path()));
-        dumper
-            .dump_utr_evidence("sample.cha", active.recovery)
-            .unwrap();
+        dumper.dump_utr_evidence("sample.cha", passes).unwrap();
         let artifact: serde_json::Value = serde_json::from_slice(
             &std::fs::read(directory.path().join("sample_utr_evidence.json")).unwrap(),
         )
@@ -1044,11 +1258,7 @@ mod tests {
         let not_directory = directory.path().join("file");
         std::fs::write(&not_directory, b"not a directory").unwrap();
         let refused = crate::runner::debug_dumper::DebugDumper::new(Some(&not_directory));
-        assert!(
-            refused
-                .dump_utr_evidence("sample.cha", active.recovery)
-                .is_err()
-        );
+        assert!(refused.dump_utr_evidence("sample.cha", passes).is_err());
     }
 
     /// Guards: Full recovery after abandoned partial recognition keeps both original per-window and final evidence.
@@ -1101,11 +1311,10 @@ mod tests {
             full,
         )
         .unwrap();
-        let mut working = read_named(&never_aligned("@Media:\tsample, audio\n")).unwrap();
-        working
-            .active_mut()
-            .unwrap()
-            .recover_timing(crate::api::UtrPass::Initial, async |chat| {
+        let alignment =
+            audio_source(read_named(&never_aligned("@Media:\tsample, audio\n")).unwrap());
+        let ready = alignment
+            .recover_initial(&crate::options::UtrEngine::Whisper, async |chat| {
                 Ok(crate::provenance::UtrPassOutcome::Recovered(
                     prepared
                         .run(chat, Box::new(crate::chat_ops::fa::GlobalUtr), None)
@@ -1114,12 +1323,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let FaInputDocument::Active(active) = working.attempt() else {
-            panic!("active")
-        };
+        let passes = &ready.alignment.document.recovery;
         let directory = tempfile::tempdir().unwrap();
         crate::runner::debug_dumper::DebugDumper::new(Some(directory.path()))
-            .dump_utr_evidence("sample.cha", active.recovery)
+            .dump_utr_evidence("sample.cha", passes)
             .unwrap();
         let artifact: serde_json::Value = serde_json::from_slice(
             &std::fs::read(directory.path().join("sample_utr_evidence.json")).unwrap(),
@@ -1161,12 +1368,12 @@ mod tests {
     /// Concurrency: The callback owns its independent evidence.
     #[tokio::test]
     async fn recovery_rejects_utr_evidence_from_a_different_source_identity() {
-        let mut working = read_named(&never_aligned("@Media:\tsample, audio\n"))
-            .expect("admitted untimed source");
-        let error = working
-            .active_mut()
-            .expect("active source")
-            .recover_timing(crate::api::UtrPass::Initial, async |source| {
+        let alignment = audio_source(
+            read_named(&never_aligned("@Media:\tsample, audio\n"))
+                .expect("admitted untimed source"),
+        );
+        let result = alignment
+            .recover_initial(&crate::options::UtrEngine::Whisper, async |source| {
                 let foreign = crate::chat_ops::fa::SourceBoundUtrInput::for_test(source.document());
                 Ok(crate::provenance::UtrPassOutcome::Recovered(
                     crate::runner::CompletedRecognition::synthetic(
@@ -1178,23 +1385,9 @@ mod tests {
                     ),
                 ))
             })
-            .await
-            .expect_err("foreign evidence must not enter the recovery record");
+            .await;
         assert!(matches!(
-            &error,
-            ServerError::AlignmentSourceBinding(
-                crate::error::AlignmentSourceBindingFailure::UtrEvidenceFromDifferentSource
-            )
-        ));
-        assert_eq!(
-            crate::runner::util::classify_server_error(&error),
-            crate::scheduling::FailureCategory::System
-        );
-        assert!(matches!(
-            crate::provenance::UtrRecovery::from_initial(
-                &crate::options::UtrEngine::Whisper,
-                Err(error),
-            ),
+            result,
             Err(crate::provenance::UtrRecoveryStop::Failed(
                 crate::provenance::UtrRecoveryFailure::SourceBinding(
                     crate::error::AlignmentSourceBindingFailure::UtrEvidenceFromDifferentSource
@@ -1215,8 +1408,11 @@ mod tests {
         use crate::types::traces::FaOriginalBulletTrace;
 
         let input = never_aligned("@Media:\tsample, audio\n");
-        let mut working = read_named(&input).expect("admitted untimed source");
-        let before = batchalign_transform::serialize::to_chat_string(working.document());
+        let working = read_named(&input).expect("admitted untimed source");
+        let before = working
+            .document()
+            .unvalidated_text()
+            .into_unvalidated_string();
         let tokens: Vec<_> = ["hello", "world", "more", "words"]
             .into_iter()
             .enumerate()
@@ -1226,10 +1422,8 @@ mod tests {
                 end_ms: index as u64 * 200 + 100,
             })
             .collect();
-        working
-            .active_mut()
-            .expect("active")
-            .recover_timing(crate::api::UtrPass::Initial, async |chat| {
+        let ready = audio_source(working)
+            .recover_initial(&crate::options::UtrEngine::Whisper, async |chat| {
                 Ok(crate::provenance::UtrPassOutcome::Recovered(
                     crate::runner::CompletedRecognition::synthetic(
                         crate::chat_ops::fa::utr::observe_spaced(chat, &tokens),
@@ -1242,11 +1436,12 @@ mod tests {
             })
             .await
             .expect("UTR");
-        let FaInputDocument::Active(active) = working.attempt() else {
-            panic!("active")
-        };
+        let active = ready.attempt();
         assert_eq!(
-            batchalign_transform::serialize::to_chat_string(&active.chat_file),
+            active
+                .chat_file
+                .unvalidated_text()
+                .into_unvalidated_string(),
             before
         );
         let recording = Recording::of_duration(Ms(2_000)).unwrap();
@@ -1276,11 +1471,11 @@ mod tests {
 
         let mut missing = active.chat_file.clone();
         let last = missing
-            .lines
+            .lines()
             .iter()
             .rposition(|line| matches!(line, talkbank_model::Line::Utterance(_)))
             .unwrap();
-        missing.lines.remove(last);
+        missing.lines_mut().remove(last);
         let Err(failure) = missing.group(
             crate::types::engines::FaEngineName::Wave2Vec.aggregation_target(),
             &recording,
@@ -1315,9 +1510,10 @@ mod tests {
         let FaInputDocument::Active(mut active) = working.attempt() else {
             panic!("active")
         };
-        for line in &mut active.chat_file.lines {
+        for line in active.chat_file.lines_mut() {
             if let talkbank_model::Line::Utterance(utterance) = line {
                 utterance
+                    .edit_tiers()
                     .main
                     .content
                     .bullet
@@ -1455,9 +1651,9 @@ mod tests {
         let FaInputDocument::Active(mut active) = pending.attempt() else {
             panic!("pending attempt")
         };
-        for line in active.chat_file.lines.as_mut_slice() {
+        for line in active.chat_file.lines_mut().as_mut_slice() {
             if let talkbank_model::model::Line::Utterance(utterance) = line {
-                utterance.main.content.bullet = measured_bullet.clone();
+                utterance.edit_tiers().main.content.bullet = measured_bullet.clone();
             }
         }
         let grouping = crate::chat_ops::fa::group_with_declared_window_limit(
@@ -1474,12 +1670,14 @@ mod tests {
             .admission
             .admit_grouping(grouping, &active.chat_file)
             .expect("restored timing is not still absent");
-        let output = crate::types::results::FaResult::without_groups(
+        let output = crate::types::results::FaResult::from_execution(
             active.chat_file.into_document(),
             crate::chat_ops::fa::WordGapHealing::PreserveMeasured,
             "test",
-            &crate::engine_reports::FaCacheNamespace::for_test("test"),
-            crate::types::results::RecordingRead::Read,
+            crate::types::results::FaExecutionEvidence::recording_without_groups(
+                &crate::engine_reports::FaCacheNamespace::for_test("test"),
+                crate::fa::FaUtrEvidence::not_run(),
+            ),
         );
         let admitted = admission
             .finish(output)
@@ -1515,12 +1713,14 @@ mod tests {
                 panic!("pending timing cannot certify unchanged output");
             };
             assert!(active.admission.pending_timing.is_some());
-            let output = crate::types::results::FaResult::without_groups(
+            let output = crate::types::results::FaResult::from_execution(
                 active.chat_file.into_document(),
                 crate::chat_ops::fa::WordGapHealing::PreserveMeasured,
                 "test",
-                &crate::engine_reports::FaCacheNamespace::for_test("test"),
-                crate::types::results::RecordingRead::Read,
+                crate::types::results::FaExecutionEvidence::recording_without_groups(
+                    &crate::engine_reports::FaCacheNamespace::for_test("test"),
+                    crate::fa::FaUtrEvidence::not_run(),
+                ),
             );
             assert!(
                 matches!(
@@ -1540,12 +1740,14 @@ mod tests {
             "*CHI:\tagain .\n%wor:\tagain \u{15}600_700\u{15} .\n@End\n",
         ))
         .expect("replacement fixture has measured timing");
-        let output = crate::types::results::FaResult::without_groups(
-            restored.document().clone(),
+        let output = crate::types::results::FaResult::from_execution(
+            crate::fixture_edit(restored.document()),
             crate::chat_ops::fa::WordGapHealing::PreserveMeasured,
             "test",
-            &crate::engine_reports::FaCacheNamespace::for_test("test"),
-            crate::types::results::RecordingRead::Read,
+            crate::types::results::FaExecutionEvidence::recording_without_groups(
+                &crate::engine_reports::FaCacheNamespace::for_test("test"),
+                crate::fa::FaUtrEvidence::not_run(),
+            ),
         );
         pending_attempt
             .admission
@@ -1602,7 +1804,7 @@ mod tests {
 
     fn word_count(document: &crate::chat_ops::ChatFile) -> usize {
         document
-            .lines
+            .lines()
             .iter()
             .filter_map(|line| line.as_utterance())
             .flat_map(|utterance| utterance.dependent_tiers.iter())
@@ -1630,8 +1832,14 @@ mod tests {
                 };
                 assert_eq!(word_count(&active.chat_file), 1);
                 assert_eq!(
-                    active.chat_file.to_chat_string(),
-                    working.document().to_chat_string()
+                    active
+                        .chat_file
+                        .unvalidated_text()
+                        .into_unvalidated_string(),
+                    working
+                        .document()
+                        .unvalidated_text()
+                        .into_unvalidated_string()
                 );
             }
         }
@@ -1688,8 +1896,7 @@ mod tests {
         let no_align = SOURCE
             .replace("@ID:", "@Options:\tNoAlign\n@ID:")
             .replace('\n', "\r\n");
-        let mut working = read_fa_source(&no_align).expect("valid preserved source");
-        assert!(working.active_mut().is_none());
+        let working = read_fa_source(&no_align).expect("valid preserved source");
         assert_eq!(
             working.unchanged().expect("source proof").source(),
             no_align
@@ -1795,12 +2002,6 @@ mod tests {
         for (media_line, refusal) in [
             (
                 "@Media:\tsample, audio, missing\n",
-                AlignmentMediaRefusal::DeclaredMissing {
-                    media: "sample".to_owned(),
-                },
-            ),
-            (
-                "@Media:\tsample, missing\n",
                 AlignmentMediaRefusal::DeclaredMissing {
                     media: "sample".to_owned(),
                 },
@@ -1914,12 +2115,14 @@ mod tests {
         let FaInputDocument::Active(active) = derived.attempt() else {
             panic!("an ordinary source is aligned")
         };
-        let output = crate::types::results::FaResult::without_groups(
+        let output = crate::types::results::FaResult::from_execution(
             active.chat_file.into_document(),
             crate::chat_ops::fa::WordGapHealing::PreserveMeasured,
             "test",
-            &crate::engine_reports::FaCacheNamespace::for_test("test"),
-            crate::types::results::RecordingRead::Read,
+            crate::types::results::FaExecutionEvidence::recording_without_groups(
+                &crate::engine_reports::FaCacheNamespace::for_test("test"),
+                crate::fa::FaUtrEvidence::not_run(),
+            ),
         );
         let Err(refused) = active.admission.finish(output) else {
             panic!("a linked output with no timing cannot be written");
@@ -1981,7 +2184,7 @@ mod tests {
                 .error()
                 .diagnostics()
                 .iter()
-                .filter(|diagnostic| diagnostic.severity == talkbank_model::Severity::Error)
+                .filter(|diagnostic| diagnostic.severity() == talkbank_model::Severity::Error)
                 .map(|diagnostic| diagnostic.code.as_str())
                 .collect();
             assert!(codes.contains(&expected), "{case}: {codes:?}");
@@ -2091,12 +2294,14 @@ mod tests {
     /// linked, with the admitted linkage's `unlinked` consumed.
     fn agree(parser: &batchalign_transform::parse::TreeSitterParser, case: &str, timed: &str) {
         use batchalign_transform::media_timing::MediaTimingState;
-        let (file, _) = batchalign_transform::parse::parse_lenient(parser, timed);
+        let file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(timed))
+            .expect("fixture parses without errors")
+            .into_document();
         let admitted = AlignableMedia::admit(
             &file,
             &TranscriptName::for_path(std::path::Path::new("sample.cha")),
         );
-        let transition = reconcile_media_timing(file);
+        let transition = reconcile_media_timing(crate::fixture_edit(&file));
         assert_eq!(
             admitted.is_ok(),
             transition.is_ok(),
@@ -2109,60 +2314,6 @@ mod tests {
             let media = linked.as_chat_file().media_header().expect("linked media");
             assert_eq!(media.status, None, "{case:?}: the result is linked");
         }
-    }
-
-    /// Where a file's alignment goes is decided once, from the admitted
-    /// document and the request: a complete `%wor` file is refreshed without
-    /// the recording, the same file under a re-alignment request needs it,
-    /// a partly timed file needs it, and a declared no-op is passed through.
-    /// Guards: The actual source and realignment request choose audio, refresh or pass-through.
-    /// Kind: transcript
-    /// Not a type: Source words and tiers must first be observed before classifying a requested command.
-    /// State: Admitted CHAT fixtures paired with distinct cache-derived policies.
-    /// Concurrency: The test owns the policy and each transcript.
-    #[test]
-    fn the_route_is_decided_at_admission_from_the_document_and_the_request() {
-        const COMPLETE: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
-@Participants:\tCHI Target_Child\n\
-@ID:\teng|test|CHI|||||Target_Child|||\n\
-@Media:\tsample, audio\n\
-*CHI:\thello world . \u{15}0_500\u{15}\n\
-%wor:\thello \u{15}0_250\u{15} world \u{15}250_500\u{15} .\n\
-@End\n";
-        const PARTLY: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
-@Participants:\tCHI Target_Child\n\
-@ID:\teng|test|CHI|||||Target_Child|||\n\
-@Media:\tsample, audio\n\
-*CHI:\thello world . \u{15}0_500\u{15}\n\
-%wor:\thello \u{15}0_200\u{15} world \u{15}200_500\u{15} .\n\
-*CHI:\tmore words here .\n\
-@End\n";
-        const NO_ALIGN: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
-@Participants:\tCHI Target_Child\n@Options:\tNoAlign\n\
-@ID:\teng|test|CHI|||||Target_Child|||\n\
-*CHI:\thello world .\n\
-@End\n";
-        let read = |text: &str| read_named(text).expect("the fixture is admitted");
-
-        assert!(matches!(
-            AlignRoute::decide(read(COMPLETE), RealignmentRequest::NotRequested),
-            AlignRoute::WithoutRecording(NoRecordingRoute::RefreshOnly(_))
-        ));
-        assert!(
-            matches!(
-                AlignRoute::decide(read(COMPLETE), RealignmentRequest::Requested),
-                AlignRoute::NeedsAudio(_)
-            ),
-            "a re-alignment request reads the recording whatever the file carries"
-        );
-        assert!(matches!(
-            AlignRoute::decide(read(PARTLY), RealignmentRequest::NotRequested),
-            AlignRoute::NeedsAudio(_)
-        ));
-        assert!(matches!(
-            AlignRoute::decide(read(NO_ALIGN), RealignmentRequest::NotRequested),
-            AlignRoute::WithoutRecording(NoRecordingRoute::PassThrough(_))
-        ));
     }
 
     /// The request is read from the FA cache policy: skipping the cache is

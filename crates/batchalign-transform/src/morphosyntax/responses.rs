@@ -205,7 +205,7 @@ impl MatchedMorphosyntaxResponses {
             usize,
             &mut talkbank_model::model::Utterance,
         > = chat
-            .lines
+            .lines_mut()
             .as_mut_slice()
             .iter_mut()
             .enumerate()

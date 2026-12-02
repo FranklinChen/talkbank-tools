@@ -160,10 +160,16 @@ fn case() -> impl Strategy<Value = Case> {
 
 /// A `%mor` item of `chunks` chunks.
 fn item(stem: String, chunks: usize) -> Mor {
-    let word = Mor::new(MorWord::new(PosCategory::new("noun"), MorStem::new(stem)));
+    let word = Mor::new(MorWord::new(
+        PosCategory::new("noun").expect("fixture PosCategory"),
+        MorStem::new(stem).expect("fixture MorStem"),
+    ));
     match chunks {
         1 => word,
-        _ => word.with_post_clitic(MorWord::new(PosCategory::new("pron"), MorStem::new("cl"))),
+        _ => word.with_post_clitic(MorWord::new(
+            PosCategory::new("pron").expect("fixture PosCategory"),
+            MorStem::new("cl").expect("fixture MorStem"),
+        )),
     }
 }
 
@@ -247,19 +253,23 @@ fn production(case: &Case) -> Written {
         .iter()
         .enumerate()
         .map(|(at, &parent)| {
-            GrammaticalRelation::new(
-                at + 1,
-                parent,
+            GrammaticalRelation::from_numbers(
+                u32::try_from(at + 1).expect("fixture index"),
+                u32::try_from(parent).expect("fixture head"),
                 talkbank_model::GrammaticalRelationType::new(label(parent))
                     .expect("valid fixture relation"),
             )
+            .expect("fixture relation")
         })
         .collect();
-    relations.push(GrammaticalRelation::new(
-        host_chunks + 1,
-        host_root,
-        talkbank_model::GrammaticalRelationType::new("PUNCT").expect("valid fixture relation"),
-    ));
+    relations.push(
+        GrammaticalRelation::from_numbers(
+            u32::try_from(host_chunks + 1).expect("fixture index"),
+            u32::try_from(host_root).expect("fixture head"),
+            talkbank_model::GrammaticalRelationType::new("PUNCT").expect("valid fixture relation"),
+        )
+        .expect("fixture relation"),
+    );
     let mut mor = MorTier::new_mor(
         Location::Unlocated,
         mors,
@@ -267,7 +277,10 @@ fn production(case: &Case) -> Written {
             location: Location::Unlocated,
         },
     );
-    let mut gra = GraTier::new_gra(Location::Unlocated, relations);
+    let mut gra = GraTier::new_gra(
+        Location::Unlocated,
+        talkbank_model::model::NonEmptyVec::try_from(relations).expect("a host tree has relations"),
+    );
 
     let source_word = |offset: usize| MorItemIndex::new(case.start + offset);
     let attachment = match case.planned {
@@ -292,12 +305,13 @@ fn production(case: &Case) -> Written {
         .iter()
         .enumerate()
         .map(|(at, &parent)| {
-            GrammaticalRelation::new(
-                at + 1,
-                parent,
+            GrammaticalRelation::from_numbers(
+                u32::try_from(at + 1).expect("fixture index"),
+                u32::try_from(parent).expect("fixture head"),
                 talkbank_model::GrammaticalRelationType::new(label(parent))
                     .expect("valid fixture relation"),
             )
+            .expect("fixture relation")
         })
         .collect();
 
@@ -315,7 +329,13 @@ fn production(case: &Case) -> Written {
         applied,
         gra.relations()
             .iter()
-            .map(|r| (r.index, r.head, r.relation.as_str().to_owned()))
+            .map(|r| {
+                (
+                    r.index().as_usize(),
+                    usize::try_from(r.head().as_raw()).expect("head fits usize"),
+                    r.relation().as_str().to_owned(),
+                )
+            })
             .collect(),
     ))
 }

@@ -1,6 +1,7 @@
 //! ASR and dedicated speaker inference stages.
 
 use super::*;
+use crate::transcribe::donor::{AsrAudioObservation, AudioEvidencePolicy};
 
 pub(super) async fn stage_asr_infer<'a>(
     mut ctx: TranscribePipelineContext<'a, PendingAsr>,
@@ -33,7 +34,7 @@ pub(super) async fn stage_asr_infer<'a>(
                 }
                 NonRevAsrBackend::Worker(_) | NonRevAsrBackend::RustWhisperRs => None,
             };
-            infer_asr(
+            let inferred = infer_asr(
                 ctx.services.pool,
                 &AsrInferParams {
                     backend,
@@ -45,9 +46,12 @@ pub(super) async fn stage_asr_infer<'a>(
                     extras: &ctx.opts.engine_extras,
                     gpu: &ctx.opts.gpu_models(),
                     decode_budget,
+                    audio_evidence: AudioEvidencePolicy::for_debug(ctx.dumper.is_enabled()),
                 },
             )
-            .await?
+            .await?;
+            ctx.evidence.asr_audio = inferred.audio;
+            inferred.response
         }
         crate::transcribe::AsrInference::RevAi { language } => {
             let provider_media = PreparedRevProviderMedia::from_source(ctx.audio_path)
@@ -68,13 +72,14 @@ pub(super) async fn stage_asr_infer<'a>(
             )
             .await
             .map_err(rev_asr_resolution_error_to_server_error)?;
-            let trace = resolution.trace(RevAsrProjectionRevision::AsrResponseV1);
             if ctx.dumper.is_enabled() {
+                let trace = resolution.trace(RevAsrProjectionRevision::AsrResponseV1);
                 ctx.dumper
-                    .dump_rev_evidence(ctx.audio_path.to_string_lossy().as_ref(), &trace)
+                    .dump_rev_evidence(ctx.debug_source().as_ref(), &trace)
                     .map_err(|error| ServerError::Persistence(error.to_string()))?;
+                ctx.evidence.rev = Some(trace);
             }
-            ctx.rev_evidence = Some(trace);
+            ctx.evidence.asr_audio = AsrAudioObservation::HostedDecodeUnobserved;
             match resolution.source() {
                 RevAsrEvidenceSource::Replayed => {
                     info!(
@@ -160,18 +165,22 @@ pub(super) async fn stage_speaker_diarization<P: TranscribePlan>(
             backend: speaker_backend,
             expected_speakers,
             cache_policy,
+            audio_evidence: AudioEvidencePolicy::for_debug(ctx.dumper.is_enabled()),
         },
     )
     .await?;
-    let evidence_identity = ctx.audio_path.to_string_lossy().into_owned();
-    let trace = resolution.trace();
-    ctx.dumper
-        .dump_speaker_evidence(&evidence_identity, &trace)
-        .map_err(|error| {
-            ServerError::Persistence(format!(
-                "could not retain requested speaker evidence trace for {evidence_identity}: {error}"
-            ))
-        })?;
+    let evidence_identity = ctx.debug_source().into_owned();
+    if ctx.dumper.is_enabled() {
+        let trace = resolution.trace();
+        ctx.dumper
+            .dump_speaker_evidence(&evidence_identity, &trace)
+            .map_err(|error| {
+                ServerError::Persistence(format!(
+                    "could not retain requested speaker evidence trace for {evidence_identity}: {error}"
+                ))
+            })?;
+        ctx.evidence.speaker = Some(trace);
+    }
     let num_segments = resolution.segments().len();
     match resolution.source() {
         SpeakerEvidenceSource::ReplayedDerived => {

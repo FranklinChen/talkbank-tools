@@ -306,7 +306,7 @@ fn build_named_asr_transcript(
         }
 
         utterance_descs.push(UtteranceDesc {
-            speaker: speaker_id,
+            speaker: super::UtteranceSpeaker::from_asr(speaker_id, utterance.speaker),
             // Word-level utterances take their span from their words, and
             // their end travels as the field it is.
             body: UtteranceBody::Words {
@@ -394,6 +394,7 @@ fn validate_asr_word(
         text,
         timing,
         kind: word.kind,
+        ancestry: word.ancestry.clone(),
     };
 
     let lang_errors =

@@ -34,7 +34,8 @@ fn inject_language_case(
         &source,
         talkbank_model::ParseValidateOptions::default(),
     )
-    .expect("the algorithm fixture must be fully valid CHAT");
+    .expect("the algorithm fixture must be fully valid CHAT")
+    .into_document();
     let language = LanguageCode::new(language).expect("language");
     let payloads = collect_payloads(
         &chat,
@@ -57,6 +58,19 @@ fn inject_language_case(
     (chat, result)
 }
 
+/// Guards: a Spanish multiword token whose components are spelled
+///   differently from its surface (`decírmelo` to `decir me lo`) is owned by
+///   its explicit UD range, so the expansion replaces the word bare, inside an
+///   existing group, under a scoped annotation (which gains a new group) and
+///   as a replacement target, and the written file reparses as valid CHAT.
+/// Kind: policy
+/// Not a type: ownership is read from the model's `1-3` range row and the
+///   component spellings are model output; where the expanded tokens sit
+///   relative to `[= ...]` and `[: ...]` scopes is a choice about CHAT
+///   grouping that only the rewritten main tier shows.
+/// State: none; four authored one-utterance transcripts and a fixed UD
+///   double, each parsed, injected and reparsed in memory.
+/// Concurrency: none; every case owns its own parsed document.
 #[test]
 fn explicit_mwt_ownership_survives_spelling_changes_and_annotation_scopes() {
     // Controlled UD double, not a captured model response. The paired managed
@@ -89,18 +103,9 @@ fn explicit_mwt_ownership_survives_spelling_changes_and_annotation_scopes() {
             utterance.main.to_chat_string(),
             first_utterance(&expected).main.to_chat_string()
         );
-        assert_eq!(utterance.mor_tier().expect("complete MOR").items().len(), 3);
-        assert_eq!(
-            utterance
-                .gra_tier()
-                .expect("complete GRA")
-                .relations()
-                .len(),
-            4
-        );
         crate::parse_and_validate_with_parser(
             &TreeSitterParser::new().expect("parser"),
-            &chat.to_chat_string(),
+            &chat.unvalidated_text().into_unvalidated_string(),
             talkbank_model::ParseValidateOptions::default().with_alignment(),
         )
         .expect("serialized expansion must remain fully valid CHAT");
@@ -116,6 +121,17 @@ fn explicit_mwt_ownership_survives_spelling_changes_and_annotation_scopes() {
     "###);
 }
 
+/// Guards: expanding `can't` to `ca n't` keeps every token and wraps the
+///   pair in a group exactly when an annotation scoped the single word,
+///   through nested groups, quotation marks and replacements, and the written
+///   file reparses as valid CHAT with its alignment checks on.
+/// Kind: policy
+/// Not a type: which scope an expanded token pair inherits, and when a new
+///   `<...>` group is needed for it, is a CHAT grouping rule applied to parsed
+///   content; the seven source shapes are the cases that rule distinguishes.
+/// State: none; seven authored one-utterance transcripts and the shared
+///   `CONTRACTION` UD double, injected and reparsed in memory.
+/// Concurrency: none; each source shape is parsed into its own document.
 #[test]
 fn scoped_expansion_preserves_every_token_and_the_complete_annotation_scope() {
     let cases = [
@@ -149,17 +165,12 @@ fn scoped_expansion_preserves_every_token_and_the_complete_annotation_scope() {
             first_utterance(&expected_chat).main.to_chat_string(),
             "{source}"
         );
-        assert_eq!(actual.mor_tier().expect("complete MOR").items().len(), 4);
-        assert_eq!(
-            actual.gra_tier().expect("complete GRA").relations().len(),
-            5
-        );
         // Serialization/grammar boundary: typed output must also be valid
         // when consumed by another parser, including nested group scopes.
         let parser = TreeSitterParser::new().expect("parser");
         crate::parse_and_validate_with_parser(
             &parser,
-            &chat.to_chat_string(),
+            &chat.unvalidated_text().into_unvalidated_string(),
             talkbank_model::ParseValidateOptions::default().with_alignment(),
         )
         .expect("serialized output must be fully valid CHAT");

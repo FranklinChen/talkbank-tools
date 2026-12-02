@@ -34,7 +34,7 @@ pub use bridge::{
 };
 pub use schema::{
     DescribedTiming, ParticipantDesc, TranscriptDescription, TranscriptLanguages, UtteranceBody,
-    UtteranceDesc, WordDesc,
+    UtteranceDesc, UtteranceSpeaker, WordDesc,
 };
 pub use utterances::tag_marker_separator;
 
@@ -63,6 +63,17 @@ pub enum BuildChatError {
     /// words), carried as the model's refusal rather than unwrapped.
     #[error("a dropped-token comment rendered blank")]
     BlankComment,
+
+    /// A record's comment could not be written as a `%com` tier: its text
+    /// holds structural CHAT syntax (a line break or a media delimiter),
+    /// carried as the model's refusal rather than unwrapped.
+    #[error("comment {comment:?} cannot be written as a %com tier: {reason}")]
+    UnwritableComment {
+        /// The rendered comment the model refused.
+        comment: String,
+        /// Why the model refused it.
+        reason: talkbank_model::model::InvalidBulletText,
+    },
 
     /// An utterance body could not be parsed as CHAT.
     #[error("failed to parse utterance for speaker {speaker}: {message}")]
@@ -115,6 +126,8 @@ pub struct BuiltChat {
     pub file: ChatFile,
     /// The utterances written with a synthesized terminator, in order.
     pub synthesized_ends: Vec<SynthesizedEnd>,
+    /// Source mappings owned by the word emitter.
+    pub ancestry: EmittedWordAncestry,
 }
 
 impl BuiltChat {
@@ -122,6 +135,46 @@ impl BuiltChat {
     #[must_use]
     pub fn into_file(self) -> ChatFile {
         self.file
+    }
+}
+
+/// The emitter's mapping from in-memory word IDs to their producer evidence.
+/// CHAT serialization does not include these IDs; consumers get coordinates
+/// in the final main tiers instead.
+#[derive(Debug, Default)]
+pub struct EmittedWordAncestry(Vec<EmittedWordSource>);
+
+/// Producer evidence for a surviving word, carried through later CHAT transforms.
+#[derive(Debug)]
+pub struct EmittedWordSource {
+    tokens: crate::asr_postprocess::PreparedTokenAncestry,
+    speaker: Option<crate::asr_postprocess::SpeakerIndex>,
+}
+
+impl EmittedWordSource {
+    /// The original prepared token addresses.
+    #[must_use]
+    pub fn tokens(&self) -> &[crate::asr_postprocess::PreparedTokenAddress] {
+        self.tokens.sources()
+    }
+
+    /// The actual producer speaker index used when assembling this word's tier.
+    #[must_use]
+    pub const fn speaker(&self) -> Option<crate::asr_postprocess::SpeakerIndex> {
+        self.speaker
+    }
+}
+
+impl EmittedWordAncestry {
+    /// Look up the evidence for this exact emitted word, including after a
+    /// transform has moved it to a different utterance.
+    #[must_use]
+    pub fn get(&self, word: &talkbank_model::model::Word) -> Option<&EmittedWordSource> {
+        word.word_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix("ba3-transcribe:"))
+            .and_then(|ordinal| ordinal.parse::<usize>().ok())
+            .and_then(|ordinal| self.0.get(ordinal))
     }
 }
 
@@ -159,6 +212,7 @@ pub fn build_chat(desc: TranscriptDescription) -> Result<BuiltChat, BuildChatErr
     let utterances::BuiltUtterances {
         lines: utterances,
         synthesized_ends,
+        ancestry,
     } = build_utterance_lines(desc, &parser)?;
     // The built LINES are what decides, not the described utterances: a
     // description can carry words that all reduce to nothing, and it is the
@@ -177,5 +231,6 @@ pub fn build_chat(desc: TranscriptDescription) -> Result<BuiltChat, BuildChatErr
     Ok(BuiltChat {
         file: ChatFile::new(lines),
         synthesized_ends,
+        ancestry,
     })
 }

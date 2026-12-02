@@ -209,7 +209,7 @@ flowchart TD
 
     Mode -->|"Preserve"| MapMerge["map_ud_sentence()\n(talkbank-transform/src/morphosyntax/sentence_mapping.rs:77)"]
     MapMerge --> InjectP["inject_morphosyntax()\n(talkbank-transform/src/inject.rs)"]
-    InjectP --> Serial["to_chat_string()\n(talkbank-transform/src/serialize.rs)"]
+    InjectP --> Serial["validate, then WriteChat\n(the valid file's writer)"]
 
     Mode -->|"StanzaRetokenize"| MapExp["map_ud_sentence_expanded()\n(batchalign-transform/src/morphosyntax/sentence_mapping.rs)"]
     MapExp --> Retok["retokenize_utterance()\n(batchalign-transform/src/retokenize.rs)"]
@@ -362,7 +362,7 @@ flowchart TD
         R_Exp --> R_Retok["retokenize_utterance()\n(crates/batchalign-transform/src/retokenize.rs)"]
         R_Merge --> R_Inject["inject_morphosyntax()\n(crates/batchalign-transform/src/inject.rs)"]
         R_Retok --> R_Inject
-        R_Inject --> R_Ser["to_chat_string()\n(../chatter/crates/talkbank-transform/src/serialize.rs)"]
+        R_Inject --> R_Ser["validate, then WriteChat\n(the valid file's writer)"]
     end
 ```
 

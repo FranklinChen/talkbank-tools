@@ -232,7 +232,7 @@ fn structural_check(
         return Ok(ChatWordContent::Separator(separator));
     }
     let errors = talkbank_model::ErrorCollector::new();
-    let outcome = parser.parse_word_fragment(s, 0, &errors);
+    let outcome = talkbank_model::ChatParser::parse_word(parser, s, 0, &errors);
     let collected = errors.into_vec();
     // Enumerated for the file's ratchet; both remaining cases are the same
     // failure here, and `ParseOutcome` has only these two variants.
@@ -323,9 +323,10 @@ impl ChatWordText {
         if let ChatWordContent::Word(word) = &content {
             // Single-language context triggers E220's single-candidate
             // path. Code-switching semantics live at the full-file layer.
-            let ctx = talkbank_model::validation::ValidationContext::new()
-                .with_default_language(lang.clone())
-                .with_declared_languages(vec![lang.clone()])
+            // One declared language, which is then the default.
+            let ctx = talkbank_model::validation::ValidationContext::builder()
+                .with_languages(talkbank_model::DeclaredLanguages::new(vec![lang.clone()]))
+                .build()
                 .with_tier_language(Some(lang.clone()));
             let errors = talkbank_model::ErrorCollector::new();
             word.validate(&ctx, &errors);

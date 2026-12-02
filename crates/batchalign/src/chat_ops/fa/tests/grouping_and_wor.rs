@@ -1,4 +1,4 @@
-//! Utterance grouping (`group_utterances_*`), `%wor` extraction policy, and reusable-wor detection (`has_reusable_wor_timing_*`, `refresh_existing_alignment_*`).
+//! Utterance grouping, word-tier extraction and output from complete timing reuse.
 
 #![allow(unused_imports, dead_code)]
 
@@ -89,12 +89,18 @@ fn test_group_utterances_single_group() {
     assert_eq!(groups[0].audio_end_ms(), 10000);
 }
 
+/// Guards: An utterance whose supplied bullet exceeds the window budget is refused with a recorded OverBudget decision carrying its own start, end and budget, the next utterance is still grouped, and the supplied bullet is not rewritten to fit.
+/// Kind: policy
+/// Not a type: The budget is a runtime limit set per engine and the bullet comes from the transcript, so an oversized window is a value no constructor sees in advance; refusing rather than truncating is the chosen policy.
+/// State: none
+/// Concurrency: none
 #[test]
 fn group_window_budget_refuses_one_oversized_utterance_without_losing_the_next() {
     let mut chat = parse_chat(include_str!(
         "../../../../../../test-fixtures/fa_two_timed_utterances.cha"
     ));
     get_test_utterance(&mut chat, 0)
+        .edit_tiers()
         .main
         .content
         .bullet
@@ -327,12 +333,18 @@ fn group_window_budget_includes_trailing_padding() {
     assert_eq!(grouped.groups[0].word_count(), 5);
 }
 
+/// Guards: When the first utterance's bullet ends after the second's, the group's audio window ends at the larger end, so the overlapped speech stays inside the request.
+/// Kind: measurement
+/// Not a type: Overlapping bullets are valid CHAT, so document order and end order can disagree in any admitted transcript; taking the maximum end rather than the last utterance's end is arithmetic over values only real bullets supply.
+/// State: none
+/// Concurrency: none
 #[test]
 fn group_window_budget_preserves_the_extent_of_overlapping_utterances() {
     let mut chat = parse_chat(include_str!(
         "../../../../../../test-fixtures/fa_two_timed_utterances.cha"
     ));
     get_test_utterance(&mut chat, 0)
+        .edit_tiers()
         .main
         .content
         .bullet
@@ -342,6 +354,7 @@ fn group_window_budget_preserves_the_extent_of_overlapping_utterances() {
         .timing
         .end_ms = 10_000;
     get_test_utterance(&mut chat, 1)
+        .edit_tiers()
         .main
         .content
         .bullet
@@ -628,100 +641,21 @@ fn test_group_utterances_requests_only_localized_words() {
     );
 }
 
-#[test]
-fn test_has_reusable_wor_timing_true_for_complete_wor_roundtrip() {
-    let chat = parse_chat(&wor_timed_chat());
-    assert!(has_reusable_wor_timing(&chat));
-}
-
-#[test]
-fn test_has_reusable_wor_timing_false_for_partial_wor_timing() {
-    let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world .\n%wor:\thello \u{15}100_500\u{15} world .\n@End\n".to_string();
-    let chat = parse_chat(&input);
-    assert!(!has_reusable_wor_timing(&chat));
-}
-
-#[test]
-fn test_has_reusable_wor_timing_false_for_same_count_lexical_drift() {
-    let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\tgood night .\n%wor:\tgood \u{15}100_500\u{15} morning \u{15}600_1000\u{15} .\n@End\n";
-    let chat = parse_chat(input);
-    let utt = get_utterance(&chat, 0);
-
-    assert!(
-        !has_reusable_wor_timing_for_utterance(utt),
-        "equal word counts cannot make stale timing reusable when the main and %wor words differ"
-    );
-}
-
-#[test]
-fn test_has_reusable_wor_timing_false_when_wor_overruns_next_start() {
-    let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world . \u{15}1000_1500\u{15}\n%wor:\thello \u{15}1100_1400\u{15} world \u{15}1400_2600\u{15} .\n*CHI:\tmhm . \u{15}2000_2400\u{15}\n%wor:\tmhm \u{15}2000_2400\u{15} .\n@End\n";
-    let chat = parse_chat(input);
-    assert!(
-        !has_reusable_wor_timing(&chat),
-        "a %wor span that runs past the next utterance start must not qualify for whole-file reuse"
-    );
-}
-
-#[test]
-fn test_has_reusable_wor_timing_false_when_one_word_dominates_utterance_span() {
-    let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\talpha beta gamma delta .\n%wor:\talpha \u{15}100_200\u{15} beta \u{15}200_5800\u{15} gamma \u{15}5800_5900\u{15} delta \u{15}5900_6000\u{15} .\n@End\n";
-    let chat = parse_chat(input);
-    let utt = get_utterance(&chat, 0);
-    assert!(
-        !has_reusable_wor_timing_for_utterance(utt),
-        "a %wor timing distribution with one word consuming most of the utterance span must not qualify for cheap reuse"
-    );
-}
-
-#[test]
-fn test_has_reusable_wor_timing_false_when_one_word_dominates_short_utterance_span() {
-    let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\tsorry keep going .\n%wor:\tsorry \u{15}100_1401\u{15} keep \u{15}1401_1541\u{15} going \u{15}1541_1668\u{15} .\n@End\n";
-    let chat = parse_chat(input);
-    let utt = get_utterance(&chat, 0);
-    assert!(
-        !has_reusable_wor_timing_for_utterance(utt),
-        "a short utterance whose first word consumes most of the span must not qualify for cheap reuse"
-    );
-}
-
-#[test]
-fn test_has_reusable_wor_timing_false_when_last_word_collapses_to_near_zero_duration() {
-    let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\talpha beta gamma delta epsilon .\n%wor:\talpha \u{15}100_500\u{15} beta \u{15}500_900\u{15} gamma \u{15}900_1300\u{15} delta \u{15}1300_1700\u{15} epsilon \u{15}1700_1704\u{15} .\n@End\n";
-    let chat = parse_chat(input);
-    let utt = get_utterance(&chat, 0);
-    assert!(
-        !has_reusable_wor_timing_for_utterance(utt),
-        "a %wor timing distribution whose final word collapses to near-zero duration must not qualify for cheap reuse"
-    );
-}
-
-#[test]
-fn test_refresh_existing_alignment_rehydrates_main_tier_from_wor() {
-    let mut chat = parse_chat(&wor_timed_chat());
-    refresh_existing_alignment(&mut chat, true);
-
-    let output = chat.to_chat_string();
-    assert!(
-        output.contains("hello \u{15}100_500\u{15} world \u{15}600_1000\u{15} ."),
-        "Expected refreshed main-tier word timing, got:\n{output}"
-    );
-    assert!(
-        output.contains("%wor:\thello \u{15}100_500\u{15} world \u{15}600_1000\u{15} ."),
-        "Expected refreshed %wor tier, got:\n{output}"
-    );
-}
-
+/// Guards: Rebuilding a complete reusable transcript uses its actual word hull to replace prior outer coverage.
+/// Kind: transcript
+/// Not a type: The submitted word tier can disagree with a positive prior main bullet. The output hull depends on the exact admitted intervals.
+/// State: An authored CHAT model passes the no-audio reuse admission and supplies the words that determine its new bullet.
+/// Concurrency: Uses one test-owned transcript and no audio or model.
 #[test]
 fn rebuild_policy_reconstructs_reused_utterance_bullet_from_wor_hull() {
     let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world . \u{15}300_1500\u{15}\n%wor:\thello \u{15}100_500\u{15} world \u{15}600_1000\u{15} .\n@End\n";
-    let mut chat = parse_chat(input);
-
-    refresh_existing_alignment_with_boundary_policy(
-        &mut chat,
-        true,
-        ExistingWorBoundaryPolicy::RebuildFromEvidence,
-    );
+    let source = SourceBoundDocument::capture(crate::fixture_edit(&parse_chat(input)));
+    let CompleteWorAdmission::Complete(complete) = CompleteWorDocument::admit(source) else {
+        panic!("the source can refresh without audio");
+    };
+    let chat = complete
+        .refresh(ExistingWorBoundaryPolicy::RebuildFromEvidence)
+        .file;
 
     let bullet = get_utterance(&chat, 0)
         .main

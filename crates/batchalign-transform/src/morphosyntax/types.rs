@@ -50,17 +50,29 @@ pub fn lang2(code: &str) -> &str {
 pub enum MappingError {
     /// A rendered feature cannot be represented by a single flat MOR feature.
     #[error("invalid rendered MOR feature: {0}")]
-    InvalidFeature(#[from] talkbank_model::model::dependent_tier::mor::MorFeatureShapeError),
+    InvalidFeature(#[from] talkbank_model::model::dependent_tier::mor::FlatFeatureRefusal),
 
-    /// A word produced an empty MOR stem after lemma cleaning and sanitization.
-    #[error("Empty MOR stem: word={word:?}, lemma={lemma:?}, upos={upos:?}")]
-    EmptyStem {
+    /// Chatter refused the cleaned lemma as a `%mor` stem (a character the
+    /// stem cannot hold). Reported for this word; the lemma is not rewritten.
+    #[error("MOR stem refused for word={word:?}, lemma={lemma:?}: {refusal}")]
+    RefusedStem {
         /// Original word form.
         word: String,
-        /// Lemma after cleaning.
+        /// The lemma as it would have been written.
         lemma: String,
-        /// Universal POS tag.
-        upos: String,
+        /// Why Chatter refused it.
+        refusal: talkbank_model::model::dependent_tier::mor::MorStemRefusal,
+    },
+
+    /// A sentence-final mark (`.`, `!`, `?`) reached the word path. A
+    /// terminator is the utterance's own field, never a `%mor` word, and
+    /// `%mor` syntax has no stem for one.
+    #[error("Sentence-final mark {lemma:?} analysed as a word: word={word:?}")]
+    TerminatorAsWord {
+        /// Original word form.
+        word: String,
+        /// The mark, as the model's lemma.
+        lemma: String,
     },
 
     /// The generated %gra tier has a circular dependency.

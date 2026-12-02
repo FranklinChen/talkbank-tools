@@ -3,19 +3,27 @@ use crate::chat_ops::fa::WordGapHealing;
 use crate::engine_reports::FaCacheNamespace;
 use crate::fa::{FaInputDocument, input::FaAdmission};
 use talkbank_model::Location;
+use talkbank_model::alignment::WorSlotMembershipPolicy;
 use talkbank_model::alignment::helpers::{WordItemMut, walk_words_mut};
 use talkbank_model::model::{Bullet, FileStem, TranscriptName};
 
-fn attempt(words: &str) -> (talkbank_model::ChatFile, FaAdmission) {
+fn attempt(words: &str) -> (talkbank_model::ChatFileEdit, FaAdmission) {
     attempt_with_options(words, "")
 }
 
-fn attempt_with_options(words: &str, options: &str) -> (talkbank_model::ChatFile, FaAdmission) {
-    let source = format!(
+fn attempt_with_options(words: &str, options: &str) -> (talkbank_model::ChatFileEdit, FaAdmission) {
+    attempt_text(&source_text(words, options))
+}
+
+fn source_text(words: &str, options: &str) -> String {
+    format!(
         "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n{options}@ID:\teng|test|PAR|||||Participant|||\n@Media:\tinput, audio, unlinked\n*PAR:\t{words} .\n@End\n"
-    );
+    )
+}
+
+fn attempt_text(source: &str) -> (talkbank_model::ChatFileEdit, FaAdmission) {
     let read = crate::fa::read_fa_source_named(
-        &source,
+        source,
         TranscriptName::Named(
             FileStem::from_path(std::path::Path::new("input.cha")).expect("name"),
         ),
@@ -28,15 +36,21 @@ fn attempt_with_options(words: &str, options: &str) -> (talkbank_model::ChatFile
     }
 }
 
-fn time_words(file: &mut talkbank_model::ChatFile, only_last: bool) -> usize {
-    for line in &mut file.lines {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixtureTiming {
+    EachWord,
+    LastWord,
+}
+
+fn time_words(file: &mut talkbank_model::ChatFile, timing: FixtureTiming) {
+    for line in file.lines_mut() {
         let Line::Utterance(utterance) = line else {
             continue;
         };
         let words = lexical_shape(utterance).len();
         let mut ordinal = 0;
         walk_words_mut(
-            utterance.main.content.content.as_mut_slice(),
+            utterance.edit_tiers().main.content.content.as_mut_slice(),
             None,
             &mut |leaf| {
                 let word = match leaf {
@@ -44,9 +58,9 @@ fn time_words(file: &mut talkbank_model::ChatFile, only_last: bool) -> usize {
                     WordItemMut::ReplacedWord(replaced) => &mut replaced.word,
                     WordItemMut::Separator(_) => return,
                 };
-                if counts_for_tier(word, TierDomain::Wor) {
-                    if !only_last || ordinal + 1 == words {
-                        word.inline_bullet = Some(if only_last {
+                if WorSlotMembershipPolicy::FilteredLexicalV1.admits(word) {
+                    if timing == FixtureTiming::EachWord || ordinal + 1 == words {
+                        word.inline_bullet = Some(if timing == FixtureTiming::LastWord {
                             Bullet::new(Location::Unlocated, 19_980, 20_000)
                         } else {
                             Bullet::new(
@@ -60,20 +74,23 @@ fn time_words(file: &mut talkbank_model::ChatFile, only_last: bool) -> usize {
                 }
             },
         );
-        utterance.main.content.bullet = Some(Bullet::new(Location::Unlocated, 0, 20_000).into());
+        utterance.edit_tiers().main.content.bullet =
+            Some(Bullet::new(Location::Unlocated, 0, 20_000).into());
         crate::chat_ops::fa::add_wor_tier(utterance);
-        return words;
+        return;
     }
     panic!("fixture must have an utterance");
 }
 
-fn result(file: talkbank_model::ChatFile) -> FaResult<talkbank_model::ChatFile> {
-    FaResult::without_groups(
+fn result(file: talkbank_model::ChatFileEdit) -> FaResult<talkbank_model::ChatFileEdit> {
+    FaResult::from_execution(
         file,
         WordGapHealing::PreserveMeasured,
         "test_engine",
-        &FaCacheNamespace::for_test("test-build"),
-        crate::types::results::RecordingRead::Read,
+        crate::types::results::FaExecutionEvidence::recording_without_groups(
+            &FaCacheNamespace::for_test("test-build"),
+            crate::fa::FaUtrEvidence::not_run(),
+        ),
     )
 }
 
@@ -85,10 +102,15 @@ fn result(file: talkbank_model::ChatFile) -> FaResult<talkbank_model::ChatFile> 
 /// request, so nothing the run recorded explains the eight words. The cause
 /// was `no_usable_timing`, a claim about an aligner that was never asked; it
 /// is now `unrecorded`.
+/// Guards: A partial file with no recorded cause preserves its exact counts and unrecorded cause through JSON and CLI rendering.
+/// Kind: policy
+/// Not a type: A valid partial result still needs to report what was observed, and both renderers can omit or misstate it.
+/// State: The authored CHAT has one durable interval and no group or decision evidence. Only in-memory renderings are compared.
+/// Concurrency: The source, evidence and results are local to the test.
 #[test]
 fn eight_missing_timings_are_written_with_their_account() {
     let (mut file, admission) = attempt("one two three four five six seven eight nine");
-    assert_eq!(time_words(&mut file, true), 9);
+    time_words(&mut file, FixtureTiming::LastWord);
     let admitted = admission
         .finish(result(file))
         .expect("partial timing is written, not refused");
@@ -122,34 +144,52 @@ fn eight_missing_timings_are_written_with_their_account() {
 /// A request that covered the utterance is what explains its untimed words,
 /// and the account counts what the requests yielded instead of naming a
 /// cause: here one answered request and one left unaligned.
+/// Guards: The file shortfall counts both the answered and unaligned requests for the same utterance.
+/// Kind: policy
+/// Not a type: A run with missing intervals can combine multiple observed causes, and its per-utterance counts can aggregate the wrong sources.
+/// State: One admitted source, a partial written tier and authored inference and unaligned outcomes exercise the rendered shortfall.
+/// Concurrency: The fixture and renderings are local, with no workers or cache.
 #[test]
 fn requested_untimed_words_count_what_their_requests_yielded() {
+    use crate::types::results::{
+        FaExecutionEvidence, FaGroupContents, FaGroupEvidence, FaRecordingEvidence,
+    };
     use crate::types::traces::{FaEvidenceSourceTrace, FaGroupSpanTrace};
     let (mut file, admission) = attempt("one two three");
-    assert_eq!(time_words(&mut file, true), 3);
-    let mut output = result(file);
-    for source in [
+    time_words(&mut file, FixtureTiming::LastWord);
+    let group_evidence = [
         FaEvidenceSourceTrace::Inference,
         FaEvidenceSourceTrace::Unaligned,
-    ] {
-        output
-            .group_evidence
-            .push(crate::types::results::FaGroupEvidence {
-                group: crate::types::results::FaGroupContents {
-                    audio_start_ms: crate::api::DurationMs(0),
-                    audio_end_ms: crate::api::DurationMs(20_000),
-                    utterances: vec![talkbank_model::UtteranceIdx::new(0)],
-                    words: Vec::new(),
-                    word_ids: Vec::new(),
-                    source_windows: None,
-                    span: FaGroupSpanTrace::Single {
-                        source,
-                        cache_key: "key".to_owned(),
-                    },
-                },
-                pre_injection_timings: Vec::new(),
-            });
-    }
+    ]
+    .into_iter()
+    .map(|source| FaGroupEvidence {
+        group: FaGroupContents {
+            audio_start_ms: crate::api::DurationMs(0),
+            audio_end_ms: crate::api::DurationMs(20_000),
+            utterances: vec![talkbank_model::UtteranceIdx::new(0)],
+            words: Vec::new(),
+            word_ids: Vec::new(),
+            source_windows: None,
+            span: FaGroupSpanTrace::Single {
+                source,
+                cache_key: "key".to_owned(),
+            },
+        },
+        pre_injection_timings: Vec::new(),
+    })
+    .collect();
+    let output = FaResult::from_execution(
+        file,
+        WordGapHealing::PreserveMeasured,
+        "test_engine",
+        FaExecutionEvidence::WithRecording(FaRecordingEvidence {
+            group_evidence,
+            ..FaRecordingEvidence::without_groups(
+                &FaCacheNamespace::for_test("test-build"),
+                crate::fa::FaUtrEvidence::not_run(),
+            )
+        }),
+    );
     let shortfalls = admission
         .finish(output)
         .expect("partial timing is written")
@@ -182,51 +222,20 @@ fn requested_untimed_words_count_what_their_requests_yielded() {
     "#);
 }
 
-/// No timed word at all is still a partial result, written with its
-/// account: the words and the source structure are the output's value.
-#[test]
-fn a_document_with_no_word_timing_is_written_with_its_account() {
-    let (file, admission) = attempt("hello world");
-    let admitted = admission
-        .finish(result(file))
-        .expect("untimed output is written, not refused");
-    let shortfalls = admitted.into_document().shortfalls;
-    let [
-        crate::api::OutputShortfallRecord::TimingIncomplete {
-            required_words: 2,
-            untimed_words: 2,
-            untimed_utterances: 1,
-            first_untimed,
-        },
-    ] = shortfalls.as_slice()
-    else {
-        panic!("expected one timing shortfall, got {shortfalls:?}");
-    };
-    assert_eq!(first_untimed.len(), 1);
-}
-
-#[test]
-fn completed_timing_retains_its_payload_through_output_admission() {
-    let (mut file, admission) = attempt("hello world");
-    assert_eq!(time_words(&mut file, false), 2);
-    let admitted = admission
-        .finish(result(file))
-        .expect("complete timing admission");
-    let (output, _timeline) = admitted.into_document_and_timeline();
-    assert!(output.shortfalls.is_empty(), "complete timing is clean");
-    assert!(output.exclusions.is_empty(), "and nothing was left out");
-}
-
-/// The actual CHAT boundary, not the richer in-memory timing model.
+/// Guards: With no durable word tier, every required word is reported untimed even when the working main tier has timings.
+/// Kind: transcript
+/// Not a type: Output admission holds the actual written bytes. The writer can still project a different timing population than the completion census observes.
+/// State: Authored ordinary and Conversation Analysis CHAT with working timings reaches the real writer and is read back in memory.
+/// Concurrency: Each control owns its transcript and has no shared effects.
 #[test]
 fn unprinted_main_word_timings_cannot_certify_written_completion() {
     // This describes existing omitted-tier output, not a policy endorsement.
     for options in ["", "@Options:\tCA\n"] {
         let (mut file, admission) = attempt_with_options("hello world", options);
-        time_words(&mut file, false);
-        for line in &mut file.lines {
+        time_words(&mut file, FixtureTiming::EachWord);
+        for line in file.lines_mut() {
             if let Line::Utterance(utterance) = line {
-                utterance.dependent_tiers.retain(|entry| {
+                utterance.edit_tiers().dependent_tiers.retain(|entry| {
                     !matches!(entry.tier, talkbank_model::model::DependentTier::Wor(_))
                 });
             }
@@ -235,18 +244,13 @@ fn unprinted_main_word_timings_cannot_certify_written_completion() {
             .finish(result(file))
             .expect("partial output")
             .into_document();
-        let (reread, errors) = batchalign_transform::parse::parse_lenient(
-            &crate::chat_parser(),
-            output.document.as_str(),
-        );
-        assert!(errors.is_empty(), "written CHAT parses: {errors:?}");
+        let reread = talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+            crate::chat_parser().parse_chat_file(output.document.as_str()),
+        )
+        .into_document();
         let utterance = reread.utterances().next().expect("utterance");
         assert!(utterance.wor_tier().is_none());
-        assert!(
-            collect_existing_fa_word_timings(utterance)
-                .iter()
-                .all(Option::is_none)
-        );
+        assert!(!has_existing_fa_word_timing(utterance));
         assert!(
             matches!(
                 output.shortfalls.as_slice(),
@@ -292,50 +296,437 @@ fn written_words(file: &talkbank_model::ChatFile) -> Vec<WrittenWord> {
         .collect()
 }
 
+/// Guards: Main-tier trims and drops link to the written `%wor` slots. Completion attributes an untimed written slot to the drop only when it can corroborate the link.
+/// Kind: wire
+/// Not a type: The output must serialize the canonical word projection, whose coordinates skip the authored `xxx` leaf.
+/// State: The authored CHAT and a fixed FA span exercise the production finalization and exact-output receipt.
+/// Concurrency: Each fixture owns its CHAT and touches no worker or shared state.
+#[test]
+fn kept_fit_edits_use_the_written_word_tier_coordinates() {
+    use crate::chat_ops::fa::{
+        BulletRepairPolicy, EndOverlapPolicy, ExistingWorBoundaryPolicy, FaDecisions, FaGroup,
+        FaProjection, FaProjectionPolicy, FaWord, MainBulletAuthority, MainBulletPolicy, TimeSpan,
+        WordEndPolicy, WordTiming, apply_fa_results_with_projection_policy,
+        retain_decision_evidence,
+    };
+
+    let source = source_text("xxx yes no", "")
+        .replace(", unlinked", "")
+        .replace(" .\n", " . \u{15}1000_1300\u{15}\n");
+    for policy in [
+        crate::params::WorTierPolicy::Include,
+        crate::params::WorTierPolicy::Omit,
+    ] {
+        let input = crate::fa::read_fa_source_named(
+            &source,
+            TranscriptName::Anonymous,
+            MainBulletPolicy::KeepGiven,
+        )
+        .unwrap();
+        let FaInputDocument::Active(active) = input.attempt() else {
+            panic!("an alignable source");
+        };
+        let mut file = active.chat_file.into_document();
+        let projection = FaProjection::new(
+            FaProjectionPolicy::new(
+                WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
+                ExistingWorBoundaryPolicy::Preserve,
+                EndOverlapPolicy::PreserveCrossSpeaker,
+            ),
+            MainBulletAuthority::bind(MainBulletPolicy::KeepGiven, &file).unwrap(),
+        );
+        let ordinal = UtteranceIdx::new(0);
+        let groups = [FaGroup::test_fixture(
+            TimeSpan::new(0, 2500),
+            ["yes", "no"]
+                .into_iter()
+                .enumerate()
+                .map(|(word, text)| FaWord {
+                    utterance_index: ordinal,
+                    utterance_word_index: WordIdx::new(word),
+                    text: text.into(),
+                })
+                .collect(),
+            vec![ordinal],
+        )];
+        let finalized = apply_fa_results_with_projection_policy(
+            &mut file,
+            &groups,
+            &[vec![
+                WordTiming::fixture(800, 1800),
+                WordTiming::fixture(1900, 2200),
+            ]],
+            projection,
+            policy.should_write(),
+        )
+        .unwrap()
+        .then_finalize(&mut file, BulletRepairPolicy::Disabled)
+        .unwrap();
+        let decisions = retain_decision_evidence(
+            &mut file,
+            FaDecisions {
+                rescue: vec![],
+                grouping: vec![],
+                finalized,
+            },
+        );
+        let stamped = active
+            .admission
+            .finish(result(file).with_written_decisions(decisions))
+            .unwrap()
+            .stamp(&crate::api::LanguageCode3::eng())
+            .unwrap();
+        let retained = stamped.retain_evidence();
+        let evidence = serde_json::to_value(retained.written_evidence()).unwrap();
+        assert_eq!(
+            evidence["written_timing"]["chat_blake3"],
+            blake3::hash(retained.chat_text().as_bytes())
+                .to_hex()
+                .as_str()
+        );
+        let trim = &evidence["kept_word_edits"]["utterances"][0]["trimmed"][0];
+        assert_eq!(trim["word_index"], 1, "main-tier leaf index includes xxx");
+        let written = &evidence["written_timing"]["utterances"][0]["wor"];
+        let (published, _, _) = retained.into_parts();
+        let shortfalls = serde_json::to_value(published.shortfalls).unwrap();
+        let cause = &shortfalls[0]["first_untimed"][0]["cause"];
+        match policy {
+            crate::params::WorTierPolicy::Include => {
+                assert_eq!(written[0]["text"], "yes");
+                assert_eq!(trim["review"]["written_wor_word_index"], 0);
+                assert_eq!(written[1]["text"], "no");
+                assert!(written[1]["interval"].is_null());
+                assert_eq!(cause["kind"], "removed", "{cause}");
+                let measured = &cause["removals"][0]["measured"];
+                assert_eq!(measured.as_array().unwrap().len(), 1);
+                assert_eq!(measured[0]["word_index"], 2, "{measured}");
+            }
+            crate::params::WorTierPolicy::Omit => {
+                assert!(written.is_null());
+                assert_ne!(cause["kind"], "removed");
+                assert_eq!(
+                    trim["review"].get("written_wor_word_index"),
+                    Some(&serde_json::Value::Null)
+                );
+            }
+        }
+    }
+}
+
+/// Guards: Exact-output evidence distinguishes accepted retry timing and edits of one boundary by kept fit, repair or ordering.
+/// Kind: journey
+/// Not a type: Actual intervals decide which boundaries survive each stage and which final word slots serialize them.
+/// State: Authored CHAT and fixed model replies go through the real retry, repair, ordering and stamped receipt paths.
+/// Concurrency: Each projection owns its transcript and retry answers. No worker or external service is involved.
+#[test]
+fn written_slots_carry_boundary_origins_through_retry_and_repair() {
+    use crate::chat_ops::fa::coordinates::{Ms, Recording};
+    use crate::chat_ops::fa::origin::{EngineId, Origin};
+    use crate::chat_ops::fa::supplied_retry::{
+        SuppliedRetryAnswer, SuppliedRetrySession, SuppliedRetryStep,
+    };
+    use crate::chat_ops::fa::{
+        BulletRepairPolicy, EndOverlapPolicy, ExistingWorBoundaryPolicy, FaDecisions, FaGroup,
+        FaProjection, FaProjectionPolicy, FaWord, MainBulletAuthority, MainBulletPolicy, TimeSpan,
+        WordEndPolicy, WordTiming, apply_fa_results_with_projection_policy,
+        retain_decision_evidence,
+    };
+
+    let source = source_text("one two", "")
+        .replace(", unlinked", "")
+        .replace(
+            "one two .\n",
+            "one two . \u{15}100_300\u{15}\n*PAR:\tlate .\n*PAR:\tnow again .\n",
+        );
+    let measured = |start, end, engine| {
+        WordTiming::new(
+            start,
+            end,
+            Origin::EngineMeasured {
+                engine: EngineId::new(engine),
+            },
+            Origin::DerivedFromNextOnset,
+        )
+    };
+    for (policy, stage) in [
+        (BulletRepairPolicy::Enabled, "bullet_repair"),
+        (BulletRepairPolicy::Disabled, "ordering"),
+    ] {
+        let input = crate::fa::read_fa_source_named(
+            &source,
+            TranscriptName::Anonymous,
+            MainBulletPolicy::KeepGiven,
+        )
+        .unwrap();
+        let FaInputDocument::Active(active) = input.attempt() else {
+            panic!("an alignable source");
+        };
+        let mut file = active.chat_file.into_document();
+        let authority = MainBulletAuthority::bind(MainBulletPolicy::KeepGiven, &file).unwrap();
+        let recording = Recording::of_duration(Ms(1000)).unwrap();
+        let sources = authority.supplied_retry_sources(&file, &recording).unwrap();
+        let projection = FaProjection::new(
+            FaProjectionPolicy::new(
+                WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
+                ExistingWorBoundaryPolicy::Preserve,
+                EndOverlapPolicy::PreserveCrossSpeaker,
+            ),
+            authority,
+        );
+        let groups = [FaGroup::test_fixture(
+            TimeSpan::new(0, 1000),
+            [
+                (0, 0, "one"),
+                (0, 1, "two"),
+                (1, 0, "late"),
+                (2, 0, "now"),
+                (2, 1, "again"),
+            ]
+            .into_iter()
+            .map(|(utterance, word, text)| FaWord {
+                utterance_index: UtteranceIdx::new(utterance),
+                utterance_word_index: WordIdx::new(word),
+                text: text.into(),
+            })
+            .collect(),
+            (0..3).map(UtteranceIdx::new).collect(),
+        )];
+        let applied = apply_fa_results_with_projection_policy(
+            &mut file,
+            &groups,
+            &[vec![
+                measured(80, 155, "initial"),
+                measured(320, 360, "initial"),
+                measured(400, 680, "initial"),
+                measured(600, 800, "initial"),
+                None,
+            ]],
+            projection,
+            true,
+        )
+        .unwrap();
+        let imposed = applied.then_impose(&mut file).unwrap();
+        let session = SuppliedRetrySession::new(
+            imposed,
+            &mut file,
+            sources
+                .into_sources()
+                .into_iter()
+                .map(|source| (source, ())),
+        )
+        .unwrap();
+        let SuppliedRetryStep::Pending(pending) = session.next() else {
+            panic!("one kept slot needs retry");
+        };
+        let (awaiting, ()) = pending.start();
+        let session = awaiting.complete(SuppliedRetryAnswer::Timings {
+            timings: vec![measured(100, 150, "retry"), measured(175, 230, "retry")],
+            source: "fixture answer".into(),
+        });
+        let SuppliedRetryStep::Complete(completed) = session.next() else {
+            panic!("one terminal answer");
+        };
+        let finalized = completed.then_finalize(policy).unwrap();
+        let decisions = retain_decision_evidence(
+            &mut file,
+            FaDecisions {
+                rescue: vec![],
+                grouping: vec![],
+                finalized,
+            },
+        );
+        let retained = active
+            .admission
+            .finish(result(file).with_written_decisions(decisions))
+            .unwrap()
+            .stamp(&crate::api::LanguageCode3::eng())
+            .unwrap()
+            .retain_evidence();
+        let evidence = serde_json::to_value(retained.written_evidence()).unwrap();
+        let slots = &evidence["written_boundary_origins"]["utterances"];
+        assert_eq!(slots[0][0]["start"]["stage"], "kept_bullet_fit");
+        assert_eq!(slots[0][0]["start"]["original_ms"], 80);
+        assert_eq!(slots[0][0]["start"]["was"]["origin"]["engine"], "initial");
+        assert_eq!(
+            slots[0][0]["end"]["origin"]["kind"],
+            "derived_from_next_onset"
+        );
+        assert_eq!(
+            slots[0][1]["retry"],
+            serde_json::json!({"start_ms":100,"end_ms":300,"answer_source":"fixture answer"})
+        );
+        assert_eq!(slots[0][1]["start"]["origin"]["engine"], "retry");
+        assert_eq!(
+            slots[0][1]["end"]["origin"]["kind"],
+            "derived_from_next_onset"
+        );
+        assert_eq!(slots[1][0]["start"]["origin"]["engine"], "initial");
+        assert_eq!(slots[1][0]["end"]["stage"], stage);
+        assert_eq!(slots[1][0]["end"]["original_ms"], 680);
+        assert_eq!(
+            slots[1][0]["end"]["was"]["origin"]["kind"],
+            "derived_from_next_onset"
+        );
+        assert_eq!(
+            evidence["written_timing"]["utterances"][1]["wor"][0]["interval"]["end_ms"],
+            600
+        );
+        assert_eq!(slots[2][1]["kind"], "untimed");
+        let dropped = &evidence["kept_word_edits"]["utterances"][0]["dropped"][0];
+        assert_eq!(dropped["word_index"], 1);
+        assert_eq!(dropped["start_ms"], 320);
+        let (published, _, _) = retained.into_parts();
+        let shortfalls = serde_json::to_value(published.shortfalls).unwrap();
+        let untimed = shortfalls[0]["first_untimed"].as_array().unwrap();
+        assert_eq!(
+            untimed.len(),
+            1,
+            "the retried word no longer counts: {untimed:?}"
+        );
+        assert_eq!(untimed[0]["utterance"], 3);
+    }
+}
+
+/// Guards: Finalized alignment derives the utterance hull and writes exact word slots for a replacement and split filler, with matching companion and receipt digests.
+/// Kind: wire
+/// Not a type: The finalization state owns the timing, but the actual word boundaries must survive injection, `%wor` generation and both serializers. A real obstructed path exercises the filesystem refusal.
+/// State: A local admitted CHAT file and an obstructed companion path exercise the actual serializers and writer.
+/// Concurrency: The fixture and output directory belong to this test alone.
 #[test]
 fn real_injection_retains_exact_word_intervals_through_written_chat() {
-    use crate::chat_ops::fa::{WordTiming, inject_timings_for_utterance};
-    let (mut file, admission) = attempt("hello [: hi] &-uh_huh");
-    let utterance = (&mut file.lines)
-        .into_iter()
-        .find_map(|line| match line {
-            Line::Utterance(utterance) => Some(utterance),
-            _ => None,
-        })
-        .expect("utterance");
-    let timings = [
-        WordTiming::fixture(100, 180),
+    use crate::chat_ops::fa::{
+        BulletRepairPolicy, FaDecisions, FaGroup, FaWord, TimeSpan, WordEndPolicy, WordTiming,
+        apply_fa_results, collect_fa_words, retain_decision_evidence,
+    };
+    let source = source_text("hello [: hi] &-uh_huh", "");
+    let (mut file, admission) = attempt_text(&source);
+    let ordinal = UtteranceIdx::new(0);
+    let mut labels = Vec::new();
+    collect_fa_words(
+        &file.utterances().next().unwrap().main.content.content,
+        &mut labels,
+    );
+    let groups = [FaGroup::test_fixture(
+        TimeSpan::new(0, 1000),
+        labels
+            .into_iter()
+            .enumerate()
+            .map(|(index, text)| FaWord {
+                utterance_index: ordinal,
+                utterance_word_index: WordIdx::new(index),
+                text,
+            })
+            .collect(),
+        vec![ordinal],
+    )];
+    use crate::chat_ops::fa::origin::{EngineId, Origin};
+    let timings = [vec![
+        WordTiming::new(
+            100,
+            180,
+            Origin::EngineMeasured {
+                engine: EngineId::new("fixture"),
+            },
+            Origin::DerivedFromNextOnset,
+        ),
         WordTiming::fixture(200, 280),
         WordTiming::fixture(300, 380),
-    ];
-    let mut cursor = 0;
-    let _injected = inject_timings_for_utterance(utterance, &timings, &mut cursor);
-    assert_eq!(cursor, 3, "compound filler consumes two model units");
-    utterance.main.content.bullet = Some(Bullet::new(Location::Unlocated, 100, 380).into());
-    crate::chat_ops::fa::add_wor_tier(utterance);
+    ]];
+    let finalized = apply_fa_results(
+        &mut file,
+        &groups,
+        &timings,
+        WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
+        true,
+    )
+    .then_finalize(&mut file, BulletRepairPolicy::Disabled)
+    .expect("finalized alignment");
+    let decisions = retain_decision_evidence(
+        &mut file,
+        FaDecisions {
+            rescue: Vec::new(),
+            grouping: Vec::new(),
+            finalized,
+        },
+    );
     let expected = written_words(&file);
-    let output = admission
-        .finish(result(file))
+    let retained = admission
+        .finish(result(file).with_written_decisions(decisions))
         .expect("complete written timing")
-        .into_document();
+        .stamp(&crate::api::LanguageCode3::eng())
+        .expect("provenance preserves the timing census")
+        .retain_evidence();
+    let directory = tempfile::tempdir().unwrap();
+    let dumper = crate::runner::debug_dumper::DebugDumper::new(Some(directory.path()));
+    let companion = directory.path().join("sample_fa_output.cha");
+    let evidence_path = directory.path().join("sample_fa_evidence.json");
+    std::fs::create_dir(&companion).unwrap();
+    let refused = dumper.dump_retained_fa_evidence("sample.cha", &retained);
+    assert!(matches!(
+        refused,
+        Err(crate::runner::debug_dumper::FaEvidenceDumpError::Write { path, .. })
+            if path == companion
+    ));
+    assert!(!evidence_path.exists());
+    std::fs::remove_dir(&companion).unwrap();
+    dumper
+        .dump_retained_fa_evidence("sample.cha", &retained)
+        .unwrap();
+    let sidecar: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&evidence_path).unwrap()).unwrap();
+    let (output, _, _) = retained.into_parts();
     assert!(output.shortfalls.is_empty());
-    // Exercise the writer's final transform as well as serialization.
-    let document = output
-        .document
-        .with_provenance_injected(&crate::provenance::align_provenance(
-            &crate::api::LanguageCode3::eng(),
-            &FaCacheNamespace::for_test("test-build"),
-            &crate::provenance::UtrContribution::NotRun,
-            true,
-            false,
-            crate::chat_ops::fa::DEFAULT_MAIN_BULLET_POLICY,
-            crate::provenance::AlignTiming::Aligned,
-        ))
-        .expect("provenance preserves the timing census");
-    let (reread, errors) =
-        batchalign_transform::parse::parse_lenient(&crate::chat_parser(), document.as_str());
-    assert!(errors.is_empty(), "{errors:?}");
+    let document = output.document;
+    assert!(document.as_str().contains("[fc-ba3 align"));
+    assert_eq!(
+        std::fs::read_to_string(companion).unwrap(),
+        document.as_str(),
+    );
+    assert_eq!(
+        sidecar["written_timing"]["chat_blake3"],
+        blake3::hash(document.as_str().as_bytes()).to_hex().as_str(),
+    );
+    assert_eq!(sidecar["written_timing"]["schema_version"], 2);
+    assert_eq!(
+        sidecar["written_boundary_origins"]["utterances"][0][0]["start"]["origin"]["kind"],
+        "engine_measured"
+    );
+    assert_eq!(
+        sidecar["written_boundary_origins"]["utterances"][0][0]["end"]["origin"]["kind"],
+        "derived_from_next_onset"
+    );
+    assert_eq!(
+        sidecar["written_timing"]["input_chat_blake3"],
+        blake3::hash(source.as_bytes()).to_hex().as_str(),
+    );
+    assert_eq!(
+        sidecar["written_timing"].get("compared_prior_chat_blake3"),
+        Some(&serde_json::Value::Null),
+    );
+    assert_eq!(
+        sidecar["written_timing"]["writer_build"],
+        crate::build_hash()
+    );
+    let reread = talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+        crate::chat_parser().parse_chat_file(document.as_str()),
+    )
+    .into_document();
+    let bullet = reread
+        .utterances()
+        .next()
+        .unwrap()
+        .main
+        .content
+        .bullet
+        .as_ref()
+        .and_then(talkbank_model::BulletState::as_parsed)
+        .expect("the finalizer derived a main bullet");
+    assert_eq!((bullet.timing.start_ms, bullet.timing.end_ms), (100, 380));
     assert_eq!(written_words(&reread), expected);
+    assert_eq!(
+        sidecar["written_timing"]["utterances"][0]["wor"],
+        serde_json::to_value(written_words(&reread)).unwrap(),
+    );
     insta::assert_json_snapshot!(expected, @r#"
     [
       {
@@ -356,15 +747,20 @@ fn real_injection_retains_exact_word_intervals_through_written_chat() {
     "#);
 }
 
+/// Guards: A missing written interval is reported despite a timed working word. An untranscribed turn next to it adds no obligations.
+/// Kind: transcript
+/// Not a type: The completion state shares the admitted document, but an output projection can still select the wrong tier.
+/// State: Authored CHAT with different working and written timing and an adjacent untranscribed turn reaches the stamped output and receipt.
+/// Concurrency: No shared state or worker.
 #[test]
 fn durable_partial_tier_is_authoritative_over_working_word_timings() {
-    let (mut file, admission) = attempt("hello world");
-    time_words(&mut file, true);
-    for line in &mut file.lines {
+    let (mut file, admission) = attempt_lines(&["*PAR:\thello world .", "*PAR:\txxx ."]);
+    time_words(&mut file, FixtureTiming::LastWord);
+    for line in file.lines_mut() {
         if let Line::Utterance(utterance) = line {
             // Add working timing AFTER the partial durable tier was generated.
             walk_words_mut(
-                utterance.main.content.content.as_mut_slice(),
+                utterance.edit_tiers().main.content.content.as_mut_slice(),
                 None,
                 &mut |leaf| {
                     if let WordItemMut::Word(word) = leaf
@@ -376,13 +772,26 @@ fn durable_partial_tier_is_authoritative_over_working_word_timings() {
             );
         }
     }
-    let output = admission
+    let retained = admission
         .finish(result(file))
         .expect("partial output")
-        .into_document();
-    let (reread, errors) =
-        batchalign_transform::parse::parse_lenient(&crate::chat_parser(), output.document.as_str());
-    assert!(errors.is_empty(), "{errors:?}");
+        .stamp(&crate::api::LanguageCode3::eng())
+        .unwrap()
+        .retain_evidence();
+    let evidence = serde_json::to_value(retained.written_evidence()).unwrap();
+    let (output, _, _) = retained.into_parts();
+    let reread = talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+        crate::chat_parser().parse_chat_file(output.document.as_str()),
+    )
+    .into_document();
+    assert_eq!(
+        evidence["written_timing"]["utterances"][1]["wor"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        evidence["written_timing"]["utterances"][0]["wor"],
+        serde_json::to_value(written_words(&reread)).unwrap(),
+    );
     assert_eq!(
         written_words(&reread)
             .iter()
@@ -400,12 +809,17 @@ fn durable_partial_tier_is_authoritative_over_working_word_timings() {
     ));
 }
 
+/// Guards: A valid output with replaced, missing or extra words cannot discharge the input's timing obligations.
+/// Kind: transcript
+/// Not a type: Construction proves valid CHAT, while mutable alignment stages can still alter its lexical content.
+/// State: Each altered CHAT fixture reaches strict construction and source correspondence checking.
+/// Concurrency: The admitted source and altered controls are local to this test.
 #[test]
 fn a_different_valid_lexical_output_cannot_discharge_source_obligations() {
     let (_, admission) = attempt("hello world");
     for words in ["hello", "hello there", "hello world now"] {
         let (mut file, _) = attempt(words);
-        time_words(&mut file, false);
+        time_words(&mut file, FixtureTiming::EachWord);
         let Err(error) = admission.clone().finish(result(file)) else {
             panic!("source drift: {words}");
         };
@@ -420,30 +834,12 @@ fn a_different_valid_lexical_output_cannot_discharge_source_obligations() {
     }
 }
 
-#[test]
-fn typed_compound_fillers_and_replacements_use_chat_word_obligations() {
-    let (mut file, admission) = attempt("&-uh_huh hello [: hi] &-uh");
-    assert_eq!(
-        time_words(&mut file, false),
-        3,
-        "compound filler parts are model labels, not separate source words"
-    );
-    assert!(
-        admission
-            .finish(result(file))
-            .expect("complete")
-            .into_document()
-            .shortfalls
-            .is_empty()
-    );
-}
-
 /// Admit a two-utterance source: spoken words with a bullet, then a
 /// `[+ diary]` note, with the bullet `diary_bullet` if given.
 fn attempt_with_diary(
     diary_bullet: &str,
     policy: crate::chat_ops::fa::MainBulletPolicy,
-) -> (talkbank_model::ChatFile, FaAdmission) {
+) -> (talkbank_model::ChatFileEdit, FaAdmission) {
     let source = format!(
         "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tMOT Mother\n@ID:\teng|test|MOT|||||Mother|||\n@Media:\tinput, audio\n*MOT:\tgo there now . \u{15}0_20000\u{15}\n*MOT:\twent to the park . [+ diary]{diary_bullet}\n@End\n"
     );
@@ -462,8 +858,9 @@ fn attempt_with_diary(
 }
 
 fn diary_utterance(file: &mut talkbank_model::ChatFile) -> &mut Utterance {
-    (&mut file.lines)
-        .into_iter()
+    file.lines_mut()
+        .as_mut_slice()
+        .iter_mut()
         .filter_map(|line| match line {
             Line::Utterance(utterance) => Some(utterance.as_mut()),
             _ => None,
@@ -476,11 +873,16 @@ fn diary_utterance(file: &mut talkbank_model::ChatFile) -> &mut Utterance {
 /// never as a shortfall (ruling of 2026-10-07: an intentional exclusion
 /// must not count against a file). With all speech timed, the file is
 /// clean: no shortfall, and the note in the separate exclusion channel.
+/// Guards: A diary note beside timed speech is published as an exclusion without changing the file to diagnosed.
+/// Kind: transcript
+/// Not a type: The result types distinguish shortfalls and exclusions, but a real CHAT postcode still has to select the correct policy and appear in the report.
+/// State: Authored, parsed CHAT with one timed turn and an untimed diary note passes source and output admission.
+/// Concurrency: One local transcript and its diagnostics, with no shared effects.
 #[test]
 fn a_diary_note_is_an_exclusion_and_does_not_diagnose_the_file() {
     let (mut file, admission) =
         attempt_with_diary("", crate::chat_ops::fa::DEFAULT_MAIN_BULLET_POLICY);
-    assert_eq!(time_words(&mut file, false), 3);
+    time_words(&mut file, FixtureTiming::EachWord);
     let crate::fa::AlignedOutput {
         document,
         shortfalls,
@@ -556,6 +958,11 @@ fn untimed_speech_beside_a_note_is_a_shortfall_that_does_not_count_the_note() {
 /// working model under every policy, so no stage reads it as evidence.
 /// Under `derive` the output may not carry one; under `keep` it may carry
 /// exactly the given one (which imposition restores) and nothing else.
+/// Guards: A supplied diary bullet is excluded from alignment inputs. Output admission accepts only the exact supplied interval when the policy permits it.
+/// Kind: policy
+/// Not a type: Both draft routes can still change the actual endpoints before output checks.
+/// State: The same authored note is admitted under derive and keep, then restored or altered in the draft to exercise the policy.
+/// Concurrency: Each control has its own document and admission.
 #[test]
 fn a_diary_notes_given_bullet_is_kept_only_where_the_policy_keeps_given_bullets() {
     use crate::chat_ops::fa::MainBulletPolicy;
@@ -572,8 +979,8 @@ fn a_diary_notes_given_bullet_is_kept_only_where_the_policy_keeps_given_bullets(
     }
 
     let (mut file, admission) = attempt_with_diary(given, MainBulletPolicy::KeepGiven);
-    time_words(&mut file, false);
-    diary_utterance(&mut file).main.content.bullet =
+    time_words(&mut file, FixtureTiming::EachWord);
+    diary_utterance(&mut file).edit_tiers().main.content.bullet =
         Some(Bullet::new(Location::Unlocated, 20_000, 21_000).into());
     assert!(
         admission.finish(result(file)).is_ok(),
@@ -591,8 +998,8 @@ fn a_diary_notes_given_bullet_is_kept_only_where_the_policy_keeps_given_bullets(
         ),
     ] {
         let (mut file, admission) = attempt_with_diary(given, policy);
-        time_words(&mut file, false);
-        diary_utterance(&mut file).main.content.bullet = Some(bullet.into());
+        time_words(&mut file, FixtureTiming::EachWord);
+        diary_utterance(&mut file).edit_tiers().main.content.bullet = Some(bullet.into());
         let Err(error) = admission.finish(result(file)) else {
             panic!("{policy:?}: a bullet the policy does not keep is invented timing");
         };
@@ -610,6 +1017,11 @@ fn a_diary_notes_given_bullet_is_kept_only_where_the_policy_keeps_given_bullets(
 /// the same speaker's aligned utterance overlaps it). The output cannot
 /// be valid; the refusal names the note and the remedy, as the input and
 /// policy conflict it is, not an internal fault.
+/// Guards: A kept same-speaker note overlapping aligned speech is reported as a validation conflict naming the actual utterance.
+/// Kind: transcript
+/// Not a type: Classification requires testing whether the exact output fails only because the given note overlaps it.
+/// State: Authored same-speaker CHAT reaches both the real gate and the comparison gate with the note's bullet removed.
+/// Concurrency: The source and failure evidence are local to the test.
 #[test]
 fn a_kept_diary_bullet_that_conflicts_with_aligned_timing_is_named() {
     let source = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tMOT Mother\n@ID:\teng|test|MOT|||||Mother|||\n@Media:\tinput, audio\n*MOT:\tgo there now .\n*MOT:\twent to the park . [+ diary] \u{15}1000_2000\u{15}\n@End\n";
@@ -626,8 +1038,8 @@ fn a_kept_diary_bullet_that_conflicts_with_aligned_timing_is_named() {
     };
     let (mut file, admission) = (active.chat_file.into_document(), active.admission);
     // The spoken utterance aligned across the note's given extent.
-    time_words(&mut file, false);
-    diary_utterance(&mut file).main.content.bullet =
+    time_words(&mut file, FixtureTiming::EachWord);
+    diary_utterance(&mut file).edit_tiers().main.content.bullet =
         Some(Bullet::new(Location::Unlocated, 1_000, 2_000).into());
     let Err(error) = admission.finish(result(file)) else {
         panic!("an overlapping same-speaker bullet cannot be written");
@@ -647,14 +1059,20 @@ fn a_kept_diary_bullet_that_conflicts_with_aligned_timing_is_named() {
 
 /// A timed word on a diary note is a placement nothing in the recording
 /// supports: an internal fault, never output.
+/// Guards: A diary note's hidden working word timing still triggers a producer fault.
+/// Kind: transcript
+/// Not a type: A valid checked document may retain a working word field that the writer ignores, while alignment still owes the exclusion policy.
+/// State: A parsed note receives a working-only interval and is checked by the completion gate.
+/// Concurrency: No shared document, worker or persistence.
 #[test]
 fn a_timed_word_on_a_diary_note_is_a_producer_fault() {
     let (mut file, admission) =
         attempt_with_diary("", crate::chat_ops::fa::DEFAULT_MAIN_BULLET_POLICY);
-    time_words(&mut file, false);
+    time_words(&mut file, FixtureTiming::EachWord);
     let mut first = true;
     walk_words_mut(
         diary_utterance(&mut file)
+            .edit_tiers()
             .main
             .content
             .content
@@ -683,22 +1101,9 @@ fn a_timed_word_on_a_diary_note_is_a_producer_fault() {
     );
 }
 
-#[test]
-fn an_untranscribed_turn_has_no_lexical_timing_obligation() {
-    let (file, admission) = attempt("xxx");
-    assert!(
-        admission
-            .finish(result(file))
-            .expect("nothing to time")
-            .into_document()
-            .shortfalls
-            .is_empty()
-    );
-}
-
 /// Admit a source of several utterances, each given as its whole main
 /// tier line (`*SPK:\twords .`), with the speakers it names declared.
-fn attempt_lines(lines: &[&str]) -> (talkbank_model::ChatFile, FaAdmission) {
+fn attempt_lines(lines: &[&str]) -> (talkbank_model::ChatFileEdit, FaAdmission) {
     let mut speakers: Vec<&str> = Vec::new();
     for line in lines {
         let code = line
@@ -749,8 +1154,10 @@ fn time_utterance(
     bullet: (u64, u64),
     word_spans: &[(u64, u64)],
 ) {
-    let utterance = (&mut file.lines)
-        .into_iter()
+    let utterance = file
+        .lines_mut()
+        .as_mut_slice()
+        .iter_mut()
         .filter_map(|line| match line {
             Line::Utterance(utterance) => Some(utterance.as_mut()),
             _ => None,
@@ -759,7 +1166,7 @@ fn time_utterance(
         .expect("the fixture has this utterance");
     let mut spans = word_spans.iter();
     walk_words_mut(
-        utterance.main.content.content.as_mut_slice(),
+        utterance.edit_tiers().main.content.content.as_mut_slice(),
         None,
         &mut |leaf| {
             let word = match leaf {
@@ -767,14 +1174,14 @@ fn time_utterance(
                 WordItemMut::ReplacedWord(replaced) => &mut replaced.word,
                 WordItemMut::Separator(_) => return,
             };
-            if counts_for_tier(word, TierDomain::Wor) {
+            if WorSlotMembershipPolicy::FilteredLexicalV1.admits(word) {
                 let (start_ms, end_ms) = spans.next().expect("one span per lexical word");
                 word.inline_bullet = Some(Bullet::new(Location::Unlocated, *start_ms, *end_ms));
             }
         },
     );
     assert!(spans.next().is_none(), "every span names a word");
-    utterance.main.content.bullet =
+    utterance.edit_tiers().main.content.bullet =
         Some(Bullet::new(Location::Unlocated, bullet.0, bullet.1).into());
 }
 
@@ -784,7 +1191,7 @@ fn time_utterance(
 /// produced exactly as production carries them. Every adjacent end overlap
 /// is clamped, whatever the speakers, so a fixture can exercise the clamp
 /// without a same-speaker pair.
-fn finalized(file: talkbank_model::ChatFile) -> FaResult<talkbank_model::ChatFile> {
+fn finalized(file: talkbank_model::ChatFileEdit) -> FaResult<talkbank_model::ChatFileEdit> {
     finalized_under(
         file,
         crate::chat_ops::fa::EndOverlapPolicy::ClampAllAdjacent,
@@ -795,9 +1202,9 @@ fn finalized(file: talkbank_model::ChatFile) -> FaResult<talkbank_model::ChatFil
 /// (`PreserveCrossSpeaker`) leaves two speakers' overlapping turns alone, which
 /// a fixture about a transcribed overlap needs.
 fn finalized_under(
-    mut file: talkbank_model::ChatFile,
+    mut file: talkbank_model::ChatFileEdit,
     end_overlap_policy: crate::chat_ops::fa::EndOverlapPolicy,
-) -> FaResult<talkbank_model::ChatFile> {
+) -> FaResult<talkbank_model::ChatFileEdit> {
     use crate::chat_ops::fa::{
         BulletRepairPolicy, ExistingWorBoundaryPolicy, FaDecisions, FaProjection,
         FaProjectionPolicy, MainBulletAuthority, WordEndPolicy,

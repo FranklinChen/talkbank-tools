@@ -18,12 +18,14 @@ impl SpeakerInferenceReply {
     /// Called after the transport binds the terminal response to its request.
     pub(in crate::transcribe) fn admit(
         response: ExecuteResponseV2,
+        prepared_pcm: Option<super::super::donor::PreparedPcmEvidence>,
     ) -> Result<Self, SpeakerResultParseError> {
         let request_id = response.request_id().clone();
         let result = parse_speaker_result_v2(response)?;
         Ok(Self {
             invocation: SpeakerWorkerInvocation {
                 request_id,
+                prepared_pcm,
                 server_build: crate::build_hash().to_owned(),
             },
             evidence: result.evidence,
@@ -39,6 +41,8 @@ impl SpeakerInferenceReply {
 pub(super) struct SpeakerWorkerInvocation {
     request_id: WorkerRequestIdV2,
     server_build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_pcm: Option<super::super::donor::PreparedPcmEvidence>,
 }
 
 /// Evidence the adapter actually returned. Hosted job identity does not

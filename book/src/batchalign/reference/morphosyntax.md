@@ -639,7 +639,7 @@ inference endpoint behind the worker IPC.
 
 ### `extract.rs`: Word Extraction
 
-Walks the CHAT AST using `walk_words()` (from `talkbank-model`) and collects words appropriate for a given tier domain. The walker centralizes traversal of all 24 `UtteranceContent` variants and 22 `BracketedItem` variants; `extract.rs` provides only the word-handling closures for `counts_for_tier()` filtering and `ReplacedWord` branch logic.
+Walks the CHAT AST using `walk_words()` (from `talkbank-model`) and collects words appropriate for a given tier domain. The walker centralizes traversal of all 24 `UtteranceContent` variants and 22 `BracketedItem` variants; `extract.rs` provides only the word-handling closures for `TierWord::admit()` filtering and `ReplacedWord` branch logic.
 
 ```rust
 pub struct ExtractedWord {
@@ -656,7 +656,7 @@ pub struct ExtractedWord {
 | Mor | Skipped | Use replacement words | Skipped (case-insensitive) |
 | Wor | Included | Use original words | Included |
 
-**Case-insensitive untranscribed detection:** The `counts_for_tier()` gate
+**Case-insensitive untranscribed detection:** The `TierWord::admit()` gate
 recognizes `xxx`, `yyy`, and `www` **case-insensitively**: uppercase variants
 like `XXX` (illegal per E241 but common in legacy corpora) are also excluded
 from extraction. Without this, uppercase untranscribed markers would be sent to
@@ -1123,8 +1123,8 @@ The CHAT serializer uses `Word.content` (`WordContents`), not
 `raw_text` or `cleaned_text`. Simply changing
 `word.cleaned_text = "new"` does not change serialized output. To
 create a word with different text, parse it via the `talkbank-parser`
-fragment API (`SingleItemParser::parse_word` or the
-`parse_word_fragment` entry on `parser_api.rs`), which runs the full
+fragment API (`ChatParser::parse_word`, which returns a `ParseOutcome`
+and refuses a fragment that needed recovery), which runs the full
 tree-sitter parse and produces a structurally-valid `Word`.
 
 ### `Word::new()` Bypasses Validation
@@ -1181,7 +1181,7 @@ instead of `std::mem::take()`.
 Legacy corpora frequently contain uppercase `XXX` instead of the required
 lowercase `xxx`. These are flagged as E241 by the validator, but the morphotag
 pipeline must still handle them correctly. The extraction layer's
-`counts_for_tier()` gate uses `Word::compute_untranscribed()`, which matches
+`TierWord::admit()` gate uses `Word::compute_untranscribed()`, which matches
 case-insensitively. This prevents uppercase variants from being sent to Stanza,
 which would produce spurious `x|XXX` entries on the %mor tier and cause E706
 alignment mismatches.

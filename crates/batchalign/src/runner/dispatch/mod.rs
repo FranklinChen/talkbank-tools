@@ -49,6 +49,8 @@ mod asr_media;
 /// the replay paths so they derive it as live transcribe does.
 pub use asr_media::preserved_media_name_for_chat;
 mod audio_output;
+#[cfg(test)]
+pub(crate) use audio_output::{FileOutput, write_primary_output_artifact};
 mod audio_task;
 mod benchmark_pipeline;
 mod diarize_chat;

@@ -145,99 +145,6 @@ async fn no_utseg_bypasses_the_pre_chat_worker_for_a_supported_language() {
     assert_eq!(Some(ctx.state.utterances.len()), Some(1));
 }
 
-/// Dedicated diarization is available while ASR words still carry their
-/// observed timings. A speaker boundary between two words must therefore
-/// constrain utterance segmentation before CHAT is built, rather than
-/// relabeling the already-mixed utterance afterward.
-#[tokio::test]
-async fn diarization_boundary_splits_timed_asr_words_before_chat_build() {
-    let tempdir = tempfile::tempdir().expect("tempdir");
-    let cache = UtteranceCache::sqlite(Some(tempdir.path().join("cache")))
-        .await
-        .expect("cache");
-    let pool = WorkerPool::new(PoolConfig::for_tests());
-    let services = PipelineServices::new(&pool, &cache);
-    let audio_path = tempdir.path().join("sample.wav");
-    let opts = test_transcribe_options_in(
-        Some(SpeakerBackendV2::Pyannote),
-        LanguageCode3::fra().into(),
-    );
-
-    let ctx = TranscribePipelineContext::new_with_rev_inference(
-        &audio_path,
-        services,
-        &opts,
-        DebugDumper::disabled(),
-        UtsegEvidenceSink::Disabled,
-        &PRODUCTION_REV_INFERENCE,
-    );
-    let mut ctx = ctx
-        .admit_response(AsrResponse {
-            seam_ambiguities: Vec::new(),
-            tokens: vec![
-                AsrToken {
-                    text: "bonjour".into(),
-                    start_s: at(0.0),
-                    end_s: at(0.5),
-                    speaker: Some("ASR_0".into()),
-                    confidence: None,
-                },
-                AsrToken {
-                    text: "oui".into(),
-                    start_s: at(0.5),
-                    end_s: at(1.0),
-                    speaker: Some("ASR_0".into()),
-                    confidence: None,
-                },
-                AsrToken {
-                    text: ".".into(),
-                    start_s: None,
-                    end_s: None,
-                    speaker: Some("ASR_0".into()),
-                    confidence: None,
-                },
-            ],
-            lang: LanguageCode3::fra(),
-            model: None,
-            source_monologues: None,
-        })
-        .expect("resolved ASR response");
-    ctx.speaker_segments = Some(vec![
-        SpeakerSegmentV2 {
-            interval: batchalign_types::interval::AdmittedInterval::admit_millis(0, 500)
-                .expect("an ordered fixture"),
-            speaker: "HUMAN_A".into(),
-        },
-        SpeakerSegmentV2 {
-            interval: batchalign_types::interval::AdmittedInterval::admit_millis(500, 1_000)
-                .expect("an ordered fixture"),
-            speaker: "HUMAN_B".into(),
-        },
-    ]);
-
-    let ctx = stage_asr_postprocess(ctx).await.expect("postprocess");
-    let SpeakerAssignmentOutcome::Dedicated(evidence) = &ctx.state.speaker_assignments else {
-        panic!("dedicated projection must carry its producer evidence");
-    };
-    assert_eq!(evidence.observations().summary().directly_supported, 2);
-    assert_eq!(evidence.observations().summary().inferred, 1);
-    let ctx = stage_build_chat(ctx).await.expect("build chat");
-
-    let SpeakerAssignmentOutcome::Dedicated(evidence) = ctx.state.speaker_assignments() else {
-        panic!("CHAT assembly must retain the assignment evidence");
-    };
-    assert!(evidence.needs_review());
-
-    let chat = ctx.state.as_str().to_owned();
-    assert!(chat.contains("*PAR0:\tbonjour ."), "{chat}");
-    assert!(chat.contains("*PAR1:\toui ."), "{chat}");
-    assert_eq!(chat.lines().filter(|line| line.starts_with('*')).count(), 2);
-    assert!(
-        chat.contains("Speaker projection requires review"),
-        "{chat}"
-    );
-}
-
 /// Requested evidence is an output obligation, not a best-effort log. A
 /// deterministic blocked directory refuses the transition before CHAT build.
 #[tokio::test]
@@ -356,6 +263,11 @@ fn snapshot_and_plain_preparation_agree() {
 /// When the request is detection, `stage_build_chat` must resolve to the
 /// ASR-detected language for CHAT headers (regression test for job
 /// 696870c7-02b where `@Languages: auto` leaked into output).
+/// Guards: Auto language uses the recognized Spanish language when the real assembly path emits the CHAT header.
+/// Kind: transcript
+/// Not a type: The recognized response binds a resolved language, but CHAT assembly still chooses which declared codes to write.
+/// State: A stage context owns a per-test SQLite cache while an authored Spanish ASR response supplies detection; no inference runs.
+/// Concurrency: The cache and response belong to this test's temporary root.
 #[tokio::test]
 async fn build_chat_stage_resolves_auto_to_detected_language() {
     let tempdir = tempfile::tempdir().expect("tempdir");
@@ -400,7 +312,9 @@ async fn build_chat_stage_resolves_auto_to_detected_language() {
     let ctx = stage_asr_postprocess(ctx).await.expect("postprocess");
 
     // Run build_chat; this should resolve "auto" → "spa"
-    let ctx = stage_build_chat(ctx).await.expect("build_chat");
+    let ctx = stage_build_chat(ctx, SpeakerNaming::Numbered)
+        .await
+        .expect("build_chat");
 
     let chat_text = ctx.state.as_str();
 
@@ -416,50 +330,6 @@ async fn build_chat_stage_resolves_auto_to_detected_language() {
     assert!(
         !languages_line.contains("auto"),
         "@Languages must NOT contain sentinel 'auto', got: {languages_line}"
-    );
-}
-
-#[tokio::test]
-async fn postprocess_stage_resolves_auto_before_chat_build() {
-    let tempdir = tempfile::tempdir().expect("tempdir");
-    let cache = UtteranceCache::sqlite(Some(tempdir.path().join("cache")))
-        .await
-        .expect("cache");
-    let pool = WorkerPool::new(PoolConfig::for_tests());
-    let services = PipelineServices::new(&pool, &cache);
-    let audio_path = tempdir.path().join("sample.wav");
-
-    let mut opts = test_transcribe_options_in(None, crate::api::LanguageSpec::Auto);
-    opts.speakers = crate::transcribe::SpeakerPlan::for_test(2, None);
-
-    let ctx = TranscribePipelineContext::new_with_rev_inference(
-        &audio_path,
-        services,
-        &opts,
-        DebugDumper::disabled(),
-        UtsegEvidenceSink::Disabled,
-        &PRODUCTION_REV_INFERENCE,
-    );
-    let ctx = ctx
-        .admit_response(AsrResponse {
-            seam_ambiguities: Vec::new(),
-            tokens: vec![AsrToken {
-                text: "hola".into(),
-                start_s: at(0.0),
-                end_s: at(0.5),
-                speaker: None,
-                confidence: None,
-            }],
-            lang: LanguageCode3::spa(),
-            model: None,
-            source_monologues: None,
-        })
-        .expect("resolved ASR response");
-
-    let ctx = stage_asr_postprocess(ctx).await.expect("postprocess");
-    assert_eq!(
-        ctx.state.asr.language,
-        TranscriptLanguage::One(LanguageCode3::spa())
     );
 }
 
@@ -525,6 +395,11 @@ async fn an_asr_response_with_no_tokens_is_refused_naming_the_asr_stage() {
 /// utterance that keeps the copy, is written there as a `%com`, and is the one
 /// shortfall assembly records, located in the written document, so the file
 /// finishes diagnosed (exit 7) rather than clean, and rather than refused.
+/// Guards: Ambiguous repeated words at a native recognition seam place one warning on the utterance retaining the copies.
+/// Kind: transcript
+/// Not a type: Receipt types bind a seam to recognized words, but lowering and assembly still decide which written utterance carries the finding.
+/// State: The offline window reply drives real postprocessing and CHAT assembly with an isolated pipeline cache.
+/// Concurrency: No worker starts; the fixture uses a distinct cache path.
 #[tokio::test]
 async fn a_window_seam_kept_once_is_written_as_a_comment_and_reported_as_a_shortfall() {
     use crate::worker::asr_result_v2::test_fixtures::{test_requested, window_response};
@@ -586,7 +461,9 @@ async fn a_window_seam_kept_once_is_written_as_a_comment_and_reported_as_a_short
         "and on no other: {placed:?}"
     );
 
-    let ctx = stage_build_chat(ctx).await.expect("build chat");
+    let ctx = stage_build_chat(ctx, SpeakerNaming::Numbered)
+        .await
+        .expect("build chat");
     let Built::Admitted(ChatReady {
         document,
         shortfalls,

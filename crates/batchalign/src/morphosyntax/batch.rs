@@ -335,10 +335,9 @@ mod tests {
     fn planned_fixture() -> (crate::chat_ops::ChatFile, Vec<super::l2::L2SpanPlan>) {
         use crate::chat_ops::morphosyntax_ops::*;
         let parser = crate::chat_parser();
-        let (mut chat, _) = batchalign_transform::parse::parse_lenient(
-            &parser,
-            "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n*PAR:\thello mundo@s:spa .\n@End\n",
-        );
+        let mut chat = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file("@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n*PAR:\thello mundo@s:spa .\n@End\n",))
+        .expect("fixture parses without errors")
+        .into_document();
         let lang = crate::chat_ops::LanguageCode::new("eng").unwrap();
         let langs = declared_languages(&chat, &lang).expect("admitted fixture language context");
         let items = collect_payloads(&chat, &lang, langs.as_ref(), MultilingualPolicy::ProcessAll)
@@ -377,7 +376,7 @@ mod tests {
     fn unanswered_and_empty_secondary_spans_are_reported_without_provenance_or_mutation() {
         for response_count in [0, 1, 2] {
             let (chat, spans) = planned_fixture();
-            let before = batchalign_transform::serialize::to_chat_string(&chat);
+            let before = chat.unvalidated_text().into_unvalidated_string();
             let responses = (0..response_count)
                 .map(|_| super::AdmittedMorphosyntaxResponse::no_words())
                 .collect();
@@ -411,10 +410,7 @@ mod tests {
                 }
                 .into()
             );
-            assert_eq!(
-                batchalign_transform::serialize::to_chat_string(&chat),
-                before
-            );
+            assert_eq!(chat.unvalidated_text().into_unvalidated_string(), before);
         }
     }
 
@@ -452,7 +448,11 @@ mod tests {
             .unwrap();
         assert!(shortfalls.is_empty());
         assert!(exclusions.is_empty());
-        assert!(batchalign_transform::serialize::to_chat_string(&chat).contains("noun|mundo"));
+        assert!(
+            chat.unvalidated_text()
+                .into_unvalidated_string()
+                .contains("noun|mundo")
+        );
     }
 
     /// Guards: A cancelled secondary transition reports cancellation and preserves the source bytes.
@@ -468,9 +468,12 @@ mod tests {
         use crate::worker::pool::{PoolConfig, WorkerPool};
 
         let input = include_str!("../../../../test-fixtures/eng_spa_at_s_contiguous.cha");
-        let (mut chat, _) =
-            batchalign_transform::parse::parse_lenient(&crate::chat_parser(), input);
-        let before = batchalign_transform::serialize::to_chat_string(&chat);
+        let mut chat = talkbank_parser_tests::test_error::strict_parse(
+            crate::chat_parser().parse_chat_file(input),
+        )
+        .expect("fixture parses without errors")
+        .into_document();
+        let before = chat.unvalidated_text().into_unvalidated_string();
         let cache = UtteranceCache::noop();
         let pool = WorkerPool::new(PoolConfig::for_tests());
         let token = tokio_util::sync::CancellationToken::new();
@@ -485,10 +488,7 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(crate::error::ServerError::Cancelled)));
-        assert_eq!(
-            batchalign_transform::serialize::to_chat_string(&chat),
-            before
-        );
+        assert_eq!(chat.unvalidated_text().into_unvalidated_string(), before);
     }
 
     /// Guards: A jobless secondary transition with no work succeeds and keeps source bytes.
@@ -504,9 +504,12 @@ mod tests {
         use crate::worker::pool::{PoolConfig, WorkerPool};
 
         let input = include_str!("../../../../test-fixtures/eng_spa_at_s_contiguous.cha");
-        let (mut chat, _) =
-            batchalign_transform::parse::parse_lenient(&crate::chat_parser(), input);
-        let before = batchalign_transform::serialize::to_chat_string(&chat);
+        let mut chat = talkbank_parser_tests::test_error::strict_parse(
+            crate::chat_parser().parse_chat_file(input),
+        )
+        .expect("fixture parses without errors")
+        .into_document();
+        let before = chat.unvalidated_text().into_unvalidated_string();
         let cache = UtteranceCache::noop();
         let pool = WorkerPool::new(PoolConfig::for_tests());
         let result = dispatch_secondary_l2(
@@ -521,9 +524,6 @@ mod tests {
         )
         .await;
         assert!(result.is_ok());
-        assert_eq!(
-            batchalign_transform::serialize::to_chat_string(&chat),
-            before
-        );
+        assert_eq!(chat.unvalidated_text().into_unvalidated_string(), before);
     }
 }

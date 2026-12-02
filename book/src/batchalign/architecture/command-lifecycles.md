@@ -108,9 +108,9 @@ transport submission.
 
 ## Scenario 1: align: 3 files, 2 workers
 
-Forced alignment is the most complex dispatch shape. Each file has its
-own audio, so files are processed sequentially. Within each file,
-utterances are grouped into time windows and batched to the worker.
+The server chooses each file's route independently under the job's concurrency
+limit. The declared CHAT language identifies a worker only when the file
+needs its recording.
 
 ```mermaid
 sequenceDiagram
@@ -118,125 +118,46 @@ sequenceDiagram
     participant Server
     participant JobStore
     participant Pool as WorkerPool
-    participant W1 as Worker 1
-    participant W2 as Worker 2
     participant Cache
 
-    CLI->>Server: POST /jobs (align, 3 files, lang=eng)
-    Server->>JobStore: Create job (Queued)
-    Server-->>CLI: 202 Accepted {job_id}
+    CLI->>Server: POST /jobs (align, 3 files, lang=per-file)
+    Server->>JobStore: Create queued job
+    Server-->>CLI: Job snapshot
+    Server->>JobStore: Mark job running
 
-    Note over Server: Runner picks up job
-
-    Server->>JobStore: Memory gate check
-    JobStore-->>Server: OK (idle worker bypass)
-    Server->>JobStore: Mark Running
-    Server->>Pool: pre_scale(num_workers=2)
-    Pool->>W1: spawn (command=align, lang=eng)
-    Pool->>W2: spawn (command=align, lang=eng)
-
-    loop For each file (concurrent, bounded by num_workers semaphore)
-        Server->>Server: Admit source-bound word-timing plan and any active prior
-        Server->>Server: resolve audio via media_mappings
-        Server->>Server: ensure_wav(): convert mp4→wav if needed (cached)
-
-        alt Complete reusable %wor timing
-            Note over Server: Cheap rerun path:<br/>verify main↔%wor mapping,<br/>rehydrate main-tier word bullets,<br/>refresh utterance bullets / %wor
-            Server->>JobStore: Mark file Done
-        else Normal align path
-
-            Note over Server: UTR pre-pass (detect-and-skip)
-            Server->>Server: count_utterance_timing()
-            alt Untimed utterances exist AND utr_engine configured
-                Server->>Pool: checkout infer:asr worker
-                Server->>W1: execute_v2(task="asr", typed_input)
-                W1-->>Server: typed raw ASR result
-                Server->>Server: inject_utr_timing(): exact subsequence fast path, else global DP
-                Note over Server: Untimed utterances get<br/>utterance-level bullets from ASR
-            else All utterances timed OR no utr_engine
-                Note over Server: Skip UTR and use existing bullets<br/>Refuse unsupported localization
+    loop Each admitted file, within the concurrency limit
+        Server->>Server: Admit CHAT and choose the alignment route
+        alt NoAlign
+            Server->>Server: Retain original CHAT bytes
+        else Complete reusable %wor
+            Server->>Server: Consume admitted CHAT and refresh its timings
+        else Recording required
+            Server->>Pool: Admit loaded aligner, once per language
+            Pool-->>Server: Reported engine and cache namespace
+            Server->>Server: Admit any prior and prepare recording
+            Server->>Server: Carry recovered timing anchors when UTR runs
+            Server->>Cache: Admit cached answers for uncovered groups
+            Cache-->>Server: Retained answers or misses
+            opt Requests still need inference
+                Server->>Pool: Prepare model and memory plan, then execute
+                Pool-->>Server: Admitted timing responses
             end
-
-            Server->>Server: Observe timing on the admitted working document
-            Server->>Server: group_utterances() → time windows
-
-            Server->>Cache: batch lookup (BLAKE3 keys: words + audio identity + window)
-            Cache-->>Server: hits[] + misses[]
-
-            alt Cache misses exist
-                Server->>Pool: checkout worker
-                Pool-->>Server: CheckedOutWorker (RAII)
-                Server->>W1: execute_v2(task="fa", prepared_audio + prepared_text)
-                Note over W1: Read prepared artifacts,<br/>run FA model
-                W1-->>Server: typed raw FA timings
-                Note over Server: Drop CheckedOutWorker → returns to pool
-            end
-
-            Server->>Server: parse_fa_response(): DP-align model output to transcript
-            Server->>Server: apply_fa_results(): inject timings + postprocess
-            Note over Server: Timing: chunk-relative → file-absolute ms<br/>Generate %wor tier<br/>Monotonicity check (E362)<br/>Same-speaker overlap (E704)
-            Server->>Cache: store new entries
-            Server->>Server: post-validate → serialize CHAT
-            Server->>JobStore: Mark file Done
+            Server->>Server: Project timings and settle boundaries
         end
+        Server->>Server: Publish the admitted output and requested evidence
+        Server->>JobStore: Record the file outcome
     end
 
-    Server->>JobStore: Mark job Completed
-
     CLI->>Server: GET /jobs/{id}/results
-    Server-->>CLI: output files
+    Server-->>CLI: Written files and file-level errors
 ```
 
-### Walkthrough
-
-1. **CLI** discovers `.cha` files in the input directory (sorted largest-first),
-   submits them as a single job via `POST /jobs`.
-2. **Server** creates the job in `Queued` state and returns immediately.
-3. The **runner** checks the memory gate, if an idle worker already exists
-   for `(align, eng)`, the memory check is bypassed entirely.
-4. **Pre-scaling** spawns 2 worker processes to avoid sequential spawn overhead.
-   Workers load the FA model (Whisper or Wave2Vec) at startup.
-5. Files are processed **concurrently**, bounded by `num_workers` via a
-   `tokio::sync::Semaphore`. For each file, the server **resolves** the
-   audio file by walking the parent directory or using media mappings for
-   matching `.wav`/`.mp3`/`.mp4` files. **`ensure_wav`** inspects the actual
-   container and converts admitted non-native containers to WAV via ffmpeg,
-   including QuickTime audio named `.mp3`. It caches the result under the
-   platform data directory (see
-   [Media Conversion](../reference/media-conversion.md)).
-5b. **Cheap rerun path:** After parsing, the server first checks whether the
-   file already has complete reusable `%wor` timing. If main↔`%wor` alignment
-   is clean and every mapped `%wor` word is timed, the server copies that
-   timing back to main-tier words, refreshes utterance bullets, resolves
-   adjacent-utterance end overlap (`--end-overlap-policy`), and only THEN
-   optionally regenerates `%wor` from that resolved state; FA is skipped for
-   the file entirely.
-5c. **UTR pre-pass** (detect-and-skip): If the file is not already fully
-   reusable, the server calls `count_utterance_timing()`. If untimed utterances
-   exist and a UTR engine is configured (`--utr`, the default), it runs a
-   Rust-owned UTR backend on the full audio, then `inject_utr_timing()`
-   first tries a cheap exact-subsequence match and falls back to one global
-   Hirschberg DP when the transcript/ASR match is missing or ambiguous. For
-   `--utr-engine rev`, the server uses the shared Rust Rev.AI client directly.
-   For worker-backed engines such as
-   Whisper, the server still uses the worker ASR task. If all utterances are
-   already timed, UTR is skipped entirely. If no UTR engine is configured
-   (`--no-utr`), untimed utterances without source-bound search evidence
-   receive no request and are reported as `localization_unavailable`. See the
-   [current FA decision contract](../reference/forced-alignment.md#current-decision-contract-and-evidence-limits).
-   The updated CHAT text (with recovered bullets) is then used for FA grouping.
-5c. The server **groups** utterances into time windows (max 20s for Whisper,
-   15s for Wave2Vec).
-6. **Cache lookup** uses BLAKE3 hashes of (words + audio identity + time window
-   + gap-healing policy + engine). Cache hits skip worker IPC entirely.
-7. **Cache misses** are sent to a checked-out worker via typed `execute_v2`
-   requests. The `CheckedOutWorker` RAII guard returns the worker to the pool on
-   drop.
-8. The Rust server **DP-aligns** model timestamps to transcript words
-   (Hirschberg algorithm), converts chunk-relative times to file-absolute
-   milliseconds, generates `%wor` tiers, and runs monotonicity/overlap checks.
-9. New results are **cached** for future reuse.
-10. The CLI **polls** for results and writes output files.
+The transcript-only routes finish even if a model worker cannot start. The
+recording route reuses one readiness result across its files of the same
+language. It can still write usable partial timing when some requests have
+no admitted answer. See the [alignment flowchart](command-flowcharts.md#align)
+for routing and the [forced alignment reference](../reference/forced-alignment.md)
+for reuse, timing recovery and projection policies.
 
 ---
 

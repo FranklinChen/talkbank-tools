@@ -98,7 +98,7 @@ fn heard(turns: &[Turn]) -> Vec<AsrTimingToken> {
 }
 
 fn bullets(chat: &ChatFile) -> Vec<Option<(u64, u64)>> {
-    chat.lines
+    chat.lines()
         .iter()
         .filter_map(|line| match line {
             Line::Utterance(utterance) => Some(

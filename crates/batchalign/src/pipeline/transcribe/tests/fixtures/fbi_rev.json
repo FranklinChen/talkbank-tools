@@ -1,0 +1,13 @@
+{
+  "monologues": [{
+    "speaker": 0,
+    "elements": [
+      {"type": "text", "value": "F", "ts": 0.1, "end_ts": 0.18, "confidence": 0.9},
+      {"type": "text", "value": "B", "ts": 0.26, "end_ts": 0.32, "confidence": 0.9},
+      {"type": "text", "value": "I", "ts": 0.36, "end_ts": 0.44, "confidence": 0.9},
+      {"type": "text", "value": "today", "ts": null, "end_ts": null, "confidence": null},
+      {"type": "text", "value": "later", "ts": 0.59, "end_ts": 0.68, "confidence": 0.9},
+      {"type": "punct", "value": ".", "ts": null, "end_ts": null, "confidence": null}
+    ]
+  }]
+}

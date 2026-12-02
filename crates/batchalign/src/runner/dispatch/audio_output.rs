@@ -46,7 +46,7 @@ pub struct ChatOutput {
 /// its bytes were serialized from, and `ChatFile` is `PartialEq` only (it holds
 /// spans and floats). Nothing compares two of these for equality outside tests,
 /// and a total equality on a document is not a thing this type needs to claim.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum FileOutput {
     /// A CHAT document, written through the provenance gate so a re-run that
     /// changes only the `[fc-ba3 ...]` timestamp does not touch the file.
@@ -57,6 +57,8 @@ pub enum FileOutput {
     /// this seam; the writer cannot select a weaker validity level or
     /// manufacture a proof from serialized CHAT.
     Chat(ChatOutput),
+    /// Transcription with source-bound evidence for the primary writer.
+    TranscribeDonor(crate::pipeline::transcribe::TranscribeDonorOutput),
     /// A non-CHAT evidence document, written verbatim.
     ///
     /// Carries no content type of its own: the catalog's `output_policy`
@@ -88,15 +90,20 @@ pub enum OutputWriteFailure {
     /// The filesystem refused the write.
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// CHAT was published but requested evidence could not be retained.
+    #[error("could not publish transcribe donor receipt: {0}")]
+    DonorReceipt(std::io::Error),
 }
 
 impl OutputWriteFailure {
     /// Classify this failure for the control plane.
     pub(crate) const fn category(&self) -> FailureCategory {
         match self {
-            Self::Refused(_) | Self::Io(_) | Self::Planning(_) | Self::ContentKind(_) => {
-                FailureCategory::System
-            }
+            Self::Refused(_)
+            | Self::Io(_)
+            | Self::DonorReceipt(_)
+            | Self::Planning(_)
+            | Self::ContentKind(_) => FailureCategory::System,
         }
     }
 
@@ -113,6 +120,11 @@ impl OutputWriteFailure {
                 format!("Refused to write {command_label} output; nothing was written: {failure}")
             }
             Self::Io(error) => format!("Failed to write {command_label} output: {error}"),
+            Self::DonorReceipt(error) => {
+                format!(
+                    "{command_label} CHAT was written but its donor receipt could not be published: {error}"
+                )
+            }
             Self::Planning(error) => format!("Failed to plan {command_label} output: {error}"),
             Self::ContentKind(kind) => {
                 format!("Refused document write for {command_label}: planned {kind} content")
@@ -199,6 +211,14 @@ pub async fn write_primary_chat_output_artifact<'a>(
     outputs: SourceOutputs<'a>,
     output: ChatOutput,
 ) -> Result<WrittenOutput<'a>, OutputWriteFailure> {
+    write_primary_chat(outputs, output, None).await
+}
+
+async fn write_primary_chat<'a>(
+    outputs: SourceOutputs<'a>,
+    output: ChatOutput,
+    donor: Option<crate::transcribe::donor::PendingDonorReceipt>,
+) -> Result<WrittenOutput<'a>, OutputWriteFailure> {
     // The proof is written as judged: nothing between the judgement and the
     // write touches the bytes.
     let ChatOutput {
@@ -214,7 +234,22 @@ pub async fn write_primary_chat_output_artifact<'a>(
         ));
     }
     let target = outputs.primary_target()?;
-    write_chat_output_artifact_with_provenance_gate(target, &proof).await?;
+    match donor {
+        None => write_chat_output_artifact_with_provenance_gate(target, &proof).await?,
+        Some(donor) => {
+            let written =
+                crate::recipe_runner::runtime::write_chat_with_fingerprints(target, &proof).await?;
+            let verified = donor
+                .verify_written(written)
+                .map_err(OutputWriteFailure::DonorReceipt)?;
+            let filename = source.filename().to_string();
+            crate::blocking::spawn_in_span(move || verified.publish(&filename))
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|result| result)
+                .map_err(OutputWriteFailure::DonorReceipt)?;
+        }
+    }
     // Read from the proof that was WRITTEN, so the reported
     // findings describe the bytes on disk, with every shortfall of the run.
     // Exclusions are not asked: they never decide the standing.
@@ -252,6 +287,15 @@ pub async fn write_primary_output_artifact<'a>(
 ) -> Result<WrittenOutput<'a>, OutputWriteFailure> {
     match output {
         FileOutput::Chat(chat) => write_primary_chat_output_artifact(outputs, chat).await,
+        FileOutput::TranscribeDonor(output) => {
+            let (document, shortfalls, receipt) = output.into_writer_parts();
+            let chat = ChatOutput {
+                document,
+                shortfalls,
+                exclusions: Vec::new(),
+            };
+            write_primary_chat(outputs, chat, Some(receipt)).await
+        }
         FileOutput::Evidence { body } => {
             let source = outputs.source_identity();
             let primary_output = outputs.primary();
@@ -351,12 +395,16 @@ mod tests {
     fn gating_a_built_output_refuses_a_document_that_lost_its_terminator() {
         let chat = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n*PAR:\tF B I do it\n@End\n";
         let failure = PostValidated::gate_owned(
-            batchalign_transform::parse::parse_lenient(&crate::chat_parser(), chat).0,
+            talkbank_parser_tests::test_error::strict_parse(
+                crate::chat_parser().parse_chat_file(chat),
+            )
+            .expect("fixture parses without errors")
+            .into_document(),
             ReleasedCommand::Transcribe,
         )
         .expect_err("output with no terminator must be refused, not written");
         assert!(
-            failure.to_string().contains("lost its terminator"),
+            failure.to_string().contains("E305"),
             "the refusal must name what broke, got: {failure}"
         );
         let write_failure = OutputWriteFailure::from(failure);
@@ -496,7 +544,11 @@ mod tests {
             outputs,
             ChatOutput {
                 document: PostValidated::gate_owned(
-                    batchalign_transform::parse::parse_lenient(&crate::chat_parser(), chat).0,
+                    talkbank_parser_tests::test_error::strict_parse(
+                        crate::chat_parser().parse_chat_file(chat),
+                    )
+                    .expect("fixture parses without errors")
+                    .into_document(),
                     ReleasedCommand::Transcribe,
                 )
                 .expect("valid CHAT")
@@ -575,11 +627,14 @@ mod tests {
             }]),
         );
         let chat = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n*PAR:\thello .\n@End\n";
-        let mut generated =
-            batchalign_transform::parse::parse_lenient(&crate::chat_parser(), chat).0;
-        for line in &mut generated.lines {
+        let mut generated = talkbank_parser_tests::test_error::strict_parse(
+            crate::chat_parser().parse_chat_file(chat),
+        )
+        .expect("fixture parses without errors")
+        .into_document();
+        for line in generated.lines_mut() {
             if let Line::Utterance(utt) = line {
-                utt.main.content.content = TierContentItems::new(
+                utt.edit_tiers().main.content.content = TierContentItems::new(
                     ["FBI", "said", "b2"]
                         .into_iter()
                         .map(|word| {

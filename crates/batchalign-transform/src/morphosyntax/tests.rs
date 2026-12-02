@@ -9,23 +9,25 @@ use talkbank_model::alignment::helpers::{MorAlignableWordCount, MorItemCount};
 use talkbank_model::model::ChatFile;
 use talkbank_model::model::{LanguageCode, SpeakerCode, Utterance};
 use talkbank_parser::TreeSitterParser;
-use talkbank_parser_tests::test_error::ParseProductTestExt;
 
 use crate::inject::{MisalignmentClass, MisalignmentDiagnostic};
-use crate::parse::parse_lenient;
 
 mod response_admission;
 mod retokenization_annotations;
 
 pub fn parse_chat(text: &str) -> ChatFile {
     let parser = TreeSitterParser::new().expect("parser init");
-    parser.parse_chat_file(text).expect_built()
+    talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+        .expect("fixture parses without errors")
+        .into_document()
 }
 
 fn validate_morphosyntax(chat: &mut ChatFile) {
-    use talkbank_model::ParseValidateOptions;
-    let opts = ParseValidateOptions::default().with_alignment();
-    if let Err(e) = talkbank_model::validate_chat_file_with_options(chat, &opts) {
+    if let Err(e) = chat.clone().validate_construction(
+        talkbank_model::RuleSelection::new(),
+        &talkbank_model::NullErrorSink,
+        talkbank_model::model::TranscriptName::Anonymous,
+    ) {
         panic!("Morphosyntax validation failed: {:#?}", e);
     }
 }
@@ -49,7 +51,7 @@ pub fn one_utterance_in(languages: &str, main_tier: &str) -> String {
 }
 
 pub fn first_utterance(chat: &ChatFile) -> &Utterance {
-    for line in &chat.lines {
+    for line in chat.lines() {
         if let talkbank_model::model::Line::Utterance(u) = line {
             return u;
         }
@@ -339,6 +341,11 @@ fn sanitize_mor_text_passthroughs_clean_text() {
 
 /// CA-prosody terminators on the main tier must be substituted with
 /// Period in the morphotag payload so synthesized `%mor` is valid CHAT.
+/// Guards: A CA prosody terminator such as `→` reaches the Stanza payload as a period, so the `%mor` synthesized from it ends in a terminator the `%mor` grammar accepts.
+/// Kind: policy
+/// Not a type: The payload terminator shares the model's full `Terminator` type; a narrower payload terminator type would move this mapping into its constructor, but which CA form becomes which ordinary terminator stays a choice someone made.
+/// State: none
+/// Concurrency: none
 #[test]
 fn ca_arrow_terminator_must_normalize_to_period_in_morphotag_payload() {
     use crate::morphosyntax::payload::{collect_payloads, declared_languages};
@@ -352,7 +359,9 @@ fn ca_arrow_terminator_must_normalize_to_period_in_morphotag_payload() {
                 @Options:\tCA\n\
                 *PAR:\tyes →\n\
                 @End\n";
-    let (chat_file, _) = parse_lenient(&parser, chat);
+    let chat_file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+        .expect("fixture parses without errors")
+        .into_document();
 
     let primary = LanguageCode::new("eng").expect("valid test language code");
     let langs =
@@ -391,13 +400,18 @@ fn ca_arrow_terminator_must_normalize_to_period_in_morphotag_payload() {
 /// `Single(tier_lang)` sentinel, every `@s` token in a batch-default-eng
 /// run produced fake `Single("eng")` resolutions that routed L2
 /// secondary dispatch through the wrong Stanza pipeline.
+/// Guards: In a `cat, spa` file processed under an English batch default, the tier language comes from the file and a bare `@s` word resolves to `spa`, so code-switched words are never routed to the batch-default pipeline.
+/// Kind: policy
+/// Not a type: collect_payloads still receives the batch default beside the file's language context, so a wrong resolution type-checks; resolving bare `@s` to the declared secondary language is a rule over the parsed headers.
+/// State: none
+/// Concurrency: none
 #[test]
 fn collect_payloads_resolves_at_s_against_file_languages_not_batch_default() {
-    use crate::parse::parse_lenient;
-
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../test-fixtures/cat_spa_dona_at_s.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
+    let chat_file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+        .expect("fixture parses without errors")
+        .into_document();
 
     let primary = LanguageCode::new("eng").expect("valid test language code"); // simulated batch default
     let langs =
@@ -576,6 +590,11 @@ fn a_special_form_after_a_contraction_is_relabelled_at_its_own_chunk() {
 /// Placeholder spelling is not evidence of a special form. The same model
 /// surface can represent a literal lexical word or a masked typed form;
 /// source-bound roles, including replacement/retrace selection, decide which.
+/// Guards: A word spelled like the special-form placeholder keeps its own analysis under both tokenization modes, and only source-bound roles (including replacement and retrace selection) decide which items are placeholders, so no lexical word is relabelled.
+/// Kind: policy
+/// Not a type: The placeholder and a literal word share one surface string on the worker wire; which slot is masked is carried by the batch item's roles, and only injection over real parsed main tiers shows the roles, not the spelling, are read back.
+/// State: none
+/// Concurrency: none
 #[test]
 fn morphosyntax_placeholder_spelling_does_not_choose_a_word_role() {
     use talkbank_model::model::{MorStem, PosCategory};
@@ -631,8 +650,16 @@ fn morphosyntax_placeholder_spelling_does_not_choose_a_word_role() {
             assert!(utt.gra_tier().is_some(), "{main}");
             assert_eq!(mor.items().len(), expected.len(), "{main}");
             for (item, (pos, lemma)) in mor.items().iter().zip(expected) {
-                assert_eq!(item.main.pos, PosCategory::new(*pos), "{main}");
-                assert_eq!(item.main.lemma, MorStem::new(*lemma), "{main}");
+                assert_eq!(
+                    item.main.pos,
+                    PosCategory::new(*pos).expect("fixture PosCategory"),
+                    "{main}"
+                );
+                assert_eq!(
+                    item.main.lemma,
+                    MorStem::new(*lemma).expect("fixture MorStem"),
+                    "{main}"
+                );
             }
         }
     }
@@ -673,6 +700,11 @@ fn at_s_positions_read_the_analysis_the_mapping_reads() {
     );
 }
 
+/// Guards: A file with no `@Languages` falls back to the configured language and says so, a declared header is reported as the source, and a repeated header is refused rather than silently resolved to the batch language.
+/// Kind: boundary
+/// Not a type: A repeated `@Languages` header still parses into the model as two lines, so the reader is the first place that can refuse it; the origin enum names the outcome, but only reading real headers shows which origin each input earns.
+/// State: none
+/// Concurrency: none
 #[test]
 fn language_context_distinguishes_configured_absence_from_rejected_or_repeated_headers() {
     use payload::{InputLanguageOrigin, declared_languages};
@@ -688,17 +720,14 @@ fn language_context_distinguishes_configured_absence_from_rejected_or_repeated_h
         declared_languages(&declared, &primary).unwrap().origin(),
         InputLanguageOrigin::SourceHeader
     );
-    for headers in [
-        "@Languages:\teng\n@Languages:\tspa",
-        "@Languages:\t",
-        "@Languages:\t???",
-    ] {
-        let rejected = parse_chat(&source.replace("@Languages:\teng", headers));
-        assert!(
-            declared_languages(&rejected, &primary).is_err(),
-            "{headers:?} must not become the configured language"
-        );
-    }
+    // An empty or unreadable `@Languages:` no longer parses (Chatter 0.35),
+    // so neither can reach this reader; a repeated header still does.
+    let repeated =
+        parse_chat(&source.replace("@Languages:\teng", "@Languages:\teng\n@Languages:\tspa"));
+    assert!(
+        declared_languages(&repeated, &primary).is_err(),
+        "a repeated header must not become the configured language"
+    );
 }
 
 #[test]

@@ -41,7 +41,9 @@ async fn cached_primary_retries_only_projected_gaps_and_retains_evidence() {
     for control in [Control::MissingGap, Control::CompleteWithHealing] {
         let mut chat = TreeSitterParser::new().unwrap().parse_chat_file(
         "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n@ID:\teng|test|SPK|||||Speaker|||\n@Media:\tsample, audio\n*SPK:\thello there . \u{15}100_200\u{15}\n@End\n"
-    ).expect_built();
+    )
+        .expect_error_free()
+        .into_document();
         let authority = MainBulletAuthority::bind(MainBulletPolicy::KeepGiven, &chat).unwrap();
         let sources = authority
             .supplied_retry_sources(&chat, &Recording::of_duration(Ms(400)).unwrap())
@@ -69,14 +71,16 @@ async fn cached_primary_retries_only_projected_gaps_and_retains_evidence() {
             &gpu,
         );
         let params = FaParams {
-            gap_healing: match control {
-                Control::MissingGap => WordGapHealing::PreserveMeasured,
-                Control::CompleteWithHealing => WordGapHealing::Heal,
+            boundaries: crate::options::AlignBoundaryOptions {
+                word_gaps: match control {
+                    Control::MissingGap => WordGapHealing::PreserveMeasured,
+                    Control::CompleteWithHealing => WordGapHealing::Heal,
+                },
+                existing_wor_boundaries: ExistingWorBoundaryPolicy::Preserve,
+                end_overlap_policy: EndOverlapPolicy::ClampAllAdjacent,
+                main_bullets: MainBulletPolicy::KeepGiven,
             },
             whisper_text: WhisperTextMode::SpaceJoined,
-            existing_wor_boundaries: ExistingWorBoundaryPolicy::Preserve,
-            end_overlap_policy: EndOverlapPolicy::ClampAllAdjacent,
-            main_bullets: MainBulletPolicy::KeepGiven,
             engine: FaEngineName::Wave2Vec,
             cache_policy: match control {
                 Control::MissingGap => CachePolicy::RequireCache,
@@ -159,18 +163,19 @@ async fn cached_primary_retries_only_projected_gaps_and_retains_evidence() {
                 .unwrap();
         }
         drop(plan);
-        let reusable = Default::default();
         let anchors = crate::chat_ops::fa::AnchorIndex::not_observed();
         let population = super::super::preparation::prepare_population(
-            groups, sources, &chat, &reusable, &anchors, context, None,
+            groups,
+            sources,
+            Default::default(),
+            &anchors,
+            context,
+            None,
         )
         .await
         .unwrap();
         let resolved = resolve_group_timings(FaDispatchInputs {
             population,
-            chat_file: &chat,
-            reusable_utterances: &reusable,
-            recovery: &[],
             progress: None,
             context: "retry test",
         })
@@ -181,7 +186,7 @@ async fn cached_primary_retries_only_projected_gaps_and_retains_evidence() {
                 &mut chat,
                 FaProjection::new(
                     FaProjectionPolicy::new(
-                        WordEndPolicy::measured(params.gap_healing),
+                        WordEndPolicy::measured(params.boundaries.word_gaps),
                         ExistingWorBoundaryPolicy::Preserve,
                         EndOverlapPolicy::ClampAllAdjacent,
                     ),
@@ -201,7 +206,7 @@ async fn cached_primary_retries_only_projected_gaps_and_retains_evidence() {
             .await
             .unwrap();
         let trace = serde_json::to_value(&evidence).unwrap();
-        let output = batchalign_transform::serialize::to_chat_string(&chat);
+        let output = chat.unvalidated_text().into_unvalidated_string();
         match control {
             Control::MissingGap => {
                 assert_eq!(trace[0]["outcome"]["kind"], "timings");
@@ -218,17 +223,23 @@ async fn cached_primary_retries_only_projected_gaps_and_retains_evidence() {
                 assert!(output.contains("%wor:"));
             }
         }
-        let mut result = crate::types::results::FaResult::without_groups(
-            chat,
-            params.gap_healing,
+        let result = crate::types::results::FaResult::from_execution(
+            crate::fixture_edit(&chat),
+            params.boundaries.word_gaps,
             params.engine.as_wire_name(),
-            &namespace,
-            crate::types::results::RecordingRead::Read,
+            crate::types::results::FaExecutionEvidence::WithRecording(
+                crate::types::results::FaRecordingEvidence {
+                    supplied_retries: Some(evidence),
+                    ..crate::types::results::FaRecordingEvidence::without_groups(
+                        &namespace,
+                        crate::fa::FaUtrEvidence::not_run(),
+                    )
+                },
+            ),
         );
-        result.supplied_retries = Some(evidence);
-        let timeline = result.into_timeline_trace();
+        let timeline = result.evidence.into_timeline_trace();
         let mut wire = serde_json::to_value(timeline).unwrap();
-        assert_eq!(wire["evidence_schema_version"], 13);
+        assert_eq!(wire["evidence_schema_version"], 14);
         let recovered: crate::types::traces::FaTimelineTrace =
             serde_json::from_value(wire.clone()).unwrap();
         assert!(recovered.supplied_retries.is_some());
@@ -239,6 +250,17 @@ async fn cached_primary_retries_only_projected_gaps_and_retains_evidence() {
     }
 }
 
+/// Guards: a compound filler (`&-you_know`) that the aligner times as two
+///   tokens projects to one word spanning both, so its utterance is complete
+///   and the supplied-retry session finishes without granting a retry, with
+///   the bullets the projection measured.
+/// Kind: policy
+/// Not a type: the aligner returns one timing per spoken token, and that the
+///   underscore parts of one filler share a word slot is a projection rule
+///   over parsed CHAT; no index type relates the token count to the word.
+/// State: none; one parsed utterance, fixed in-memory timings and a bound
+///   main-bullet authority, with no cache, media or worker.
+/// Concurrency: none; a synchronous projection over a document owned here.
 #[test]
 fn complete_compound_filler_survives_projection_without_retry() {
     use crate::chat_ops::fa::{
@@ -248,7 +270,9 @@ fn complete_compound_filler_survives_projection_without_retry() {
 
     let mut chat = TreeSitterParser::new().unwrap().parse_chat_file(
         "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n@ID:\teng|test|SPK|||||Speaker|||\n@Media:\tsample, audio\n*SPK:\t&-you_know okay . \u{15}100_300\u{15}\n@End\n"
-    ).expect_built();
+    )
+        .expect_error_free()
+        .into_document();
     let authority = MainBulletAuthority::bind(MainBulletPolicy::KeepGiven, &chat).unwrap();
     let sources = authority
         .supplied_retry_sources(&chat, &Recording::of_duration(Ms(400)).unwrap())
@@ -296,7 +320,7 @@ fn complete_compound_filler_survives_projection_without_retry() {
         .then_finalize(BulletRepairPolicy::Disabled)
         .unwrap();
     let _ = finalized.monotonicity();
-    let output = batchalign_transform::serialize::to_chat_string(&chat);
+    let output = chat.unvalidated_text().into_unvalidated_string();
     assert!(output.contains("\u{15}110_160\u{15}"));
     assert!(output.contains("\u{15}170_190\u{15}"));
 }
@@ -316,7 +340,9 @@ async fn optional_required_cache_miss_cannot_prepare_decode_or_infer() {
     let audio = AudioContext::new(&measured, &identity);
     let chat = TreeSitterParser::new().unwrap().parse_chat_file(
         "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n@ID:\teng|test|SPK|||||Speaker|||\n@Media:\tabsent, audio\n*SPK:\thello . \u{15}100_200\u{15}\n@End\n"
-    ).expect_built();
+    )
+        .expect_error_free()
+        .into_document();
     let sources = MainBulletAuthority::bind(MainBulletPolicy::KeepGiven, &chat)
         .unwrap()
         .supplied_retry_sources(&chat, &Recording::of_duration(Ms(400)).unwrap())
@@ -334,11 +360,13 @@ async fn optional_required_cache_miss_cannot_prepare_decode_or_infer() {
         super::super::FaServices::for_tests(PipelineServices::new(&pool, &cache), &namespace, &gpu);
     let language = LanguageCode3::eng();
     let params = FaParams {
-        gap_healing: WordGapHealing::PreserveMeasured,
+        boundaries: crate::options::AlignBoundaryOptions {
+            word_gaps: WordGapHealing::PreserveMeasured,
+            existing_wor_boundaries: ExistingWorBoundaryPolicy::Preserve,
+            end_overlap_policy: EndOverlapPolicy::ClampAllAdjacent,
+            main_bullets: MainBulletPolicy::KeepGiven,
+        },
         whisper_text: WhisperTextMode::SpaceJoined,
-        existing_wor_boundaries: ExistingWorBoundaryPolicy::Preserve,
-        end_overlap_policy: EndOverlapPolicy::ClampAllAdjacent,
-        main_bullets: MainBulletPolicy::KeepGiven,
         engine: FaEngineName::Wave2Vec,
         cache_policy: CachePolicy::RequireCache,
         wor_tier: WorTierPolicy::Include,
@@ -354,8 +382,7 @@ async fn optional_required_cache_miss_cannot_prepare_decode_or_infer() {
     let population = super::super::preparation::prepare_population(
         Vec::new(),
         sources,
-        &chat,
-        &Default::default(),
+        Default::default(),
         &crate::chat_ops::fa::AnchorIndex::not_observed(),
         context,
         None,
@@ -363,7 +390,13 @@ async fn optional_required_cache_miss_cannot_prepare_decode_or_infer() {
     .await
     .unwrap();
     let mut cached = population.cached;
-    let (source, claim) = population.retry.into_scoped().next().unwrap();
+    let (source, claim) = population
+        .work
+        .bind(&[])
+        .retry
+        .into_scoped()
+        .next()
+        .unwrap();
     let mut fallbacks = Vec::new();
     let result =
         infer_missing_input(&source, claim, context, &mut cached, &mut fallbacks, None).await;

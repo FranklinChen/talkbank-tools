@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use talkbank_model::model::{ChatFileLines, Line};
+use batchalign_transform::utseg::splice_utterances;
+use talkbank_model::ErrorFreeDocument;
 use talkbank_model::validation::ValidChatFile;
 use talkbank_model::{SpeakerCode, Utterance};
 use talkbank_transform::rediarize::{DiarizationTimeline, DiarizationTurn, TimeSpanMs};
@@ -21,7 +22,7 @@ use crate::types::worker_v2::SpeakerSegmentV2;
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DiarizeChatRefusal {
     #[error("generated header was blank: {0}")]
-    GeneratedHeader(#[from] talkbank_model::model::BlankContent),
+    GeneratedHeader(#[from] talkbank_model::model::CommentTextError),
     #[error("--speaker-map PAR{track} names undeclared participant {participant}")]
     UndeclaredParticipant {
         track: usize,
@@ -38,6 +39,10 @@ pub(super) enum DiarizeChatRefusal {
     ProducerCoordinate,
     #[error("speaker producer supplied an unusable timeline interval")]
     ProducerInterval,
+    /// Internal invariant: every utterance of the admitted transcript was
+    /// given a fate before the rebuild, so a missing one is a tool fault.
+    #[error("input utterance {0} reached the rebuild without a decided speaker")]
+    UtteranceWithoutFate(usize),
     #[error(transparent)]
     Output(#[from] PostValidationFailure),
 }
@@ -48,12 +53,9 @@ impl DiarizeChatRefusal {
             Self::UndeclaredParticipant { .. } | Self::UnmappedTrack(_) => {
                 FailureCategory::Validation
             }
-            Self::WordTiming {
-                source: WordSpeakerSplitRefusal::ProducerChildCount { .. },
-                ..
-            }
-            | Self::ProducerCoordinate
+            Self::ProducerCoordinate
             | Self::ProducerInterval
+            | Self::UtteranceWithoutFate(_)
             | Self::Output(_)
             | Self::GeneratedHeader(_) => FailureCategory::System,
             Self::WordTiming { .. } => FailureCategory::Validation,
@@ -62,15 +64,24 @@ impl DiarizeChatRefusal {
 }
 
 enum UtteranceSource<'source> {
-    /// Admitted word timing, beside the utterance it was admitted from: a
-    /// partition that relabels the whole turn relabels this utterance.
+    /// Admitted word timing: a partition that relabels the whole turn
+    /// relabels the utterance at this position.
     Timed {
         ordinal: usize,
-        utterance: &'source Utterance,
         source: WordSpeakerSource<'source>,
     },
     /// No lexical timing slots: preserve the original identity, never guess one.
-    NonLexical(&'source Utterance),
+    NonLexical,
+}
+
+/// What one utterance of the transcript becomes in the diarized output.
+enum UtteranceFate {
+    /// Kept exactly as it is: no lexical timing to attribute.
+    Keep,
+    /// Every word belongs to one participant: the whole turn is theirs.
+    Relabel(SpeakerCode),
+    /// Words belong to several participants: the turn's children.
+    Split(Vec<Utterance>),
 }
 
 /// A source-bound preflight retained across inference. No independently supplied
@@ -98,16 +109,19 @@ impl<'source> MappedDiarizeSource<'source> {
             declared_mapping.insert(track, participant.clone());
         }
         let mut utterances = Vec::new();
-        for (ordinal, source) in document.utterances().enumerate() {
-            utterances.push(match WordSpeakerSource::admit(source) {
+        // Each utterance is lent with the valid transcript's proof, the only
+        // input Chatter's word-speaker split admits.
+        for (ordinal, witness) in transcript
+            .error_free_ref()
+            .error_free_utterances()
+            .enumerate()
+        {
+            utterances.push(match WordSpeakerSource::admit(witness) {
                 Ok(timed) => UtteranceSource::Timed {
                     ordinal: ordinal + 1,
-                    utterance: source,
                     source: timed,
                 },
-                Err(WordSpeakerSplitRefusal::EmptyWordTiming) => {
-                    UtteranceSource::NonLexical(source)
-                }
+                Err(WordSpeakerSplitRefusal::EmptyWordTiming) => UtteranceSource::NonLexical,
                 Err(source) => {
                     return Err(DiarizeChatRefusal::WordTiming {
                         ordinal: ordinal + 1,
@@ -163,32 +177,32 @@ impl<'source> MappedDiarizeSource<'source> {
             );
         }
         let timeline = DiarizationTimeline::new(turns);
-        let mut replacements = Vec::with_capacity(self.utterances.len());
+        // What each utterance becomes, decided for every utterance before
+        // the document is rebuilt, so a refused split leaves nothing half
+        // built. Kept and relabeled utterances are still the transcript's
+        // own; only a split's children are new.
+        let mut fates = Vec::with_capacity(self.utterances.len());
         let mut losses = Vec::new();
         let mut retained_nonlexical = 0usize;
         for utterance in self.utterances {
-            replacements.push(match utterance {
-                UtteranceSource::NonLexical(source) => {
+            fates.push(match utterance {
+                UtteranceSource::NonLexical => {
                     retained_nonlexical += 1;
-                    vec![source.clone()]
+                    UtteranceFate::Keep
                 }
                 UtteranceSource::Timed {
-                    ordinal,
-                    utterance,
-                    source,
+                    ordinal, source, ..
                 } => {
                     let parts = source
                         .bind_timeline(&timeline)
-                        .and_then(|plan| plan.execute())
                         .map_err(|source| DiarizeChatRefusal::WordTiming { ordinal, source })?
+                        .execute()
                         .into_parts();
                     match parts.partition {
                         // One track owns every word: the turn keeps its content
                         // and every dependent tier, under that speaker.
                         WordSpeakerPartition::Relabeled { speaker } => {
-                            let mut relabeled = utterance.clone();
-                            relabeled.main.speaker = speaker;
-                            vec![relabeled]
+                            UtteranceFate::Relabel(speaker)
                         }
                         WordSpeakerPartition::Split(split) => {
                             let (children, invalidated) = split.into_parts();
@@ -199,36 +213,33 @@ impl<'source> MappedDiarizeSource<'source> {
                                     loss.reason(),
                                 )
                             }));
-                            children
+                            UtteranceFate::Split(children)
                         }
                     }
                 }
             });
         }
-        // Rebuild only after every source-bound split has succeeded. Headers and
-        // participant facts are cloned unchanged; anonymous tracks add no facts.
-        let mut output = self.transcript.document().clone();
-        let mut replacements = replacements.into_iter();
-        let mut lines = Vec::new();
-        for line in output.lines.take() {
-            match line {
-                Line::Utterance(_) => {
-                    let children = replacements
-                        .next()
-                        .ok_or(DiarizeChatRefusal::ProducerCoordinate)?;
-                    lines.extend(
-                        children
-                            .into_iter()
-                            .map(|child| Line::Utterance(Box::new(child))),
-                    );
+        // Rebuild from the admitted transcript's own lines. Headers and
+        // participant facts are copied unchanged (anonymous tracks add no
+        // facts); a kept or relabeled utterance is copied once, and a split
+        // one is replaced by its children, never copied.
+        let mut fates = fates.into_iter();
+        let lines = splice_utterances(
+            self.transcript.document().lines().iter(),
+            |ordinal, utterance| match fates.next() {
+                Some(UtteranceFate::Keep) => Ok(vec![utterance.clone()]),
+                Some(UtteranceFate::Relabel(speaker)) => {
+                    let mut relabeled = utterance.clone();
+                    relabeled.edit_tiers().main.speaker = speaker;
+                    Ok(vec![relabeled])
                 }
-                header => lines.push(header),
-            }
-        }
-        if replacements.next().is_some() {
-            return Err(DiarizeChatRefusal::ProducerCoordinate);
-        }
-        output.lines = ChatFileLines::new(lines);
+                Some(UtteranceFate::Split(children)) => Ok(children),
+                // One fate was decided per error-free utterance of this same
+                // transcript, in order, so this is an internal fault.
+                None => Err(DiarizeChatRefusal::UtteranceWithoutFate(ordinal + 1)),
+            },
+        )?;
+        let mut output = talkbank_model::ChatFile::new(lines);
         if !losses.is_empty() || retained_nonlexical > 0 {
             let text = format!(
                 "Speaker diarization: retained {retained_nonlexical} nonlexical utterances with original speakers; invalidated dependent tiers: {}. Regenerate analysis if required.",
@@ -248,6 +259,7 @@ impl<'source> MappedDiarizeSource<'source> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use talkbank_model::model::Line;
     use talkbank_model::model::TranscriptName;
 
     const SOURCE: &str = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Child, MOT Mother\n\
@@ -297,13 +309,13 @@ mod tests {
             .unwrap();
         let before: Vec<_> = input
             .document()
-            .lines
+            .lines()
             .iter()
             .filter_map(Line::as_header)
             .collect();
         let after: Vec<_> = output
             .document()
-            .lines
+            .lines()
             .iter()
             .filter_map(Line::as_header)
             .collect();

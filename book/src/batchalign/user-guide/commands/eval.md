@@ -356,7 +356,7 @@ mis-counted positions under CHAT retrace markers (`[/]`, `[//]`,
 disclaimed in every summary. It has been removed; the Rust analyzer
 in `crates/batchalign/src/cli/eval_cmd/l2_morphotag/` replaces it,
 driving off the typed AST via `walk_words(TierDomain::Mor)` with a
-`counts_for_tier` gate so position counts lock-step with
+`TierWord::admit` gate so position counts lock-step with
 `mor_tier.items` by construction, eliminating the analyzer artifact.
 
 On a 2026-04-15 eval corpus (54 files, 19 language pairs), the

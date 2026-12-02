@@ -115,7 +115,7 @@ pub fn try_parse_token_as_word(
     diagnostics: &mut Vec<super::refusal::RebuildRefusal>,
 ) -> Option<Word> {
     let errors = NullErrorSink;
-    match parser.parse_word_fragment(text, 0, &errors).into_option() {
+    match talkbank_model::ChatParser::parse_word(parser, text, 0, &errors).into_option() {
         Some(word) => Some(word),
         None => {
             tracing::warn!(

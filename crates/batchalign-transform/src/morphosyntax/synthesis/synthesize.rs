@@ -1,7 +1,7 @@
 //! Pure-function `Mor` builder for non-analyzable special-form words.
 
 use talkbank_model::model::FormType;
-use talkbank_model::model::dependent_tier::mor::{Mor, MorStem, MorWord, PosCategory};
+use talkbank_model::model::dependent_tier::mor::{Mor, MorFeatures, MorWord, PosCategory};
 
 use super::super::mor_word::clean_lemma;
 use super::table::scat_synthesis;
@@ -27,10 +27,9 @@ pub fn synthesize_special_form_mor(
     // is unrecoverable; for synthesis the caller's `surface` is both
     // the lemma source and the fallback, so we pass it twice.
     let cleaned = clean_lemma(surface, surface);
-    let mut word = MorWord::new(PosCategory::new(rule.scat), MorStem::new(&cleaned));
-    for feature in rule.features {
-        word = word.with_feature(feature);
-    }
+    let stem = crate::morphosyntax::mor_word::admit_stem(surface, &cleaned)?;
+    let word = MorWord::new(PosCategory::from(rule.scat), stem)
+        .with_features(MorFeatures::new(rule.features, None));
     Ok(Mor::new(word))
 }
 

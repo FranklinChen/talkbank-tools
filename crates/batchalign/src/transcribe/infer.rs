@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use super::donor::{AsrAudioObservation, AudioEvidencePolicy};
 use super::types::{AsrResponse, AsrWorkerMode, NonRevAsrBackend, SingleAsrLanguage};
 use super::{
     SpeakerEvidenceInference, SpeakerEvidenceModelRevision, SpeakerEvidenceRequest,
@@ -65,16 +66,30 @@ pub struct AsrInferParams<'a> {
     /// window's own and not the whole file's, and an `AudioDuration` can only
     /// be minted by probing a file. Only provider-media backends read it.
     pub decode_budget: Option<DecodeBudgetSeconds>,
+    pub(crate) audio_evidence: AudioEvidencePolicy,
 }
 
-/// Call the Python worker for ASR inference on a single audio file.
+/// The recognizer's result and the audio evidence carried by its request.
+#[derive(Debug)]
+pub struct InferredAsr {
+    pub response: AsrResponse,
+    pub(crate) audio: AsrAudioObservation,
+}
+
+/// Call ASR inference on a single audio file.
 pub async fn infer_asr(
     pool: &WorkerPool,
     params: &AsrInferParams<'_>,
-) -> Result<AsrResponse, ServerError> {
+) -> Result<InferredAsr, ServerError> {
     match params.backend {
         NonRevAsrBackend::RustWhisperRs => {
-            infer_whisper_rs_asr(params.audio_path, params.lang, params.extras).await
+            infer_whisper_rs_asr(
+                params.audio_path,
+                params.lang,
+                params.extras,
+                params.audio_evidence,
+            )
+            .await
         }
         NonRevAsrBackend::Worker(worker_mode) => {
             // A requested language is also what the response is read as when
@@ -110,15 +125,16 @@ async fn infer_whisper_rs_asr(
     audio_path: &Path,
     lang: &SingleAsrLanguage,
     extras: &std::collections::BTreeMap<String, String>,
-) -> Result<AsrResponse, ServerError> {
+    policy: AudioEvidencePolicy,
+) -> Result<InferredAsr, ServerError> {
     let requested = lang.requested().cloned();
 
     let cfg = whisper_rs_config_from(extras).map_err(whisper_error_to_server_error)?;
 
     let audio_path = audio_path.to_path_buf();
     let lang_for_call = requested.clone();
-    let result = crate::blocking::spawn_in_span(move || {
-        crate::whisper_native::transcribe(&audio_path, lang_for_call, &cfg)
+    let (result, audio) = crate::blocking::spawn_in_span(move || {
+        crate::whisper_native::transcribe_observed(&audio_path, lang_for_call, &cfg, policy)
     })
     .await
     .map_err(|error| {
@@ -129,10 +145,17 @@ async fn infer_whisper_rs_asr(
     // `result.lang` is authoritative (the caller's when resolved,
     // whisper.cpp's detection when `Auto`); the fallback covers only a
     // response whose own language field is unusable.
-    crate::worker::asr_result_v2::whisper_chunk_result_to_asr_response(&result, requested.as_ref())
-        .map_err(|error| {
-            ServerError::WhisperEngine(format!("whisper_rs ASR response lowering failed: {error}"))
-        })
+    let response = crate::worker::asr_result_v2::whisper_chunk_result_to_asr_response(
+        &result,
+        requested.as_ref(),
+    )
+    .map_err(|error| {
+        ServerError::WhisperEngine(format!("whisper_rs ASR response lowering failed: {error}"))
+    })?;
+    let audio = audio.map_or(AsrAudioObservation::NotCollected, |audio| {
+        AsrAudioObservation::PreparedPcm { audio }
+    });
+    Ok(InferredAsr { response, audio })
 }
 
 /// Engine-override key selecting the ggml model file for a single job
@@ -178,7 +201,7 @@ async fn infer_asr_via_worker_v2(
     worker_mode: AsrWorkerMode,
     worker_lang: &WorkerLanguage,
     fallback_lang: Option<&LanguageCode3>,
-) -> Result<AsrResponse, ServerError> {
+) -> Result<InferredAsr, ServerError> {
     let artifacts = PreparedArtifactRuntimeV2::new("asr_v2").map_err(|error| {
         ServerError::Validation(format!("failed to create ASR V2 artifact runtime: {error}"))
     })?;
@@ -213,6 +236,19 @@ async fn infer_asr_via_worker_v2(
         ))
     })?;
 
+    let audio = if worker_mode.reads_provider_media() {
+        use crate::worker::execute_result_v2::ModelLocality;
+        match ModelLocality::of_asr(worker_mode.as_v2_backend()) {
+            ModelLocality::Remote => AsrAudioObservation::HostedDecodeUnobserved,
+            ModelLocality::Local => AsrAudioObservation::WorkerDecodeUnobserved,
+        }
+    } else {
+        match params.audio_evidence.observe_pcm(&request).await? {
+            Some(audio) => AsrAudioObservation::PreparedPcm { audio },
+            None => AsrAudioObservation::NotCollected,
+        }
+    };
+
     let route = pool.gpu_route(params.gpu, GpuTask::Asr, worker_lang.clone())?;
     let response = pool
         .dispatch_routed_v2(&route, &request)
@@ -222,8 +258,9 @@ async fn infer_asr_via_worker_v2(
     // The pin stays in scope across the dispatch on purpose: it is the half
     // this side is entitled to assert, and the admission inside the parse
     // compares it with the half the worker reported.
-    parse_asr_response_v2(&response, fallback_lang, &plan, worker_mode.as_v2_backend())
-        .map_err(ServerError::from)
+    let response =
+        parse_asr_response_v2(&response, fallback_lang, &plan, worker_mode.as_v2_backend())?;
+    Ok(InferredAsr { response, audio })
 }
 
 /// Call the live V2 Python worker path for dedicated speaker diarization on a
@@ -232,6 +269,7 @@ async fn infer_speaker(
     pool: &WorkerPool,
     route: &GpuRoute,
     run: VerifiedSpeakerEvidenceRun,
+    policy: AudioEvidencePolicy,
 ) -> Result<SpeakerInferenceReply, ServerError> {
     let (source_bytes, backend, expected_speakers) = run.into_worker_input();
     let artifacts = PreparedArtifactRuntimeV2::new("speaker_v2").map_err(|error| {
@@ -255,12 +293,13 @@ async fn infer_speaker(
         ))
     })?;
 
+    let prepared_pcm = policy.observe_pcm(&request).await?;
     let response = pool
         .dispatch_routed_v2(route, &request)
         .await
         .map_err(ServerError::Worker)?;
 
-    SpeakerInferenceReply::admit(response).map_err(|error| {
+    SpeakerInferenceReply::admit(response, prepared_pcm).map_err(|error| {
         speaker_parse_failure_to_server_error(
             error,
             crate::worker::execute_result_v2::ModelLocality::of_speaker(backend),
@@ -299,11 +338,20 @@ fn speaker_parse_failure_to_server_error(
 pub struct SpeakerWorkerInference<'a> {
     pool: &'a WorkerPool,
     route: GpuRoute,
+    policy: AudioEvidencePolicy,
 }
 
 impl<'a> SpeakerWorkerInference<'a> {
-    pub(crate) const fn new(pool: &'a WorkerPool, route: GpuRoute) -> Self {
-        Self { pool, route }
+    pub(crate) const fn new(
+        pool: &'a WorkerPool,
+        route: GpuRoute,
+        policy: AudioEvidencePolicy,
+    ) -> Self {
+        Self {
+            pool,
+            route,
+            policy,
+        }
     }
 }
 
@@ -313,7 +361,7 @@ impl SpeakerEvidenceInference for SpeakerWorkerInference<'_> {
         &self,
         run: VerifiedSpeakerEvidenceRun,
     ) -> Result<SpeakerInferenceReply, ServerError> {
-        infer_speaker(self.pool, &self.route, run).await
+        infer_speaker(self.pool, &self.route, run, self.policy).await
     }
 }
 
@@ -328,6 +376,7 @@ pub struct SpeakerEvidenceRunParams<'a> {
     pub backend: SpeakerBackendV2,
     pub expected_speakers: Option<NumSpeakers>,
     pub cache_policy: CachePolicy,
+    pub(crate) audio_evidence: AudioEvidencePolicy,
 }
 
 /// Validated speaker evidence together with the exact request identity that
@@ -353,7 +402,7 @@ impl ResolvedSpeakerEvidence {
         self.resolution.segments()
     }
 
-    pub(crate) const fn trace(&self) -> SpeakerEvidenceTrace<'_> {
+    pub(crate) fn trace(&self) -> SpeakerEvidenceTrace {
         self.resolution.trace(SpeakerProjectionRevision::SegmentsV1)
     }
 
@@ -381,7 +430,7 @@ pub async fn resolve_speaker_evidence_for_audio(
     .await
     .map_err(|error| ServerError::Persistence(error.to_string()))?;
     let route = pool.gpu_route(gpu, GpuTask::Speaker, worker_lang)?;
-    let inference = SpeakerWorkerInference::new(pool, route);
+    let inference = SpeakerWorkerInference::new(pool, route, params.audio_evidence);
     let resolution = resolve_speaker_evidence(&request, cache, params.cache_policy, &inference)
         .await
         .map_err(speaker_resolution_error_to_server_error)?;
@@ -577,6 +626,7 @@ mod tests {
             Path::new("/nonexistent.wav"),
             &SingleAsrLanguage::Detect,
             &extras,
+            AudioEvidencePolicy::Skip,
         )
         .await
         .expect_err("a nonexistent audio file must fail");

@@ -2,10 +2,7 @@ use super::*;
 use crate::api::AudioPositionSeconds;
 use crate::cache::UtteranceCache;
 use crate::pipeline::post_validate::OutputReport;
-use crate::revai::{
-    AuthorizedRevEvidenceRun, RevAsrEvidenceCacheOutcome, RevAsrEvidenceInference,
-    RevTranscriptEvidence,
-};
+use crate::revai::{AuthorizedRevEvidenceRun, RevAsrEvidenceInference, RevTranscriptEvidence};
 use crate::transcribe::replay::{
     LegacyProjectedAsrProducer, LegacyReplayManifestRequest, admit_legacy_replay_manifest,
     write_legacy_replay_manifest,
@@ -21,14 +18,6 @@ impl Built {
         match self {
             Self::Admitted(ready) => ready.document.as_str(),
             Self::Diagnosed(diagnosed) => diagnosed.document.as_str(),
-        }
-    }
-
-    /// The speaker evidence, carried on both arms.
-    fn speaker_assignments(&self) -> &SpeakerAssignmentOutcome {
-        match self {
-            Self::Admitted(ready) => &ready.speaker_assignments,
-            Self::Diagnosed(diagnosed) => &diagnosed.speaker_assignments,
         }
     }
 }
@@ -106,6 +95,7 @@ fn test_transcribe_options_in(
 
 struct CountingRevInference {
     calls: AtomicUsize,
+    transcript: &'static str,
 }
 
 #[async_trait::async_trait]
@@ -115,14 +105,15 @@ impl RevAsrEvidenceInference for CountingRevInference {
         _run: AuthorizedRevEvidenceRun,
     ) -> Result<crate::revai::RevAsrInferenceOutcome, ServerError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(crate::revai::RevAsrInferenceOutcome::Fetched(FetchedRevAsrEvidence {
-            transcript_evidence: RevTranscriptEvidence::from_provider_json(
-                r#"{"monologues":[{"speaker":0,"elements":[{"type":"text","value":"hello","ts":0.1,"end_ts":0.5,"confidence":0.9},{"type":"punct","value":".","ts":null,"end_ts":null,"confidence":null}]},{"speaker":1,"elements":[{"type":"text","value":"there","ts":0.6,"end_ts":1.0,"confidence":0.8},{"type":"punct","value":"?","ts":null,"end_ts":null,"confidence":null}]}]}"#
-                    .to_owned(),
-            )
-            .expect("valid provider transcript fixture"),
-            resolved_language: TranscriptLanguage::One(LanguageCode3::eng()),
-        }))
+        Ok(crate::revai::RevAsrInferenceOutcome::Fetched(
+            FetchedRevAsrEvidence {
+                transcript_evidence: RevTranscriptEvidence::from_provider_json(
+                    self.transcript.to_owned(),
+                )
+                .expect("valid provider transcript fixture"),
+                resolved_language: TranscriptLanguage::One(LanguageCode3::eng()),
+            },
+        ))
     }
 }
 

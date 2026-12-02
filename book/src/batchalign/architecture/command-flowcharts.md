@@ -1,7 +1,7 @@
 # Command Flowcharts
 
 **Status:** Current
-**Last updated:** 2026-11-05 19:37 EST
+**Last updated:** 2026-11-30 17:57 EST
 
 Option-driven flowcharts for every batchalign processing command. Each
 diagram shows how CLI flags route through different code paths at runtime.
@@ -12,85 +12,37 @@ For the higher-level dispatch sequence diagrams, see
 
 ## align
 
-The most complex command. CLI flags control FA engine selection, timing
-mode, UTR pre-pass behavior, and incremental processing.
+`align` chooses whether the transcript needs its recording after checking
+its declared language and options. Only the audio route probes a worker,
+reads a `--before` file or resolves media. See
+[forced alignment](../reference/forced-alignment.md) for the cache, engine
+and retry policies.
 
 ```mermaid
 flowchart TD
-    start([align invoked]) --> read[Read CHAT file]
-    read --> admit[Admit source-bound word-timing plan]
-    admit --> reuse_check{"AlignRoute::decide:\ncomplete reusable %wor and\nno --override-media-cache?"}
-    reuse_check -->|Yes: no recording read| reuse[Refresh main-tier bullets from %wor\nmechanically, resolve overlap, THEN\noptionally regenerate %wor from the\nresolved state]
-    reuse_check -->|No: NeedsAudio| prior[Admit declared --before prior, if any]
-    prior --> resolve_audio[Resolve audio file]
-    resolve_audio --> ensure_wav[ensure_wav: convert mp4→wav if needed]
-    ensure_wav --> count[count_utterance_timing → timed, untimed]
-    reuse --> done([Output .cha file])
-
-    count --> utr_check{untimed > 0?}
-    utr_check -->|No| skip_utr[Skip UTR, all timed]
-    utr_check -->|Yes| utr_engine_check{--utr engine\nconfigured?}
-
-    utr_engine_check -->|Yes: --utr| run_utr_pass["run_utr_pass()"]
-    utr_engine_check -->|No: --no-utr| warn_interp[Refuse unsupported localization\nwhen timing is unavailable]
-
-    run_utr_pass --> utr_done[Re-serialize CHAT\nwith recovered timing]
-    utr_done --> group
-
-    warn_interp --> group
-    skip_utr --> group
-
-    group[group_utterances → time windows]
-
-    group --> before_check{--before path\nprovided?}
-    before_check -->|Yes| incremental[process_fa_incremental\nDiff old vs new, copy stable %wor,\nreuse preserved groups]
-    before_check -->|No| full[run_fa_from_ast\nProcess all groups]
-
-    incremental --> engine_select
-    full --> engine_select
-
-    engine_select{--fa-engine?}
-    engine_select -->|whisper| whisper_fa[Whisper engine\nonset times only\nloaded-model input and memory checks]
-    engine_select -->|wav2vec / cantonese| wav2vec_fa[Wave2Vec engines\nword start+end\nloaded-model input and memory checks]
-
-    whisper_fa --> pause_check
-    wav2vec_fa --> pause_check
-
-    pause_check{--word-gaps?}
-    pause_check -->|preserve-measured default| preserve[WordGapHealing::PreserveMeasured\nkeep each word's own end]
-    pause_check -->|heal explicit| heal[WordGapHealing::Heal\nextend a word to the next word's start\nwhen the gap is small and plausible]
-
-    preserve --> cache_check
-    heal --> cache_check
-
-    cache_check[Cache lookup: BLAKE3 keys]
-    cache_check --> worker_infer["execute_v2(task=#quot;fa#quot;) misses → Python FA worker\nprepared audio + prepared text"]
-    worker_infer --> dp_align_fa[DP-align model output → transcript words]
-    dp_align_fa --> inject_fa[Inject word-level timings into AST]
-
-    inject_fa --> retry_check{FA\nsucceeded?}
-    retry_check -->|Yes| overlap_policy
-    retry_check -->|No + retryable| fallback_check{Untimed utts\nnot recovered?}
-    fallback_check -->|Yes + not tried| fallback_utr["Fallback: run_utr_pass()\n(at most once)"]
-    fallback_utr --> retry_loop[Retry FA with\nrecovered timing]
-    retry_loop --> cache_check
-    fallback_check -->|No or already tried| backoff[Backoff + retry]
-    backoff --> cache_check
-
-    overlap_policy{"--end-overlap-policy?\n(default: preserve-cross-speaker)"}
-    overlap_policy -->|"preserve-cross-speaker (default)"| resolve_same[Resolve same-speaker overlap from\nmeasured word hulls; cross-speaker untouched]
-    overlap_policy -->|clamp-all-adjacent| resolve_all[Same resolution for every\nadjacent pair, any speakers]
-    resolve_same --> wor_check
-    resolve_all --> wor_check
-
-    wor_check{--wor / --nowor?}
-    wor_check -->|--wor| gen_wor["Generate %wor tier\n(from the RESOLVED state)"]
-    wor_check -->|--nowor| skip_wor[Omit %wor tier]
-
-    gen_wor --> validate[Post-validate → serialize CHAT output]
-    skip_wor --> validate
-
-    validate --> done([Output .cha file])
+    start["Read and admit source CHAT"] --> language["Check declared language and options"]
+    language --> route{"AlignRoute::decide"}
+    route -->|Declared NoAlign| pass["Retain exact admitted source bytes"] --> output
+    route -->|Complete reusable %wor| reuse["Consume admitted CHAT and refresh each retained word once"]
+    route -->|Audio required| worker["Admit the worker identity and cache namespace"]
+    worker --> prior["Read and admit the requested prior CHAT, if supplied"]
+    prior --> media["Resolve, prepare and measure the recording once"]
+    media --> utr{"UTR needed and configured?"}
+    utr -->|Yes| anchors["Carry recovered anchors with the working CHAT"]
+    utr -->|No| groups
+    anchors --> groups["Plan groups from the working CHAT and retained timings"]
+    groups --> evidence{"Group timing evidence"}
+    evidence -->|Admitted transcript timing| project
+    evidence -->|Admitted cache answer| project
+    evidence -->|Inference needed| infer["Admit model and memory plan, then execute"]
+    evidence -->|No usable evidence| gap["Carry the unaligned ranges into completion"] --> finalize
+    infer --> project["Project each retained answer to its CHAT words"]
+    project --> finalize["Settle final boundaries and consume the %wor write plan"]
+    reuse --> finalize
+    finalize --> admit["Validate constructed CHAT and capture its timing census"]
+    admit --> stamp["Stamp and retain exact CHAT bytes"] --> output{"Debug artifacts requested?"}
+    output -->|Yes| companion["Write matching companion CHAT, then its debug receipt"] --> publish
+    output -->|No| publish["Publish the retained bytes"]
 ```
 
 ### UTR Detail: Strategy Selection (Auto disabled)

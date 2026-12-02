@@ -165,7 +165,7 @@ impl WordKind {
         if word.untranscribed().is_some() {
             return Self::Untranscribed;
         }
-        match &word.category {
+        match word.category() {
             None => Self::Linguistic,
             Some(WordCategory::Filler) => Self::Filler,
             Some(WordCategory::PhonologicalFragment) => Self::Fragment,

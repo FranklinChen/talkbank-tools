@@ -139,6 +139,16 @@ pub async fn shared_context_partition<P: ResourceProbe>(
     request: GroupUnit<'_>,
     probe: &mut P,
 ) -> Result<PreparedResourceSplit<P::Prepared>, ResourcePlanError<P::Error>> {
+    context_partition(request, [request.window(); 2], probe).await
+}
+
+/// The two owned edge words borrow the complete lexical context. Each
+/// request can have its own audio window, covering its nominal ownership.
+pub(crate) async fn context_partition<P: ResourceProbe>(
+    request: GroupUnit<'_>,
+    windows: [FaWindow; 2],
+    probe: &mut P,
+) -> Result<PreparedResourceSplit<P::Prepared>, ResourcePlanError<P::Error>> {
     let words = NonEmptyWords::from_vec(request.words().to_vec())
         .ok_or(ResourcePlanError::InvalidCut(InvalidResourceCut))?;
     let source = ResourceRequest {
@@ -157,8 +167,12 @@ pub async fn shared_context_partition<P: ResourceProbe>(
         .split_at(mid)
         .map_err(|_| ResourcePlanError::InvalidCut(InvalidResourceCut))?;
     let mut parts = Vec::new();
-    for (word, window) in [(first, before), (last, after)] {
-        let context = ResourceContext::admit(source.clone(), word, word, window)
+    for ((word, ownership), window) in [(first, before), (last, after)].into_iter().zip(windows) {
+        let request = ResourceRequest {
+            window,
+            ..source.clone()
+        };
+        let context = ResourceContext::admit(request, word, word, ownership)
             .map_err(ResourcePlanError::InvalidCut)?;
         match context.prepare(probe).await? {
             ResourceProbeOutcome::Prepared(piece) => {

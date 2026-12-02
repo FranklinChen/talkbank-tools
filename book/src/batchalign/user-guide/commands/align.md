@@ -15,9 +15,10 @@ whose `@Languages:` header names the file's language. The recording itself
 must be visible to the server (or to the local daemon) when words need
 aligning: a file whose every word already carries `%wor` timing is refreshed
 from it without the recording (its stamp then says
-`timing=refreshed_from_wor`), and a `NoAlign` file is returned without it;
-pass `--override-media-cache` to align such a file again from its recording,
-which is then required. See
+`timing=refreshed_from_wor`), and a `NoAlign` file is returned unchanged.
+Both routes work with the model worker unavailable. Use
+`--override-media-cache` to align a fully timed file against its recording
+again. See
 [Media Resolution](../../reference/command-io.md#1-align) and the
 [reference's Step 0](../../reference/forced-alignment.md#step-0-cheap-reuse-for-already-word-timed-files).
 
@@ -386,7 +387,9 @@ back into the output:
 
 2. **Measured word ends are preserved by default.** Pass `--word-gaps heal`
    to explicitly enable heuristic smoothing: Batchalign may extend a word
-   to the next word's start. The choice does not change model inputs or
+   to the adjacent spoken word's start. An untimed spoken word or an
+   untranscribed span such as `xxx` stops the repair. If the final spoken word is untimed, a preceding onset-derived
+   word also keeps its existing end. The choice does not change model inputs or
    invalidate compatible raw evidence caches. Smoothing only applies to
    plausibly small internal gaps (currently `<= 1000 ms`). Larger gaps are
    treated as real pauses or mistracks and are left visible unless a more
@@ -406,10 +409,9 @@ back into the output:
     - a near-zero lexical word may still bridge to the following filler start
       when that heal stays below the same 40% utterance-share plausibility cap
    - if a collapsed lexical word already touches an adjacent word boundary,
-     continuous mode may rebalance that shared boundary so the lexical word
-     reaches the 40 ms floor without collapsing the neighboring span in turn;
-     this now applies when borrowing from either the following word or the
-     preceding word, and for both fillers and ordinary lexical words
+     gap healing may move the shared boundary to give the short word 40 ms.
+     The other word must retain usable duration, and both producing audio
+     requests must allow the move.
 
 4. **Rerun clamping is selective.** Fresh FA timings are not clamped to narrow
    provisional UTR hints, and small final-word overruns can heal instead of
@@ -514,7 +516,11 @@ For such a transcript, run `batchalign3 align --main-bullets keep`. Then:
   `yielded_to_kept_start`;
 - only a conflict between two kept bullets (they overlap, or one starts before
   an earlier one) is left in place, recorded as `kept_bullet_left_unresolved`;
-  words cut to fit a kept bullet are recorded as `words_clamped_to_kept_bullet`;
+  words cut to fit a kept bullet are recorded as `words_clamped_to_kept_bullet`.
+  If fitting replaced both endpoints of any one word, the decision flags it
+  for review and reports `words_trimmed_at_both_edges`. The fitted word still
+  occupies the kept interval, so check its placement against the audio. The
+  debug sidecar links the edit to the written `%wor` slot where verified;
 - a bullet whose start equals its end is kept as written, with its words
   untimed and a record; a bullet whose end comes before its start cannot be
   kept, and the file is refused;
@@ -610,6 +616,10 @@ represent model score, cache/reuse source, or the provenance chain of a timing
 that was clamped, derived, or repaired. For an alignment experiment, pass
 `--debug-dir DIR`; a successful run then writes
 `DIR/<stem>_fa_evidence.json` alongside the ordinary debug artifacts.
+Read `written_boundary_origins` alongside `written_timing` to see how each
+written word's start and end reached the output, including changes from
+kept-bullet fitting, supplied-window retry, repair, or ordering. A timed
+word whose producer origin was unavailable is marked `unrecorded`.
 For a bare input filename, `<stem>` is the familiar file stem. If the submitted
 filename contains directories, Batchalign appends a short digest of that full
 identity so equal basenames from different corpus branches cannot overwrite
@@ -648,13 +658,34 @@ score is evidence emitted by the aligner, **not** a calibrated probability
 that a boundary is correct. Schema 3 additionally records stable utterance
 ordinals beside the input-AST line indices for numeric monotonicity effects;
 this lets a consumer survive an inserted provenance header without attaching
-the decision to the preceding utterance. Schema version 3 does not yet record the final
-per-word timings after post-processing; use the resulting CHAT for those final
-bullets and do not infer a complete repair history from the sidecar.
+the decision to the preceding utterance.
 
-An enabled evidence dump is fail-closed: if Batchalign cannot create or write
-the requested sidecar, the job reports a persistence error instead of silently
-finishing without the research artifact.
+The `written_timing` section of the debug sidecar records the final
+`%wor` labels and intervals in output order. An absent tier has `wor: null`.
+An untimed word in a present tier has `interval: null`. The section's
+`chat_blake3` identifies the stamped CHAT candidate in the companion
+`_fa_output.cha` dump. On a repeat run the regular output writer can keep an
+existing file when only the provenance timestamp changes. Use the companion
+dump and verify the digest against its exact bytes. Nested input names use the same
+digest-suffixed stem in both debug filenames. The section also records the
+submitted CHAT digest and the BA3 writer build. An incremental run records the
+prior CHAT digest when it actually compares the two files, including when
+that comparison leads to full alignment. If BA3 compares a prior, the
+`prior_wor_adoptions` section lists which prior tiers BA3 used to refresh the
+submitted CHAT before final timing repair. An empty list means no prior tier
+was adopted. If a prior tier is missing or fails the reuse checks, BA3 can
+still use valid timing from the submitted transcript. The timeline separately
+records pre-injection boundary origins and repair decisions.
+
+When fitting timing to a kept main bullet changes any words,
+`kept_word_edits` lists the shortened or dropped intervals for both tiers.
+Those edits describe that step before retries and ordering. Use
+`written_timing` to see the final `%wor` intervals.
+The alignment diagnostics report a removed interval from either tier when
+BA3 can link it to a written `%wor` word that remains untimed after any retry.
+
+Batchalign writes the companion CHAT before publishing the sidecar. The job
+reports a persistence error if either file cannot be written.
 
 When untimed utterance recovery uses Rev, the same debug directory also gets
 one or more `*_rev_evidence.json` sidecars. They record the exact prepared
@@ -679,6 +710,11 @@ validation as primary alignment. An identical scope already evaluated is not
 executed again; an unused prepared exact scope is reused. The retry has its own
 actual text/window cache key. `--require-cache` never authorizes inference, and
 an optional retry cache miss preserves the accepted primary partial output.
+A cached interval outside its request window counts as a miss. For a primary
+alignment request, BA3 prepares it normally when inference is allowed.
+If resource-based splitting reveals reusable `%wor` timing, BA3 retains it
+even when the machine cannot fit any of the remaining inference requests.
+The output keeps the reusable intervals and reports the unavailable ranges.
 Empty, out-of-record and absent source bullets provide no retry authority; a
 UTR-generated working bullet cannot substitute for an original supplied one.
 Full and incremental alignment share this behavior. Durable timing-provenance
@@ -707,6 +743,10 @@ whether this is the file's first alignment or a re-alignment.
    utterance bullet by construction, regardless of how accurate the UTR hint was.
 
 **Re-alignment, default `preserve` policy (file already has FA word timings):**
+
+When all required `%wor` timings pass reuse checks, Batchalign refreshes them
+without opening the recording. A compound filler keeps its own interval and
+has no effect on the timing of the following word.
 
 If the file already has utterance bullets set by a previous FA run (or
 hand-linked by an annotator), the bullet is **expanded but never shrunk**:
@@ -742,7 +782,7 @@ as the utterance bullet. This is the safe fallback: approximate timing is
 better than no timing.
 
 The following diagram shows the decision logic inside
-`update_utterance_bullet()` (`fa/mod.rs`):
+`update_utterance_bullet_with_boundary_policy()` (`chat_ops/fa/bullet_extent.rs`):
 
 ```mermaid
 flowchart TD

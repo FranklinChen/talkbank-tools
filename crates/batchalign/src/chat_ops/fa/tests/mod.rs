@@ -59,7 +59,23 @@ mod utr_projection;
 
 pub(super) fn parse_chat(text: &str) -> talkbank_model::model::ChatFile {
     let parser = TreeSitterParser::new().unwrap();
-    parser.parse_chat_file(text).expect_built()
+    talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+        .expect("fixture parses without errors")
+        .into_document()
+}
+
+pub(super) fn project_fixture_timings(
+    utterance: &mut talkbank_model::model::Utterance,
+    timings: &[Option<WordTiming>],
+    word_ends: WordEndPolicy,
+    boundaries: ExistingWorBoundaryPolicy,
+) -> postprocess::PostprocessOutcome {
+    postprocess::ProjectedUtterance::from_model(
+        utterance,
+        &mut injection::TimingCursor::new(timings.to_vec()),
+        main_bullets::GivenMutability::ReadOnly,
+    )
+    .finish(word_ends, boundaries)
 }
 
 pub(super) fn get_test_utterance(
@@ -67,7 +83,7 @@ pub(super) fn get_test_utterance(
     idx: usize,
 ) -> &mut talkbank_model::model::Utterance {
     let mut utt_idx = 0;
-    for line in &mut chat.lines {
+    for line in chat.lines_mut() {
         if let Line::Utterance(utt) = line {
             if utt_idx == idx {
                 return utt;
@@ -83,7 +99,7 @@ pub(super) fn get_utterance(
     idx: usize,
 ) -> &talkbank_model::model::Utterance {
     let mut utt_idx = 0;
-    for line in &chat.lines {
+    for line in chat.lines() {
         if let Line::Utterance(utt) = line {
             if utt_idx == idx {
                 return utt;
@@ -92,10 +108,6 @@ pub(super) fn get_utterance(
         }
     }
     panic!("Utterance {idx} not found");
-}
-
-pub(super) fn wor_timed_chat() -> String {
-    "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world .\n%wor:\thello \u{15}100_500\u{15} world \u{15}600_1000\u{15} .\n@End\n".to_string()
 }
 
 pub(super) fn proof_chat(main: &str) -> String {
@@ -154,7 +166,7 @@ pub(super) fn get_utterance_bullet(
     idx: usize,
 ) -> Option<(u64, u64)> {
     let mut utt_idx = 0;
-    for line in &chat.lines {
+    for line in chat.lines() {
         if let Line::Utterance(utt) = line {
             if utt_idx == idx {
                 return utt
@@ -169,31 +181,6 @@ pub(super) fn get_utterance_bullet(
         }
     }
     None
-}
-
-pub(super) fn count_internal_bullets(chat: &talkbank_model::model::ChatFile) -> usize {
-    let mut count = 0;
-    for line in &chat.lines {
-        if let Line::Utterance(utt) = line {
-            for item in utt.main.content.content.as_slice() {
-                if matches!(item, UtteranceContent::InternalBullet(_)) {
-                    count += 1;
-                }
-            }
-        }
-    }
-    count
-}
-
-pub(super) fn count_double_bullet_lines(chat_text: &str) -> usize {
-    chat_text
-        .lines()
-        .filter(|line| line.starts_with('*'))
-        .filter(|line| {
-            let bullet_count = line.matches('\x15').count() / 2; // each bullet is a pair
-            bullet_count > 1
-        })
-        .count()
 }
 
 /// The (`start_ms`, `end_ms`) of the `n`th `%wor` word in `utterance`'s `%wor`
@@ -225,7 +212,8 @@ pub(super) fn wor_timings(
                     .as_ref()
                     .map(|b| (b.timing.start_ms, b.timing.end_ms)),
             ),
-            WorItem::Separator { .. } => None,
+            // An untranscribed stretch is not a word: no slot, no time.
+            WorItem::Untranscribed(_) | WorItem::Separator { .. } => None,
         })
         .collect()
 }

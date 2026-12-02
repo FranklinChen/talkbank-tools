@@ -75,38 +75,33 @@ impl ValidatedTranscript {
         role: Role,
         text: &str,
     ) -> Result<Self, Error> {
+        // One admission: a parse error or a model finding refuses the file,
+        // and the stage says which.
         let errors = ErrorCollector::new();
-        let chat = parser.parse_chat_file_streaming(text, &errors);
-        let diagnostics = errors.into_vec();
-        if !diagnostics.is_empty() {
-            return Err(Error::Invalid {
-                role,
-                path: path.to_owned(),
-                stage: AdmissionStage::Parsing,
-                codes: diagnostics
-                    .iter()
-                    .map(|error| error.code.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            });
-        }
-        let errors = ErrorCollector::new();
-        chat.clone()
-            .validate_into(
-                &errors,
-                talkbank_model::model::TranscriptName::for_path(path),
-            )
-            .map_err(|_| Error::Invalid {
-                role,
-                path: path.to_owned(),
-                stage: AdmissionStage::ModelValidation,
-                codes: errors
-                    .to_vec()
-                    .iter()
-                    .map(|error| error.code.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            })?;
+        let valid = batchalign_transform::parse_validated_with_parser(
+            parser,
+            text,
+            talkbank_model::RuleSelection::new(),
+            talkbank_model::model::TranscriptName::for_path(path),
+            &errors,
+        )
+        .map_err(|refusal| Error::Invalid {
+            role,
+            path: path.to_owned(),
+            stage: match refusal {
+                batchalign_transform::ValidatedParseError::Refused(_) => AdmissionStage::Parsing,
+                batchalign_transform::ValidatedParseError::Validation(_) => {
+                    AdmissionStage::ModelValidation
+                }
+            },
+            codes: errors
+                .to_vec()
+                .iter()
+                .map(|error| error.code.to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+        })?;
+        let chat = valid.into_unchecked();
         Ok(Self(chat))
     }
 }

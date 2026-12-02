@@ -32,7 +32,7 @@ fn alignable_word_counts(utts: &[ExtractedUtterance]) -> Vec<usize> {
 
 fn collect_mor_items(chat_file: &ChatFile) -> Vec<Vec<Mor>> {
     let mut utterance_items = Vec::new();
-    for line in &chat_file.lines {
+    for line in chat_file.lines() {
         if let Line::Utterance(utt) = line {
             let mor_items = utt
                 .mor_tier()
@@ -197,10 +197,13 @@ fn build_projected_mor_tier(
 
 fn replace_or_add_mor_tier(chat_file: &mut ChatFile, utterance_index: usize, mor: MorTier) {
     let mut utterance_count = 0usize;
-    for line in chat_file.lines.as_mut_slice().iter_mut() {
+    for line in chat_file.lines_mut().as_mut_slice().iter_mut() {
         if let Line::Utterance(utt) = line {
             if utterance_count == utterance_index {
-                replace_or_add_tier(&mut utt.dependent_tiers, DependentTier::Mor(mor));
+                replace_or_add_tier(
+                    &mut utt.edit_tiers().dependent_tiers,
+                    DependentTier::Mor(mor),
+                );
                 break;
             }
             utterance_count += 1;
@@ -276,7 +279,7 @@ pub fn inject_comparison(
     utterances: &[UtteranceComparison],
 ) -> Result<(), CompareSerializationError> {
     let mut utt_line_indices: Vec<usize> = Vec::new();
-    for (line_idx, line) in chat_file.lines.iter().enumerate() {
+    for (line_idx, line) in chat_file.lines().iter().enumerate() {
         if matches!(line, Line::Utterance(_)) {
             utt_line_indices.push(line_idx);
         }
@@ -307,7 +310,7 @@ pub fn inject_comparison(
             content: XsmorTierContent::try_from(utt_comparison)?,
         };
 
-        if let Some(Line::Utterance(utt)) = chat_file.lines.as_mut_slice().get_mut(line_idx) {
+        if let Some(Line::Utterance(utt)) = chat_file.lines_mut().as_mut_slice().get_mut(line_idx) {
             replace_or_add_user_defined_tier(utt, xsrep_tier)?;
             replace_or_add_user_defined_tier(utt, xsmor_tier)?;
         }
@@ -321,15 +324,15 @@ fn replace_or_add_user_defined_tier<T: WriteChat>(
     tier: CompareUserDefinedTier<T>,
 ) -> Result<(), CompareSerializationError> {
     let new_tier = tier.into_dependent_tier()?;
-    replace_or_add_tier(&mut utterance.dependent_tiers, new_tier);
+    replace_or_add_tier(&mut utterance.edit_tiers().dependent_tiers, new_tier);
     Ok(())
 }
 
 /// Remove existing `%xsrep` and `%xsmor` tiers from all utterances.
 pub fn clear_comparison(chat_file: &mut ChatFile) {
-    for line in chat_file.lines.as_mut_slice().iter_mut() {
+    for line in chat_file.lines_mut().as_mut_slice().iter_mut() {
         if let Line::Utterance(utt) = line {
-            utt.dependent_tiers.retain(|tier| {
+            utt.edit_tiers().dependent_tiers.retain(|tier| {
                 !matches!(
                     &tier.tier,
                     DependentTier::UserDefined(ud)

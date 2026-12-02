@@ -398,32 +398,38 @@ async fn planned_split(model: &mut DeclaredModel) -> ResourceSplit {
     )
 }
 
-/// A file the host admitted nothing of fails with its least demand; one
-/// spot it could not hold, beside aligned words, does not fail the file;
-/// and timing a group already has counts as admitted.
+/// Guards: A local host-memory refusal leaves usable partitions, while total refusal reports the least host requirement.
+/// Kind: policy
+/// Not a type: The partition producer sees different resource effects. The file verdict combines those actual outcomes.
+/// State: A declared host-memory double yields both wholly and partly admitted partitions.
+/// Concurrency: Each trial owns its planner and model double.
 #[tokio::test]
 async fn a_file_fails_for_host_memory_only_when_the_host_admitted_none_of_it() {
+    fn record(plan: &mut FilePlan<FaGroup>, split: ResourceSplit) {
+        plan.plan(
+            GroupPreparation::Partition(PlannedGroups::from_split(split)),
+            std::convert::identity,
+            PartitionOutcome::requests,
+        );
+    }
+
     let refused =
         || async { planned_split(&mut DeclaredModel::HostMemory { fits_words: 0 }).await };
     let expected = HostTooSmall::of_constraint(&test_support::declared_host_memory())
         .expect("a host-memory constraint");
 
     let mut nothing = FilePlan::default();
-    nothing.plan(PlannedGroups::from_split(refused().await));
-    nothing.plan(PlannedGroups::from_split(refused().await));
+    record(&mut nothing, refused().await);
+    record(&mut nothing, refused().await);
     assert_eq!(nothing.finish().map(|groups| groups.len()), Err(expected));
 
     let mut local = FilePlan::default();
-    local.plan(PlannedGroups::from_split(refused().await));
-    local.plan(PlannedGroups::from_split(
+    record(&mut local, refused().await);
+    record(
+        &mut local,
         planned_split(&mut DeclaredModel::HostMemoryAround { dense_word: 1 }).await,
-    ));
+    );
     assert_eq!(local.finish().map(|groups| groups.len()), Ok(2));
-
-    let mut kept = FilePlan::default();
-    kept.keep(FaGroup::from_resource_split(refused().await));
-    kept.plan(PlannedGroups::from_split(refused().await));
-    assert_eq!(kept.finish().map(|groups| groups.len()), Ok(2));
 }
 
 /// When nothing was admitted, the verdict names the least demand any

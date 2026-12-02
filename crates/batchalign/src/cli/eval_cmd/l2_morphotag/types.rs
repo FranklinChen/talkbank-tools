@@ -235,7 +235,7 @@ impl From<&WordLanguageMarker> for LanguageMarkerKind {
             WordLanguageMarker::Shortcut => LanguageMarkerKind::Bare,
             WordLanguageMarker::Explicit(code) => LanguageMarkerKind::Explicit(vec![code.clone()]),
             WordLanguageMarker::Multiple(codes) | WordLanguageMarker::Ambiguous(codes) => {
-                LanguageMarkerKind::Explicit(codes.clone())
+                LanguageMarkerKind::Explicit(codes.as_slice().to_vec())
             }
         }
     }

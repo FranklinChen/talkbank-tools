@@ -352,6 +352,41 @@ pub struct PlannedGroups {
     admission: HostAdmission,
 }
 
+/// Only a successful probe can retain the original group. A partition has
+/// new geometry and its own host-admission verdict.
+pub enum GroupPreparation {
+    Original(Box<PreparedOriginal>),
+    Partition(PlannedGroups),
+}
+
+pub struct PreparedOriginal(FaGroup);
+
+/// A partition's output and any additional admission established by finding
+/// existing timing. Only a retained transcript can supply that admission.
+pub(crate) struct PartitionOutcome<G> {
+    group: G,
+    admission: HostAdmission,
+}
+
+impl<G> PartitionOutcome<G> {
+    pub(crate) fn requests(group: G) -> Self {
+        Self {
+            group,
+            admission: HostAdmission::NOTHING,
+        }
+    }
+
+    pub(crate) fn reused(reuse: crate::fa::ReusedFaGroup) -> Self
+    where
+        G: From<crate::fa::ReusedFaGroup>,
+    {
+        Self {
+            group: reuse.into(),
+            admission: HostAdmission::Admitted,
+        }
+    }
+}
+
 impl PlannedGroups {
     /// A split's group, admitted as its pieces say.
     fn from_split(split: ResourceSplit) -> Self {
@@ -379,12 +414,12 @@ impl PlannedGroups {
 /// engine cannot align this file on this host, and writing an untimed copy
 /// reported as diagnosed would present a refusal as an alignment. Then the
 /// file fails, with the least demand any of its pieces had.
-pub struct FilePlan {
-    groups: Vec<FaGroup>,
+pub struct FilePlan<G> {
+    groups: Vec<G>,
     admission: HostAdmission,
 }
 
-impl Default for FilePlan {
+impl<G> Default for FilePlan<G> {
     fn default() -> Self {
         Self {
             groups: Vec::new(),
@@ -393,24 +428,47 @@ impl Default for FilePlan {
     }
 }
 
-impl FilePlan {
+impl<G> FilePlan<G> {
     /// A group kept with timing it already has: the host need admit
     /// nothing more for the file to carry alignment.
-    pub(crate) fn keep(&mut self, group: FaGroup) {
+    pub(crate) fn keep_reuse(&mut self, group: crate::fa::ReusedFaGroup)
+    where
+        G: From<crate::fa::ReusedFaGroup>,
+    {
+        self.keep_admitted(group.into());
+    }
+
+    fn keep_admitted(&mut self, group: G) {
         self.groups.push(group);
         self.admission = HostAdmission::Admitted;
     }
 
-    /// Groups [`prepare_group`] planned, with what the host admitted.
-    pub(crate) fn plan(&mut self, planned: PlannedGroups) {
-        self.groups.extend(planned.groups);
-        let admission = std::mem::replace(&mut self.admission, HostAdmission::NOTHING);
-        self.admission = admission.merge(planned.admission);
+    /// Map an unchanged group directly. New geometry crosses the caller's
+    /// admission boundary for each partition before the file leaves planning.
+    pub(crate) fn plan(
+        &mut self,
+        planned: GroupPreparation,
+        unchanged: impl FnOnce(FaGroup) -> G,
+        mut partitioned: impl FnMut(FaGroup) -> PartitionOutcome<G>,
+    ) {
+        match planned {
+            GroupPreparation::Original(original) => self.keep_admitted(unchanged(original.0)),
+            GroupPreparation::Partition(planned) => {
+                let previous = std::mem::replace(&mut self.admission, HostAdmission::NOTHING);
+                let mut admission = previous.merge(planned.admission);
+                for group in planned.groups {
+                    let outcome = partitioned(group);
+                    self.groups.push(outcome.group);
+                    admission = admission.merge(outcome.admission);
+                }
+                self.admission = admission;
+            }
+        }
     }
 
     /// The file's groups, unless the host admitted none of it and host
     /// memory refused some of it.
-    pub(crate) fn finish(self) -> Result<Vec<FaGroup>, HostTooSmall> {
+    pub(crate) fn finish(self) -> Result<Vec<G>, HostTooSmall> {
         match self.admission {
             HostAdmission::Admitted | HostAdmission::NothingAdmitted { least: None } => {
                 Ok(self.groups)
@@ -799,7 +857,7 @@ pub async fn prepare_group<P: ResourceProbe>(
     anchors: &super::AnchorIndex,
     probe: &mut P,
     mut retain: impl FnMut(GroupUnit<'_>, P::Prepared) + Send,
-) -> Result<PlannedGroups, ResourcePlanError<P::Error>> {
+) -> Result<GroupPreparation, ResourcePlanError<P::Error>> {
     let mut planned = PlannedGroups {
         groups: Vec::new(),
         admission: HostAdmission::NOTHING,
@@ -813,10 +871,9 @@ pub async fn prepare_group<P: ResourceProbe>(
         {
             ResourceProbeOutcome::Prepared(prepared) => {
                 retain(single.request(), prepared);
-                planned.extend(PlannedGroups {
-                    groups: vec![group],
-                    admission: HostAdmission::Admitted,
-                });
+                return Ok(GroupPreparation::Original(Box::new(PreparedOriginal(
+                    group,
+                ))));
             }
             ResourceProbeOutcome::Limited(_) => {
                 let mut sources = single.source_utterances().peekable();
@@ -864,7 +921,7 @@ pub async fn prepare_group<P: ResourceProbe>(
             ));
         }
     }
-    Ok(planned)
+    Ok(GroupPreparation::Partition(planned))
 }
 
 #[cfg(test)]

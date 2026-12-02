@@ -16,7 +16,7 @@ use batchalign::options::{
 };
 use batchalign::worker::InferTask;
 use batchalign_transform::extract::extract_words;
-use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+use batchalign_transform::parse::TreeSitterParser;
 
 struct FixtureExecutionOutput {
     raw_chat: String,
@@ -244,7 +244,13 @@ async fn execute_fixture(fixture: &DiscoveredFixture) -> FixtureExecutionOutput 
     );
 
     let parser = TreeSitterParser::new().expect("tree-sitter parser construct");
-    let (file, parse_errors) = parse_lenient(&parser, &outputs[0]);
+    let (file, parse_errors) = match talkbank_parser_tests::test_error::strict_parse(
+        parser.parse_chat_file(&outputs[0]),
+    ) {
+        Ok(admitted) => (admitted.into_document(), Vec::new()),
+        // The empty model is never read: the check of `parse_errors` below stops first.
+        Err(refused) => (talkbank_model::ChatFile::new(Vec::new()), refused.errors),
+    };
     assert!(
         parse_errors.is_empty(),
         "regression fixture {}: output CHAT failed to parse: {parse_errors:?}",
@@ -371,7 +377,13 @@ fn run_one_assertion(
             .map_err(|e| format!("min_utr_coverage_percent: read input CHAT: {e}"))?;
         let parser = TreeSitterParser::new()
             .map_err(|e| format!("min_utr_coverage_percent: parser construct: {e:?}"))?;
-        let (input_chat, parse_errors) = parse_lenient(&parser, &input_text);
+        let (input_chat, parse_errors) = match talkbank_parser_tests::test_error::strict_parse(
+            parser.parse_chat_file(&input_text),
+        ) {
+            Ok(admitted) => (admitted.into_document(), Vec::new()),
+            // The empty model is never read: the check of `parse_errors` below stops first.
+            Err(refused) => (talkbank_model::ChatFile::new(Vec::new()), refused.errors),
+        };
         if !parse_errors.is_empty() {
             return Err(format!(
                 "min_utr_coverage_percent: input CHAT failed to parse: {parse_errors:?}"

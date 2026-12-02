@@ -30,7 +30,7 @@ flowchart LR
     subgraph "Pipeline (Rust)"
         A["Admit retained CHAT\n(source-bound plan)"] --> B["Process\n(infer/inject)"]
         B --> C["inject_provenance()\n(provenance.rs)"]
-        C --> D["Serialize\n(to_chat_string)"]
+        C --> D["Validate, then write\n(the valid file's WriteChat)"]
     end
     subgraph "Worker"
         W["capability report\n(engine per task)"]
@@ -263,6 +263,13 @@ finish:
 - Anything else that differs (the stamp of a command the job does not compose,
   `%mor`, `%gra`, `%wor`, main tiers) is meaningful, as before.
 
+
+Transcription debug runs also produce an
+[exact-byte donor receipt](../developer/commands/transcribe.md#fresh-transcribe-donor-receipt).
+The writer certifies only destinations holding the current render. When the
+provenance gate retains a different render, its receipt disposition records
+that the current source and speaker evidence are unavailable for that file.
+
 Setting aside only the job's own stamp made every `transcribe` re-run on a new
 build a write, because the `utseg` and `morphotag` stamps it also writes carry
 new timestamps. A `transcribe` re-run over identical content now leaves the
@@ -282,11 +289,12 @@ the `ba3` to `fc-ba3` rename alone never churns a corpus.
 Provenance is injected into the CHAT AST, not the serialized text:
 
 1. Any existing `@Comment` holding a stamp for the same command, under either
-   name, is removed from `ChatFile.lines`
-2. A new `Line::Header { Header::Comment { BulletContent } }` is inserted
+   name, is removed from the file's lines (`lines_mut().retain`)
+2. A new `Line::Header` holding a `Header::Comment` is inserted
    after the last constant participant header (`@ID`, `@Birth of`,
    `@Birthplace of`, or `@L1 of`) and the optional `@Media` header
-3. The file is then serialized normally via `to_chat_string()`
+3. The file is then validated by construction and written by the valid
+   file's own writer (`WriteChat`); Chatter 0.35 writes no unvalidated file
 
 This ensures provenance comments participate in proper CHAT serialization
 (bullet handling, encoding).
@@ -363,8 +371,14 @@ then keep that text. Each stage now names its own engine:
 | utseg | `engine=` | The inference sources behind the predictions it applied (`UtsegEngineIdentities`): a boundary model as `model_id@revision`, or `stanza-constituency`; distinct names joined with `+` in text order (`EngineNames`), for example `stanza-constituency+talkbank/CHATUtterance-en@764ec3f762c2e24df2def8df98b5fe34940085c6`. A boundary model is ALWAYS written with its revision: it is loaded from a pinned snapshot whose commit is read off the directory on disk, so the revision is a required part of its identity and the id-only form has no representation to render. A source that names nothing contributes no name, and a file with no named source gets no stamp and a recorded `SourceNotNamed`: there is no `unobserved-worker` or `@unrecorded-revision` placeholder. |
 | translate | `engine=` | The engine each `translated` item named (`AdmittedTranslation`), distinct names joined with `+` in text order. No stamp when nothing was translated. |
 | coref | `engine=` | The engine the `resolved` result named (`ResolvedCoref`). No stamp when nothing was resolved. |
-| align | `fa=`, `utr=`, `utr_model=` | `fa=` is `FaCacheNamespace`, the FA engine the worker reported (also the FA cache namespace). `utr=` names the timing-recovery engine when a recovery pass ran (`UtrContribution::Ran`, holding a `UtrProducer`). `utr_model=` names the models every ASR response of that pass reported (`UtrModels::Reported`), rendered as transcribe's `asr_model=` is (`AsrModelIdentityV2::stamp_value`); it is omitted when some response reported none (a replayed legacy row, `Unreported`) or the responses disagreed (`Disagreeing`), because no single name would then be true. |
+| align | `fa=`, `timing=`, `utr=`, `utr_model=` | `fa=` names the worker-reported FA cache namespace for recording-backed alignment. Transcript-only refresh instead writes `timing=refreshed_from_wor`, and `NoAlign` preserves the source bytes. `utr=` names a completed timing-recovery engine. `utr_model=` renders the agreed ASR model identity using the same formatter as transcribe's `asr_model=`. It is omitted if a response had no report or if reports disagreed. |
 | transcribe | `asr=`, `asr_model=` | Direct backend enum matching, plus `asr_model=` naming every model the run LOADED, each at the revision it was observed at (`AsrModelIdentityV2::stamp_value`, carried on the ASR response). The primary model is written `<id>@<revision>`, and each auxiliary is appended as `+<role>:<id>@<revision>`, so a Qwen run records its forced aligner beside its recognizer and a Paraformer run records its voice-activity and punctuation models. Where a hub exposed no revision the id is written alone. Every engine records one now, including a default SenseVoice run, which previously recorded nothing because it selected no checkpoint through an override key. A replayed legacy projection reports no models and so still records no `asr_model`. |
+
+Forced alignment derives `fa=`, `main_bullets=` and `incremental=true` from
+the completed execution evidence and input admission. The compared prior
+that enables `incremental=true` is the same one fingerprinted in the debug
+receipt. The count or presence of adopted word tiers is a separate fact. The
+writer only accepts an align stamp for a processed alignment.
 
 ### Capability reports: task support plus the FA identity
 

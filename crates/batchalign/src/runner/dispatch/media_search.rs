@@ -685,10 +685,11 @@ pub async fn resolve_transcript_media(
             // searched under nine extensions alongside its own transcript.
             let places = search.describe();
             let err_msg = match declared_media() {
-                crate::media::DeclaredMedia::Absent { as_written } => format!(
+                crate::media::DeclaredMedia::Absent => format!(
                     "{filename} declares its own media absent (@Media status \
-                     '{as_written}') and none was found. This is a fact about the \
-                     transcript, not a misconfigured run. Searched: {places}."
+                     '{}') and none was found. This is a fact about the \
+                     transcript, not a misconfigured run. Searched: {places}.",
+                    talkbank_model::model::header::MediaStatus::Missing.as_str()
                 ),
                 crate::media::DeclaredMedia::Undeclared => format!(
                     "Cannot find audio file for {filename}, which declares no \

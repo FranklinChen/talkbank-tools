@@ -7,13 +7,10 @@ use crate::api::{DisplayPath, LanguageCode3, NumWorkers};
 use crate::cache::UtteranceCache;
 use crate::chat_ops::fa::{RecordingIdentity, RecordingIdentityView};
 use crate::engine_reports::FaCacheNamespace;
-use crate::fa::{
-    ActiveAlignment, AdmittedFaResult, AlignRoute, FaServices, NoRecordingRoute, RealignmentRequest,
-};
+use crate::fa::{AdmittedFaResult, AlignRoute, FaServices, ReadyAlignment, RealignmentRequest};
 use crate::params::{AudioContext, FaParams};
 use crate::pipeline::PipelineServices;
-use crate::provenance::AlignTiming;
-use crate::provenance::{UtrRecovery, UtrRecoveryStop};
+use crate::provenance::UtrRecoveryStop;
 use crate::runner::DispatchHostContext;
 use crate::runner::debug_dumper::DebugDumper;
 use crate::scheduling::{FailureCategory, WorkUnitKind};
@@ -32,7 +29,9 @@ use super::super::util::{
     spawn_observed_progress_forwarder, spawn_supervised_file_task,
 };
 use super::audio_output::{ChatOutput, FileOutput};
-use super::audio_task::{AudioFileTask, AudioTaskReporting, run_audio_file_task};
+use super::audio_task::{
+    AudioFileTask, AudioTaskReporting, run_audio_file_once, run_audio_file_task,
+};
 use super::fa_admission::FaWorkerRefusal;
 use super::utr::{UtrPassContext, UtrRecognizer, run_utr_pass};
 use super::{FaDispatchPlan, FaWorkerAdmission};
@@ -161,6 +160,9 @@ impl AdmittedFaEngine<'_> {
             cache_namespace: &self.cache_namespace,
             gpu: self.gpu,
             attention_capture_dir,
+            boundary_evidence: crate::chat_ops::fa::BoundaryEvidencePolicy::for_debug(
+                attention_capture_dir.is_some(),
+            ),
             recording_cache: crate::fa::RecordingCache::for_recording(pipeline.cache, identity),
         }
     }
@@ -381,12 +383,8 @@ struct AlignAudioTask<'a> {
     media: ResolvedMedia,
     /// The model FA runs on, with the anchors UTR observed on it and the
     /// prior it is aligned against when the run is incremental.
-    model: ActiveAlignment,
-    /// This file's observed recovery outcomes and its single fallback permit.
-    utr_recovery: UtrRecovery,
+    model: ReadyAlignment,
     utr_strategy: super::options::ResolvedUtrStrategy,
-    /// Language stamped into the provenance comment: the file's own.
-    provenance_lang: LanguageCode3,
 }
 
 #[async_trait]
@@ -432,23 +430,10 @@ impl AudioFileTask for AlignAudioTask<'_> {
         &mut self,
         fa_result: Self::AttemptOutput,
     ) -> Result<FileOutput, crate::error::ServerError> {
-        // `incremental=` is a fact about this route: a prior was aligned
-        // against. It used to be read off the request, which also said
-        // `incremental` on a refresh that used no prior.
-        let provenance = crate::provenance::align_provenance(
-            &self.provenance_lang,
-            self.services.cache_namespace,
-            self.utr_recovery.contribution(),
-            false,
-            self.model.before().is_some(),
-            self.admitted.params().main_bullets,
-            AlignTiming::Aligned,
-        );
         finalize_fa_output(
             &self.destination,
             fa_result,
-            self.utr_recovery.contribution().shortfalls(),
-            &provenance,
+            self.admitted.primary_language(),
         )
         .await
     }
@@ -458,7 +443,7 @@ impl AudioFileTask for AlignAudioTask<'_> {
         lifecycle: &FileRunTracker<'_>,
         _error: &crate::error::ServerError,
     ) -> Result<(), UtrRecoveryStop> {
-        if let Some(pending) = self.utr_recovery.fallback() {
+        if let Some(pending) = self.model.fallback() {
             info!(
                 filename = %self.destination.filename,
                 "FA failed with untimed utterances; attempting fallback UTR"
@@ -466,20 +451,15 @@ impl AudioFileTask for AlignAudioTask<'_> {
             lifecycle.stage(FileStage::RecoveringTimingFallback).await;
 
             let media = &self.media;
-            let recovered = self
-                .model
-                .active_mut()
-                .recover_timing(crate::api::UtrPass::Fallback, async |file| {
+            pending
+                .run(async |engine, file| {
                     // UTR's ASR fetch owns its pinned future at the producer.
                     // This hook needs no independent boxing or preparation.
                     run_utr_pass(
                         file,
                         UtrPassContext {
                             pass: crate::api::UtrPass::Fallback,
-                            recognizer: UtrRecognizer::new(
-                                pending.engine(),
-                                media.original_recording(),
-                            ),
+                            recognizer: UtrRecognizer::new(engine, media.original_recording()),
                             lang: self.admitted.primary_language(),
                             services: self.services,
                             audio: media.context(),
@@ -493,57 +473,9 @@ impl AudioFileTask for AlignAudioTask<'_> {
                     )
                     .await
                 })
-                .await;
-            pending.record(recovered)?;
+                .await?;
         }
         Ok(())
-    }
-}
-
-/// The file task for the two routes that read no recording: a declared no-op
-/// returned byte for byte, or a complete-`%wor` file whose bullets are
-/// refreshed from it. It holds no [`ResolvedMedia`], by type, and makes no
-/// worker request, so there is nothing for the shell to retry.
-struct AlignWithoutRecording<'a> {
-    /// Where the output and its evidence go.
-    destination: FaOutputDestination<'a>,
-    /// The FA engine the file's worker reported, which names the result's
-    /// `fa=`; nothing else of the services is read on this route.
-    cache_namespace: &'a crate::engine_reports::FaCacheNamespace,
-    admitted: AdmittedFaParams,
-    route: NoRecordingRoute,
-    /// Language stamped into the provenance comment: the file's own.
-    provenance_lang: LanguageCode3,
-}
-
-#[async_trait]
-impl AudioFileTask for AlignWithoutRecording<'_> {
-    type AttemptOutput = AdmittedFaResult;
-
-    async fn run_attempt(
-        &mut self,
-        _progress_tx: crate::runner::util::ProgressSender,
-    ) -> Result<Self::AttemptOutput, crate::error::ServerError> {
-        self.route.run(self.admitted.params(), self.cache_namespace)
-    }
-
-    async fn finalize_success(
-        &mut self,
-        fa_result: Self::AttemptOutput,
-    ) -> Result<FileOutput, crate::error::ServerError> {
-        // No recovery ran and no prior was aligned against on this route, so
-        // the stamp names no `utr=` and no `incremental`; the route says where
-        // its timing came from.
-        let provenance = crate::provenance::align_provenance(
-            &self.provenance_lang,
-            self.cache_namespace,
-            UtrRecovery::not_run().contribution(),
-            false,
-            false,
-            self.admitted.params().main_bullets,
-            self.route.timing(),
-        );
-        finalize_fa_output(&self.destination, fa_result, Vec::new(), &provenance).await
     }
 }
 
@@ -566,8 +498,7 @@ struct FaOutputDestination<'a> {
 async fn finalize_fa_output(
     destination: &FaOutputDestination<'_>,
     fa_result: AdmittedFaResult,
-    utr_shortfalls: Vec<crate::pipeline::post_validate::Shortfall>,
-    provenance: &crate::provenance::ProvenanceComment,
+    language: &LanguageCode3,
 ) -> Result<FileOutput, crate::error::ServerError> {
     let FaOutputDestination {
         host,
@@ -586,22 +517,24 @@ async fn finalize_fa_output(
     // The shortfalls (untimed words make the file diagnosed) and the
     // exclusions (notes left out on purpose, which do not) leave with the
     // bytes, whichever way they leave.
+    let stamped = fa_result.stamp(language)?;
     let aligned = if retention.requires_timeline() {
-        let (aligned, timeline, recovery) = fa_result.into_document_timeline_and_recovery();
+        let retained = stamped.retain_evidence();
         dumper
-            .dump_fa_evidence(filename, &timeline)
+            .dump_retained_fa_evidence(filename, &retained)
             .map_err(|error| {
                 crate::error::ServerError::Persistence(format!(
                     "could not retain requested forced-alignment evidence for {filename}: {error}"
                 ))
             })?;
         dumper
-            .dump_utr_evidence(filename, &recovery)
+            .dump_utr_evidence(filename, retained.recovery())
             .map_err(|error| {
                 crate::error::ServerError::Persistence(format!(
                     "could not retain requested recovery evidence for {filename}: {error}"
                 ))
             })?;
+        let (aligned, timeline, _) = retained.into_parts();
         if retention.stores_trace() {
             let file_traces = crate::types::traces::FileTraces {
                 filename: DisplayPath::from(filename.as_str()),
@@ -616,30 +549,14 @@ async fn finalize_fa_output(
         }
         aligned
     } else {
-        fa_result.into_document()
+        stamped.into_document()
     };
     let crate::fa::AlignedOutput {
         document,
-        mut shortfalls,
+        shortfalls,
         exclusions,
     } = aligned;
-    shortfalls.extend(utr_shortfalls);
 
-    // Asked BEFORE the bytes are, because asking is what materializes
-    // them: `PostValidated::as_str` serializes the judged model the first
-    // time anyone reads it, and a switched-off dumper would otherwise pay
-    // for a whole-document serialization it then discards. `dump_fa_output`
-    // already no-ops on the same condition, so this changes what is
-    // computed and not what is written.
-    if dumper.is_enabled() {
-        dumper.dump_fa_output(filename, document.as_str());
-    }
-    // A named transition on the proof, re-gated at align's own admitted
-    // level. It used to be `inject_provenance_into_text` on a bare string
-    // after the proof had been thrown away, and it stamped a `@Comment`
-    // even onto the `NoAlign` documents the book promises are returned
-    // with zero modifications; a pass-through is now returned untouched.
-    let document = document.with_provenance_injected(provenance)?;
     Ok(FileOutput::Chat(ChatOutput {
         document: document.into(),
         shortfalls,
@@ -785,7 +702,7 @@ async fn process_one_fa_file(
     // `--main-bullets exact` keeps untimed utterances untimed; timing recovery
     // exists to time them. The UTR engine the rest of this file uses is the
     // one the policy admits, so a contradictory job cannot reach the pre-pass.
-    let utr_engine = match fa_params.main_bullets.admit_utr(utr_engine) {
+    let utr_engine = match fa_params.boundaries.main_bullets.admit_utr(utr_engine) {
         Ok(admitted) => admitted,
         Err(refused) => {
             return lifecycle
@@ -814,7 +731,7 @@ async fn process_one_fa_file(
     let model = match crate::fa::read_fa_source_named(
         &chat_text,
         talkbank_model::model::TranscriptName::for_path(std::path::Path::new(filename)),
-        fa_params.main_bullets,
+        fa_params.boundaries.main_bullets,
     ) {
         Ok(source) => source,
         Err(error) => {
@@ -914,25 +831,6 @@ async fn process_one_fa_file(
     };
     let file_lang: LanguageCode3 = admitted.primary_language().clone();
 
-    // The worker this file's requests reach is keyed by its language, and the
-    // FA engine that worker reports is the namespace its cache rows are read
-    // and written under. Probed once per language per job; a refusal names the
-    // language and the fact the host could not supply.
-    let engine = match engine.admit(&file_lang).await {
-        Ok(engine) => engine,
-        Err(refusal) => {
-            return lifecycle
-                .fail(&refusal.to_string(), refusal.category())
-                .await
-                .into();
-        }
-    };
-    // Provenance comments embed the language for auditability. Use the
-    // per-file language we just resolved above (`file_lang`), not the
-    // job-level placeholder. This matches what gets stamped into
-    // `@Languages:` and avoids the silent eng substitution that the
-    // 2026-05-03 incident punished.
-    let provenance_lang = file_lang.clone();
     let destination = FaOutputDestination {
         host: host.clone(),
         job_id: job_id.clone(),
@@ -947,32 +845,44 @@ async fn process_one_fa_file(
         command_label: "Alignment",
     };
 
-    // Where this file's alignment goes is decided once, here, from the
-    // admitted document and the request. Only the route that reads audio
-    // resolves the recording; a complete-`%wor` refresh and a declared no-op
-    // finish without it.
+    // Decide once from the admitted document. Only the audio route probes
+    // a worker or resolves a recording. The other routes use the transcript
+    // and never acquire worker identity or cache authority.
     let mut alignment =
         match AlignRoute::decide(model, RealignmentRequest::from(fa_params.cache_policy)) {
             AlignRoute::WithoutRecording(route) => {
-                let mut task = AlignWithoutRecording {
-                    destination,
-                    cache_namespace: &engine.cache_namespace,
-                    admitted,
-                    route,
-                    provenance_lang,
-                };
-                return run_audio_file_task(
+                let params = admitted.params();
+                let boundary_evidence =
+                    crate::chat_ops::fa::BoundaryEvidencePolicy::for_debug(dumper.is_enabled());
+                return run_audio_file_once(
                     job,
-                    sink.clone(),
+                    sink.as_ref(),
                     file,
                     &lifecycle,
                     reporting,
-                    &mut task,
+                    move || route.run(params, boundary_evidence),
+                    |result| async {
+                        finalize_fa_output(&destination, result, admitted.primary_language()).await
+                    },
                 )
                 .await;
             }
             AlignRoute::NeedsAudio(alignment) => alignment,
         };
+
+    // The worker this file's requests reach is keyed by its language, and the
+    // FA engine that worker reports is the namespace its cache rows are read
+    // and written under. Probed once per language per job; a refusal names the
+    // language and the fact the host could not supply.
+    let engine = match engine.admit(&file_lang).await {
+        Ok(engine) => engine,
+        Err(refusal) => {
+            return lifecycle
+                .fail(&refusal.to_string(), refusal.category())
+                .await
+                .into();
+        }
+    };
 
     // A declared `--before` prior is read here, on the one route that aligns
     // against it; the no-recording routes never parse one they would drop.
@@ -1046,14 +956,13 @@ async fn process_one_fa_file(
     // UTR pre-pass: if untimed utterances exist and a UTR engine is configured,
     // run ASR to recover utterance-level timing before FA grouping. The model
     // and the anchors the pass observes on it travel together from here.
-    let utr_recovery = {
-        let active = alignment.active_mut();
-        let (timed, untimed) = crate::chat_ops::fa::count_utterance_timing(active.document());
+    let model = {
+        let (timed, untimed) = crate::chat_ops::fa::count_utterance_timing(alignment.document());
 
         match plan_align_utr_stage(untimed, &file_lang, utr_engine) {
             Ok(AlignUtrDecision::SkipAllTimed) => {
                 info!(filename, timed, "All utterances timed, skipping UTR");
-                UtrRecovery::not_run()
+                alignment.without_initial_recovery()
             }
             Ok(AlignUtrDecision::Run(utr_engine)) => {
                 lifecycle.stage(FileStage::RecoveringUtteranceTiming).await;
@@ -1064,7 +973,7 @@ async fn process_one_fa_file(
                 let (utr_progress, utr_waits, utr_forwarder) =
                     spawn_observed_progress_forwarder(sink.clone(), filename.to_string());
 
-                let recovered = active.recover_timing(crate::api::UtrPass::Initial, async |file| {
+                let recovered = alignment.recover_initial(utr_engine, async |file| {
                     run_utr_pass(
                         file,
                         UtrPassContext {
@@ -1090,8 +999,8 @@ async fn process_one_fa_file(
                 // stage.
                 drop(utr_progress);
                 utr_forwarder.finished().await;
-                match UtrRecovery::from_initial(utr_engine, recovered) {
-                    Ok(recovery) => recovery,
+                match recovered {
+                    Ok(model) => model,
                     Err(UtrRecoveryStop::Cancelled) => {
                         return lifecycle
                             .fail("Timing recovery cancelled", FailureCategory::Cancelled)
@@ -1112,7 +1021,7 @@ async fn process_one_fa_file(
                     untimed,
                     "Untimed utterances detected but no UTR engine configured, using interpolation"
                 );
-                UtrRecovery::not_run()
+                alignment.without_initial_recovery()
             }
             Err(error) => {
                 return lifecycle
@@ -1129,10 +1038,8 @@ async fn process_one_fa_file(
         admitted,
         utr_cache_policy,
         media,
-        model: alignment,
-        utr_recovery,
+        model,
         utr_strategy: context.utr_strategy.clone(),
-        provenance_lang,
     };
 
     run_audio_file_task(job, sink.clone(), file, &lifecycle, reporting, &mut task).await

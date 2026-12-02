@@ -1943,6 +1943,77 @@
         ],
         "type": "string"
       },
+      "KeptFitBoundTrace": {
+        "description": "The original main-bullet constraint used by the kept word-fit pass.",
+        "oneOf": [
+          {
+            "description": "A positive submitted extent.",
+            "properties": {
+              "end_ms": {
+                "description": "End of the submitted bullet.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "extent"
+                ],
+                "type": "string"
+              },
+              "start_ms": {
+                "description": "Beginning of the submitted bullet.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start_ms",
+              "end_ms",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The source supplied a zero-length bullet.",
+            "properties": {
+              "at_ms": {
+                "description": "Position of the zero-length bullet.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "empty"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "at_ms",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Exact mode preserved the absence of a submitted bullet.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "absent"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "LanguageSpec": {
         "description": "Job language: `auto` (the ASR engine detects one language), `per-file` (each file's `@Languages:` header decides), an ISO 639-3 code such as `eng`, or a code-switched pair such as `eng,spa`, primary language first.",
         "examples": [
@@ -2941,8 +3012,28 @@
         "type": "string"
       },
       "RemovalEffectTrace": {
-        "description": "The finalization rules that can remove a word's measured timing, and\nnothing else: a closed set, so a removal cannot name an effect that moves\nonly a bullet (`end_clamped_coverage_only`, `end_clamped_boundary_from_words`)\nor trims a word without dropping it.\n\nEach variant carries what a reader needs to find the conflict in the\ntranscript: the boundary the utterance collided with and the line that\nsupplied it. The full effect, with both utterances' ordinals and\nspeakers, stays in [`FaTimelineTrace::timing_decisions`].",
+        "description": "The finalization rules that can remove a word's measured timing, and\nnothing else: a closed set, so a removal cannot name an effect that moves\nonly a bullet (`end_clamped_coverage_only`, `end_clamped_boundary_from_words`)\nor trims a word without dropping it.\n\nEach variant carries the constraint that removed the timing. Ordering\neffects also retain the neighbouring utterance and its boundary.",
         "oneOf": [
+          {
+            "description": "Fitting the existing word timing to the submitted main bullet.",
+            "properties": {
+              "bound": {
+                "$ref": "#/components/schemas/KeptFitBoundTrace",
+                "description": "The submitted extent, empty bullet, or preserved absence."
+              },
+              "kind": {
+                "enum": [
+                  "kept_bullet_fit"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "bound",
+              "kind"
+            ],
+            "type": "object"
+          },
           {
             "description": "Pass 1: the utterance's measured start came after the next accepted\nstart, and the whole utterance's timing was stripped.",
             "properties": {
@@ -3659,7 +3750,7 @@
             "type": "object"
           },
           {
-            "description": "Requests covered it and no positive interval resulted for these\nwords. The counts are what those requests yielded, from the run's\nown group evidence. A word whose interval the run measured and then\nremoved is never here: it is [`Self::Removed`].",
+            "description": "Requests covered it and no positive interval resulted for these\nwords. The counts are what those requests yielded, from the run's\nown group evidence. A removal located against the untimed output is\nreported through [`Self::Removed`].",
             "properties": {
               "answered": {
                 "description": "Requests that returned timing evidence (a worker's answer, the\ncache, a replayed response, or reused `%wor`).",
@@ -3701,7 +3792,7 @@
             "type": "object"
           },
           {
-            "description": "The run measured intervals for words of this utterance and removed\nthem itself while enforcing timing order (a start regression strip,\na same-speaker end clamp, or a yield to a kept bullet), so the words\nare untimed because of the finalizer, not because no interval was\nmeasured. Each removal names the rule, the boundary it enforced and\nevery interval it took away, recorded at the moment it did so.",
+            "description": "The run removed timing from words of this utterance during\nkept-bullet fit or ordering. Each removal names the rule, its\nboundary and the intervals it took away.",
             "properties": {
               "kind": {
                 "enum": [
@@ -3724,7 +3815,7 @@
             "type": "object"
           },
           {
-            "description": "The run refreshed the file's bullets from its complete `%wor` without\nopening the recording, and removed this utterance's retained timing\nwhile enforcing timing order (it was backward). Nothing in such a run\ncould measure the words again, so they need a run with the recording:\na `batchalign3 align` with the recording present re-times them, since\nthe stripped `%wor` leaves the file partly timed.",
+            "description": "The run refreshed the file's bullets from its complete `%wor` without\nopening the recording, and finalization removed retained timing.\nMeasuring it again requires alignment with the recording.",
             "properties": {
               "kind": {
                 "enum": [
@@ -3859,14 +3950,14 @@
         "type": "string"
       },
       "WordTimingRemovalTrace": {
-        "description": "One finalization effect's removal of measured word timing from one\nutterance: which rule removed it, and every interval it removed.\n\nThis is the cause the completion account gives a word the run itself\nuntimed ([`crate::api::UntimedCauseRecord::Removed`]), so it is a wire\nrecord: it is stored in the file's diagnostics and shown in the report.\nBuilt only by [`FaTimingDecisionTrace::word_timing_removal`], from the\neffect the finalizer recorded at the moment it removed the timing, and\nonly when that effect removed at least one measured interval, so a\nrecord never says \"removed\" about an utterance that had no word timing\nto lose.",
+        "description": "One finalization effect's removal of measured word timing from one\nutterance: which rule removed it, and every interval it removed.\n\nThis is the cause the completion account gives a word the run itself\nuntimed ([`crate::api::UntimedCauseRecord::Removed`]), so it is a wire\nrecord: it is stored in the file's diagnostics and shown in the report.\nBuilt from the producer's recorded effect when it removed at least one\ninterval. Kept-bullet fit additionally checks the final untimed slots.",
         "properties": {
           "effect": {
             "$ref": "#/components/schemas/RemovalEffectTrace",
             "description": "The finalization rule that removed the timing, with the boundary it\nenforced."
           },
           "measured": {
-            "description": "The measured word intervals it removed, in word order within each\ntier, main tier first; at least one.",
+            "description": "The word intervals it removed, in word order within each\ntier, main tier first; at least one.",
             "items": {
               "$ref": "#/components/schemas/DroppedWordTimingTrace"
             },

@@ -6,7 +6,7 @@ use batchalign::api::{FilePayload, FileResult, JobInfo, ReleasedCommand};
 use batchalign::chat_ops::{ChatFile, DependentTier};
 use batchalign::options::CommandOptions;
 use batchalign::worker::InferTask;
-use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+use batchalign_transform::parse::TreeSitterParser;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static LIVE_NAME_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -113,8 +113,10 @@ pub(crate) fn unique_test_dir(prefix: &str) -> String {
 
 pub(crate) fn parse_output(chat: &str, label: &str) -> ChatFile {
     let parser = TreeSitterParser::new().unwrap();
-    let (file, errors) = parse_lenient(&parser, chat);
-    assert!(errors.is_empty(), "{label}: CHAT parse errors: {errors:?}");
+    let file = talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+        parser.parse_chat_file(chat),
+    )
+    .into_document();
     file
 }
 

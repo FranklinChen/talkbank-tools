@@ -8,10 +8,11 @@ use talkbank_model::alignment::{
     WorSlotTiming, WorTimingBinding, WorTimingCorrespondence, corroborate_wor_timing,
 };
 use talkbank_model::model::{ChatFile, TranscriptName};
-use talkbank_model::validation::{AlignmentValidation, ValidChatFile, ValidationPolicy};
+use talkbank_model::validation::ValidChatFile;
 use talkbank_model::{ErrorCollector, RuleSelection};
 use talkbank_parser::TreeSitterParser;
 
+use crate::admission_fault::{AdmissionFault, RefusalFault};
 use crate::{ValidatedParseError, parse_validated_with_parser};
 
 mod morphotag;
@@ -342,33 +343,27 @@ fn parse(
     parse_validated_with_parser(
         parser,
         &text,
-        ValidationPolicy::new(
-            RuleSelection::new(),
-            AlignmentValidation::IncludeTierAlignment,
-        ),
+        RuleSelection::new(),
         TranscriptName::for_path(path),
         &errors,
     )
-    .map_err(|error| match error {
-        ValidatedParseError::InternalFailure { failure, .. } => {
-            PairFailureReason::ProducerFailure {
-                side: side.to_string(),
-                detail: failure.to_string(),
-            }
-        }
-        ValidatedParseError::Validation(failure) if failure.has_internal_failure() => {
-            PairFailureReason::ProducerFailure {
-                side: side.to_string(),
-                detail: failure.to_string(),
-            }
-        }
-        ValidatedParseError::Parse(_) => PairFailureReason::ArtifactParse {
+    .map_err(|error| match error.fault() {
+        // Chatter determined nothing about the artifact: a producer failure,
+        // a recovery the parser never reported, or validation it could not
+        // complete. The classifier is the one every BA3 surface reads.
+        RefusalFault::ToolFailure => PairFailureReason::ProducerFailure {
             side: side.to_string(),
-            diagnostics: format!("{:?}", errors.into_vec()),
+            detail: error.to_string(),
         },
-        ValidatedParseError::Validation(failure) => PairFailureReason::ArtifactInvalid {
-            side: side.to_string(),
-            diagnostics: format!("{:?}", failure.diagnostics()),
+        RefusalFault::InvalidInput => match error {
+            ValidatedParseError::Refused(_) => PairFailureReason::ArtifactParse {
+                side: side.to_string(),
+                diagnostics: format!("{:?}", errors.into_vec()),
+            },
+            ValidatedParseError::Validation(failure) => PairFailureReason::ArtifactInvalid {
+                side: side.to_string(),
+                diagnostics: format!("{:?}", failure.diagnostics()),
+            },
         },
     })
 }

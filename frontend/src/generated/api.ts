@@ -1357,6 +1357,32 @@ export interface components {
          * @enum {string}
          */
         JudgementBar: "construction" | "preservation";
+        /** @description The original main-bullet constraint used by the kept word-fit pass. */
+        KeptFitBoundTrace: {
+            /**
+             * Format: int64
+             * @description End of the submitted bullet.
+             */
+            end_ms: number;
+            /** @enum {string} */
+            kind: "extent";
+            /**
+             * Format: int64
+             * @description Beginning of the submitted bullet.
+             */
+            start_ms: number;
+        } | {
+            /**
+             * Format: int64
+             * @description Position of the zero-length bullet.
+             */
+            at_ms: number;
+            /** @enum {string} */
+            kind: "empty";
+        } | {
+            /** @enum {string} */
+            kind: "absent";
+        };
         /**
          * @description Job language: `auto` (the ASR engine detects one language), `per-file` (each file's `@Languages:` header decides), an ISO 639-3 code such as `eng`, or a code-switched pair such as `eng,spa`, primary language first.
          * @example eng
@@ -1837,12 +1863,15 @@ export interface components {
          *     only a bullet (`end_clamped_coverage_only`, `end_clamped_boundary_from_words`)
          *     or trims a word without dropping it.
          *
-         *     Each variant carries what a reader needs to find the conflict in the
-         *     transcript: the boundary the utterance collided with and the line that
-         *     supplied it. The full effect, with both utterances' ordinals and
-         *     speakers, stays in [`FaTimelineTrace::timing_decisions`].
+         *     Each variant carries the constraint that removed the timing. Ordering
+         *     effects also retain the neighbouring utterance and its boundary.
          */
         RemovalEffectTrace: {
+            /** @description The submitted extent, empty bullet, or preserved absence. */
+            bound: components["schemas"]["KeptFitBoundTrace"];
+            /** @enum {string} */
+            kind: "kept_bullet_fit";
+        } | {
             /** @description Index into `ChatFile.lines` of the utterance that supplied it. */
             following_line_idx: number;
             /** @description Speaker on that line. */
@@ -2298,11 +2327,8 @@ export interface components {
          *     This is the cause the completion account gives a word the run itself
          *     untimed ([`crate::api::UntimedCauseRecord::Removed`]), so it is a wire
          *     record: it is stored in the file's diagnostics and shown in the report.
-         *     Built only by [`FaTimingDecisionTrace::word_timing_removal`], from the
-         *     effect the finalizer recorded at the moment it removed the timing, and
-         *     only when that effect removed at least one measured interval, so a
-         *     record never says "removed" about an utterance that had no word timing
-         *     to lose.
+         *     Built from the producer's recorded effect when it removed at least one
+         *     interval. Kept-bullet fit additionally checks the final untimed slots.
          */
         WordTimingRemovalTrace: {
             /**
@@ -2311,7 +2337,7 @@ export interface components {
              */
             effect: components["schemas"]["RemovalEffectTrace"];
             /**
-             * @description The measured word intervals it removed, in word order within each
+             * @description The word intervals it removed, in word order within each
              *     tier, main tier first; at least one.
              */
             measured: components["schemas"]["DroppedWordTimingTrace"][];

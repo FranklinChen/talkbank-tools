@@ -10,19 +10,20 @@
 //! the worker protocol evolves from V1 payloads to V2 prepared artifacts.
 
 use crate::chat_ops::fa::{
-    BulletRepairPolicy, FaGroup, RecordingPresence, WordTiming, collect_existing_fa_word_timings,
-    expand_bullets_for_edge_fillers, refresh_existing_alignment_for_utterance,
-    strip_wor_from_monotonicity_stripped_utterances,
+    BulletRepairPolicy, RecordingPresence, adopt_prior_wor, expand_bullets_for_edge_fillers,
+    refresh_existing_alignment_for_utterance, strip_wor_from_monotonicity_stripped_utterances,
 };
-use crate::chat_ops::{ChatFile, Line, Utterance};
+use crate::chat_ops::{ChatFile, Line, UtteranceIdx};
+#[cfg(test)]
+use crate::chat_ops::{Utterance, fa::FaGroup};
 use crate::error::ServerError;
 use crate::params::{AudioContext, FaParams};
 use crate::runner::util::ProgressSender;
-use crate::types::results::{FaResult, RecordingRead};
+use crate::types::results::{FaExecutionEvidence, FaRecordingEvidence, FaResult};
 use batchalign_transform::diff::UtteranceDelta;
-use batchalign_transform::diff::preserve::{TierKind, copy_dependent_tiers};
 use tracing::info;
 
+use super::reuse::PreservedWorTimings;
 use super::units::{FaDispatchInputs, resolve_group_timings};
 use crate::chat_ops::fa::Grouping;
 
@@ -30,6 +31,7 @@ use crate::chat_ops::fa::Grouping;
 /// source-admission capability has been produced, before any UTR inference.
 pub struct RetainedFaPrior {
     file: Box<talkbank_model::validation::ValidChatFile>,
+    digest: blake3::Hash,
 }
 
 impl RetainedFaPrior {
@@ -40,8 +42,95 @@ impl RetainedFaPrior {
             talkbank_model::model::TranscriptName::Anonymous,
         )?;
         Ok(Self {
+            digest: blake3::hash(source.source().as_bytes()),
             file: Box::new(source.into_valid_file()),
         })
+    }
+}
+
+/// A comparison and the prior tiers actually installed before finalization.
+#[derive(Clone)]
+pub(super) struct ComparedPriorWor {
+    digest: blake3::Hash,
+    adopted: std::sync::Arc<[PriorWorAdoption]>,
+}
+
+impl ComparedPriorWor {
+    pub(super) const fn digest(&self) -> blake3::Hash {
+        self.digest
+    }
+
+    pub(super) fn adopted_utterances(
+        &self,
+    ) -> impl Iterator<Item = (UtteranceIdx, UtteranceIdx)> + '_ {
+        self.adopted
+            .iter()
+            .map(|entry| (entry.prior, entry.submitted))
+    }
+}
+
+/// Keep the diff with the exact prior and the owned attempt it describes.
+struct ComparedFaAttempt<'run, 'prior> {
+    active: super::ActiveFaInput<'run>,
+    prior: &'prior RetainedFaPrior,
+    deltas: Vec<UtteranceDelta>,
+}
+
+struct AdoptedFaAttempt<'run> {
+    chat_file: crate::chat_ops::fa::SourceBoundDocument,
+    admission: super::input::FaAdmission,
+    main_bullets: crate::chat_ops::fa::MainBulletAuthority,
+    anchors: &'run crate::chat_ops::fa::AnchorIndex,
+    recovery: super::input::AttemptUtrEvidence<'run>,
+    preserved: PreservedWorTimings,
+}
+
+impl<'run, 'prior> ComparedFaAttempt<'run, 'prior> {
+    fn compare(prior: &'prior RetainedFaPrior, active: super::ActiveFaInput<'run>) -> Self {
+        let deltas =
+            batchalign_transform::diff::diff_chat(prior.file.document(), &active.chat_file);
+        Self {
+            active,
+            prior,
+            deltas,
+        }
+    }
+
+    fn into_full(mut self) -> super::ActiveFaInput<'run> {
+        self.active.admission = self.active.admission.with_compared_prior(ComparedPriorWor {
+            digest: self.prior.digest,
+            adopted: Default::default(),
+        });
+        self.active
+    }
+
+    fn adopt(self) -> AdoptedFaAttempt<'run> {
+        // Incremental adoption mutates the submitted model and follows its
+        // own tier-selection policy. It consumes the pristine attempt first.
+        let super::ActiveFaInput {
+            mut chat_file,
+            admission,
+            main_bullets,
+            anchors,
+            recovery,
+            submitted_wor: _,
+        } = self.active;
+        let IncrementalWorRefresh { preserved, adopted } = reuse_stable_wor_timing_from_before(
+            self.prior.file.document(),
+            &mut chat_file,
+            &self.deltas,
+        );
+        AdoptedFaAttempt {
+            chat_file,
+            admission: admission.with_compared_prior(ComparedPriorWor {
+                digest: self.prior.digest,
+                adopted: adopted.into(),
+            }),
+            main_bullets,
+            anchors,
+            recovery,
+            preserved,
+        }
     }
 }
 
@@ -77,11 +166,10 @@ pub fn process_fa_incremental<'run>(
     progress: Option<&'run ProgressSender>,
 ) -> super::FaExecution<'run> {
     Box::pin(async move {
-        use batchalign_transform::diff::{DiffSummary, diff_chat};
+        use batchalign_transform::diff::DiffSummary;
 
-        let before_file = before.file.document();
-        let deltas = diff_chat(before_file, &active.chat_file);
-        let summary = DiffSummary::from_deltas(&deltas);
+        let compared = ComparedFaAttempt::compare(before, active);
+        let summary = DiffSummary::from_deltas(&compared.deltas);
 
         info!(
             unchanged = summary.unchanged,
@@ -98,7 +186,7 @@ pub fn process_fa_incremental<'run>(
             // The AST entry point, not `process_fa`: the document is already
             // parsed, and `process_fa` exists only to parse a string into one.
             return super::run_fa_from_ast(
-                active,
+                compared.into_full(),
                 audio,
                 worker_lang,
                 services,
@@ -110,27 +198,23 @@ pub fn process_fa_incremental<'run>(
 
         // The "after" document's own model is the mutation target. It used to be a
         // third parse of its own serialization.
-        let super::ActiveFaInput {
+        let AdoptedFaAttempt {
             mut chat_file,
             admission,
             main_bullets,
             anchors,
             recovery,
-        } = active;
+            preserved,
+        } = compared.adopt();
+        let reusable_after_touched: Vec<_> = preserved.touched().collect();
 
         // The same pairing the full path makes. The "after" document is this
         // run's input, so under `--main-bullets keep` its bullets, bound at the
         // parse, are the ones that stay, whatever copying the "before" file's
         // `%wor` in and refreshing it below does to the working model.
         let projection =
-            crate::chat_ops::fa::FaProjection::new(fa_params.projection_policy(), main_bullets);
-
-        let reusable_after_indices =
-            reuse_stable_wor_timing_from_before(before_file, &mut chat_file, &deltas);
-        let reusable_after_touched: Vec<crate::chat_ops::UtteranceIdx> = reusable_after_indices
-            .iter()
-            .map(|&idx| crate::chat_ops::UtteranceIdx::new(idx))
-            .collect();
+            crate::chat_ops::fa::FaProjection::new(fa_params.projection_policy(), main_bullets)
+                .with_boundary_evidence(services.boundary_evidence);
 
         expand_bullets_for_edge_fillers(&mut chat_file);
 
@@ -180,32 +264,23 @@ pub fn process_fa_incremental<'run>(
                 ),
             );
             return admission.finish(
-                FaResult::without_groups(
+                FaResult::from_execution(
                     chat_file,
-                    fa_params.gap_healing,
+                    fa_params.boundaries.word_gaps,
                     fa_params.engine.as_wire_name(),
-                    services.cache_namespace,
-                    // The recording was resolved for this route even though every
-                    // group was answered from the prior's `%wor`.
-                    RecordingRead::Read,
+                    // The recording was resolved even though `%wor` supplied the timing.
+                    FaExecutionEvidence::recording_without_groups(
+                        services.cache_namespace,
+                        recovery.retain(),
+                    ),
                 )
-                .with_recovery(recovery)
                 .with_written_decisions(written),
             );
         }
 
-        // Groups whose every utterance was reused from the "before" file are
-        // resolved from `%wor`; everything else goes to cache or worker. Counted
-        // here only for the log line.
-        let reused_group_count = groups
-            .iter()
-            .filter(|group| group.is_reusable_from(&reusable_after_indices))
-            .count();
-
         info!(
             total_groups = groups.len(),
-            realign_groups = groups.len() - reused_group_count,
-            reused_groups = reused_group_count,
+            refreshed_utterances = reusable_after_touched.len(),
             anchored_utterances = anchors.anchored_utterances(),
             // Same fact the full path reports, in the same place, so the two runs
             // stay comparable line for line.
@@ -221,8 +296,7 @@ pub fn process_fa_incremental<'run>(
         let population = super::preparation::prepare_population(
             groups,
             sources,
-            &chat_file,
-            &reusable_after_indices,
+            preserved,
             anchors,
             super::preparation::FaPreparationContext {
                 audio,
@@ -235,9 +309,6 @@ pub fn process_fa_incremental<'run>(
         .await?;
         let resolved = resolve_group_timings(FaDispatchInputs {
             population,
-            chat_file: &chat_file,
-            reusable_utterances: &reusable_after_indices,
-            recovery,
             progress,
             context: "incremental forced alignment",
         })
@@ -247,7 +318,6 @@ pub fn process_fa_incremental<'run>(
             evidence: group_evidence,
             mut fallback_events,
             retry,
-            recovery,
         } = resolved.inject(
             &mut chat_file,
             projection,
@@ -291,47 +361,58 @@ pub fn process_fa_incremental<'run>(
                 finalized,
             },
         );
-        let (decision_records, timing_effects) = written_decisions.into_evidence();
-        let timing_decisions = timing_effects.into_iter().map(Into::into).collect();
 
         // The media/timing transition and post-validation run in
         // `FaAdmission::finish`, below, against what this file was ADMITTED
         // with, together with every other `Ok` return.
-        admission.finish(FaResult {
-            output: chat_file,
-            group_evidence,
-            engine: fa_params.engine.as_wire_name().to_owned(),
-            cache_namespace: services.cache_namespace.clone(),
-            decisions: decision_records,
-            timing_decisions,
-            gap_healing: fa_params.gap_healing,
-            fallback_events,
-            supplied_retries: Some(supplied_retries),
-            recovery,
-            recording: RecordingRead::Read,
-        })
+        admission.finish(
+            FaResult::from_execution(
+                chat_file,
+                fa_params.boundaries.word_gaps,
+                fa_params.engine.as_wire_name(),
+                FaExecutionEvidence::WithRecording(FaRecordingEvidence {
+                    cache_namespace: services.cache_namespace.clone(),
+                    group_evidence,
+                    fallback_events,
+                    supplied_retries: Some(supplied_retries),
+                    recovery: recovery.retain(),
+                }),
+            )
+            .with_written_decisions(written_decisions),
+        )
     })
 }
 
-/// Copy reusable `%wor` timing from the "before" file into the edited file.
-///
-/// Only utterances whose words are unchanged are candidates. That includes
-/// plain unchanged utterances, speaker-only changes, and timing-only edits
-/// where a rerun should restore timing from the durable `%wor` layer instead of
-/// trusting the edited utterance bullet. Each reused utterance receives the
-/// `%wor` tier from the "before" file and is then refreshed back onto the main
-/// tier so later grouping sees current utterance bullets and word timings.
-/// Mechanical only: never writes a fresh `%wor` tier itself. Callers fold
-/// the returned indices into whichever `FaApplied` write phase runs next
-/// (`also_touched` for the fresh-groups path, `projection_without_injection_with_touched`
-/// for the no-groups path), so `%wor` is always written after monotonicity
-/// resolves, never here (2026-09-01 review, item 2).
+/// The prior and submitted utterance coordinates of a successful adoption.
+struct PriorWorAdoption {
+    prior: UtteranceIdx,
+    submitted: UtteranceIdx,
+}
+
+#[derive(Default)]
+struct IncrementalWorRefresh {
+    preserved: PreservedWorTimings,
+    adopted: Vec<PriorWorAdoption>,
+}
+
+/// Admit timing for lexically stable pairs. Prefer the prior tier, then the
+/// submitted tier. The caller carries touched utterances into finalization.
 fn reuse_stable_wor_timing_from_before(
     before_file: &ChatFile,
     after_file: &mut ChatFile,
     deltas: &[UtteranceDelta],
-) -> std::collections::HashSet<usize> {
-    let mut reused = std::collections::HashSet::new();
+) -> IncrementalWorRefresh {
+    let mut refreshed = IncrementalWorRefresh::default();
+    let before: Vec<_> = before_file.utterances().collect();
+    let mut after: Vec<_> = after_file
+        .lines_mut()
+        .as_mut_slice()
+        .iter_mut()
+        .filter_map(|line| match line {
+            Line::Utterance(utterance) => Some(&mut **utterance),
+            _ => None,
+        })
+        .collect();
 
     for delta in deltas {
         let (before_idx, after_idx) = match delta {
@@ -351,71 +432,38 @@ fn reuse_stable_wor_timing_from_before(
         };
         // An utterance not in the recording takes no timing from anywhere,
         // the prior file's `%wor` included (input admission stripped its own).
-        match get_utterance(after_file, after_idx.raw()).map(RecordingPresence::of) {
-            Some(RecordingPresence::InRecording) => {}
-            Some(RecordingPresence::NotInRecording(_)) | None => continue,
-        }
-
-        copy_dependent_tiers(
-            before_file,
-            before_idx,
-            after_file,
-            after_idx,
-            &[TierKind::Wor],
-        );
-
-        let Some(utterance) = get_utterance_mut(after_file, after_idx.raw()) else {
+        let Some(utterance) = after.get_mut(after_idx.raw()) else {
             continue;
         };
-        if refresh_existing_alignment_for_utterance(utterance) {
-            reused.insert(after_idx.raw());
+        if let RecordingPresence::NotInRecording(_) = RecordingPresence::of(utterance) {
+            continue;
+        }
+        let prior = before
+            .get(before_idx.raw())
+            .and_then(|source| source.wor_tier());
+        let slots = match prior.and_then(|tier| adopt_prior_wor(utterance, tier)) {
+            Some(slots) => {
+                refreshed.adopted.push(PriorWorAdoption {
+                    prior: before_idx,
+                    submitted: after_idx,
+                });
+                Some(slots)
+            }
+            None => refresh_existing_alignment_for_utterance(utterance),
+        };
+        if let Some(slots) = slots {
+            refreshed.preserved.retain(after_idx, slots);
         }
     }
 
-    reused
-}
-
-/// Collect current timings for a preserved FA group from the CHAT AST.
-///
-/// The caller should use this only for groups whose utterances have already
-/// been refreshed from stable `%wor` timing. The returned vector matches the
-/// same word order used by FA extraction and injection.
-pub(super) fn collect_preserved_group_timings(
-    chat_file: &ChatFile,
-    group: &FaGroup,
-) -> Option<Vec<Option<WordTiming>>> {
-    let mut timings = Vec::new();
-
-    for utt_idx in group.utterance_indices() {
-        let utterance = get_utterance(chat_file, utt_idx.raw())?;
-        timings.extend(collect_existing_fa_word_timings(utterance));
-    }
-
-    if timings.len() != group.word_count() {
-        return None;
-    }
-
-    Some(timings)
+    refreshed
 }
 
 /// Borrow one utterance immutably by utterance ordinal.
-pub(super) fn get_utterance(chat_file: &ChatFile, idx: usize) -> Option<&Utterance> {
+#[cfg(test)]
+fn get_utterance(chat_file: &ChatFile, idx: usize) -> Option<&Utterance> {
     let mut current = 0usize;
-    for line in &chat_file.lines {
-        if let Line::Utterance(utterance) = line {
-            if current == idx {
-                return Some(utterance);
-            }
-            current += 1;
-        }
-    }
-    None
-}
-
-/// Borrow one utterance mutably by utterance ordinal.
-fn get_utterance_mut(chat_file: &mut ChatFile, idx: usize) -> Option<&mut Utterance> {
-    let mut current = 0usize;
-    for line in &mut chat_file.lines {
+    for line in chat_file.lines() {
         if let Line::Utterance(utterance) = line {
             if current == idx {
                 return Some(utterance);
@@ -435,7 +483,9 @@ mod tests {
 
     fn parse_chat(text: &str) -> ChatFile {
         let parser = batchalign_transform::parse::TreeSitterParser::new().unwrap();
-        batchalign_transform::parse::parse_lenient(&parser, text).0
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
     fn chat_with_wor(words0: &str, words1: &str) -> String {
@@ -444,9 +494,9 @@ mod tests {
         )
     }
 
-    /// Guards: Incremental reuse preserves the after-document's completed recovery evidence through persistence.
+    /// Guards: The retained receipt links a two-edge edit of a prior `%wor` word to the written slot and reports a separate prior word that stayed untimed after fit.
     /// Kind: journey
-    /// Not a type: Actual JSON writes can drop an admitted recovery result when prior timings are reused.
+    /// Not a type: Prior CHAT supplies the actual measured intervals. Its written `%wor` may be regenerated, and a removed word may recover before publication.
     /// State: Admitted before and after CHAT, recording observation, cache and debug artifact.
     /// Concurrency: A private directory owns the file, cache and evidence.
     #[tokio::test]
@@ -467,10 +517,18 @@ mod tests {
             "hello world . \u{15}100_1000\u{15}",
             "goodbye . \u{15}1500_2000\u{15}",
         )
-        .replacen("*CHI:", "@Media:\ttest, audio\n*CHI:", 1);
+        .replacen("*CHI:", "@Media:\ttest, audio\n*CHI:", 1)
+        .replace("100_500", "100_250")
+        .replace("600_1000", "260_1000")
+        .replace("%wor:\tgoodbye \u{15}1500_2000\u{15} .\n", "");
         let prior = RetainedFaPrior::admit(&before).unwrap();
-        let after = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n@Media:\ttest, audio\n*CHI:\thello world .\n*CHI:\tgoodbye .\n@End\n";
-        let mut working = super::super::read_fa_source(after).unwrap();
+        let after = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n@Media:\ttest, audio\n*CHI:\thello world . \u{15}300_900\u{15}\n*CHI:\tgoodbye . \u{15}1500_2000\u{15}\n%wor:\tgoodbye \u{15}1550_1950\u{15} .\n@End\n";
+        let working = super::super::read_fa_source_named(
+            after,
+            talkbank_model::model::TranscriptName::Anonymous,
+            MainBulletPolicy::KeepGiven,
+        )
+        .unwrap();
         let tokens = vec![
             AsrTimingToken {
                 text: "hello".into(),
@@ -488,10 +546,14 @@ mod tests {
                 end_ms: 2000,
             },
         ];
-        working
-            .active_mut()
-            .unwrap()
-            .recover_timing(crate::api::UtrPass::Initial, async |chat| {
+        let super::super::AlignRoute::NeedsAudio(alignment) = super::super::AlignRoute::decide(
+            working,
+            super::super::RealignmentRequest::from(CachePolicy::UseCache),
+        ) else {
+            panic!("the submitted source needs alignment");
+        };
+        let ready = alignment
+            .recover_initial(&crate::options::UtrEngine::Whisper, async |chat| {
                 Ok(crate::provenance::UtrPassOutcome::Recovered(
                     crate::runner::CompletedRecognition::synthetic(
                         crate::chat_ops::fa::utr::observe_spaced(chat, &tokens),
@@ -504,9 +566,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let super::super::FaInputDocument::Active(active) = working.attempt() else {
-            panic!("active source")
-        };
+        let active = ready.attempt();
         let directory = tempfile::tempdir().unwrap();
         let audio_path = directory.path().join("sample.mp3");
         crate::media::probe::fixtures::write_unpadded_cbr_mp3(&audio_path);
@@ -525,11 +585,13 @@ mod tests {
             &gpu,
         );
         let params = FaParams {
-            gap_healing: WordGapHealing::PreserveMeasured,
+            boundaries: crate::options::AlignBoundaryOptions {
+                word_gaps: WordGapHealing::PreserveMeasured,
+                existing_wor_boundaries: ExistingWorBoundaryPolicy::Preserve,
+                end_overlap_policy: EndOverlapPolicy::PreserveCrossSpeaker,
+                main_bullets: MainBulletPolicy::KeepGiven,
+            },
             whisper_text: WhisperTextMode::SpaceJoined,
-            existing_wor_boundaries: ExistingWorBoundaryPolicy::Preserve,
-            end_overlap_policy: EndOverlapPolicy::PreserveCrossSpeaker,
-            main_bullets: MainBulletPolicy::DeriveFromWords,
             engine: FaEngineName::Wave2Vec,
             cache_policy: CachePolicy::RequireCache,
             wor_tier: WorTierPolicy::Include,
@@ -547,16 +609,90 @@ mod tests {
         )
         .await
         .unwrap();
-        let (output, _, recovery) = result.into_document_timeline_and_recovery();
+        let retained = result
+            .stamp(&LanguageCode3::eng())
+            .unwrap()
+            .retain_evidence();
+        let dumper = crate::runner::debug_dumper::DebugDumper::new(Some(directory.path()));
+        dumper
+            .dump_retained_fa_evidence("test.cha", &retained)
+            .unwrap();
+        let sidecar: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(directory.path().join("test_fa_evidence.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sidecar["written_timing"]["input_chat_blake3"],
+            blake3::hash(after.as_bytes()).to_hex().as_str(),
+        );
+        assert_eq!(
+            sidecar["written_timing"]["compared_prior_chat_blake3"],
+            blake3::hash(before.as_bytes()).to_hex().as_str(),
+        );
+        assert_eq!(
+            sidecar["prior_wor_adoptions"],
+            serde_json::json!({
+                "schema_version": 1,
+                "utterances": [{"prior_utterance": 0, "submitted_utterance": 0}],
+            })
+        );
+        let edits = &sidecar["kept_word_edits"];
+        assert_eq!(edits["schema_version"], 1);
+        let phases = edits["utterances"].as_array().unwrap();
+        let [first] = phases.as_slice() else {
+            panic!("only the first utterance changed")
+        };
+        assert_eq!(first["utterance"], 0);
+        assert_eq!(
+            first["bound"],
+            serde_json::json!({"kind": "extent", "start_ms": 300, "end_ms": 900})
+        );
+        let wor_edits: Vec<_> = first["trimmed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edit| edit["tier"] == "wor")
+            .collect();
+        assert_eq!(
+            wor_edits,
+            [
+                &serde_json::json!({"tier":"wor", "word_index":1, "measured_start_ms":260, "measured_end_ms":1000, "start_ms":300, "end_ms":900, "review":{"written_wor_word_index":1}}),
+            ]
+        );
+        let wor_drops: Vec<_> = first["dropped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edit| edit["tier"] == "wor")
+            .collect();
+        assert_eq!(
+            wor_drops,
+            [&serde_json::json!({"tier":"wor", "word_index":0, "start_ms":100, "end_ms":250}),]
+        );
+        let (output, _, recovery) = retained.into_parts();
+        let report = serde_json::to_value(&output.shortfalls).unwrap();
+        assert_eq!(report[0]["first_untimed"][0]["cause"]["kind"], "removed");
+        assert_eq!(
+            report[0]["first_untimed"][0]["cause"]["removals"],
+            serde_json::json!([{
+                "effect": {"kind":"kept_bullet_fit", "bound": {"kind":"extent", "start_ms":300, "end_ms":900}},
+                "measured": [{"tier":"wor", "word_index":0, "start_ms":100, "end_ms":250}],
+            }]),
+        );
         let output = output.document.as_str();
-        assert!(output.contains("%wor:\thello"));
-        assert!(output.contains("%wor:\tgoodbye"));
+        let stamps = crate::provenance::extract_provenance(output).unwrap();
+        let stamp = &stamps[0].fields;
+        assert_eq!(stamp["incremental"], "true");
+        assert_eq!(stamp["main_bullets"], "keep");
+        assert_eq!(stamp["fa"], sidecar["engine_version"].as_str().unwrap());
+        assert_eq!(stamp["utr"], "whisper");
+        assert!(output.contains("%wor:\thello world \u{15}300_900\u{15} ."));
+        assert!(output.contains("%wor:\tgoodbye \u{15}1550_1950\u{15} ."));
         assert_eq!(recovery.len(), 1);
         let evidence = serde_json::to_value(recovery[0].as_ref()).unwrap();
         assert_eq!(evidence["pass"], "initial");
         assert_eq!(evidence["tokens"], serde_json::to_value(&tokens).unwrap());
         assert_eq!(evidence["result"]["alignment"]["strategy"], "global");
-        let dumper = crate::runner::debug_dumper::DebugDumper::new(Some(directory.path()));
         dumper.dump_utr_evidence("test.cha", &recovery).unwrap();
         let persisted: serde_json::Value = serde_json::from_slice(
             &std::fs::read(directory.path().join("test_utr_evidence.json")).unwrap(),
@@ -580,9 +716,17 @@ mod tests {
         );
         let admitted = RetainedFaPrior::admit(&valid)
             .unwrap_or_else(|error| panic!("timed prior control must be valid: {error}"));
-        assert!(crate::chat_ops::fa::has_reusable_wor_timing(
-            admitted.file.document()
-        ));
+        let intervals: Vec<_> = admitted
+            .file
+            .document()
+            .utterances()
+            .filter_map(|utterance| utterance.wor_tier())
+            .flat_map(|wor| wor.words())
+            .filter_map(|word| word.inline_bullet.as_ref())
+            .map(|bullet| (bullet.timing.start_ms, bullet.timing.end_ms))
+            .collect();
+        assert_eq!(intervals, [(100, 500), (600, 1000), (1500, 2000)]);
+
         for invalid in [
             valid.replace("@End", "%mor:\tnoun|goodbye noun|extra .\n@End"),
             valid.replace("hello world .", "<hello [/] world ."),
@@ -620,7 +764,9 @@ mod tests {
             "goodbye . \u{15}1500_2000\u{15}",
         );
         let given = parse_chat(&edited);
-        let mut after = crate::chat_ops::fa::SourceBoundDocument::capture(parse_chat(&edited));
+        let mut after = crate::chat_ops::fa::SourceBoundDocument::capture(crate::fixture_edit(
+            &parse_chat(&edited),
+        ));
         let projection = FaProjection::new(
             FaProjectionPolicy::new(
                 WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
@@ -632,8 +778,15 @@ mod tests {
         );
 
         let deltas = diff_chat(&before, &after);
+        assert!(matches!(deltas[0], UtteranceDelta::TimingOnly { .. }));
         let reused = reuse_stable_wor_timing_from_before(&before, &mut after, &deltas);
-        assert!(reused.contains(&0), "a timing-only edit is reused");
+        assert!(
+            reused
+                .preserved
+                .touched()
+                .any(|index| index == UtteranceIdx::new(0)),
+            "a timing-only edit is reused"
+        );
         let grouping = after
             .group(
                 crate::types::engines::FaEngineName::Wave2Vec.aggregation_target(),
@@ -659,7 +812,7 @@ mod tests {
         let finalized = projection_without_injection_with_touched(
             projection,
             true,
-            reused.iter().map(|&idx| UtteranceIdx::new(idx)).collect(),
+            reused.preserved.touched().collect(),
         )
         .then_finalize(&mut after, BulletRepairPolicy::Disabled)
         .expect("every kept bullet holds");
@@ -682,93 +835,36 @@ mod tests {
                         .as_ref()
                         .map(|b| (b.timing.start_ms, b.timing.end_ms)),
                 ),
-                talkbank_model::model::dependent_tier::WorItem::Separator { .. } => None,
+                // An untranscribed stretch is not a word: no slot, no time.
+                talkbank_model::model::dependent_tier::WorItem::Untranscribed(_)
+                | talkbank_model::model::dependent_tier::WorItem::Separator { .. } => None,
             })
             .collect();
         assert_eq!(timings, vec![Some((300, 500)), Some((600, 900))]);
     }
 
-    /// Guards: Prior timing is reused only for the unchanged utterance.
+    /// Guards: A rejected prior tier leaves the submitted timing intact on the unchanged utterance.
     /// Kind: transcript
-    /// Not a type: Two valid CHAT versions can share only a subset of their lexical utterances.
+    /// Not a type: The real prior tier can carry a positive interval below the reuse quality floor, while the submitted tier carries usable timing.
     /// State: A before-after lexical edit and a real retained word tier.
     /// Concurrency: All source and destination models are private.
     #[test]
-    fn reuse_stable_wor_timing_from_before_only_marks_unchanged_utterances() {
-        let before = parse_chat(&chat_with_wor("hello world .", "goodbye ."));
+    fn rejected_prior_wor_does_not_replace_usable_submitted_wor() {
+        let before =
+            parse_chat(&chat_with_wor("hello world .", "goodbye .").replace("100_500", "100_105"));
         let mut after = parse_chat(&chat_with_wor("hello world .", "farewell ."));
         let deltas = diff_chat(&before, &after);
 
         let reused = reuse_stable_wor_timing_from_before(&before, &mut after, &deltas);
-        assert!(reused.contains(&0));
-        assert!(!reused.contains(&1));
-
         let utt0 = get_utterance(&after, 0).expect("missing utterance 0");
-        assert_eq!(collect_existing_fa_word_timings(utt0).len(), 2);
-        assert!(utt0.main.content.bullet.is_some());
-    }
-
-    /// Guards: Preserved group timings use the refreshed main tier and complete group word population.
-    /// Kind: transcript
-    /// Not a type: Existing dependencies can represent a different timing population from the newly grouped source.
-    /// State: Two owned models and their admitted group projection.
-    /// Concurrency: The timing fixture is in memory.
-    #[test]
-    fn collect_preserved_group_timings_reads_refreshed_main_tier_timing() {
-        let before = parse_chat(&chat_with_wor("hello world .", "goodbye ."));
-        let mut after = parse_chat(&chat_with_wor("hello world .", "goodbye ."));
-        let deltas = diff_chat(&before, &after);
-        let reused = reuse_stable_wor_timing_from_before(&before, &mut after, &deltas);
-        assert_eq!(reused.len(), 2);
-
-        let groups = crate::chat_ops::fa::group_with_declared_window_limit(
-            &after,
-            20_000,
-            &crate::chat_ops::fa::coordinates::Recording::of_duration(
-                crate::chat_ops::fa::coordinates::Ms(4_000),
-            )
-            .expect("test recording is non-empty"),
-            &crate::chat_ops::fa::AnchorIndex::not_observed(),
-        )
-        .groups;
-        let timings = collect_preserved_group_timings(&after, &groups[0])
-            .expect("group timings should exist");
-        assert_eq!(timings.len(), groups[0].word_count());
-        assert!(timings.iter().all(|timing| timing.is_some()));
-    }
-
-    /// Guards: Reuse detects timing-only changes even when words remain stable.
-    /// Kind: transcript
-    /// Not a type: A lexical match alone cannot express that timing changed between actual CHAT documents.
-    /// State: A prior with refreshed alignment and an after document with changed timing.
-    /// Concurrency: The test owns both versions.
-    #[test]
-    fn reuse_stable_wor_timing_from_before_marks_timing_only_utterances() {
-        let mut before = parse_chat(&chat_with_wor("hello world .", "goodbye ."));
-        crate::chat_ops::fa::refresh_existing_alignment(&mut before, true);
-        let before_text = batchalign_transform::serialize::to_chat_string(&before);
-        let before = parse_chat(&before_text);
-        let mut after = parse_chat(&before_text);
-
-        let utt0 = get_utterance_mut(&mut after, 0).expect("missing utterance 0");
-        utt0.main.content.bullet = None;
-
-        let deltas = diff_chat(&before, &after);
-        assert!(matches!(deltas[0], UtteranceDelta::TimingOnly { .. }));
-
-        let reused = reuse_stable_wor_timing_from_before(&before, &mut after, &deltas);
-        assert!(
-            reused.contains(&0),
-            "timing-only utterance should be reused"
+        let first_wor = utt0.wor_tier().unwrap().words().next().unwrap();
+        let interval = first_wor.inline_bullet.as_ref().unwrap().timing;
+        assert_eq!((interval.start_ms, interval.end_ms), (100, 500));
+        assert_eq!(
+            reused.preserved.touched().collect::<Vec<_>>(),
+            [UtteranceIdx::new(0)]
         );
-
-        let utt0 = get_utterance(&after, 0).expect("missing utterance 0");
-        assert!(utt0.main.content.bullet.is_some());
-        assert!(
-            collect_existing_fa_word_timings(utt0)
-                .iter()
-                .all(|timing| timing.is_some())
-        );
+        assert!(reused.adopted.is_empty());
     }
 
     // ---------------------------------------------------------------------------

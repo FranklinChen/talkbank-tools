@@ -19,7 +19,7 @@
 use batchalign::api::{JobStatus, ReleasedCommand};
 use batchalign::chat_ops::ChatFile;
 use batchalign::options::{FaEngineName, WorTierPolicy};
-use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+use batchalign_transform::parse::TreeSitterParser;
 
 use crate::common::LiveDirectJobClient;
 use crate::common::drift_assertions::evaluate_drift_assertion;
@@ -140,7 +140,13 @@ pub async fn run_one_file(jobs: &LiveDirectJobClient<'_>, staged: &StagedDriftFi
             };
         }
     };
-    let (parsed, parse_errors) = parse_lenient(&parser, &outputs[0]);
+    let (parsed, parse_errors) = match talkbank_parser_tests::test_error::strict_parse(
+        parser.parse_chat_file(&outputs[0]),
+    ) {
+        Ok(admitted) => (admitted.into_document(), Vec::new()),
+        // The empty model is never read: the check of `parse_errors` below stops first.
+        Err(refused) => (talkbank_model::ChatFile::new(Vec::new()), refused.errors),
+    };
     if !parse_errors.is_empty() {
         return FileOutcome::ParseFailure {
             cha_name,

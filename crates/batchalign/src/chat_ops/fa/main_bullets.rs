@@ -52,10 +52,15 @@
 
 use std::fmt::Write as _;
 
+use crate::types::traces::{KeptFitBoundTrace, RemovalEffectTrace, WordTimingRemovalTrace};
 use batchalign_transform::decisions::{DecisionRecord, DecisionStrategy, FaStrategy};
 use talkbank_model::UtteranceIdx;
-use talkbank_model::model::{Bullet, ChatFile};
+use talkbank_model::model::{Bullet, ChatFile, Utterance};
 
+mod fit_reviews;
+use fit_reviews::{KeptFitCuts, KeptFitReviewTrace, LocatedKeptFit};
+
+use super::boundary_evidence::{BoundaryEvidencePolicy, BoundaryStage, WorkingBoundaryOrigins};
 use super::orchestrate::{ClampedWordCounts, WordTier, clamp_words_within};
 use super::presence::RecordingPresence;
 use super::{
@@ -270,18 +275,40 @@ pub enum GivenBulletError {
         /// Observed end.
         end_ms: u64,
     },
-    /// Recovered syntax is source evidence, never a numeric interval.
-    #[error(
-        "--main-bullets keep: utterance {utterance_ordinal} (line {line_idx}) has an unparsed bullet {source_text:?}; fix its syntax before keeping timing"
-    )]
-    Unparsed {
-        /// Utterance ordinal.
-        utterance_ordinal: usize,
-        /// Model line index.
-        line_idx: usize,
-        /// Rejected spelling.
-        source_text: String,
-    },
+    /// Unparsed bullet syntax reached the binding: an internal fault.
+    #[error(transparent)]
+    Unparsed(#[from] UnparsedBullet),
+}
+
+/// Internal invariant: an admitted transcript, and every working copy made
+/// from it, holds only parsed main-tier bullets, so this cannot happen. If it
+/// does, it is a tool fault, reported, never read as an interval or as an
+/// absence. The one statement of that failure for the binding and for the
+/// working document's checks alike.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "internal fault: utterance {utterance_idx} holds unparsed bullet syntax {source_text:?} after admission"
+)]
+pub struct UnparsedBullet {
+    /// Utterance ordinal.
+    utterance_idx: usize,
+    /// The rejected spelling.
+    source_text: String,
+}
+
+/// An utterance's main-tier bullet, parsed, or the invariant failure above.
+fn parsed_bullet(
+    utterance_idx: UtteranceIdx,
+    state: Option<&talkbank_model::BulletState>,
+) -> Result<Option<&Bullet>, UnparsedBullet> {
+    match state {
+        None => Ok(None),
+        Some(talkbank_model::BulletState::Parsed(bullet)) => Ok(Some(bullet)),
+        Some(talkbank_model::BulletState::Unparsed { unparsed }) => Err(UnparsedBullet {
+            utterance_idx: utterance_idx.raw(),
+            source_text: unparsed.source().to_owned(),
+        }),
+    }
 }
 
 /// A kept bullet could not be attributed or did not hold.
@@ -296,16 +323,10 @@ pub enum KeptBulletError {
         /// Utterance ordinal captured when the retry was planned.
         utterance: talkbank_model::UtteranceIdx,
     },
-    /// A numeric kept-bullet invariant cannot be checked against rejected syntax.
-    #[error(
-        "utterance {utterance_idx} acquired an unparsed bullet {source_text:?} during alignment"
-    )]
-    UnparsedWorking {
-        /// Utterance ordinal.
-        utterance_idx: usize,
-        /// Rejected spelling.
-        source_text: String,
-    },
+    /// Unparsed bullet syntax reached the working document: an internal
+    /// fault.
+    #[error(transparent)]
+    Unparsed(#[from] UnparsedBullet),
     /// The working document has more utterances than the input did.
     #[error(
         "--main-bullets keep: utterance {utterance_idx} is not in the input, which has \
@@ -378,16 +399,7 @@ fn live_bullet(
     utterance_idx: UtteranceIdx,
     state: Option<&talkbank_model::BulletState>,
 ) -> Result<Option<&Bullet>, KeptBulletError> {
-    match state {
-        None => Ok(None),
-        Some(talkbank_model::BulletState::Parsed(bullet)) => Ok(Some(bullet)),
-        Some(talkbank_model::BulletState::Unparsed { unparsed }) => {
-            Err(KeptBulletError::UnparsedWorking {
-                utterance_idx: utterance_idx.raw(),
-                source_text: unparsed.source().to_owned(),
-            })
-        }
-    }
+    Ok(parsed_bullet(utterance_idx, state)?)
 }
 
 impl KeptBulletError {
@@ -490,39 +502,26 @@ impl MainBulletAuthority {
         };
         let by_utterance = utterances_indexed(input)
             .map(|(line_idx, utterance_idx, utterance)| {
-                if let Some(talkbank_model::BulletState::Unparsed { unparsed }) =
-                    &utterance.main.content.bullet
-                {
-                    return Err(GivenBulletError::Unparsed {
-                        utterance_ordinal: utterance_idx.raw(),
-                        line_idx,
-                        source_text: unparsed.source().to_owned(),
-                    });
-                }
-                let kept = match utterance
-                    .main
-                    .content
-                    .bullet
-                    .as_ref()
-                    .and_then(talkbank_model::BulletState::as_parsed)
-                    .map(GivenMainBullet::classify)
-                {
-                    None => None,
-                    Some(GivenMainBullet::Extent { start_ms, end_ms }) => {
-                        Some(KeptBullet(Kept::Extent { start_ms, end_ms }))
-                    }
-                    Some(GivenMainBullet::Empty { at_ms }) => {
-                        Some(KeptBullet(Kept::Empty { at_ms }))
-                    }
-                    Some(GivenMainBullet::Backward { start_ms, end_ms }) => {
-                        return Err(GivenBulletError::Backward {
-                            utterance_ordinal: utterance_idx.raw(),
-                            line_idx,
-                            start_ms,
-                            end_ms,
-                        });
-                    }
-                };
+                let kept =
+                    match parsed_bullet(utterance_idx, utterance.main.content.bullet.as_ref())?
+                        .map(GivenMainBullet::classify)
+                    {
+                        None => None,
+                        Some(GivenMainBullet::Extent { start_ms, end_ms }) => {
+                            Some(KeptBullet(Kept::Extent { start_ms, end_ms }))
+                        }
+                        Some(GivenMainBullet::Empty { at_ms }) => {
+                            Some(KeptBullet(Kept::Empty { at_ms }))
+                        }
+                        Some(GivenMainBullet::Backward { start_ms, end_ms }) => {
+                            return Err(GivenBulletError::Backward {
+                                utterance_ordinal: utterance_idx.raw(),
+                                line_idx,
+                                start_ms,
+                                end_ms,
+                            });
+                        }
+                    };
                 Ok(match (RecordingPresence::of(utterance), kept) {
                     (RecordingPresence::NotInRecording(_), kept) => Given::OffRecord(kept),
                     (RecordingPresence::InRecording, None) => Given::Unbulleted,
@@ -580,7 +579,7 @@ impl MainBulletAuthority {
         &self,
         chat_file: &mut ChatFile,
     ) -> Result<Imposition<'_>, KeptBulletError> {
-        let mut cuts = Vec::new();
+        let mut cuts = KeptWordCuts::default();
         let mut records = Vec::new();
         if let Self::Keep(given) = self {
             for (line_idx, utterance_idx, utterance) in utterances_indexed_mut(chat_file) {
@@ -595,11 +594,8 @@ impl MainBulletAuthority {
                         // derive one from. An empty bound fits no word, so
                         // `clamp_words_within` untimes every word on both
                         // tiers, recording where the aligner had put each.
-                        utterance.main.content.bullet = None;
+                        utterance.edit_tiers().main.content.bullet = None;
                         let untimed = clamp_words_within(utterance, TimeSpan::new(0, 0));
-                        if untimed.cut_main_tier() {
-                            cuts.push(utterance_idx);
-                        }
                         if let Some(reason) = absence_reason(&untimed) {
                             records.push(DecisionRecord::new_and_trace(
                                 line_idx,
@@ -609,29 +605,27 @@ impl MainBulletAuthority {
                                 false,
                             ));
                         }
+                        cuts.record(
+                            utterance_idx,
+                            utterance,
+                            KeptFitBoundTrace::Absent,
+                            KeptFitCuts::classify(untimed),
+                        );
                         continue;
                     }
                     GivenSlot::Kept(kept) => kept,
                 };
-                utterance.main.content.bullet = Some(kept.to_bullet().into());
-                let clamped = clamp_words_within(utterance, kept.span());
-                if clamped.cut_main_tier() {
-                    cuts.push(utterance_idx);
+                utterance.edit_tiers().main.content.bullet = Some(kept.to_bullet().into());
+                let clamped = KeptFitCuts::classify(clamp_words_within(utterance, kept.span()));
+                if let Some(assessment) = KeptFitAssessment::from_cuts(kept, &clamped) {
+                    records.push(assessment.into_record(line_idx, &utterance.main.speaker));
                 }
-                if let Some((reason, needs_review)) = imposition_reason(kept, &clamped) {
-                    records.push(DecisionRecord::new_and_trace(
-                        line_idx,
-                        utterance.main.speaker.as_str().to_string(),
-                        DecisionStrategy::Fa(FaStrategy::WordsClampedToKeptBullet),
-                        reason,
-                        needs_review,
-                    ));
-                }
+                cuts.record(utterance_idx, utterance, kept.into(), clamped);
             }
         }
         Ok(Imposition {
             proof: ImposedBullets { authority: self },
-            cuts: KeptWordCuts(cuts),
+            cuts,
             records,
         })
     }
@@ -664,7 +658,7 @@ impl MainBulletAuthority {
             live_bullet(utterance_idx, utterance.main.content.bullet.as_ref())?;
             match given.slot(utterance_idx)? {
                 GivenSlot::OffRecord(Some(kept)) => {
-                    utterance.main.content.bullet = Some(kept.to_bullet().into());
+                    utterance.edit_tiers().main.content.bullet = Some(kept.to_bullet().into());
                 }
                 GivenSlot::OffRecord(None)
                 | GivenSlot::Unbulleted
@@ -815,32 +809,60 @@ impl OwnedImposedBullets {
 
 /// The decision reason for one kept utterance, or `None` when nothing needs
 /// saying (a positive-extent bullet whose words already fitted).
-fn imposition_reason(kept: KeptBullet, clamped: &ClampedWordCounts) -> Option<(String, bool)> {
-    let mut reason = String::new();
-    let needs_review = match kept.0 {
-        Kept::Extent { start_ms, end_ms } => {
-            if clamped.trimmed.is_empty() && clamped.dropped.is_empty() {
-                return None;
+enum KeptFitAssessment {
+    SingleEdgeTrims(String),
+    ReviewRequired(String),
+}
+
+impl KeptFitAssessment {
+    fn from_cuts(kept: KeptBullet, fit: &KeptFitCuts) -> Option<Self> {
+        let mut reason = String::new();
+        let two_edge_trims = fit.review_count();
+        let clamped = fit.edits();
+        match kept.0 {
+            Kept::Extent { start_ms, end_ms } => {
+                if clamped.trimmed.is_empty() && clamped.dropped.is_empty() {
+                    return None;
+                }
+                let _ = write!(reason, "kept_main_bullet={start_ms}_{end_ms}");
             }
-            let _ = write!(reason, "kept_main_bullet={start_ms}_{end_ms}");
-            !clamped.dropped.is_empty()
+            // An empty bullet always gets a review record.
+            Kept::Empty { at_ms } => {
+                let _ = write!(reason, "kept_empty_main_bullet={at_ms}_{at_ms}");
+            }
         }
-        // An empty bullet is always worth a record: the input asserted an
-        // utterance that took no time, and every word of it is now untimed.
-        Kept::Empty { at_ms } => {
-            let _ = write!(reason, "kept_empty_main_bullet={at_ms}_{at_ms}");
-            true
+        let _ = write!(
+            reason,
+            " words_trimmed={} words_dropped={} ",
+            clamped.trimmed.len(),
+            clamped.dropped.len()
+        );
+        write_dropped(&mut reason, clamped);
+        let _ = write!(reason, " cause=word_outside_kept_bullet");
+        if two_edge_trims > 0 {
+            let _ = write!(reason, " words_trimmed_at_both_edges={two_edge_trims}");
         }
-    };
-    let _ = write!(
-        reason,
-        " words_trimmed={} words_dropped={} ",
-        clamped.trimmed.len(),
-        clamped.dropped.len()
-    );
-    write_dropped(&mut reason, clamped);
-    let _ = write!(reason, " cause=word_outside_kept_bullet");
-    Some((reason, needs_review))
+        if matches!(kept.0, Kept::Empty { .. }) || !clamped.dropped.is_empty() || two_edge_trims > 0
+        {
+            Some(Self::ReviewRequired(reason))
+        } else {
+            Some(Self::SingleEdgeTrims(reason))
+        }
+    }
+
+    fn into_record(self, line: usize, speaker: &talkbank_model::SpeakerCode) -> DecisionRecord {
+        let (reason, needs_review) = match self {
+            Self::SingleEdgeTrims(reason) => (reason, false),
+            Self::ReviewRequired(reason) => (reason, true),
+        };
+        DecisionRecord::new_and_trace(
+            line,
+            speaker.as_str().to_owned(),
+            DecisionStrategy::Fa(FaStrategy::WordsClampedToKeptBullet),
+            reason,
+            needs_review,
+        )
+    }
 }
 
 /// The decision reason for one kept absence whose words the aligner had
@@ -892,15 +914,158 @@ impl<'a> Imposition<'a> {
     }
 }
 
-/// Utterances whose main-tier words `impose` cut, so their `%wor` must be
-/// regenerated by the write phase (when one is requested).
-#[must_use = "a kept utterance whose words were cut must reach the %wor plan"]
-pub(super) struct KeptWordCuts(Vec<UtteranceIdx>);
+/// Numeric word edits produced while fitting timing to the submitted bullets.
+/// The same owner supplies the rewrite targets and the debug evidence.
+#[derive(Default)]
+#[must_use = "kept-bullet word edits must reach the %wor plan and evidence"]
+pub(crate) struct KeptWordCuts(Vec<KeptUtteranceCut>);
+
+struct KeptUtteranceCut {
+    utterance: UtteranceIdx,
+    bound: KeptFitBoundTrace,
+    fit: LocatedKeptFit,
+}
+
+impl From<KeptBullet> for KeptFitBoundTrace {
+    fn from(kept: KeptBullet) -> Self {
+        match kept.0 {
+            Kept::Extent { start_ms, end_ms } => Self::Extent { start_ms, end_ms },
+            Kept::Empty { at_ms } => Self::Empty { at_ms },
+        }
+    }
+}
 
 impl KeptWordCuts {
-    /// Hand the utterances to the `%wor` plan.
-    pub(super) fn into_utterances(self) -> Vec<UtteranceIdx> {
+    pub(super) fn apply_boundary_edits(&self, origins: &mut WorkingBoundaryOrigins) {
+        for fit in &self.0 {
+            origins.edits(
+                fit.utterance,
+                BoundaryStage::KeptBulletFit,
+                &fit.fit.edits().trimmed,
+                &fit.fit.edits().dropped,
+            );
+        }
+    }
+
+    fn record(
+        &mut self,
+        index: UtteranceIdx,
+        utterance: &Utterance,
+        bound: KeptFitBoundTrace,
+        fit: KeptFitCuts,
+    ) {
+        let cuts = fit.edits();
+        if !cuts.trimmed.is_empty() || !cuts.dropped.is_empty() {
+            self.0.push(KeptUtteranceCut {
+                utterance: index,
+                bound,
+                fit: fit.locate(utterance),
+            });
+        }
+    }
+
+    /// Attribute a fit drop only after resolving its source to a final,
+    /// required and still-untimed word-tier slot at the same utterance.
+    pub(crate) fn unresolved_removal(
+        &self,
+        final_slots: crate::fa::FinalUntimedSlots<'_>,
+    ) -> Option<WordTimingRemovalTrace> {
+        let (index, utterance, missing) = final_slots.into_parts();
+        let found = self
+            .0
+            .binary_search_by_key(&index, |edit| edit.utterance)
+            .ok()?;
+        let edit = &self.0[found];
+        let measured = edit.fit.unresolved_drops(utterance, missing);
+        (!measured.is_empty()).then_some(WordTimingRemovalTrace {
+            effect: RemovalEffectTrace::KeptBulletFit { bound: edit.bound },
+            measured,
+        })
+    }
+
+    /// Existing `%wor`-only edits already took effect in place.
+    pub(super) fn main_tier_utterances(&self) -> impl Iterator<Item = UtteranceIdx> + '_ {
         self.0
+            .iter()
+            .filter(|edit| edit.fit.edits().cut_main_tier())
+            .map(|edit| edit.utterance)
+    }
+
+    pub(crate) fn debug_evidence<'a>(
+        &'a self,
+        output: Option<&'a crate::pipeline::post_validate::StampedAlignOutput>,
+    ) -> Option<impl serde::Serialize + 'a> {
+        use crate::types::traces::{DroppedWordTimingTrace, TrimmedWordTimingTrace};
+
+        #[derive(serde::Serialize)]
+        struct Evidence<'a> {
+            schema_version: u8,
+            utterances: Vec<Edit<'a>>,
+        }
+
+        #[derive(serde::Serialize)]
+        struct Edit<'a> {
+            utterance: usize,
+            bound: &'a KeptFitBoundTrace,
+            trimmed: Vec<Trim>,
+            dropped: Vec<DroppedWordTimingTrace>,
+        }
+
+        #[derive(serde::Serialize)]
+        struct Trim {
+            #[serde(flatten)]
+            edit: TrimmedWordTimingTrace,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            review: Option<KeptFitReviewTrace>,
+        }
+
+        (!self.0.is_empty()).then(|| {
+            let mut output = output
+                .into_iter()
+                .flat_map(|output| output.document().utterances())
+                .enumerate()
+                .peekable();
+            let utterances = self
+                .0
+                .iter()
+                .map(|edit| {
+                    let ordinal = edit.utterance.raw();
+                    let final_utterance = if edit.fit.needs_output() {
+                        while output.peek().is_some_and(|(index, _)| *index < ordinal) {
+                            output.next();
+                        }
+                        output
+                            .next_if(|(index, _)| *index == ordinal)
+                            .map(|(_, utterance)| utterance)
+                    } else {
+                        None
+                    };
+                    let mut reviews = edit.fit.written(final_utterance).peekable();
+                    Edit {
+                        utterance: ordinal,
+                        bound: &edit.bound,
+                        trimmed: edit
+                            .fit
+                            .edits()
+                            .trimmed
+                            .iter()
+                            .enumerate()
+                            .map(|(index, timing)| Trim {
+                                edit: timing.into(),
+                                review: reviews
+                                    .next_if(|(at, _)| *at == index)
+                                    .map(|(_, review)| review),
+                            })
+                            .collect(),
+                        dropped: edit.fit.edits().dropped.iter().map(Into::into).collect(),
+                    }
+                })
+                .collect();
+            Evidence {
+                schema_version: 1,
+                utterances,
+            }
+        })
     }
 }
 
@@ -999,6 +1164,7 @@ impl KeptBulletsHeld {
 pub struct FaProjection {
     policy: FaProjectionPolicy,
     main_bullets: MainBulletAuthority,
+    boundary_evidence: BoundaryEvidencePolicy,
 }
 
 impl FaProjection {
@@ -1008,7 +1174,13 @@ impl FaProjection {
         Self {
             policy,
             main_bullets,
+            boundary_evidence: BoundaryEvidencePolicy::Retain,
         }
+    }
+
+    pub(crate) const fn with_boundary_evidence(mut self, policy: BoundaryEvidencePolicy) -> Self {
+        self.boundary_evidence = policy;
+        self
     }
 
     /// The bound bullets, for a pre-grouping pass that must label what it
@@ -1018,7 +1190,13 @@ impl FaProjection {
     }
 
     /// Split into the policy and the bullet authority, for `FaApplied`.
-    pub(super) fn into_parts(self) -> (FaProjectionPolicy, MainBulletAuthority) {
-        (self.policy, self.main_bullets)
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        FaProjectionPolicy,
+        MainBulletAuthority,
+        BoundaryEvidencePolicy,
+    ) {
+        (self.policy, self.main_bullets, self.boundary_evidence)
     }
 }

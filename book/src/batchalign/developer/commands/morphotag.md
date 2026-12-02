@@ -93,8 +93,14 @@ It does not pool the entire corpus into a single cross-file inference request.
 Morphotag does not use the persistent audio-task cache. A repeated full run
 sends every applicable utterance through Stanza again. To preserve existing
 `%mor` and `%gra` on unchanged utterances, pass the prior CHAT tree with
-`--before`; the incremental path diffs typed utterances and dispatches only
-inserted or word-changed material.
+`--before`. The incremental path checks diff candidates against the canonical
+morphology input. An utterance with a compatible complete prior pair can skip
+Stanza. An applicable utterance with changed inputs, missing analysis or only
+a partial pair still needs inference. A reuse-only run needs no worker.
+When a prior pair is used, its source supplies the attribution. A mixed run
+can write a combined stamp once it has both sets of model facts. When prior
+metadata is incomplete, BA3 keeps the original records and reports an
+attribution shortfall alongside the output.
 
 ---
 
@@ -169,13 +175,13 @@ fidelity. The important stages in order:
 ```mermaid
 flowchart TD
     parse["Parse CHAT\n(batchalign, tree-sitter)"]
-    clear["clear_morphosyntax()\n(morphosyntax/payload.rs)\nreplace Mor/Gra in place with EMPTY\nMorTier::new_mor(Vec::new()) / GraTier::new_gra(Vec::new())"]
+    clear["clear_morphosyntax()\n(morphosyntax/payload.rs)\nreplace Mor in place with an EMPTY MorTier\n%gra stays in its slot (it cannot be empty)"]
     collect["collect_payloads() + collect_pos_hints()\nCapture typed $POS evidence before retokenization\nhas_mor requires Mor tier to be NON-EMPTY"]
     infer["Batch infer\n(execution/morphotag/mod.rs)"]
     inject["inject_results()\n(morphosyntax/injection.rs)\nwrites %mor and %gra into the SAME slots"]
     l2["L2 dispatch (if enabled)\n(morphosyntax/l2/*)"]
     poshints["Apply captured POS evidence (if enabled)\n(morphosyntax/pos_hints.rs)"]
-    sweep["remove_empty_morphosyntax_placeholders()\n(morphosyntax/payload.rs)\nserialize-time sweep"]
+    sweep["remove_empty_morphosyntax_placeholders()\n(morphosyntax/payload.rs)\nremoves an empty %mor with its %gra"]
     serialize["Serialize CHAT\n(talkbank-transform)"]
 
     parse --> clear --> collect --> infer --> inject --> l2 --> poshints --> sweep --> serialize
@@ -202,13 +208,17 @@ inject → serialize` produced a large, spurious tier-order diff.
 
 The current pattern:
 
-1. `clear_morphosyntax` **replaces** the Mor/Gra entries in place with
-   empty `MorTier::new_mor(Vec::new())` and `GraTier::new_gra(Vec::new())`.
-   Original tier position is retained.
-2. `inject_results` writes into the same slots.
-3. `remove_empty_morphosyntax_placeholders` is called at serialize time
-   to remove any still-empty placeholders (utterances where no
-   morphosyntax was produced).
+1. `clear_morphosyntax` **replaces** the `%mor` entry in place with an
+   empty `MorTier`. Since Chatter 0.35 a `%gra` tier holds at least one
+   relation, so there is no empty `%gra`: the old `%gra` stays in its slot.
+   The empty `%mor` is the one placeholder, and it marks the utterance as
+   owing analysis. Original tier positions are retained.
+2. `inject_results` writes `%mor` and `%gra` into the same slots,
+   replacing the old `%gra`.
+3. `remove_empty_morphosyntax_placeholders` is called before writing: an
+   utterance whose `%mor` is still empty (no morphosyntax was produced)
+   loses that `%mor` and its `%gra` together, since the `%gra` described
+   the analysis that was cleared.
 4. `crates/batchalign/src/chat_ops/fa/mod.rs::add_wor_tier` (line 244) uses
    `replace_or_add_tier` instead of the old `remove_wor_tier + push`
    sequence, applying the same preservation principle to `%wor`.

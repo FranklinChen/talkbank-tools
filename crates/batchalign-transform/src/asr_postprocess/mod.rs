@@ -149,6 +149,9 @@ pub enum WordKind {
     Retrace,
 }
 
+mod ancestry;
+pub use ancestry::{PreparedTokenAddress, PreparedTokenAncestry};
+
 /// A single token from ASR output, with timing information.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct AsrWord {
@@ -161,6 +164,9 @@ pub struct AsrWord {
     /// What kind of word this is (regular, retrace, etc.).
     #[serde(default)]
     pub kind: WordKind,
+    /// In-process ancestry, excluded from existing ASR artifact and cache formats.
+    #[serde(skip)]
+    pub ancestry: PreparedTokenAncestry,
 }
 
 impl AsrWord {
@@ -171,6 +177,7 @@ impl AsrWord {
             start_ms,
             end_ms,
             kind: WordKind::default(),
+            ancestry: PreparedTokenAncestry::default(),
         }
     }
 
@@ -605,11 +612,9 @@ mod integration_tests {
         let chat = crate::build_chat::build_chat(desc)
             .expect("build chat")
             .into_file();
-        let serialized = crate::serialize::to_chat_string(&chat);
-        let (_parsed, errors) = crate::parse::parse_lenient(&parser, &serialized);
-        assert!(
-            errors.is_empty(),
-            "generated CHAT should reparse cleanly: {errors:?}\n{serialized}"
+        let serialized = chat.unvalidated_text().into_unvalidated_string();
+        talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+            parser.parse_chat_file(&serialized),
         );
         serialized
     }

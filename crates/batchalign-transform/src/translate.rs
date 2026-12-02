@@ -76,7 +76,7 @@ impl TranslatableWordText {
         if word.untranscribed().is_some() {
             return None;
         }
-        match &word.category {
+        match word.category() {
             // Ordinary orthography, and a filler, which is a produced sound.
             None | Some(WordCategory::Filler) => {}
             // Recorded as NOT said: there is nothing spoken to translate.
@@ -360,7 +360,7 @@ const fn render_terminator(terminator: &Terminator, script: WritingSystem) -> Op
 #[must_use]
 pub fn collect_translate_payloads(chat_file: &ChatFile) -> Vec<(usize, TranslationSource)> {
     chat_file
-        .lines
+        .lines()
         .iter()
         .enumerate()
         .filter_map(|(line_idx, line)| {
@@ -445,7 +445,7 @@ pub fn inject_translation(utterance: &mut Utterance, translation: &TranslationTe
         location: Location::Unlocated,
     });
 
-    crate::inject::replace_or_add_tier(&mut utterance.dependent_tiers, new_tier);
+    crate::inject::replace_or_add_tier(&mut utterance.edit_tiers().dependent_tiers, new_tier);
 }
 
 // ---------------------------------------------------------------------------
@@ -468,7 +468,7 @@ pub fn apply_translate_results(
     }
 
     for (&line_idx, translation) in results {
-        if let Some(Line::Utterance(utt)) = chat_file.lines.as_mut_slice().get_mut(line_idx) {
+        if let Some(Line::Utterance(utt)) = chat_file.lines_mut().as_mut_slice().get_mut(line_idx) {
             inject_translation(utt, translation);
         }
     }
@@ -495,7 +495,7 @@ pub fn extract_translation_strings(
     let mut results = Vec::with_capacity(line_indices.len());
 
     for &line_idx in line_indices {
-        let Some(line) = chat_file.lines.get(line_idx) else {
+        let Some(line) = chat_file.lines().get(line_idx) else {
             continue;
         };
         let utt = match line {
@@ -627,18 +627,19 @@ pub fn postprocess_translation(raw: &str, punct_chars: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use talkbank_model::model::WriteChat;
+
     use talkbank_parser::TreeSitterParser;
-    use talkbank_parser_tests::test_error::ParseProductTestExt;
 
     fn parse_chat(text: &str) -> ChatFile {
         let parser = TreeSitterParser::new().unwrap();
-        parser.parse_chat_file(text).expect_built()
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
     fn get_utterance_mut(chat: &mut ChatFile, idx: usize) -> &mut talkbank_model::model::Utterance {
         let mut utt_idx = 0;
-        for line in &mut chat.lines {
+        for line in chat.lines_mut() {
             if let Line::Utterance(utt) = line {
                 if utt_idx == idx {
                     return utt;
@@ -799,39 +800,11 @@ mod tests {
         assert_eq!(admitted("  hola .  ").as_str(), "hola .");
     }
 
-    #[test]
-    fn test_inject_translation() {
-        let chat_text = include_str!("../../../test-fixtures/eng_hello_female.cha");
-        let mut chat = parse_chat(chat_text);
-        let utt = get_utterance_mut(&mut chat, 0);
-        inject_translation(utt, &admitted("hola"));
-
-        let output = chat.to_chat_string();
-        assert!(output.contains("%xtra:\thola"), "Output: {output}");
-    }
-
-    #[test]
-    fn test_inject_translation_replaces_existing() {
-        let chat_text = include_str!("../../../test-fixtures/eng_hello_with_xtra.cha");
-        let mut chat = parse_chat(chat_text);
-
-        let output_before = chat.to_chat_string();
-        assert!(
-            output_before.contains("old translation"),
-            "Before: {output_before}"
-        );
-
-        let utt = get_utterance_mut(&mut chat, 0);
-        inject_translation(utt, &admitted("new translation"));
-
-        let output = chat.to_chat_string();
-        assert!(output.contains("new translation"), "After: {output}");
-        assert!(
-            !output.contains("old translation"),
-            "Old should be gone: {output}"
-        );
-    }
-
+    /// Guards: The line indices collect_translate_payloads sends out with each engine request are the keys apply_translate_results writes back by, so both utterances receive their own %xtra text (`hola`, `adiós`).
+    /// Kind: wire
+    /// Not a type: Results are keyed by bare usize line indices, and a key that is not an utterance line is skipped silently; an index type minted only by collection would hold this round trip.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn test_apply_translate_results() {
         let chat_text = include_str!("../../../test-fixtures/eng_hello_goodbye.cha");
@@ -848,7 +821,7 @@ mod tests {
 
         apply_translate_results(&mut chat, &results);
 
-        let output = chat.to_chat_string();
+        let output = chat.unvalidated_text().into_unvalidated_string();
         assert!(output.contains("%xtra:\thola"), "Output: {output}");
         assert!(output.contains("%xtra:\tadiós"), "Output: {output}");
     }

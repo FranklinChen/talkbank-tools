@@ -216,6 +216,7 @@ fn split_expanded_text_into_words(
                 start_ms: ps,
                 end_ms: pe,
                 kind,
+                ancestry: Default::default(),
             }
         })
         .collect()

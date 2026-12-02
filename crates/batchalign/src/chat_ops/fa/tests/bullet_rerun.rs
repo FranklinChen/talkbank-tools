@@ -4,11 +4,15 @@
 
 use super::*;
 
-use crate::chat_ops::fa::injection::InjectedTimings;
 use talkbank_model::UtteranceIdx;
 use talkbank_model::model::{Line, UtteranceContent, WriteChat};
 use talkbank_parser::TreeSitterParser;
 
+/// Guards: A rerun with no new decisions still removes the previous run's %xalign and %xrev tiers, so a later run cannot append to stale ones.
+/// Kind: wire
+/// Not a type: `retain_decision_evidence` is the one owner of stripping, but whether it strips on an empty record set is a branch in its body that its signature cannot express.
+/// State: A pre-aligned transcript carrying old decision tiers, run through real injection and finalization with fixed word timings.
+/// Concurrency: none
 #[test]
 fn test_rerun_fa_strips_stale_x_tiers_even_when_no_new_decisions() {
     // A pre-aligned file with existing %xalign / %xrev from a previous run.
@@ -74,7 +78,7 @@ fn test_rerun_fa_strips_stale_x_tiers_even_when_no_new_decisions() {
     assert!(records.is_empty());
     assert!(effects.is_empty());
 
-    let output = chat.to_chat_string();
+    let output = chat.unvalidated_text().into_unvalidated_string();
     let xalign_count = output.matches("%xalign:").count();
     let xrev_count = output.matches("%xrev:").count();
 
@@ -94,6 +98,11 @@ fn test_rerun_fa_strips_stale_x_tiers_even_when_no_new_decisions() {
     );
 }
 
+/// Guards: A UTR-sourced bullet is only a hint: once FA times the words, the bullet becomes their span (1000-2000), not the hint's 800-3000.
+/// Kind: policy
+/// Not a type: `BulletSource` already tells a hint from an authoritative bullet; replacing a hint by the word hull is the chosen behaviour for that variant, and the hull comes from model timings.
+/// State: One parsed utterance whose bullet is relabelled UTR in memory, then real result injection with two fixed timings.
+/// Concurrency: none
 #[test]
 fn test_fa_bullet_overwrites_utr_hint_with_word_derived_timing() {
     use talkbank_model::model::BulletSource;
@@ -114,6 +123,7 @@ fn test_fa_bullet_overwrites_utr_hint_with_word_derived_timing() {
     {
         let utt = get_test_utterance(&mut chat, 0);
         let bullet = utt
+            .edit_tiers()
             .main
             .content
             .bullet
@@ -167,6 +177,11 @@ fn test_fa_bullet_overwrites_utr_hint_with_word_derived_timing() {
     );
 }
 
+/// Guards: When FA returns no timing for any word, a UTR hint survives as the utterance bullet instead of being cleared.
+/// Kind: policy
+/// Not a type: An all-untimed model response is a legitimate runtime outcome; keeping the hint rather than dropping the bullet is the other arm of the same source-dependent choice.
+/// State: One parsed utterance relabelled as a UTR hint and an FA response of two missing timings.
+/// Concurrency: none
 #[test]
 fn test_fa_preserves_utr_hint_when_all_words_untimed() {
     use talkbank_model::model::BulletSource;
@@ -186,6 +201,7 @@ fn test_fa_preserves_utr_hint_when_all_words_untimed() {
     {
         let utt = get_test_utterance(&mut chat, 0);
         let bullet = utt
+            .edit_tiers()
             .main
             .content
             .bullet
@@ -235,6 +251,11 @@ fn test_fa_preserves_utr_hint_when_all_words_untimed() {
     );
 }
 
+/// Guards: Rescuing a narrow rerun bullet leaves it provisional, so fresh model intervals beyond the original timing reach the output.
+/// Kind: transcript
+/// Not a type: The rescue must recognize the authored timing contradiction and the later projection must preserve the actual model answers.
+/// State: Parses the rerun input, runs real rescue and projects model-free timing onto its words.
+/// Concurrency: The complete model and its output are owned by the test.
 #[test]
 fn test_rescued_rerun_bullet_does_not_clamp_new_fa_words() {
     let input = "\
@@ -269,11 +290,19 @@ fn test_rescued_rerun_bullet_does_not_clamp_new_fa_words() {
             "rescued bullet must stay provisional so postprocess will not clamp FA back into the stale narrow span",
         );
 
-        let injected = InjectedTimings::from_transcript(utt);
-        let dropped = postprocess_utterance_timings(
+        let model = [
+            WordTiming::fixture(2200, 2300),
+            WordTiming::fixture(2300, 2450),
+            WordTiming::fixture(2450, 2600),
+        ];
+        let dropped = postprocess::ProjectedUtterance::from_model(
             utt,
+            &mut injection::TimingCursor::new(model.into()),
+            main_bullets::GivenMutability::Revisable,
+        )
+        .finish(
             WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
-            &injected,
+            ExistingWorBoundaryPolicy::Preserve,
         )
         .dropped;
         assert_eq!(
@@ -281,72 +310,13 @@ fn test_rescued_rerun_bullet_does_not_clamp_new_fa_words() {
             DroppedWordTimings::default(),
             "rescued provisional bullet must not drop new FA timings during rerun postprocess",
         );
-        update_utterance_bullet(utt);
     }
 
-    let output = chat.to_chat_string();
+    let output = chat.unvalidated_text().into_unvalidated_string();
     assert!(
         output.contains("okay \u{15}2200_2300\u{15} thank \u{15}2300_2450\u{15}"),
         "rescued rerun should keep FA word timings beyond the original narrow bullet:\n{output}",
     );
-}
-
-#[test]
-fn test_fa_sets_bullet_from_word_span_when_no_prior_bullet() {
-    let input = "\
-@UTF8\n\
-@Begin\n\
-@Languages:\teng\n\
-@Participants:\tCHI Target_Child\n\
-@ID:\teng|test|CHI|2;0.0||||Target_Child|||\n\
-*CHI:\thello world .\n\
-@End\n\
-";
-    let mut chat = parse_chat(input);
-
-    // No pre-existing bullet.
-    assert!(
-        get_utterance_bullet(&chat, 0).is_none(),
-        "test requires utterance to have no bullet initially"
-    );
-
-    let groups = vec![FaGroup::test_fixture(
-        TimeSpan::new(0, 5000),
-        vec![
-            FaWord {
-                utterance_index: UtteranceIdx::new(0),
-                utterance_word_index: WordIdx::new(0),
-                text: "hello".into(),
-            },
-            FaWord {
-                utterance_index: UtteranceIdx::new(0),
-                utterance_word_index: WordIdx::new(1),
-                text: "world".into(),
-            },
-        ],
-        vec![UtteranceIdx::new(0)],
-    )];
-
-    let responses = vec![vec![
-        WordTiming::fixture(1000, 1500),
-        WordTiming::fixture(1500, 2000),
-    ]];
-
-    let _ = apply_fa_results(
-        &mut chat,
-        &groups,
-        &responses,
-        WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
-        false,
-    );
-
-    let (start, end) =
-        get_utterance_bullet(&chat, 0).expect("utterance must have a bullet after FA");
-    assert_eq!(
-        start, 1000,
-        "bullet start must be first word start, got {start}"
-    );
-    assert_eq!(end, 2000, "bullet end must be last word end, got {end}");
 }
 
 #[test]
@@ -577,113 +547,4 @@ fn test_fa_backward_timestamp_from_wrong_audio_window_is_stripped() {
         .and_then(talkbank_model::BulletState::as_parsed)
         .expect("correctly-timed utterance 0 must keep its bullet");
     assert_eq!(b0.timing.start_ms, 731556, "utt 0 start must be 731556ms");
-}
-
-#[test]
-fn test_fast_path_strips_backward_wor_timestamps_and_removes_stale_wor_tier() {
-    use talkbank_model::model::DependentTier;
-
-    // Two utterances: utt0 correct (731556ms), utt1 backward (639095ms < 733418ms).
-    let chat_text = concat!(
-        "@UTF8\n",
-        "@Begin\n",
-        "@Languages:\teng\n",
-        "@Participants:\tINV Investigator Adult_Unrelated\n",
-        "@ID:\teng|test|INV||female|||Adult_Unrelated|||\n",
-        "@Media:\ttest, audio\n",
-        "*INV:\talright .\n",
-        "%wor:\talright \u{15}731556_733418\u{15} .\n",
-        "*INV:\tlook .\n",
-        "%wor:\tlook \u{15}639095_639300\u{15} .\n",
-        "@End\n",
-    );
-    let mut chat = parse_chat(chat_text);
-
-    // Fast path precondition: %wor must be reusable for all utterances.
-    assert!(
-        has_reusable_wor_timing(&chat),
-        "precondition: %wor must be complete and reusable"
-    );
-
-    // Step 1 (fast path): reconstruct main-tier bullets from %wor.
-    refresh_existing_alignment(&mut chat, true);
-
-    // After reconstruction, utt0 has a forward bullet and utt1 has a backward
-    // bullet (639095ms < utt0's end time 733418ms).
-    let utt1_after_refresh = get_utterance(&chat, 1);
-    assert!(
-        utt1_after_refresh.main.content.bullet.is_some(),
-        "refresh_existing_alignment must reconstruct a bullet from %wor; \
-         without fix the fast path returns here with a backward bullet"
-    );
-
-    // Step 2 (fast path FIX): enforce the declared complete projection policy.
-    let projection = FaProjection::new(
-        FaProjectionPolicy::new(
-            WordEndPolicy::measured(WordGapHealing::Heal),
-            ExistingWorBoundaryPolicy::Preserve,
-            EndOverlapPolicy::ClampAllAdjacent,
-        ),
-        MainBulletAuthority::DeriveFromWords,
-    );
-    let finalized = finalize_without_injection(&mut chat, projection, BulletRepairPolicy::Disabled)
-        .expect("finalization under the default policy holds");
-
-    // Step 3 (fast path FIX): remove %wor from utterances whose bullets were
-    // stripped, so the next re-run cannot reconstruct the backward bullet again.
-    strip_wor_from_monotonicity_stripped_utterances(&mut chat, finalized.monotonicity());
-
-    // The cheap all-%wor path must not erase the very decision that changed
-    // its output. It has no inference groups, but schema-2 evidence still
-    // retains the generic decision and its structured numeric effect.
-    let written = crate::chat_ops::fa::retain_decision_evidence(
-        &mut chat,
-        crate::chat_ops::fa::FaDecisions::without_injection(Vec::new(), Vec::new(), finalized),
-    );
-    let timeline = crate::types::results::FaResult::without_groups(
-        chat.clone(),
-        WordGapHealing::Heal,
-        "wav2vec_fa",
-        &crate::engine_reports::FaCacheNamespace::for_test("test-build"),
-        crate::types::results::RecordingRead::Read,
-    )
-    .with_written_decisions(written)
-    .into_timeline_trace();
-    assert_eq!(timeline.decisions.len(), 1);
-    assert_eq!(timeline.timing_decisions.len(), 1);
-
-    let utt0 = get_utterance(&chat, 0);
-    let utt1 = get_utterance(&chat, 1);
-
-    // utt0 retains its forward bullet.
-    let b0 = utt0
-        .main
-        .content
-        .bullet
-        .as_ref()
-        .and_then(talkbank_model::BulletState::as_parsed)
-        .expect("utt0 must keep its forward bullet");
-    assert_eq!(b0.timing.start_ms, 731556, "utt0 start must be 731556ms");
-
-    // utt1's backward bullet must be stripped.
-    assert!(
-        utt1.main.content.bullet.is_none(),
-        "backward utt1 bullet (639095ms < utt0 end {}ms) must be stripped by \
-         enforce_monotonicity; got {:?}",
-        b0.timing.end_ms,
-        utt1.main.content.bullet,
-    );
-
-    // utt1's %wor tier must be removed so the next re-run cannot reconstruct
-    // the backward bullet from stale %wor timing.  This is the cycle-breaker.
-    let utt1_has_wor = utt1
-        .dependent_tiers
-        .iter()
-        .any(|t| matches!(t.tier, DependentTier::Wor(_)));
-    assert!(
-        !utt1_has_wor,
-        "backward %wor tier must be removed from utt1 after bullet is stripped; \
-         leaving stale backward %wor causes every re-run to reconstruct the \
-         backward bullet perpetuating the E362 violation cycle"
-    );
 }

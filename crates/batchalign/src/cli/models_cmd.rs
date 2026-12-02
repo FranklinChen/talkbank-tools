@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+use batchalign_transform::parse::{TreeSitterParser, parse_strict};
 use walkdir::WalkDir;
 
 use crate::cli::args::{ModelsPrepArgs, ModelsTrainArgs};
@@ -115,7 +115,19 @@ fn extract_utterances_from_files(
     let mut utterances = Vec::new();
     for path in files {
         let text = std::fs::read_to_string(path)?;
-        let (chat_file, _warnings) = parse_lenient(&parser, &text);
+        // Training text comes only from files that parse without error; a
+        // recovered model would put text nobody wrote into the corpus.
+        let chat_file = match parse_strict(&parser, &text) {
+            Ok(admitted) => admitted,
+            Err(errors) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    errors = errors.len(),
+                    "skipping a CHAT file that does not parse without errors"
+                );
+                continue;
+            }
+        };
         // Words on the `%wor` scale are the main tier's projection (chatter
         // 0.23.0: the extractor no longer offers a `%wor` domain; the
         // projection owns that selection). The generated tier carries one

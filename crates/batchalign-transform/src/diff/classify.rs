@@ -28,7 +28,7 @@ fn utterance_fingerprint(extracted: &ExtractedUtterance) -> String {
 /// Extract the speaker code from an utterance at the given index.
 fn speaker_at(chat_file: &ChatFile, utt_idx: UtteranceIdx) -> Option<&str> {
     let mut idx = 0usize;
-    for line in &chat_file.lines {
+    for line in chat_file.lines() {
         if let Line::Utterance(utt) = line {
             if idx == utt_idx.raw() {
                 return Some(utt.main.speaker.as_str());
@@ -62,7 +62,7 @@ enum BulletEvidence<'a> {
 /// Compare observed timing separately from retained rejected source.
 fn bullet_at(chat_file: &ChatFile, utt_idx: UtteranceIdx) -> Option<BulletEvidence<'_>> {
     let mut idx = 0usize;
-    for line in &chat_file.lines {
+    for line in chat_file.lines() {
         if let Line::Utterance(utt) = line {
             if idx == utt_idx.raw() {
                 return utt.main.content.bullet.as_ref().map(|bullet| match bullet {

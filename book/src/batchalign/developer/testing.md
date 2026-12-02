@@ -400,6 +400,11 @@ flowchart TD
    for the changed graph, retaining the declared host and resource gates. The
    final candidate receives the required release qualification.
 
+   Managed HTTP echo tests cover job submission and result retrieval. The
+   runner returns fixture results before command-specific projection. Use the
+   model-free fixtures that call the real projection and writer to qualify
+   exact alignment timings and evidence.
+
 2. **ML tests**: golden snapshots, audio transcription, parity checks,
    profile verification. These spawn real Python workers that load Whisper,
    Stanza, pyannote, etc. Each worker consumes 2-5 GB RAM. They are slow,
@@ -994,6 +999,13 @@ nor certifies arbitrary installed bytes. File timestamps do not establish
 freshness. Source/build configuration changes require preparation again; the
 local receipt is not runtime/deployment acceptance. See
 [building](building.md#rebuilding-the-rust-extension).
+
+Use the same build settings when preparing the extension and running Rust
+worker or server tests. `PYO3_PYTHON` is part of the build fingerprint. An
+override present only for `cargo test` makes a freshly built editable
+extension appear stale to the fixture. Run
+`uv run --no-sync python -m scripts.check_extension_freshness` in the test
+environment to check the exact import before starting the suite.
 
 `make batchalign-dev-workflow-test` exercises the editable/wheel recipe,
 subprocess, producer-failure, input-race and cleanup boundaries without model

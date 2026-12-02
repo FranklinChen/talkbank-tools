@@ -315,7 +315,7 @@ fn assert_main_structure_preserved(before: &str, after: &str) {
     let after = admitted(after);
     let mains = |file: &talkbank_model::validation::ValidChatFile| {
         file.document()
-            .lines
+            .lines()
             .iter()
             .filter_map(|line| match line {
                 Line::Utterance(u) => Some(u.main.clone()),
@@ -458,6 +458,11 @@ fn ordinal_and_later_session_refusal_do_not_write_earlier_sessions() {
     );
 }
 
+/// Guards: Promoting a verify flag inside a multi-line `%com` that also holds a timing bullet, a picture reference and contributor prose rewrites only the flag, keeps the bullet and picture as structured segments, and keeps the contributor text.
+/// Kind: journey
+/// Not a type: The command reads and writes CHAT files on disk, and the promotion edits one comment's text around segments the parser types; only running the binary and re-admitting its output shows nothing in the comment was flattened or dropped.
+/// State: The shared fixture's temporary draft directory, verdicts file and output directory, because the claim is about what the real command writes to disk.
+/// Concurrency: Each run gets its own temporary directories from the fixture and its own child process; nothing is shared between tests.
 #[test]
 fn promoted_comments_retain_structured_segments_and_plain_comments() {
     use talkbank_model::model::{BulletContentSegment, DependentTier, Line};
@@ -471,7 +476,7 @@ fn promoted_comments_retain_structured_segments_and_plain_comments() {
     let file = admitted(&output);
     let first = file
         .document()
-        .lines
+        .lines()
         .iter()
         .find_map(|line| match line {
             Line::Utterance(u) => Some(u),

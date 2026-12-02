@@ -64,6 +64,7 @@ pub(crate) fn process_benchmark(request: BenchmarkRequest<'_>) -> BenchmarkFutur
         let crate::pipeline::transcribe::TranscribeOutput {
             document,
             shortfalls,
+            ..
         } = transcribed;
         let transcribed_chat = match document {
             crate::pipeline::post_validate::ProducedOutput::Admitted(admitted) => admitted,

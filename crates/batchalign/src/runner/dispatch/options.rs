@@ -69,11 +69,8 @@ pub fn extract_fa_dispatch_params(
 
     FaDispatchParams {
         fa_params: FaParams {
-            gap_healing: align.boundaries.word_gaps,
+            boundaries: align.boundaries,
             whisper_text,
-            existing_wor_boundaries: align.boundaries.existing_wor_boundaries,
-            end_overlap_policy: align.boundaries.end_overlap_policy,
-            main_bullets: align.boundaries.main_bullets,
             engine: align.effective_fa_engine(),
             cache_policy,
             wor_tier: align.wor,
@@ -251,52 +248,6 @@ mod tests {
         assert_eq!(
             p2.fa_params.engine,
             crate::types::engines::FaEngineName::Wave2Vec
-        );
-    }
-    /// Guards: The requested existing-word and end-overlap choices reach the alignment bundle.
-    /// Kind: policy
-    /// Not a type: The selected family cannot establish preservation of the supplied `RebuildFromEvidence` and default end-overlap values in their distinct runtime policy slots.
-    /// State: Pure concrete option values exercise policy translation. No database, filesystem, host observation or worker execution is used.
-    /// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
-    #[test]
-    fn fa_dispatch_reads_existing_wor_boundary_policy() {
-        let opts = AlignOptions {
-            boundaries: crate::options::AlignBoundaryOptions {
-                existing_wor_boundaries:
-                    crate::chat_ops::fa::ExistingWorBoundaryPolicy::RebuildFromEvidence,
-                end_overlap_policy: crate::chat_ops::fa::DEFAULT_END_OVERLAP_POLICY,
-                ..Default::default()
-            },
-            ..AlignOptions::default()
-        };
-        let params = extract_fa_dispatch_params(&opts, CachePolicy::UseCache);
-        assert_eq!(
-            params.fa_params.existing_wor_boundaries,
-            crate::chat_ops::fa::ExistingWorBoundaryPolicy::RebuildFromEvidence
-        );
-        assert_eq!(
-            params.fa_params.end_overlap_policy,
-            crate::chat_ops::fa::DEFAULT_END_OVERLAP_POLICY
-        );
-    }
-    /// Guards: `KeepGiven` reaches the main-bullet projection policy.
-    /// Kind: policy
-    /// Not a type: The family proof cannot establish that the requested `KeepGiven` value reaches the main-bullet slot rather than another boundary policy.
-    /// State: Pure concrete option values exercise policy translation. No database, filesystem, host observation or worker execution is used.
-    /// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
-    #[test]
-    fn fa_dispatch_reads_main_bullet_policy() {
-        let opts = AlignOptions {
-            boundaries: crate::options::AlignBoundaryOptions {
-                main_bullets: crate::chat_ops::fa::MainBulletPolicy::KeepGiven,
-                ..Default::default()
-            },
-            ..AlignOptions::default()
-        };
-        let params = extract_fa_dispatch_params(&opts, CachePolicy::UseCache);
-        assert_eq!(
-            params.fa_params.main_bullets,
-            crate::chat_ops::fa::MainBulletPolicy::KeepGiven
         );
     }
     /// Guards: Requested word-tier inclusion and omission reach the alignment bundle.

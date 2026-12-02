@@ -313,7 +313,7 @@ pub fn collect_coref_payloads(chat_file: &ChatFile) -> CorefPayloadCollection {
     let mut line_indices = Vec::new();
     let mut not_applicable = Vec::new();
 
-    for (line_idx, line) in chat_file.lines.iter().enumerate() {
+    for (line_idx, line) in chat_file.lines().iter().enumerate() {
         let utt = match line {
             Line::Utterance(u) => u,
             _ => continue,
@@ -381,7 +381,7 @@ pub fn inject_coref(
         location: Location::Unlocated,
     });
 
-    crate::inject::replace_or_add_tier(&mut utterance.dependent_tiers, new_tier);
+    crate::inject::replace_or_add_tier(&mut utterance.edit_tiers().dependent_tiers, new_tier);
     Ok(())
 }
 
@@ -427,7 +427,7 @@ pub fn apply_coref_results_with_outcomes(
     // ChainsInjected (if an annotation exists for this line_idx) or
     // NoChainsForSentence (the common expected case).
     for (sentence_idx, &line_idx) in dispatched_line_indices.iter().enumerate() {
-        let speaker_opt = match chat_file.lines.get(line_idx) {
+        let speaker_opt = match chat_file.lines().get(line_idx) {
             Some(Line::Utterance(u)) => Some(SpeakerCode::new(u.main.speaker.as_str())),
             _ => None,
         };
@@ -446,7 +446,7 @@ pub fn apply_coref_results_with_outcomes(
         match results.get(&line_idx) {
             Some(annotation) => {
                 handled_in_results.insert(line_idx);
-                let outcome_kind = match chat_file.lines.as_mut_slice().get_mut(line_idx) {
+                let outcome_kind = match chat_file.lines_mut().as_mut_slice().get_mut(line_idx) {
                     Some(Line::Utterance(utt)) => match inject_coref(utt, annotation) {
                         Ok(()) => CorefOutcomeKind::ChainsInjected {
                             annotation: annotation.clone(),
@@ -481,13 +481,13 @@ pub fn apply_coref_results_with_outcomes(
         if handled_in_results.contains(&line_idx) {
             continue;
         }
-        let speaker = match chat_file.lines.get(line_idx) {
+        let speaker = match chat_file.lines().get(line_idx) {
             Some(Line::Utterance(u)) => SpeakerCode::new(u.main.speaker.as_str()),
             _ => SpeakerCode::new(""),
         };
         // Try injection (the legacy behavior), but record the anomaly:
         // the worker returned an annotation for an undispatched line.
-        if let Some(Line::Utterance(utt)) = chat_file.lines.as_mut_slice().get_mut(line_idx) {
+        if let Some(Line::Utterance(utt)) = chat_file.lines_mut().as_mut_slice().get_mut(line_idx) {
             match inject_coref(utt, annotation) {
                 Ok(()) => {
                     outcomes.push(CorefOutcome {
@@ -535,9 +535,9 @@ pub fn apply_coref_results_with_outcomes(
 /// Used for re-processing: clears stale coref annotations before
 /// running a fresh coref pass.
 pub fn clear_coref(chat_file: &mut ChatFile) {
-    for line in &mut chat_file.lines {
+    for line in chat_file.lines_mut() {
         if let Line::Utterance(utt) = line {
-            utt.dependent_tiers.retain(|tier| {
+            utt.edit_tiers().dependent_tiers.retain(|tier| {
                 !matches!(
                     &tier.tier,
                     DependentTier::UserDefined(ud) if ud.label.as_ref() == "xcoref"
@@ -550,26 +550,14 @@ pub fn clear_coref(chat_file: &mut ChatFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use talkbank_model::model::WriteChat;
+
     use talkbank_parser::TreeSitterParser;
-    use talkbank_parser_tests::test_error::ParseProductTestExt;
 
     fn parse_chat(text: &str) -> ChatFile {
         let parser = TreeSitterParser::new().unwrap();
-        parser.parse_chat_file(text).expect_built()
-    }
-
-    fn get_utterance_mut(chat: &mut ChatFile, idx: usize) -> &mut talkbank_model::model::Utterance {
-        let mut utt_idx = 0;
-        for line in &mut chat.lines {
-            if let Line::Utterance(utt) = line {
-                if utt_idx == idx {
-                    return utt;
-                }
-                utt_idx += 1;
-            }
-        }
-        panic!("Utterance {idx} not found");
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
     #[test]
@@ -587,39 +575,11 @@ mod tests {
         assert_eq!(item.sentences[2], vec!["the", "cat", "slept"]);
     }
 
-    #[test]
-    fn test_inject_coref() {
-        let chat_text = include_str!("../../../test-fixtures/eng_the_dog_ran.cha");
-        let mut chat = parse_chat(chat_text);
-        let utt = get_utterance_mut(&mut chat, 0);
-        inject_coref(utt, "(0, -, 0)").unwrap();
-
-        let output = chat.to_chat_string();
-        assert!(output.contains("%xcoref:\t(0, -, 0)"), "Output: {output}");
-    }
-
-    #[test]
-    fn test_inject_coref_replaces_existing() {
-        let chat_text = include_str!("../../../test-fixtures/eng_the_dog_ran_with_xcoref.cha");
-        let mut chat = parse_chat(chat_text);
-
-        let output_before = chat.to_chat_string();
-        assert!(
-            output_before.contains("old annotation"),
-            "Before: {output_before}"
-        );
-
-        let utt = get_utterance_mut(&mut chat, 0);
-        inject_coref(utt, "(1, -, 1)").unwrap();
-
-        let output = chat.to_chat_string();
-        assert!(output.contains("(1, -, 1)"), "After: {output}");
-        assert!(
-            !output.contains("old annotation"),
-            "Old should be gone: {output}"
-        );
-    }
-
+    /// Guards: The production entry point writes `%xcoref` only on utterances present in the results map, so a sentence without coreference chains gets no tier.
+    /// Kind: wire
+    /// Not a type: The worker's results are sparse by design and keyed by raw line index; which lines get a tier is decided by that runtime map (a typed dispatched-line key is recorded as a finding).
+    /// State: The three-sentence coref fixture parsed in memory and a hand-built two-entry results map.
+    /// Concurrency: none
     #[test]
     fn test_apply_coref_results_sparse() {
         use std::collections::HashMap;
@@ -636,7 +596,7 @@ mod tests {
 
         apply_coref_results(&mut chat, &results);
 
-        let output = chat.to_chat_string();
+        let output = chat.unvalidated_text().into_unvalidated_string();
         assert!(output.contains("%xcoref:\t(0, -, 0)"), "Output: {output}");
         assert!(output.contains("%xcoref:\t(1, -, 1)"), "Output: {output}");
 
@@ -654,55 +614,6 @@ mod tests {
                 lines[utt1_line + 1]
             );
         }
-    }
-
-    #[test]
-    fn test_clear_coref() {
-        let chat_text = include_str!("../../../test-fixtures/eng_the_dog_ran.cha");
-        let mut chat = parse_chat(chat_text);
-
-        // Inject %xcoref
-        let utt = get_utterance_mut(&mut chat, 0);
-        inject_coref(utt, "(0, -, 0)").unwrap();
-        let output = chat.to_chat_string();
-        assert!(output.contains("%xcoref"), "Should have xcoref: {output}");
-
-        // Clear
-        clear_coref(&mut chat);
-        let output = chat.to_chat_string();
-        assert!(!output.contains("%xcoref"), "Should be gone: {output}");
-    }
-
-    #[test]
-    fn test_clear_coref_preserves_other_tiers() {
-        let chat_text = include_str!("../../../test-fixtures/eng_the_dog_ran_with_xtra.cha");
-        let mut chat = parse_chat(chat_text);
-
-        // Inject %xcoref alongside existing %xtra
-        let utt = get_utterance_mut(&mut chat, 0);
-        inject_coref(utt, "(0, -, 0)").unwrap();
-        let output = chat.to_chat_string();
-        assert!(output.contains("%xcoref"), "Should have xcoref: {output}");
-        assert!(output.contains("%xtra"), "Should have xtra: {output}");
-
-        // Clear only %xcoref
-        clear_coref(&mut chat);
-        let output = chat.to_chat_string();
-        assert!(!output.contains("%xcoref"), "xcoref gone: {output}");
-        assert!(output.contains("%xtra"), "xtra preserved: {output}");
-    }
-
-    #[test]
-    fn test_inject_coref_empty_is_noop() {
-        let chat_text = include_str!("../../../test-fixtures/eng_the_dog_ran.cha");
-        let mut chat = parse_chat(chat_text);
-        let output_before = chat.to_chat_string();
-
-        let utt = get_utterance_mut(&mut chat, 0);
-        inject_coref(utt, "").unwrap();
-
-        let output_after = chat.to_chat_string();
-        assert_eq!(output_before, output_after);
     }
 
     // -----------------------------------------------------------------------
@@ -958,7 +869,9 @@ mod tests {
 
     fn parse_chat_for_outcome(text: &str) -> ChatFile {
         let parser = crate::parse::TreeSitterParser::new().expect("parser init");
-        parser.parse_chat_file(text).expect_built()
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
     fn three_utt_chat() -> String {

@@ -2,35 +2,33 @@
 
 use std::collections::HashMap;
 
+use batchalign_transform::decisions::LineIdx;
 use talkbank_model::UtteranceIdx;
 use talkbank_model::alignment::helpers::{WordItem, WordItemMut, walk_words, walk_words_mut};
 use talkbank_model::alignment::{
-    WorTimingBinding, WorTimingCorrespondence, WorTimingSequence, assess_wor_timing_sequence,
-    bind_wor_timing, corroborate_wor_timing,
+    WorTimingBinding, WorTimingCorrespondence, bind_wor_timing, corroborate_wor_timing,
 };
 use talkbank_model::model::dependent_tier::{WorItem, WorTier};
 use talkbank_model::model::{
     BracketedItem, Bullet, ChatFile, DependentTier, Line, Utterance, UtteranceContent, Word,
 };
-use talkbank_model::model::{BracketedItems, TierContentItems};
+use talkbank_model::model::{ContainerMut, TierContentItems};
 
-#[cfg(test)]
-use super::WordEndPolicy;
-#[cfg(test)]
-use super::add_wor_tier;
-use super::injection::inject_timings_for_utterance;
+use super::EndOverlapPolicy;
+use super::boundary_evidence::{
+    RetryWindowEvidence, WorkingBoundaryOrigins, WrittenBoundaryOrigins,
+};
+use super::injection::TimingCursor;
 use super::main_bullets::{
-    BulletMutability, FaProjection, GivenMutability, ImposedBullets, KeptBullet, KeptBulletError,
-    KeptBulletsHeld, MainBulletAuthority, OwnedImposedBullets,
+    BulletMutability, FaProjection, ImposedBullets, KeptBullet, KeptBulletError, KeptBulletsHeld,
+    KeptWordCuts, MainBulletAuthority, OwnedImposedBullets,
 };
-use super::origin::Origin;
-use super::postprocess::postprocess_utterance_timings_with_boundary_policy;
+use super::postprocess::ProjectedUtterance;
 use super::repair::{BulletRepairPolicy, RepairStats, repair_bullets_under};
-use super::{EndOverlapPolicy, ExistingWorBoundaryPolicy};
-use super::{
-    FaGroup, TimeSpan, WordTiming, count_alignable_main_words, get_utterance_mut,
-    update_utterance_bullet_with_boundary_policy,
-};
+#[cfg(test)]
+use super::{ExistingWorBoundaryPolicy, FaGroup, WordEndPolicy};
+use super::{TimeSpan, WordTiming, utterances_indexed_mut};
+use crate::types::results::FaGroupEvidence;
 
 mod start_order;
 use start_order::enforce_start_order;
@@ -54,8 +52,7 @@ use start_order::enforce_start_order;
 /// request here, instead of acting on it immediately, makes writing `%wor` a
 /// step of [`FaApplied::then_enforce_monotonicity`] rather than of the
 /// per-utterance loop.
-#[derive(Debug, Clone)]
-pub(super) enum WorPlan {
+enum WorPlan {
     /// No `%wor` write requested for this run.
     Suppressed,
     /// `%wor` should be (re)written for these utterances, once monotonicity
@@ -67,6 +64,15 @@ pub(super) enum WorPlan {
     /// An utterance neither of these produced has nothing new to reflect
     /// and is never in this list.
     Pending(Vec<UtteranceIdx>),
+}
+
+/// Only the rewrite pass can attest which tiers it actually replaced.
+pub(super) struct RewrittenWor(Vec<UtteranceIdx>);
+
+impl RewrittenWor {
+    pub(super) fn contains(&self, index: UtteranceIdx) -> bool {
+        self.0.binary_search(&index).is_ok()
+    }
 }
 
 impl WorPlan {
@@ -89,6 +95,45 @@ impl WorPlan {
                 Self::Pending(touched)
             }
         }
+    }
+
+    fn record_touch(&mut self, index: UtteranceIdx) {
+        if let Self::Pending(touched) = self {
+            touched.push(index);
+        }
+    }
+
+    /// Consume the worklist after monotonicity has contributed its edits.
+    fn write_after_ordering(
+        self,
+        chat_file: &mut ChatFile,
+        ordered: &MonotonicityResult,
+    ) -> RewrittenWor {
+        let Self::Pending(mut touched) = self else {
+            return RewrittenWor(Vec::new());
+        };
+        touched.extend(
+            ordered
+                .effects()
+                .iter()
+                .filter_map(MonotonicityEffect::word_mutated_utterance),
+        );
+        // Injection, refresh and ordering can touch the same utterance. Sort
+        // and deduplicate in place so one forward walk writes each tier once.
+        touched.sort_unstable();
+        touched.dedup();
+        let mut utterances = utterances_indexed_mut(chat_file);
+        let mut completed = 0;
+        for &target in &touched {
+            let Some((_, _, utterance)) = utterances.find(|(_, ordinal, _)| *ordinal == target)
+            else {
+                break;
+            };
+            rewrite_wor_tier(utterance);
+            completed += 1;
+        }
+        touched.truncate(completed);
+        RewrittenWor(touched)
     }
 }
 
@@ -139,7 +184,7 @@ impl TimedWorTier {
     /// Write the tier, replacing the utterance's `%wor`.
     fn write(self, utterance: &mut Utterance) {
         batchalign_transform::inject::replace_or_add_tier(
-            &mut utterance.dependent_tiers,
+            &mut utterance.edit_tiers().dependent_tiers,
             DependentTier::Wor(self.0),
         );
     }
@@ -151,6 +196,7 @@ fn rewrite_wor_tier(utterance: &mut Utterance) {
     match TimedWorTier::generate(utterance) {
         Some(tier) => tier.write(utterance),
         None => utterance
+            .edit_tiers()
             .dependent_tiers
             .retain(|entry| !matches!(entry.tier, DependentTier::Wor(_))),
     }
@@ -217,6 +263,7 @@ pub struct FaApplied {
     /// of those phases run and where the given bullets are re-imposed.
     main_bullets: MainBulletAuthority,
     wor_plan: WorPlan,
+    origins: WorkingBoundaryOrigins,
 }
 
 /// What injection and monotonicity enforcement decided, in that order.
@@ -231,6 +278,7 @@ pub struct FaApplied {
 struct FaOrdered {
     postprocess: Vec<batchalign_transform::decisions::DecisionRecord>,
     monotonicity: MonotonicityResult,
+    origins: WrittenBoundaryOrigins,
 }
 
 /// Proof that optional repair and monotonicity ran in the sole valid order.
@@ -245,6 +293,7 @@ pub struct FaFinalized {
     /// Every given bullet, under `--main-bullets keep`, verified unchanged
     /// after every phase; trivially held under the default.
     kept_bullets: KeptBulletsHeld,
+    kept_word_cuts: KeptWordCuts,
 }
 
 /// Machine-readable timing change made by monotonicity enforcement.
@@ -635,14 +684,19 @@ impl FaApplied {
             end_overlap_policy,
             main_bullets,
             wor_plan,
+            mut origins,
         } = self;
-        let (main_bullets, cuts, kept_records) = main_bullets.impose_owned(chat_file)?;
+        let (main_bullets, kept_word_cuts, kept_records) = main_bullets.impose_owned(chat_file)?;
         postprocess.extend(kept_records);
+        let wor_plan = wor_plan.also_touched(kept_word_cuts.main_tier_utterances());
+        kept_word_cuts.apply_boundary_edits(&mut origins);
         Ok(FaImposed {
             postprocess,
             end_overlap_policy,
             main_bullets,
-            wor_plan: wor_plan.also_touched(cuts.into_utterances()),
+            wor_plan,
+            kept_word_cuts,
+            origins,
         })
     }
 }
@@ -654,12 +708,37 @@ pub struct FaImposed {
     end_overlap_policy: EndOverlapPolicy,
     main_bullets: OwnedImposedBullets,
     wor_plan: WorPlan,
+    kept_word_cuts: KeptWordCuts,
+    origins: WorkingBoundaryOrigins,
 }
 
 impl FaImposed {
+    pub(super) fn retain_retry_window(
+        &self,
+        window: super::coordinates::FaWindow,
+        source: &str,
+    ) -> Option<std::sync::Arc<RetryWindowEvidence>> {
+        self.origins.is_retained().then(|| {
+            std::sync::Arc::new(RetryWindowEvidence {
+                start_ms: window.audio_start().get(),
+                end_ms: window.end().get(),
+                answer_source: source.to_owned(),
+            })
+        })
+    }
+
+    pub(super) fn retry_word(
+        &mut self,
+        index: UtteranceIdx,
+        ordinal: usize,
+        timing: WordTiming,
+        retry: Option<&std::sync::Arc<RetryWindowEvidence>>,
+    ) {
+        self.origins.insert(index, ordinal, timing, retry.cloned());
+    }
+
     pub(super) fn retry_touched(&mut self, index: UtteranceIdx) {
-        self.wor_plan =
-            std::mem::replace(&mut self.wor_plan, WorPlan::Suppressed).also_touched([index]);
+        self.wor_plan.record_touch(index);
     }
 
     pub(crate) fn then_finalize(
@@ -672,14 +751,17 @@ impl FaImposed {
             end_overlap_policy,
             main_bullets,
             wor_plan,
+            kept_word_cuts,
+            mut origins,
         } = self;
         let imposed = main_bullets.proof();
         let repair_result = match repair_policy {
             BulletRepairPolicy::Disabled => Default::default(),
             BulletRepairPolicy::Enabled => {
-                repair_bullets_under(chat_file, false, end_overlap_policy, imposed)?
+                repair_bullets_under(chat_file, end_overlap_policy, imposed)?
             }
         };
+        repair_result.apply_boundary_edits(&mut origins);
         let repair = repair_result.decisions.iter().map(Into::into).collect();
         let ordered = enforce_monotonicity_then_write_wor(
             chat_file,
@@ -687,6 +769,7 @@ impl FaImposed {
             imposed,
             wor_plan,
             postprocess,
+            origins,
         )?;
         // Last: bullets on utterances not in the recording return only now,
         // so no phase above could order or cut a neighbour against one; then
@@ -697,6 +780,7 @@ impl FaImposed {
             repair,
             repair_stats: repair_result.stats,
             kept_bullets,
+            kept_word_cuts,
         })
     }
 }
@@ -718,39 +802,16 @@ fn enforce_monotonicity_then_write_wor(
     imposed: ImposedBullets<'_>,
     wor_plan: WorPlan,
     postprocess: Vec<batchalign_transform::decisions::DecisionRecord>,
+    mut origins: WorkingBoundaryOrigins,
 ) -> Result<FaOrdered, KeptBulletError> {
     let monotonicity = enforce_monotonicity_under(chat_file, end_overlap_policy, imposed)?;
-    // Fold in whichever utterances THIS resolution itself clamped a word
-    // on, even when the run never touched them by injection or refresh
-    // (2026-09-01 review, item 13): an `EndClampedInterleavedWords` can
-    // land on either side of a pair where only ONE side was `touched`.
-    // `also_touched` is a no-op when `write_wor` was never requested, so
-    // this cannot cause a write that was not asked for.
-    let wor_plan = wor_plan.also_touched(
-        monotonicity
-            .effects()
-            .iter()
-            .filter_map(MonotonicityEffect::word_mutated_utterance),
-    );
-    if let WorPlan::Pending(touched) = wor_plan {
-        // A `BTreeSet`: `also_touched` can name the same utterance twice
-        // (originally touched AND word-mutated), and regenerating `%wor`
-        // twice for one utterance is wasted work, not a correctness
-        // question, but there is no reason to do it.
-        let candidates: std::collections::BTreeSet<UtteranceIdx> = touched.into_iter().collect();
-        for utt_idx in candidates {
-            // The write phase does not trust its own candidate list: the
-            // tier is generated from the utterance's CURRENT main tier and
-            // written only if it is timed (2026-09-01 review, item 9;
-            // 2026-11-12). An untimed `%wor` tier is unconstructible here.
-            if let Some(utt) = get_utterance_mut(chat_file, utt_idx) {
-                rewrite_wor_tier(utt);
-            }
-        }
-    }
+    origins.apply_ordering(monotonicity.effects());
+    let rewritten = wor_plan.write_after_ordering(chat_file, &monotonicity);
+    let origins = origins.bind_written(chat_file, &rewritten);
     Ok(FaOrdered {
         postprocess,
         monotonicity,
+        origins,
     })
 }
 
@@ -782,12 +843,13 @@ impl FaFinalized {
 }
 
 fn projection_without_injection(projection: FaProjection) -> FaApplied {
-    let (policy, main_bullets) = projection.into_parts();
+    let (policy, main_bullets, origin_policy) = projection.into_parts();
     FaApplied {
         postprocess: Vec::new(),
         end_overlap_policy: policy.end_overlaps(),
         main_bullets,
         wor_plan: WorPlan::Suppressed,
+        origins: WorkingBoundaryOrigins::new(origin_policy),
     }
 }
 
@@ -801,12 +863,13 @@ pub fn projection_without_injection_with_touched(
     write_wor: bool,
     touched: Vec<UtteranceIdx>,
 ) -> FaApplied {
-    let (policy, main_bullets) = projection.into_parts();
+    let (policy, main_bullets, origin_policy) = projection.into_parts();
     FaApplied {
         postprocess: Vec::new(),
         end_overlap_policy: policy.end_overlaps(),
         main_bullets,
         wor_plan: WorPlan::new(write_wor, touched),
+        origins: WorkingBoundaryOrigins::new(origin_policy),
     }
 }
 
@@ -833,7 +896,7 @@ pub fn finalize_without_injection(
 /// type for why the obligation lives there rather than on this signature.
 ///
 /// `#[cfg(test)]`: derive-only, with no production caller. Production goes
-/// through [`apply_fa_results_with_projection_policy`] with a bound
+/// through [`apply_resolved_fa_groups`] with a bound
 /// [`FaProjection`], so this shortcut cannot route around `--main-bullets`.
 #[cfg(test)]
 pub fn apply_fa_results(
@@ -860,16 +923,9 @@ pub fn apply_fa_results(
     .expect("the default policy refers to no given bullet")
 }
 
-/// Apply FA evidence under an explicit, complete CHAT projection policy.
-///
-/// This is the production entry point. [`apply_fa_results`] remains as the
-/// compatibility helper whose old signature necessarily selects the historic
-/// prior-boundary behavior.
-///
-/// Under `--main-bullets keep`, an utterance whose bullet the input gave is
-/// never passed to the bullet update; `MainBulletAuthority::impose` puts the
-/// given bullet back and fits the words at finalization. An utterance the
-/// input left unbulleted derives its bullet exactly as it does by default.
+/// Project authored fixture groups through the same repair and CHAT writer.
+/// Production can only supply resolved group owners.
+#[cfg(test)]
 pub fn apply_fa_results_with_projection_policy(
     chat_file: &mut ChatFile,
     groups: &[FaGroup],
@@ -877,9 +933,60 @@ pub fn apply_fa_results_with_projection_policy(
     projection: FaProjection,
     write_wor: bool,
 ) -> Result<FaApplied, KeptBulletError> {
-    let (policy, main_bullets) = projection.into_parts();
+    project_fa_groups(
+        chat_file,
+        groups
+            .iter()
+            .map(FaGroup::utterance_indices)
+            .zip(responses.iter().cloned()),
+        projection,
+        write_wor,
+    )
+}
+
+/// A source line coordinate bound to its editable utterance by document traversal.
+struct FaProjectionTarget<'a> {
+    line: LineIdx,
+    utterance: &'a mut Utterance,
+}
+
+/// Apply each resolved group and its own answer under the CHAT projection policy.
+///
+/// Under `--main-bullets keep`, an utterance whose bullet the input gave is
+/// never passed to the bullet update; `MainBulletAuthority::impose` puts the
+/// given bullet back and fits the words at finalization. An utterance the
+/// input left unbulleted derives its bullet exactly as it does by default.
+pub(crate) fn apply_resolved_fa_groups(
+    chat_file: &mut ChatFile,
+    groups: Vec<crate::fa::ResolvedGroup>,
+    projection: FaProjection,
+    write_wor: bool,
+) -> Result<(FaApplied, Vec<FaGroupEvidence>), KeptBulletError> {
+    let mut evidence = Vec::with_capacity(groups.len());
+    let applied = project_fa_groups(
+        chat_file,
+        groups.into_iter().map(|group| {
+            let (timings, pre_injection) = group.into_projection();
+            let utterances = pre_injection.group.utterances.clone();
+            evidence.push(pre_injection);
+            (utterances, timings)
+        }),
+        projection,
+        write_wor,
+    )?;
+    Ok((applied, evidence))
+}
+
+fn project_fa_groups(
+    chat_file: &mut ChatFile,
+    groups: impl Iterator<Item = (Vec<UtteranceIdx>, Vec<Option<WordTiming>>)>,
+    projection: FaProjection,
+    write_wor: bool,
+) -> Result<FaApplied, KeptBulletError> {
+    let (policy, main_bullets, origin_policy) = projection.into_parts();
+    let mut origins = WorkingBoundaryOrigins::new(origin_policy);
     let mut decisions = Vec::new();
-    let mut touched: Vec<UtteranceIdx> = Vec::new();
+    let mut wor_plan = WorPlan::new(write_wor, Vec::new());
     // 0. Strip stale decision tiers (%xalign / %xrev) from any previous FA run.
     //
     // This must happen unconditionally, not gated on whether new decisions will
@@ -888,68 +995,45 @@ pub fn apply_fa_results_with_projection_policy(
     // DOES produce decisions then appends to them, creating duplicates.
     batchalign_transform::decisions::strip_decision_tiers(chat_file);
 
-    // 1. Strip InternalBullet tokens left over from parsing.
-    //
-    // FA writes canonical timestamps into word and utterance bullet fields.
-    // Any parser-internal bullet tokens left in the content would serialize
-    // alongside those fields and produce duplicate timestamps.
-    for (group, _) in groups.iter().zip(responses.iter()) {
-        for utt_idx in group.utterance_indices() {
-            if let Some(utt) = get_utterance_mut(chat_file, utt_idx) {
-                strip_internal_bullet_tokens(&mut utt.main.content.content);
-            }
-        }
-    }
+    // Bind ordinals and source line coordinates together in one pass. A
+    // group can then address its own utterances regardless of response order.
+    let mut groups = groups.peekable();
+    let mut targets: Vec<_> = if groups.peek().is_some() {
+        utterances_indexed_mut(chat_file)
+            .map(|(line, _, utterance)| FaProjectionTarget {
+                line: LineIdx::new(line),
+                utterance,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for (utterances, timings) in groups {
+        let mut cursor = TimingCursor::new(timings);
 
-    // 2. Inject each utterance's timings and post-process it, in ONE pass.
-    //
-    // Injection and post-processing were two loops over the same index
-    // sequence. Writing a timing into a `Bullet` DESTROYS its provenance (a
-    // bullet is two integers), and the second loop used to recover the spans by
-    // reading those bullets back, which relabelled every invented timing as
-    // something the transcript had always carried, and therefore as an
-    // observation. Carrying the injected values forward is the only way
-    // post-processing can know what it is adjusting.
-    //
-    // Fusing the loops keeps that evidence a LOCAL. Passing it between two
-    // loops needed a `HashMap<UtteranceIdx, InjectedTimings>` that was pure
-    // indirection: the second loop walked `groups.flat_map(utterance_indices)`,
-    // exactly what the first walked, and the FA core's assembly
-    // (`fa::units::UnitLedger::assemble`) yields one timing list per group,
-    // so every lookup hit. On a
-    // 15,000-utterance transcript that map held about 5.8 MB across 15,000
-    // allocations, and it made a "this utterance has no evidence" case
-    // reachable in the types that could not occur in practice.
-    for (group, timings) in groups.iter().zip(responses.iter()) {
-        let mut timing_offset: usize = 0;
-
-        for utt_idx in group.utterance_indices() {
-            // Resolved before the mutable borrow. `utt_idx` is an utterance
-            // ordinal and `DecisionRecord.line_idx` indexes lines; they never
-            // coincide, because every CHAT file opens with headers. This used
-            // to pass the ordinal straight through, which silently dropped the
-            // decision (the consumer found a header at that index and skipped
-            // it) or attached it to the wrong utterance.
-            let line_idx = super::utterance_line_idx(chat_file, utt_idx);
-            let Some(utt) = get_utterance_mut(chat_file, utt_idx) else {
+        for utt_idx in utterances {
+            let Some(FaProjectionTarget { line, utterance }) = targets.get_mut(utt_idx.raw())
+            else {
                 continue;
             };
-
             let mutability = main_bullets.given_mutability(utt_idx)?;
+            let utterance = &mut **utterance;
+            // Strip parser-internal bullets before writing canonical timings.
+            strip_internal_bullet_tokens(&mut utterance.edit_tiers().main.content.content);
+            let outcome = ProjectedUtterance::from_model(utterance, &mut cursor, mutability)
+                .finish_with_origins(
+                    policy.word_ends(),
+                    policy.existing_wor_boundaries(),
+                    |ordinal, timing| {
+                        origins.insert(utt_idx, ordinal, timing, None);
+                    },
+                );
 
-            let injected = inject_timings_for_utterance(utt, timings, &mut timing_offset);
-            let outcome = postprocess_utterance_timings_with_boundary_policy(
-                utt,
-                policy.word_ends(),
-                policy.existing_wor_boundaries(),
-                &injected,
-            );
-
-            if let (true, Some(line_idx)) = (outcome.dropped.any(), line_idx) {
+            if outcome.dropped.any() {
                 decisions.push(
                     batchalign_transform::decisions::DecisionRecord::new_and_trace(
-                        line_idx.raw(),
-                        utt.main.speaker.as_str().to_string(),
+                        line.raw(),
+                        utterance.main.speaker.as_str().to_string(),
                         batchalign_transform::decisions::DecisionStrategy::Fa(
                             batchalign_transform::decisions::FaStrategy::WordsTimingDropped,
                         ),
@@ -958,16 +1042,13 @@ pub fn apply_fa_results_with_projection_policy(
                     ),
                 );
             }
-            // The provenance summary is the only form in which per-word origins
-            // can cross into the transcript, since the write above lowers them
-            // into `Bullet`. Emitted only when something was not a
-            // straightforward observation, so the tier means something when it
-            // appears.
-            if let (true, Some(line_idx)) = (outcome.provenance.any_not_observed(), line_idx) {
+            // Retain exceptional origins in the decision evidence before the
+            // remaining writer phases work with numeric bullets.
+            if outcome.provenance.any_not_observed() {
                 decisions.push(
                     batchalign_transform::decisions::DecisionRecord::new_and_trace(
-                        line_idx.raw(),
-                        utt.main.speaker.as_str().to_string(),
+                        line.raw(),
+                        utterance.main.speaker.as_str().to_string(),
                         batchalign_transform::decisions::DecisionStrategy::Fa(
                             batchalign_transform::decisions::FaStrategy::TimingProvenance,
                         ),
@@ -977,18 +1058,7 @@ pub fn apply_fa_results_with_projection_policy(
                 );
             }
 
-            match mutability {
-                // Read-only: `MainBulletAuthority::impose` restores the given
-                // bullet and cuts the words to fit it at finalization, or,
-                // for a kept absence, leaves it without one and untimes its
-                // words.
-                GivenMutability::ReadOnly => {}
-                GivenMutability::Revisable => update_utterance_bullet_with_boundary_policy(
-                    utt,
-                    policy.existing_wor_boundaries(),
-                ),
-            }
-            touched.push(utt_idx);
+            wor_plan.record_touch(utt_idx);
         }
     }
 
@@ -1003,187 +1073,15 @@ pub fn apply_fa_results_with_projection_policy(
     // utterance, right above). See `WorPlan`'s doc comment: writing it
     // before monotonicity resolves same-speaker overlaps can leave it stale
     // relative to a word timing monotonicity later cuts.
-    // `FaApplied::then_enforce_monotonicity` writes it, once, after.
+    // `WorPlan::write_after_ordering` writes it once after ordering.
 
     Ok(FaApplied {
         postprocess: decisions,
         end_overlap_policy: policy.end_overlaps(),
         main_bullets,
-        wor_plan: WorPlan::new(write_wor, touched),
+        wor_plan,
+        origins,
     })
-}
-
-/// Refresh a CHAT file that already carries reusable `%wor` timing.
-///
-/// This is the cheap rerun path for `align`. Instead of sending audio back
-/// through the FA worker, the function:
-///
-/// 1. aligns each `%wor` tier back to the main tier,
-/// 2. rehydrates main-tier `inline_bullet` timing from `%wor`,
-/// 3. removes any parsed `InternalBullet` tokens left over from roundtripped
-///    serialization,
-/// 4. recomputes utterance bullets, and
-/// 5. optionally regenerates `%wor`.
-///
-/// Callers should only use this after [`super::has_reusable_wor_timing`]
-/// succeeds.
-///
-/// `#[cfg(test)]` (2026-09-01 review, item 12): it has no production caller
-/// (see [`refresh_existing_alignment_with_boundary_policy`]'s own doc) and
-/// writes `%wor` directly, bypassing the write phase; gating it to test
-/// builds is what makes [`add_wor_tier`]'s doc claim ("reachable only from
-/// the write phase") actually true outside test code, rather than true only
-/// by nobody happening to call this in production.
-#[cfg(test)]
-pub fn refresh_existing_alignment(chat_file: &mut ChatFile, write_wor: bool) {
-    refresh_existing_alignment_with_boundary_policy(
-        chat_file,
-        write_wor,
-        ExistingWorBoundaryPolicy::Preserve,
-    );
-}
-
-/// Refresh every reusable `%wor` tier under an explicit boundary policy,
-/// optionally writing `%wor` from the refreshed state directly.
-///
-/// This whole-file convenience wrapper has NO production caller
-/// (`fa::run_fa_from_ast`'s cheap-rerun path, the one that used to call it,
-/// now builds its own `FaApplied` via `refresh_reusable_alignment` +
-/// [`projection_without_injection_with_touched`] instead, so it can retain
-/// the monotonicity records and run bullet repair; see that call site). It
-/// remains, alongside [`add_wor_tier`], as a test-fixture convenience for
-/// building a file with `%wor` already present and CURRENT (not yet
-/// monotonicity-resolved), which several tests deliberately need as the
-/// STARTING point for exercising a separate monotonicity/finalize step.
-/// Because it has no production caller, writing `%wor` here without running
-/// monotonicity does not reopen the ordering defect this file's `WorPlan`
-/// exists to close (2026-09-01 review, item 2): nothing in the real pipeline
-/// reaches this function any more.
-///
-/// `#[cfg(test)]` (2026-09-01 review, item 12), for the same reason: this
-/// crate no longer builds a `%wor`-writing binary that can reach this
-/// function, so nothing but a test can construct the call that reaches
-/// [`add_wor_tier`] through it.
-#[cfg(test)]
-pub fn refresh_existing_alignment_with_boundary_policy(
-    chat_file: &mut ChatFile,
-    write_wor: bool,
-    existing_wor_boundaries: ExistingWorBoundaryPolicy,
-) {
-    for utt_idx in refresh_reusable_alignment(chat_file, existing_wor_boundaries) {
-        if write_wor && let Some(utt) = get_utterance_mut(chat_file, utt_idx) {
-            add_wor_tier(utt);
-        }
-    }
-}
-
-/// The mechanical part of [`refresh_existing_alignment_with_boundary_policy`]:
-/// rehydrate every reusable utterance's timing, WITHOUT writing `%wor`.
-/// Returns the utterances actually refreshed, for a caller to fold into
-/// whichever `%wor` write phase it is already running (see
-/// [`projection_without_injection_with_touched`] / [`FaApplied::also_touched`]).
-pub fn refresh_reusable_alignment(
-    chat_file: &mut ChatFile,
-    existing_wor_boundaries: ExistingWorBoundaryPolicy,
-) -> Vec<UtteranceIdx> {
-    let mut touched = Vec::new();
-    let mut utt_idx = 0usize;
-    for line in &mut chat_file.lines {
-        let Line::Utterance(utterance) = line else {
-            continue;
-        };
-        let utterance_idx = UtteranceIdx::new(utt_idx);
-        utt_idx += 1;
-        if count_alignable_main_words(utterance) == 0 {
-            continue;
-        }
-
-        let refreshed = refresh_existing_alignment_for_utterance_with_boundary_policy(
-            utterance,
-            existing_wor_boundaries,
-        );
-        if refreshed {
-            touched.push(utterance_idx);
-        } else {
-            tracing::warn!(
-                "skipping utterance with unreusable %wor timing in refresh_existing_alignment"
-            );
-        }
-    }
-    touched
-}
-
-/// Return `true` when one utterance has reusable `%wor` timing.
-///
-/// This is the per-utterance form of the cheap rerun check. It is useful for
-/// selective reuse in incremental align workflows where only some utterances
-/// remain trustworthy after manual edits.
-#[must_use]
-pub fn has_reusable_wor_timing_for_utterance(utterance: &Utterance) -> bool {
-    collect_wor_backed_timings(utterance).is_some()
-}
-
-/// Refresh one utterance from its existing `%wor` timing. Mechanical only:
-/// never writes `%wor` itself (see [`add_wor_tier`]'s doc for the routes that
-/// do). Returns `true` when the utterance had a clean reusable `%wor`
-/// mapping and was refreshed successfully; `false` when `%wor` was missing,
-/// mismatched, or partially untimed.
-pub fn refresh_existing_alignment_for_utterance(utterance: &mut Utterance) -> bool {
-    refresh_existing_alignment_for_utterance_with_boundary_policy(
-        utterance,
-        ExistingWorBoundaryPolicy::Preserve,
-    )
-}
-
-/// Refresh one reusable `%wor` tier under an explicit boundary policy.
-/// Mechanical only: see [`refresh_existing_alignment_for_utterance`].
-fn refresh_existing_alignment_for_utterance_with_boundary_policy(
-    utterance: &mut Utterance,
-    existing_wor_boundaries: ExistingWorBoundaryPolicy,
-) -> bool {
-    let Some(timings) = collect_wor_backed_timings(utterance) else {
-        return false;
-    };
-
-    strip_internal_bullet_tokens(&mut utterance.main.content.content);
-    let mut offset = 0usize;
-    inject_timings_for_utterance(utterance, &timings, &mut offset);
-    update_utterance_bullet_with_boundary_policy(utterance, existing_wor_boundaries);
-    true
-}
-
-/// Refresh timing for utterances with reusable `%wor`, leaving stale ones
-/// untouched for FA worker processing. Mechanical only, like
-/// [`refresh_existing_alignment_for_utterance`]: never writes `%wor` itself.
-/// Returns the utterances actually refreshed, for a caller to fold into
-/// whichever `%wor` write phase it is already running (see
-/// [`FaApplied::also_touched`]).
-///
-/// This is the per-utterance counterpart to [`refresh_existing_alignment()`].
-/// Unlike that function (which asserts all utterances are reusable), this one
-/// only refreshes utterances in the provided set, skipping stale ones that
-/// will go through FA workers.
-pub fn refresh_reusable_utterances(
-    chat_file: &mut ChatFile,
-    reusable_indices: &std::collections::HashSet<usize>,
-) -> Vec<UtteranceIdx> {
-    let mut touched = Vec::new();
-    let mut utt_idx = 0usize;
-    for line in &mut chat_file.lines {
-        let Line::Utterance(utterance) = line else {
-            continue;
-        };
-        if reusable_indices.contains(&utt_idx) {
-            let refreshed = refresh_existing_alignment_for_utterance(utterance);
-            debug_assert!(
-                refreshed,
-                "utterance {utt_idx} was in reusable set but refresh failed"
-            );
-            touched.push(UtteranceIdx::new(utt_idx));
-        }
-        utt_idx += 1;
-    }
-    touched
 }
 
 pub(super) fn furthest_word_timing_end(utterance: &Utterance) -> Option<u64> {
@@ -1216,7 +1114,8 @@ pub(super) fn furthest_word_timing_end(utterance: &Utterance) -> Option<u64> {
                     .inline_bullet
                     .as_ref()
                     .map(|bullet| bullet.timing.end_ms),
-                WorItem::Separator { .. } => None,
+                // An untranscribed stretch is not a word and carries no time.
+                WorItem::Untranscribed(_) | WorItem::Separator { .. } => None,
             })
             .max()
     });
@@ -1254,7 +1153,8 @@ pub(super) fn earliest_word_timing_start(utterance: &Utterance) -> Option<u64> {
                     .inline_bullet
                     .as_ref()
                     .map(|bullet| bullet.timing.start_ms),
-                WorItem::Separator { .. } => None,
+                // An untranscribed stretch is not a word and carries no time.
+                WorItem::Untranscribed(_) | WorItem::Separator { .. } => None,
             })
             .min()
     });
@@ -1269,6 +1169,7 @@ pub(super) fn earliest_word_timing_start(utterance: &Utterance) -> Option<u64> {
 /// rather than reading the tier back out through text.
 fn wor_tier_mut(utterance: &mut Utterance) -> Option<&mut WorTier> {
     utterance
+        .edit_tiers()
         .dependent_tiers
         .iter_mut()
         .find_map(|entry| match &mut entry.tier {
@@ -1447,6 +1348,7 @@ pub(super) fn clamp_words_before_bound(
 /// already decided the move is valid (the bullet has extent past `to_ms`).
 fn raise_bullet_start(utterance: &mut Utterance, to_ms: u64) -> ClampedWordCounts {
     if let Some(bullet) = utterance
+        .edit_tiers()
         .main
         .content
         .bullet
@@ -1475,7 +1377,7 @@ pub(super) fn clamp_words_within(utterance: &mut Utterance, bound: TimeSpan) -> 
 
     let mut main_word_idx = 0usize;
     walk_words_mut(
-        utterance.main.content.content.as_mut_slice(),
+        utterance.edit_tiers().main.content.content.as_mut_slice(),
         None,
         &mut |leaf| {
             let word = match leaf {
@@ -1489,13 +1391,15 @@ pub(super) fn clamp_words_within(utterance: &mut Utterance, bound: TimeSpan) -> 
     );
 
     if let Some(wor) = wor_tier_mut(utterance) {
-        let words = wor.items.iter_mut().filter_map(|item| match item {
-            WorItem::Word(word) => Some(word),
-            WorItem::Separator { .. } => None,
+        // `rewrite_words` is the one in-place change of `%wor` words, and it
+        // visits words only: an untranscribed stretch is not a word, so it
+        // takes no slot and no time.
+        let mut wor_word_idx = 0usize;
+        wor.rewrite_words(|mut word| {
+            clamped.clamp_word(&mut word, wor_word_idx, WordTier::Wor, bound);
+            wor_word_idx += 1;
+            word
         });
-        for (wor_word_idx, word) in words.enumerate() {
-            clamped.clamp_word(word, wor_word_idx, WordTier::Wor, bound);
-        }
     }
 
     clamped
@@ -1774,7 +1678,7 @@ pub(super) fn enforce_monotonicity_under(
     // earlier pair's mutation on a later pair.
     let mut timed: Vec<(usize, UtteranceIdx, String)> = Vec::new();
     let mut utterance_ordinal = 0;
-    for (line_idx, line) in chat_file.lines.iter().enumerate() {
+    for (line_idx, line) in chat_file.lines().iter().enumerate() {
         let Line::Utterance(utterance) = line else {
             continue;
         };
@@ -1940,20 +1844,22 @@ pub(super) fn file_order_successor_start_ms(
     chat_file: &ChatFile,
     after_line_idx: usize,
 ) -> Option<u64> {
-    chat_file
-        .lines
-        .iter()
-        .skip(after_line_idx + 1)
-        .find_map(|line| match line {
-            Line::Utterance(utt) => utt
-                .main
-                .content
-                .bullet
-                .as_ref()
-                .and_then(talkbank_model::BulletState::as_parsed)
-                .map(|b| b.timing.start_ms),
-            _ => None,
-        })
+    first_bullet_start_ms(chat_file.lines().as_slice().get(after_line_idx + 1..)?)
+}
+
+/// First parsed main bullet in the file-order suffix. Callers can retain
+/// the suffix independently of the two live utterances they are repairing.
+pub(super) fn first_bullet_start_ms(lines: &[Line]) -> Option<u64> {
+    lines.iter().find_map(|line| match line {
+        Line::Utterance(utt) => utt
+            .main
+            .content
+            .bullet
+            .as_ref()
+            .and_then(talkbank_model::BulletState::as_parsed)
+            .map(|b| b.timing.start_ms),
+        _ => None,
+    })
 }
 
 /// Resolve one end-overlap PAIR, live, against `chat_file`. Shared
@@ -1984,7 +1890,7 @@ fn resolve_end_overlap_pair(
 
     // `next`'s CURRENT bullet (its start may have moved via an earlier
     // pair's `BoundaryFromWords` in the SAME sweep), read live.
-    let Line::Utterance(next_utt_ref) = &chat_file.lines.as_slice()[next_idx] else {
+    let Line::Utterance(next_utt_ref) = &chat_file.lines().as_slice()[next_idx] else {
         return Ok(());
     };
     let Some(next_bullet) = next_utt_ref
@@ -2003,7 +1909,7 @@ fn resolve_end_overlap_pair(
     // anything: whether an overlap exists at all is decided read-only, and
     // prev/next share one Vec so only one of them can be borrowed mutably
     // at a time.
-    let Line::Utterance(prev_utt_ref) = &chat_file.lines.as_slice()[prev_idx] else {
+    let Line::Utterance(prev_utt_ref) = &chat_file.lines().as_slice()[prev_idx] else {
         return Ok(());
     };
     let Some(prev_bullet) = prev_utt_ref
@@ -2150,7 +2056,7 @@ fn resolve_revisable_prev(
         ));
         // Strip first: the effect carries the word intervals the strip
         // removed, which are gone once it has run.
-        let words_dropped = match &mut chat_file.lines.as_mut_slice()[prev_idx] {
+        let words_dropped = match &mut chat_file.lines_mut().as_mut_slice()[prev_idx] {
             Line::Utterance(prev_utt) => strip_utterance_timing(prev_utt).words_dropped,
             _ => Vec::new(),
         };
@@ -2171,11 +2077,11 @@ fn resolve_revisable_prev(
 
     // Classify from what is MEASURED (word timings), never from the
     // coverage-extended bullet alone: see `EndOverlapResolution`.
-    let prev_hull_end_ms = match &chat_file.lines.as_slice()[prev_idx] {
+    let prev_hull_end_ms = match &chat_file.lines().as_slice()[prev_idx] {
         Line::Utterance(prev_utt_ref) => furthest_word_timing_end(prev_utt_ref),
         _ => None,
     };
-    let next_hull_start_ms = match &chat_file.lines.as_slice()[next_idx] {
+    let next_hull_start_ms = match &chat_file.lines().as_slice()[next_idx] {
         Line::Utterance(next_utt_ref) => earliest_word_timing_start(next_utt_ref),
         _ => None,
     };
@@ -2210,8 +2116,9 @@ fn resolve_revisable_prev(
                 edge,
                 clamped_to_ms,
             });
-            if let Line::Utterance(prev_utt) = &mut chat_file.lines.as_mut_slice()[prev_idx]
+            if let Line::Utterance(prev_utt) = &mut chat_file.lines_mut().as_mut_slice()[prev_idx]
                 && let Some(bullet) = prev_utt
+                    .edit_tiers()
                     .main
                     .content
                     .bullet
@@ -2239,8 +2146,9 @@ fn resolve_revisable_prev(
                 prev_hull_end_ms,
                 next_hull_start_ms,
             });
-            if let Line::Utterance(prev_utt) = &mut chat_file.lines.as_mut_slice()[prev_idx]
+            if let Line::Utterance(prev_utt) = &mut chat_file.lines_mut().as_mut_slice()[prev_idx]
                 && let Some(bullet) = prev_utt
+                    .edit_tiers()
                     .main
                     .content
                     .bullet
@@ -2249,8 +2157,9 @@ fn resolve_revisable_prev(
             {
                 bullet.timing.end_ms = prev_hull_end_ms;
             }
-            if let Line::Utterance(next_utt) = &mut chat_file.lines.as_mut_slice()[next_idx]
+            if let Line::Utterance(next_utt) = &mut chat_file.lines_mut().as_mut_slice()[next_idx]
                 && let Some(bullet) = next_utt
+                    .edit_tiers()
                     .main
                     .content
                     .bullet
@@ -2262,8 +2171,9 @@ fn resolve_revisable_prev(
         }
         EndOverlapResolution::InterleavedWords => {
             let mut words_clamped = ClampedWordCounts::default();
-            if let Line::Utterance(prev_utt) = &mut chat_file.lines.as_mut_slice()[prev_idx] {
+            if let Line::Utterance(prev_utt) = &mut chat_file.lines_mut().as_mut_slice()[prev_idx] {
                 if let Some(bullet) = prev_utt
+                    .edit_tiers()
                     .main
                     .content
                     .bullet
@@ -2351,7 +2261,7 @@ fn yield_next_to_kept_end(
     } = facts;
     let next_idx = edge.next_line_idx;
     let kept_end = kept_prev.end_ms();
-    let Line::Utterance(next_utt_ref) = &chat_file.lines.as_slice()[next_idx] else {
+    let Line::Utterance(next_utt_ref) = &chat_file.lines().as_slice()[next_idx] else {
         return;
     };
     let Some(next_end) = next_utt_ref
@@ -2370,7 +2280,7 @@ fn yield_next_to_kept_end(
         earliest_word_timing_start(next_utt_ref),
         file_order_successor_start_ms(chat_file, next_idx),
     );
-    let Line::Utterance(next_utt) = &mut chat_file.lines.as_mut_slice()[next_idx] else {
+    let Line::Utterance(next_utt) = &mut chat_file.lines_mut().as_mut_slice()[next_idx] else {
         return;
     };
     let (strategy, outcome, needs_review, cause) = match yielded {
@@ -2438,8 +2348,8 @@ fn yield_next_to_kept_end(
 /// (backward relative to the previous utterance).  However, if the utterance
 /// also carries a `%wor` tier with the same backward timestamps, the NEXT
 /// re-run will take the complete-`%wor` refresh route
-/// (`AlignRoute::decide` on `has_reusable_wor_timing`,
-/// `fa::refresh_from_complete_wor`), call `refresh_existing_alignment`, and
+/// (`AlignRoute::decide` on complete refresh admission,
+/// `fa::refresh_from_complete_wor`), refresh the selected word slots, and
 /// reconstruct the backward bullet from the stale `%wor` data, reintroducing
 /// the E362 violation.
 ///
@@ -2486,7 +2396,7 @@ pub fn strip_wor_from_monotonicity_stripped_utterances(
         return;
     }
 
-    for (line_idx, line) in chat_file.lines.as_mut_slice().iter_mut().enumerate() {
+    for (line_idx, line) in chat_file.lines_mut().as_mut_slice().iter_mut().enumerate() {
         if !stripped.contains(&line_idx) {
             continue;
         }
@@ -2512,222 +2422,87 @@ pub(super) const E704_TOLERANCE_MS: u64 = 500;
 // Timing stripping helpers
 // ---------------------------------------------------------------------------
 
-/// Strip all timing information from utterance content items.
-///
-/// Removes `InternalBullet` items and clears `inline_bullet` from all words.
-pub fn strip_timing_from_content(items: &mut TierContentItems) {
+/// Remove parser-internal bullets from every container before projection.
+/// Chatter owns the complete group and retrace descent, so cleanup visits
+/// the same structures as the word walker.
+pub(super) fn strip_internal_bullet_tokens(items: &mut TierContentItems) {
     items.retain(|item| !matches!(item, UtteranceContent::InternalBullet(_)));
-
-    for item in items.as_mut_slice().iter_mut() {
-        match item {
-            UtteranceContent::Word(w) => {
-                w.inline_bullet = None;
-            }
-            UtteranceContent::AnnotatedWord(aw) => {
-                aw.inner.inline_bullet = None;
-            }
-            UtteranceContent::ReplacedWord(rw) => {
-                rw.word.inline_bullet = None;
-            }
-            UtteranceContent::Group(g) => {
-                strip_timing_from_bracketed(&mut g.content.content);
-            }
-            UtteranceContent::AnnotatedGroup(ag) => {
-                strip_timing_from_bracketed(&mut ag.inner.content.content);
-            }
-            _ => {}
-        }
+    for item in items.as_mut_slice() {
+        strip_enclosed_bullet_tokens(item.container_mut());
     }
 }
 
-/// Remove parsed internal bullet tokens while preserving `Word.inline_bullet`.
-///
-/// This is used by the cheap rerun path after `%wor` timing is copied back to
-/// main-tier words. Without this cleanup the serializer would emit both the
-/// old parsed bullet tokens and the refreshed word-level bullets.
-fn strip_internal_bullet_tokens(items: &mut TierContentItems) {
-    items.retain(|item| !matches!(item, UtteranceContent::InternalBullet(_)));
-
-    for item in items.as_mut_slice().iter_mut() {
-        match item {
-            UtteranceContent::Group(group) => {
-                strip_internal_bullet_tokens_bracketed(&mut group.content.content);
-            }
-            UtteranceContent::AnnotatedGroup(group) => {
-                strip_internal_bullet_tokens_bracketed(&mut group.inner.content.content);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn strip_internal_bullet_tokens_bracketed(items: &mut BracketedItems) {
-    items.retain(|item| !matches!(item, BracketedItem::InternalBullet(_)));
-
-    for item in items.as_mut_slice().iter_mut() {
-        match item {
-            BracketedItem::AnnotatedGroup(group) => {
-                strip_internal_bullet_tokens_bracketed(&mut group.inner.content.content);
-            }
-            BracketedItem::PhoGroup(group) => {
-                strip_internal_bullet_tokens_bracketed(&mut group.content.content);
-            }
-            BracketedItem::SinGroup(group) => {
-                strip_internal_bullet_tokens_bracketed(&mut group.content.content);
-            }
-            BracketedItem::Quotation(group) => {
-                strip_internal_bullet_tokens_bracketed(&mut group.content.content);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn strip_timing_from_bracketed(items: &mut BracketedItems) {
-    items.retain(|item| !matches!(item, BracketedItem::InternalBullet(_)));
-
-    for item in items.as_mut_slice().iter_mut() {
-        match item {
-            BracketedItem::Word(w) => {
-                w.inline_bullet = None;
-            }
-            BracketedItem::AnnotatedWord(aw) => {
-                aw.inner.inline_bullet = None;
-            }
-            BracketedItem::AnnotatedGroup(ag) => {
-                strip_timing_from_bracketed(&mut ag.inner.content.content);
-            }
-            _ => {}
-        }
+fn strip_enclosed_bullet_tokens(container: Option<ContainerMut<'_>>) {
+    let content = match container {
+        None => return,
+        Some(ContainerMut::Group(group)) => group.into_parts().2,
+        Some(ContainerMut::Retrace(content)) => content,
+    };
+    content
+        .content
+        .retain(|item| !matches!(item, BracketedItem::InternalBullet(_)));
+    for item in content.content.as_mut_slice() {
+        strip_enclosed_bullet_tokens(item.container_mut());
     }
 }
 
 /// Collect a flat timing vector for main-tier Wor-alignable words by aligning
 /// the existing `%wor` tier back onto the main tier.
-fn collect_wor_backed_timings(utterance: &Utterance) -> Option<Vec<Option<WordTiming>>> {
-    const MAX_REUSABLE_WOR_WORD_DURATION_PROPORTION: f64 = 0.4;
-    const MIN_WORDS_FOR_DOMINANCE_CHECK: usize = 3;
-    const MIN_REUSABLE_WOR_WORD_DURATION_MS: u64 = 40;
-
-    let wor = utterance.wor_tier()?;
-    let count_matched = match bind_wor_timing(&utterance.main, Some(wor)) {
+/// Prove lexical correspondence without requiring every slot to be timed.
+pub(super) fn corroborated_wor<'a>(
+    main: &'a talkbank_model::model::MainTier,
+    wor: &'a WorTier,
+) -> Option<talkbank_model::alignment::CorroboratedWorTimings<'a>> {
+    let count_matched = match bind_wor_timing(main, Some(wor)) {
         WorTimingBinding::CountMatched(count_matched) => count_matched,
         WorTimingBinding::Missing(_) | WorTimingBinding::Drifted(_) => return None,
     };
-    let corroborated = match corroborate_wor_timing(count_matched) {
-        WorTimingCorrespondence::Corroborated(corroborated) => corroborated,
-        WorTimingCorrespondence::Uncorroborated(_) => return None,
-    };
-    let complete = match assess_wor_timing_sequence(corroborated) {
-        WorTimingSequence::Complete(complete) => complete,
-        WorTimingSequence::Empty(_) | WorTimingSequence::Rejected(_) => return None,
-    };
-    let timings: Vec<Option<WordTiming>> = complete
-        .slots()
-        .iter()
-        .map(|slot| Some(WordTiming::from_complete_wor_slot(slot)))
-        .collect();
-
-    if timings
-        .iter()
-        .flatten()
-        .any(|span| span.duration_ms() < MIN_REUSABLE_WOR_WORD_DURATION_MS)
-    {
-        return None;
+    match corroborate_wor_timing(count_matched) {
+        WorTimingCorrespondence::Corroborated(slots) => Some(slots),
+        WorTimingCorrespondence::Uncorroborated(_) => None,
     }
-
-    if timings.len() >= MIN_WORDS_FOR_DOMINANCE_CHECK {
-        let mut first_start = None;
-        let mut last_end = None;
-        let mut max_duration_ms = 0u64;
-        for span in timings.iter().flatten() {
-            if first_start.is_none_or(|start| span.start_ms < start) {
-                first_start = Some(span.start_ms);
-            }
-            if last_end.is_none_or(|end| span.end_ms > end) {
-                last_end = Some(span.end_ms);
-            }
-            max_duration_ms = max_duration_ms.max(span.duration_ms());
-        }
-        let utterance_span_ms = last_end?.saturating_sub(first_start?);
-        if utterance_span_ms > 0
-            && (max_duration_ms as f64 / utterance_span_ms as f64)
-                > MAX_REUSABLE_WOR_WORD_DURATION_PROPORTION
-        {
-            return None;
-        }
-    }
-
-    Some(timings)
 }
 
-pub(super) fn collect_wor_backed_span(utterance: &Utterance) -> Option<WordTiming> {
-    let timings = collect_wor_backed_timings(utterance)?;
-    let mut first_start = None;
-    let mut last_end = None;
-    for span in timings.iter().flatten() {
-        if first_start.is_none_or(|start| span.start_ms < start) {
-            first_start = Some(span.start_ms);
-        }
-        if last_end.is_none_or(|end| span.end_ms > end) {
-            last_end = Some(span.end_ms);
-        }
-    }
-    // The extremes of a set of spans: the min and max of other numbers, so it
-    // must not read as measured. `MergedFromParts` is the variant for exactly
-    // this and says so in its own doc.
-    let parts = timings.iter().flatten().count();
-    WordTiming::new(
-        first_start?,
-        last_end?,
-        Origin::MergedFromParts { parts },
-        Origin::MergedFromParts { parts },
-    )
-}
-
-/// Strip timing and %wor from a single utterance, recording the measured
-/// word intervals it removes.
-///
-/// The record is read before anything is removed, over the same words and
-/// in the same per-tier numbering [`clamp_words_within`] visits: every
-/// main-tier word leaf (replaced words at their original), then every `%wor`
-/// word. A word timed on both tiers yields one record per tier, as a clamp
-/// drop does.
-pub(super) fn strip_utterance_timing(utt: &mut Utterance) -> StrippedTiming {
+/// Strip timing and %wor from one utterance. Each numeric removal records
+/// the actual interval it consumes, using the same per-tier word positions
+/// as a clamp. A word timed on both tiers contributes one record per tier.
+pub(super) fn strip_utterance_timing(utterance: &mut Utterance) -> StrippedTiming {
     let mut words_dropped = Vec::new();
-    let mut main_word_idx = 0usize;
-    walk_words(&utt.main.content.content, None, &mut |leaf| {
+    let mut main_word_idx = 0;
+    let content = &mut utterance.edit_tiers().main.content;
+    content.bullet = None;
+    strip_internal_bullet_tokens(&mut content.content);
+    walk_words_mut(content.content.as_mut_slice(), None, &mut |leaf| {
         let word = match leaf {
-            WordItem::Word(word) => word,
-            WordItem::ReplacedWord(replaced) => &replaced.word,
-            WordItem::Separator(_) => return,
+            WordItemMut::Word(word) => word,
+            WordItemMut::ReplacedWord(replaced) => &mut replaced.word,
+            WordItemMut::Separator(_) => return,
         };
-        if let Some(measured) = super::get_word_timing(word) {
+        if let Some(bullet) = word.inline_bullet.take() {
             words_dropped.push(DroppedWordTiming {
                 word_index: main_word_idx,
                 tier: WordTier::MainTier,
-                measured,
+                measured: TimeSpan::new(bullet.timing.start_ms, bullet.timing.end_ms),
             });
         }
         main_word_idx += 1;
     });
-    if let Some(wor) = utt.wor_tier() {
-        for (wor_word_idx, word) in wor.words().enumerate() {
+
+    utterance.edit_tiers().dependent_tiers.retain(|entry| {
+        let DependentTier::Wor(wor) = &entry.tier else {
+            return true;
+        };
+        for (word_index, word) in wor.words().enumerate() {
             if let Some(measured) = super::get_word_timing(word) {
                 words_dropped.push(DroppedWordTiming {
-                    word_index: wor_word_idx,
+                    word_index,
                     tier: WordTier::Wor,
                     measured,
                 });
             }
         }
-    }
-
-    utt.main.content.bullet = None;
-    strip_timing_from_content(&mut utt.main.content.content);
-    // Remove %wor tiers.
-    utt.dependent_tiers
-        .retain(|t| !matches!(t.tier, DependentTier::Wor(_)));
+        false
+    });
     StrippedTiming { words_dropped }
 }
 
@@ -2768,6 +2543,15 @@ pub struct FaDecisions {
 pub struct WrittenFaDecisions {
     records: Vec<batchalign_transform::decisions::DecisionRecord>,
     timing_effects: Vec<MonotonicityEffect>,
+    kept_word_cuts: KeptWordCuts,
+    origins: WrittenBoundaryOrigins,
+}
+
+pub(crate) struct RetainedFaDecisions {
+    pub(crate) records: Vec<batchalign_transform::decisions::DecisionRecord>,
+    pub(crate) timing_effects: Vec<MonotonicityEffect>,
+    pub(crate) kept_word_cuts: KeptWordCuts,
+    pub(crate) origins: WrittenBoundaryOrigins,
 }
 
 impl WrittenFaDecisions {
@@ -2779,6 +2563,16 @@ impl WrittenFaDecisions {
         Vec<MonotonicityEffect>,
     ) {
         (self.records, self.timing_effects)
+    }
+
+    /// Consume all effects retained for the production writer.
+    pub(crate) fn into_retained(self) -> RetainedFaDecisions {
+        RetainedFaDecisions {
+            records: self.records,
+            timing_effects: self.timing_effects,
+            kept_word_cuts: self.kept_word_cuts,
+            origins: self.origins,
+        }
     }
 }
 
@@ -2805,13 +2599,7 @@ impl FaDecisions {
     }
 
     /// The records and numeric timing effects in the order they must appear.
-    #[must_use]
-    fn into_parts(
-        self,
-    ) -> (
-        Vec<batchalign_transform::decisions::DecisionRecord>,
-        Vec<MonotonicityEffect>,
-    ) {
+    fn into_written(self) -> WrittenFaDecisions {
         let Self {
             rescue,
             grouping,
@@ -2821,10 +2609,12 @@ impl FaDecisions {
                         FaOrdered {
                             postprocess,
                             monotonicity,
+                            origins,
                         },
                     repair,
                     repair_stats: _,
                     kept_bullets: _,
+                    kept_word_cuts,
                 },
         } = self;
         let (monotonicity, timing_effects) = monotonicity.into_parts();
@@ -2836,7 +2626,12 @@ impl FaDecisions {
         records.extend(postprocess);
         records.extend(repair);
         records.extend(monotonicity);
-        (records, timing_effects)
+        WrittenFaDecisions {
+            records,
+            timing_effects,
+            kept_word_cuts,
+            origins,
+        }
     }
 }
 
@@ -2853,10 +2648,6 @@ pub fn retain_decision_evidence(
     chat_file: &mut ChatFile,
     decisions: FaDecisions,
 ) -> WrittenFaDecisions {
-    let (records, timing_effects) = decisions.into_parts();
     batchalign_transform::decisions::strip_decision_tiers(chat_file);
-    WrittenFaDecisions {
-        records,
-        timing_effects,
-    }
+    decisions.into_written()
 }

@@ -1003,6 +1003,7 @@ pub(crate) struct RevAsrEvidenceTrace {
     cache_outcome: RevAsrEvidenceCacheOutcome,
     transcript_fidelity: RevTranscriptFidelity,
     projection_revision: RevAsrProjectionRevision,
+    provider_transcript_blake3: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1019,49 +1020,28 @@ struct RevAsrEvidenceTraceSeed {
 }
 
 impl RevAsrEvidenceTraceSeed {
-    const fn finish(
+    fn finish(
         self,
         cache_outcome: RevAsrEvidenceCacheOutcome,
-        transcript_fidelity: RevTranscriptFidelity,
+        transcript: &RevTranscriptEvidence,
         projection_revision: RevAsrProjectionRevision,
     ) -> RevAsrEvidenceTrace {
         RevAsrEvidenceTrace {
             request: self,
             cache_outcome,
-            transcript_fidelity,
+            transcript_fidelity: transcript.fidelity(),
             projection_revision,
+            provider_transcript_blake3: transcript
+                .exact_provider_json()
+                .map(|json| blake3::hash(json.as_bytes()).to_hex().to_string()),
         }
     }
-}
-
-/// Stable meaning of a Rev projection, excluding only how its evidence was
-/// obtained for this run.
-///
-/// A cold inference and a durable replay should compare equal here while
-/// retaining distinct causal receipts in [`RevAsrEvidenceTrace`]. Borrowing
-/// the request identity prevents tests and callers from manufacturing a second,
-/// subtly divergent trace-shaped record.
-#[cfg(test)]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct RevAsrEvidenceSemanticProjection<'a> {
-    request: &'a RevAsrEvidenceTraceSeed,
-    transcript_fidelity: RevTranscriptFidelity,
-    projection_revision: RevAsrProjectionRevision,
 }
 
 impl RevAsrEvidenceTrace {
     #[cfg(test)]
     pub(crate) const fn cache_outcome(&self) -> RevAsrEvidenceCacheOutcome {
         self.cache_outcome
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn semantic_projection(&self) -> RevAsrEvidenceSemanticProjection<'_> {
-        RevAsrEvidenceSemanticProjection {
-            request: &self.request,
-            transcript_fidelity: self.transcript_fidelity,
-            projection_revision: self.projection_revision,
-        }
     }
 }
 
@@ -1390,7 +1370,7 @@ impl RevAsrEvidenceResolution {
     ) -> RevAsrEvidenceTrace {
         self.trace_seed.clone().finish(
             self.cache_outcome(),
-            self.evidence.transcript_evidence().fidelity(),
+            self.evidence.transcript_evidence(),
             projection_revision,
         )
     }

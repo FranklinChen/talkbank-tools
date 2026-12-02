@@ -271,6 +271,60 @@ export type UnusableAnchorsTrace = "no_reliable_anchors" | "anchors_refused" | "
 export const UnusableAnchorsTrace: Schema.Codec<UnusableAnchorsTrace> = Schema.Literals(["no_reliable_anchors", "anchors_refused", "anchors_describe_other_words", "no_interior_cut"]).annotate({
   "identifier": "UnusableAnchorsTrace"
 });
+export type KeptFitBoundTrace = {
+  readonly "end_ms": number;
+  readonly "kind": "extent";
+  readonly "start_ms": number;
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "at_ms": number;
+  readonly "kind": "empty";
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "kind": "absent";
+} & {
+  readonly [x: string]: Schema.Json;
+};
+export const KeptFitBoundTrace: Schema.Codec<KeptFitBoundTrace> = Schema.Union([Schema.StructWithRest(Schema.Struct({
+  "end_ms": Schema.Number.annotate({
+    "format": "int64"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "kind": Schema.Literal("extent"),
+  "start_ms": Schema.Number.annotate({
+    "format": "int64"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "at_ms": Schema.Number.annotate({
+    "format": "int64"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "kind": Schema.Literal("empty")
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "kind": Schema.Literal("absent")
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))])], {
+  mode: "oneOf"
+}).annotate({
+  "identifier": "KeptFitBoundTrace"
+});
 export type WordTierTrace = "main_tier" | "wor";
 export const WordTierTrace: Schema.Codec<WordTierTrace> = Schema.Literals(["main_tier", "wor"]).annotate({
   "identifier": "WordTierTrace"
@@ -1107,6 +1161,11 @@ export const FaResourceConstraintV2: Schema.Codec<FaResourceConstraintV2> = Sche
   "identifier": "FaResourceConstraintV2"
 });
 export type RemovalEffectTrace = {
+  readonly "bound": KeptFitBoundTrace;
+  readonly "kind": "kept_bullet_fit";
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
   readonly "following_line_idx": number;
   readonly "following_speaker": string;
   readonly "following_start_ms": number;
@@ -1160,6 +1219,11 @@ export type RemovalEffectTrace = {
   readonly [x: string]: Schema.Json;
 };
 export const RemovalEffectTrace: Schema.Codec<RemovalEffectTrace> = Schema.Union([Schema.StructWithRest(Schema.Struct({
+  "bound": KeptFitBoundTrace,
+  "kind": Schema.Literal("kept_bullet_fit")
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
   "following_line_idx": Schema.Int.check(Schema.isGreaterThanOrEqualTo(0).annotate({
     "expected": "a value greater than or equal to 0"
   })),

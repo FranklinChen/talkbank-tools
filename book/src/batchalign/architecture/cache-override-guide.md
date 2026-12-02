@@ -48,11 +48,11 @@ run on every invocation.
 | Word extraction per group | Outside (pre-cache) | `fa/mod.rs` |
 | Cache key: `BLAKE3(audio_identity \| start_ms \| end_ms \| text \| text_mode \| engine)` | Boundary | `chat_ops/fa/mod.rs` |
 | Whisper/Wave2Vec inference → `Vec<Option<WordTiming>>` | **Inside** | Python `fa.py` |
-| `postprocess_utterance_timings()` | Outside | `fa/postprocess.rs` |
+| `ProjectedUtterance::finish` | Outside | `chat_ops/fa/postprocess.rs` |
 | - `WordGapHealing::Heal` (explicit opt-in): backward end-time propagation, bounded by plausibility caps | Outside | `fa/postprocess.rs` |
 | - `WordGapHealing::PreserveMeasured` (default): leave each word's end alone | Outside | `fa/postprocess.rs` |
 | - Clamp to utterance bullet range | Outside | `fa/postprocess.rs` |
-| `update_utterance_bullet()` (overwrite UTR hints; union with authoritative) | Outside | `fa/orchestrate.rs` |
+| `update_utterance_bullet_with_boundary_policy()` (overwrite UTR hints; union with authoritative) | Outside | `chat_ops/fa/bullet_extent.rs` |
 | %wor tier generation | Outside | `fa/orchestrate.rs` |
 | E362/E704 enforcement | Outside | validation layer |
 
@@ -151,6 +151,14 @@ that can authorize a provider call. FA and the older normalized UTR cache may
 recompute unreadable derived entries in ordinary use, but
 `--require-media-cache` refuses any unresolved inference group. A deliberate
 `--override-media-cache` is the explicit operator decision to replace evidence.
+
+For onset-only FA replies with a tighter decoded terminal limit, raw schema
+3 stores that limit relative to the nominal request. Its derived schema 3
+timing stores the corresponding end on the terminal word, including when
+the initial interval fits. Replay re-admits the bound before projection or
+repair. Earlier derived rows with a decoded clamp recover its bound from
+that clamp's origin. Older evidence without a decode observation uses the
+nominal limit. The FA cache override can obtain a decoded limit for such a request.
 
 ## Deployment Checklist
 

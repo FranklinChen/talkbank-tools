@@ -5,6 +5,98 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- BA3 now uses Chatter 0.35. What users see change:
+  - Chatter 0.35 refuses some transcripts that 0.34 accepted, and BA3
+    refuses them too, before any work: an old-style `@Media: name, missing`
+    (write `@Media: name, audio, missing`), an empty or unreadable
+    `@Languages:` line, an empty `@Participants:` line, an utterance that is
+    only a terminator, timed utterances without an `@Media` header, and an
+    `@s:` marker that repeats the language already in force. Each is
+    reported with Chatter's own error code.
+  - When a command's output fails its final check, the findings are
+    Chatter's coded ones. A lost terminator, for example, is reported as
+    E305 instead of "lost its terminator". The check itself is unchanged in
+    strength: every rule BA3's own output check applied is one of Chatter's.
+  - `morphotag`: when Chatter refuses the lemma a model gave for a word (it
+    holds characters a `%mor` stem cannot), that utterance is left without
+    `%mor` and `%gra`, with the reason recorded, instead of being written
+    with a rewritten lemma. A sentence-final mark the model analysed as a
+    word is refused the same way, and so is a lemma that cleans to nothing
+    (reported as Chatter's "a %mor stem cannot be empty").
+  - `transcribe`: a record BA3 would write as a `%com` line (a dropped token,
+    a window seam) whose text cannot be written as `%com` text fails the
+    file with a named error instead of writing a malformed tier.
+  - `batchalign3 models prep` skips a CHAT file that does not parse without
+    errors and logs a warning naming it.
+  - `batchalign3 eval l2-morphotag` refuses a CHAT file that does not parse
+    without errors, naming the file and the number of errors.
+  - `batchalign3 eval utseg-replay` admits its input through the same
+    complete validation `utseg` applies to its own input, so it refuses
+    exactly what `utseg` would refuse; the retained output must parse
+    without errors. A refusal names the file and the line of each finding,
+    and a parser that kept a recovery without reporting it is reported as a
+    tool fault (exit 6), not as invalid input (exit 2).
+  - A transcript whose validation Chatter could not complete (incomplete
+    parse provenance with no error to show for it) is now reported as an
+    internal fault (HTTP 500, failure category `System`, CLI exit 6), as
+    Chatter itself reports it, instead of "the input transcript is not valid
+    CHAT". `eval utr-alignment` names the refused file in its message.
+  - `batchalign3 merge-verify` refuses a session whose review note cannot be
+    written as `%com` text, naming the session.
+
+- `align --debug-dir` writes forced-alignment evidence schema 14. A record
+  omits `engine_version` when no worker ran (a transcript-only `%wor`
+  refresh or a passed-through file), and records two new facts: the word
+  intervals the kept main-bullet fit removed, with the kept bound, and the
+  end of the decoded audio as a clamp bound. A reader of schema 13 must be
+  updated to read these files.
+
+- `align --word-gaps heal` stops at an untimed spoken word. An earlier
+  word keeps its end even when a later onset or the utterance end is known.
+
+- `align` can refresh a fully timed `%wor` tier or pass through a `NoAlign`
+  transcript even when model workers cannot start. The refresh stamp names
+  the transcript as its timing source and omits worker identity.
+
+- `align` reports when timing is still missing after the kept main-bullet
+  fit dropped a matching `%wor` interval. The diagnostic names the supplied
+  bound and the interval BA3 discarded.
+
+- `align --debug-dir` records the word intervals shortened or dropped when
+  fitting timing to kept main bullets, including the exact prior and kept
+  endpoints for each trim.
+
+- `align --before` checks a prior `%wor` tier before replacing submitted
+  timing. If the prior is missing or rejected, usable submitted timing can
+  still be reused. Debug evidence lists the prior tiers actually adopted.
+
+- `align` carries refreshed `%wor` timing through preparation and dispatch
+  in one snapshot. Groups covered by that snapshot skip candidate-cache reads.
+
+- `align` retains every admitted `%wor` interval when refreshing a compound
+  filler. If a split recovers usable intervals but the host cannot fit the
+  remaining requests, the file keeps that timing and reports the unaligned
+  ranges. Cached intervals outside their request count as misses.
+
+- With gap healing, a compound filler retains the producing audio limit for
+  each edge, even when its parts came from separate alignment requests.
+  Adjusting a shared boundary requires both producing requests to allow the
+  move, so a rejected adjustment cannot shorten the neighbouring word.
+
+- Bullet repair reports speaker streams in a stable order. When BA3
+  withdraws an utterance's timing, it removes nested word intervals as well
+  so subsequent passes cannot use them as timing evidence.
+
+- `align` resolves utterance locations once during injection and writes the
+  affected `%wor` tiers in a single forward pass after timing repair. Each
+  resolved group carries its own answer through projection.
+
+- `align --debug-dir` records the final written `%wor` intervals, the input
+  and stamped output CHAT digests, and the writer build. Incremental runs
+  include the digest of any prior CHAT they actually compared. BA3 publishes
+  the sidecar after writing its companion CHAT and reports a persistence error
+  if either write fails.
+
 - Generated CHAT comments follow the media declaration. Reprocessing repairs
   adjacent BA3 stamps and ASR warnings left before `@Media` by earlier builds.
 

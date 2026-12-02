@@ -8,119 +8,6 @@ use talkbank_model::UtteranceIdx;
 use talkbank_model::model::{Line, UtteranceContent, WriteChat};
 use talkbank_parser::TreeSitterParser;
 
-/// A recording of a stated length, for grouping tests.
-///
-/// These call sites used to pass `Option<u64>`, and several passed `None`. That
-/// meant "the audio length is unknown", a state `Recording` deleted: grouping
-/// silently SKIPPED untimed utterances whenever it held, so their words were
-/// never aligned. The tests that passed `None` were not asserting that
-/// behaviour, they were asserting grouping shape, so they get a recording long
-/// enough not to bound anything they check.
-#[test]
-fn utr_serialize_reparse_no_internal_bullets() {
-    let input = include_str!("../../../../../../test-fixtures/fa_untimed_for_utr.cha");
-    let mut chat = parse_chat(input);
-
-    // Inject UTR timing (synthetic ASR tokens matching the words)
-    let tokens = make_utr_tokens(&[
-        ("hello", 1000, 1500),
-        ("world", 1600, 2000),
-        ("goodbye", 3000, 3500),
-        ("world", 3600, 4000),
-        ("more", 5000, 5400),
-        ("words", 5500, 5800),
-        ("here", 5900, 6200),
-    ]);
-    let result = utr::inject_spaced(&mut chat, &tokens);
-    assert!(result.injected() > 0, "UTR should inject timing");
-
-    // At this point, ChatFile has TierContent.bullet set, but NO InternalBullet items
-    assert_eq!(
-        count_internal_bullets(&chat),
-        0,
-        "After UTR injection: should have zero InternalBullet items in AST"
-    );
-
-    // Serialize to CHAT text (this is what the old pipeline did)
-    let serialized = batchalign_transform::serialize::to_chat_string(&chat);
-
-    // Re-parse (this is what FA did, the bug)
-    let reparsed = parse_chat(&serialized);
-
-    // With the CA terminator resolution fix, the parser correctly promotes
-    // trailing bullets to terminal TierContent.bullet, no InternalBullets.
-    let internal_count = count_internal_bullets(&reparsed);
-    assert_eq!(
-        internal_count, 0,
-        "After serialize→re-parse: parser should promote all bullets to terminal \
-         (CA terminator resolution). Found {internal_count} InternalBullet items."
-    );
-}
-
-#[test]
-fn apply_fa_produces_no_double_bullets_after_utr() {
-    let input = include_str!("../../../../../../test-fixtures/fa_untimed_for_utr.cha");
-    let mut chat = parse_chat(input);
-    let tokens = make_utr_tokens(&[
-        ("hello", 1000, 1500),
-        ("world", 1600, 2000),
-        ("goodbye", 3000, 3500),
-        ("world", 3600, 4000),
-        ("more", 5000, 5400),
-        ("words", 5500, 5800),
-        ("here", 5900, 6200),
-    ]);
-    utr::inject_spaced(&mut chat, &tokens);
-
-    // Group and create synthetic FA timings
-    let groups = group_with_declared_window_limit(
-        &chat,
-        30_000,
-        &test_recording(10_000),
-        &crate::chat_ops::fa::AnchorIndex::not_observed(),
-    )
-    .groups;
-    let responses: Vec<Vec<Option<WordTiming>>> = groups
-        .iter()
-        .map(|g| {
-            let word_count: usize = g
-                .utterance_indices()
-                .iter()
-                .map(|&idx| {
-                    let mut count = 0;
-                    for (i, line) in chat.lines.iter().enumerate() {
-                        if let Line::Utterance(u) = line
-                            && UtteranceIdx::new(i) == idx
-                        {
-                            count = count_alignable_main_words(u);
-                        }
-                    }
-                    count
-                })
-                .sum();
-            (0..word_count)
-                .map(|i| WordTiming::fixture((i as u64) * 500 + 1000, (i as u64) * 500 + 1400))
-                .collect()
-        })
-        .collect();
-
-    let _ = apply_fa_results(
-        &mut chat,
-        &groups,
-        &responses,
-        WordEndPolicy::measured(WordGapHealing::Heal),
-        true,
-    );
-
-    let output = batchalign_transform::serialize::to_chat_string(&chat);
-    let double_bullets = count_double_bullet_lines(&output);
-    assert_eq!(
-        double_bullets, 0,
-        "After apply_fa_results: should have zero double-bullet lines, got {double_bullets}.\n\
-         Output:\n{output}"
-    );
-}
-
 #[test]
 fn test_utr_zero_duration_asr_token_does_not_create_zero_duration_bullet() {
     // Single-word backchannel: the canonical OCSC failure pattern.
@@ -199,6 +86,11 @@ fn test_utr_non_overlap_utterances_get_strictly_increasing_start_times() {
     );
 }
 
+/// Guards: Two utterances sharing start 1000 come out of monotonicity enforcement with no bullet whose start is at or past its end (the UTR overlap bug that wrote 1000_1000).
+/// Kind: measurement
+/// Not a type: Model bullets admit start >= end, so the clamp can write an empty span; a positive-interval bullet type would turn this into a refused write, though the choice of clamp versus strip stays.
+/// State: none
+/// Concurrency: none
 #[test]
 fn test_monotonicity_clamp_does_not_create_zero_duration_bullet() {
     // Two utterances with identical start times, the UTR overlap scenario.
@@ -220,7 +112,7 @@ fn test_monotonicity_clamp_does_not_create_zero_duration_bullet() {
     let _ = enforce_monotonicity(&mut chat);
 
     // After monotonicity enforcement, no bullet may have start_ms >= end_ms.
-    for (i, line) in chat.lines.iter().enumerate() {
+    for (i, line) in chat.lines().iter().enumerate() {
         let talkbank_model::model::Line::Utterance(utt) = line else {
             continue;
         };

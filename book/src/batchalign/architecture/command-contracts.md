@@ -11,10 +11,10 @@ accept a defective generated tier only when its actual selected plan discards
 and regenerates that tier. Being uninterested in a field is not an exemption:
 preserved headers, timing and dependent tiers still belong to the output.
 
-Legacy `ValidityLevel` checks are limited workflow checks, not certificates of
-full CHAT validity. In particular, `StructurallyComplete` and `MainTierValid`
-do not run every main-tier, header, timing or alignment rule. Raising a level
-does not implement complete admission.
+Chatter 0.35 removed the limited workflow checks (`ValidityLevel`,
+`validate_to_level`, `validate_output`). Admission and output checking are
+both Chatter's complete rules; BA3 adds only the completion and preservation
+findings it alone can make.
 
 ## Required command policy
 
@@ -59,8 +59,15 @@ capability.
 
 Admission precedes payload collection and the dummy/no-payload pass-through
 branches. Batch refusal keeps the producing failure category even if another
-file's inference fails. The admitted document is stored with its payload slice;
-editing consumes the immutable Chatter proof with `into_unchecked`.
+file's inference fails. The admitted document is stored with its payload slice.
+Application consumes the admitted document, without a copy, through the hook
+shape its command needs (`TextBatchApply`): an in-place stage (translate)
+edits the released model, and a splitting stage (utseg) plans its splits from
+the document's own error-free utterances, since Chatter 0.35's split plans
+take only an `ErrorFreeUtterance`, and then rebuilds the document's lines
+(`PlannedSplits`, `splice_utterances`). A localized diagnosis keeps the
+admission of the document without its held-out utterances for the same
+purpose, and owns the mapping between the two (`LocalizedDiagnosis::split`).
 
 The separate `coref` pipeline uses the same full retained-input admission before
 the dummy and non-English pass-through branches. Each pending request owns its
@@ -155,7 +162,7 @@ reported `diagnosed`. See
 Chatter's immutable checked-construction payload, with complete rules and tier
 alignment. Applied analysis adds the command's completion checks; comparison
 adds preservation checks. Neither preservation nor declined analysis can waive
-CHAT validity, and callers cannot select an output `ValidityLevel`.
+CHAT validity, and callers cannot select a weaker output check.
 
 Unchanged output instead retains `AdmittedSourceChat`: original bytes and the
 immutable model from that exact admitted parse. Independently supplied text

@@ -251,7 +251,18 @@ async fn process_asr_with_prechat_segmentation<P: TranscribePlan>(
             asr_postprocess::AsrTextLanguage::CodeSwitched { primary: &lang_str }
         }
     };
-    let project_speakers = |chunks| -> Result<ProjectedSpeechChunks, ServerError> {
+    let debug_source = ctx.debug_source();
+    let project_speakers = |mut chunks: Vec<asr_postprocess::PreparedMonologueChunk>|
+     -> Result<ProjectedSpeechChunks, ServerError> {
+        if ctx.dumper.is_enabled() && !P::REPLAY {
+            for (chunk, prepared) in chunks.iter_mut().enumerate() {
+                for (word, token) in prepared.words.iter_mut().enumerate() {
+                    token.ancestry = asr_postprocess::PreparedTokenAncestry::original(
+                        asr_postprocess::PreparedTokenAddress::new(chunk, word),
+                    );
+                }
+            }
+        }
         let Some(segments) = ctx.speaker_segments.as_deref() else {
             return Ok(ProjectedSpeechChunks {
                 chunks,
@@ -276,7 +287,7 @@ async fn process_asr_with_prechat_segmentation<P: TranscribePlan>(
         let admitted = projection.admit(SpeakerProjectionPolicy::BestEffortWithReviewEvidenceV1);
         ctx.dumper
             .dump_speaker_projection(
-                ctx.audio_path.to_string_lossy().as_ref(),
+                debug_source.as_ref(),
                 admitted.evidence(),
             )
             .map_err(|error| {
@@ -315,7 +326,7 @@ async fn process_asr_with_prechat_segmentation<P: TranscribePlan>(
     let (prepared_chunks, abbreviations) =
         resolve_abbreviations(ctx.opts.merge_abbrev, projected_chunks);
 
-    let Some(pre_chat_policy) = ctx.utseg_execution.pre_chat_policy() else {
+    let Some(pre_chat_policy) = ctx.utseg.execution.pre_chat_policy() else {
         return Ok(PostprocessedSpeech {
             utterances: punctuation_utterances(
                 prepared_chunks,
@@ -378,8 +389,9 @@ async fn process_asr_with_prechat_segmentation<P: TranscribePlan>(
         &predictions,
     )
     .map_err(|error| ServerError::Validation(error.to_string()))?;
-    ctx.utseg_evidence_sink
-        .write(ctx.audio_path.to_string_lossy().as_ref(), &evidence)
+    ctx.utseg
+        .evidence_sink
+        .write(ctx.debug_source().as_ref(), &evidence)
         .map_err(|error| {
             ServerError::Persistence(format!(
                 "could not retain requested pre-CHAT utseg evidence for {}: {error}",
@@ -558,7 +570,7 @@ mod prechat_segmentation_tests {
             let built = batchalign_transform::build_chat::build_chat(transcript.description)
                 .expect("CHAT builds")
                 .into_file();
-            batchalign_transform::serialize::to_chat_string(&built)
+            built.unvalidated_text().into_unvalidated_string()
         }
     }
 

@@ -39,8 +39,8 @@ use batchalign_transform::morphosyntax::{
     clear_morphosyntax, collect_payloads, declared_languages, inject_results,
     parse_raw_stanza_output,
 };
-use talkbank_model::model::{LanguageCode, WriteChat};
-use talkbank_model::{ChatFile, ErrorCollector};
+use talkbank_model::ChatFile;
+use talkbank_model::model::LanguageCode;
 use talkbank_parser::TreeSitterParser;
 
 type Error = Box<dyn std::error::Error>;
@@ -137,17 +137,17 @@ impl Command {
 /// `morphotag` clears them.
 fn read_cleared(parser: &TreeSitterParser, path: &Path) -> Result<ChatFile, Error> {
     let text = std::fs::read_to_string(path)?;
-    let errors = ErrorCollector::new();
-    let mut chat = parser.parse_chat_file_streaming(&text, &errors);
-    let diagnostics = errors.into_vec();
-    if !diagnostics.is_empty() {
-        return Err(format!(
-            "{}: {} parse diagnostics",
-            path.display(),
-            diagnostics.len()
-        )
-        .into());
-    }
+    let mut chat = match batchalign_transform::parse::parse_strict(parser, &text) {
+        Ok(admitted) => admitted.into_document(),
+        Err(diagnostics) => {
+            return Err(format!(
+                "{}: {} parse diagnostics",
+                path.display(),
+                diagnostics.len()
+            )
+            .into());
+        }
+    };
     clear_morphosyntax(&mut chat);
     Ok(chat)
 }
@@ -248,7 +248,8 @@ fn render_file(
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&target, chat.to_chat_string())?;
+    // A harness rendering for comparison, not a validated output.
+    std::fs::write(&target, chat.unvalidated_text().into_unvalidated_string())?;
     Ok(FileOutcome::Rendered)
 }
 

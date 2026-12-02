@@ -74,7 +74,7 @@ pub fn strip_off_record_timing(chat_file: &mut ChatFile) -> StrippedOffRecordTim
         bullets: 0,
         timed_utterances: 0,
     };
-    for line in &mut chat_file.lines {
+    for line in chat_file.lines_mut() {
         let Line::Utterance(utterance) = line else {
             continue;
         };
@@ -132,9 +132,7 @@ fn carries_timing(utterance: &Utterance) -> bool {
         || utterance
             .wor_tier()
             .is_some_and(|tier| tier.words().any(|word| word.inline_bullet.is_some()))
-        || super::collect_existing_fa_word_timings(utterance)
-            .iter()
-            .any(Option::is_some)
+        || super::has_existing_fa_word_timing(utterance)
 }
 
 #[cfg(test)]
@@ -146,14 +144,14 @@ mod tests {
             "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tMOT Mother\n\
              @ID:\teng|test|MOT|||||Mother|||\n@Media:\ttest, audio\n{body}@End\n"
         );
-        let (file, errors) =
-            batchalign_transform::parse::parse_lenient(&crate::chat_parser(), &text);
-        assert!(errors.is_empty(), "{errors:?}");
-        file
+        talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+            crate::chat_parser().parse_chat_file(&text),
+        )
+        .into_document()
     }
 
     fn presences(file: &ChatFile) -> Vec<RecordingPresence> {
-        file.lines
+        file.lines()
             .iter()
             .filter_map(|line| match line {
                 Line::Utterance(utterance) => Some(RecordingPresence::of(utterance)),
@@ -186,6 +184,11 @@ mod tests {
 
     /// Admission strips a diary note's bullet, word timing and `%wor`, and
     /// leaves every other utterance's timing exactly as it was.
+    /// Guards: The diary note loses working and written timing while adjacent speech retains both tiers.
+    /// Kind: transcript
+    /// Not a type: Parsed source can carry timing on the note and the stripping operation must edit only its own slots.
+    /// State: Authored CHAT with timed speech and a timed note passes the production exclusion transform.
+    /// Concurrency: The source document belongs to this fixture.
     #[test]
     fn stripping_removes_all_timing_from_an_off_record_utterance_only() {
         let mut file = utterances(
@@ -199,7 +202,7 @@ mod tests {
             Some(crate::error::OffRecordTiming::BulletNotKept)
         );
         let utterances: Vec<&Utterance> = file
-            .lines
+            .lines()
             .iter()
             .filter_map(|line| match line {
                 Line::Utterance(utterance) => Some(utterance.as_ref()),
@@ -210,9 +213,6 @@ mod tests {
         assert!(utterances[0].wor_tier().is_some());
         assert!(utterances[1].main.content.bullet.is_none());
         assert!(utterances[1].wor_tier().is_none());
-        assert_eq!(
-            super::super::collect_existing_fa_word_timings(utterances[1]),
-            [None, None, None]
-        );
+        assert!(!super::super::has_existing_fa_word_timing(utterances[1]));
     }
 }

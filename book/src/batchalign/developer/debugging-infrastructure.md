@@ -78,7 +78,7 @@ server does not copy the resulting files back to the client.
 | `{stem}_fa_input.cha` | Align | CHAT before FA | `dump_fa_grouping` (writes `_fa_input.cha`) |
 | `{stem}_fa_grouping.json` | Align | FA group structure | `dump_fa_grouping` |
 | `{stem}_fa_group_{n}.json` | Align | Per-group FA timings | `dump_fa_group_result` |
-| `{stem}_fa_evidence.json` | Align | Versioned group source/cache identity, pre-injection timing score/provenance, and typed post-inference decisions; fail-closed when requested | `dump_fa_evidence` |
+| `{stem}_fa_evidence.json` | Align | Versioned group source/cache identity, pre-injection timing score/provenance, and typed post-inference decisions; fail-closed when requested | `dump_retained_fa_evidence` |
 | `{identity}_rev_evidence.json` | Rev transcribe / align UTR | Versioned provider-media/request/cache/projection identity; collision-resistant and fail-closed | `dump_rev_evidence` |
 | `{stem}_asr_response.json` | Transcribe | Raw ASR output | `dump_asr_response` |
 | `{stem}_post_asr.cha` | Transcribe | CHAT after ASR assembly | `dump_post_asr_chat` |

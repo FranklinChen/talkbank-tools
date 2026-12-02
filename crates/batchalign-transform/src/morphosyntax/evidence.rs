@@ -14,7 +14,7 @@
 
 use talkbank_model::WriteChat;
 use talkbank_model::alignment::helpers::{
-    ContentItem, TierDomain, counts_for_tier, is_tag_marker_separator, walk_content,
+    ContentItem, TierDomain, TierWord, is_tag_marker_separator, walk_content,
 };
 use talkbank_model::model::UtteranceContent;
 use talkbank_transform::extract::ExtractedWord;
@@ -110,6 +110,9 @@ impl UtteranceEvidence {
             | ContentItem::NonvocalBegin(_)
             | ContentItem::NonvocalEnd(_)
             | ContentItem::NonvocalSimple(_) => {}
+            // Unreadable material holds no word, and the extractor yields
+            // none for it; it is a break like any non-word.
+            ContentItem::Unreadable(_) => placer.pending_break = true,
         });
         // The utterance edge follows the last payload word only if nothing
         // word-like came after it.
@@ -164,10 +167,11 @@ enum Kept<'a> {
 
 impl<'a> Kept<'a> {
     fn from_word(word: &'a talkbank_model::model::Word) -> Self {
-        if counts_for_tier(word, TierDomain::Mor) {
-            Self::Word(word.cleaned_text())
-        } else {
-            Self::Dropped
+        // The admitted spelling is the one the extractor sent to Stanza, so
+        // the word and its text come from one admission, never two reads.
+        match TierWord::admit(word, TierDomain::Mor) {
+            Some(admitted) => Self::Word(admitted.text().as_str()),
+            None => Self::Dropped,
         }
     }
 }
@@ -237,7 +241,6 @@ mod tests {
     use talkbank_model::alignment::helpers::PositionalDomain;
     use talkbank_model::model::Line;
     use talkbank_parser::TreeSitterParser;
-    use talkbank_parser_tests::test_error::ParseProductTestExt;
 
     fn evidence_for(main_tier: &str) -> (Vec<String>, UtteranceEvidence) {
         let chat = format!(
@@ -245,9 +248,11 @@ mod tests {
              @ID:\teng|test|MOT|||||Mother|||\n@ID:\teng|test|CHI|||||Target_Child|||\n{main_tier}\n@End\n"
         );
         let parser = TreeSitterParser::new().expect("parser builds");
-        let file = parser.parse_chat_file(&chat).expect_built();
+        let file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(&chat))
+            .expect("fixture parses without errors")
+            .into_document();
         let utt = file
-            .lines
+            .lines()
             .as_slice()
             .iter()
             .find_map(|l| match l {

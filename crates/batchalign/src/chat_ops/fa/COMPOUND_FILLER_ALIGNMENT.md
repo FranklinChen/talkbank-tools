@@ -1,7 +1,10 @@
 # Compound Filler Alignment
 
-**Status:** In progress
-**Last updated:** 2026-05-01 09:47 EDT
+**Status:** Historical. The function and file names below are those of
+May 2026; several have since been renamed or removed. For the current
+behaviour read the align developer page in the book and
+`chat_ops/fa/wor_refresh.rs`, which writes one interval per `%wor` slot.
+**Last updated:** 2026-12-01 12:10 EST
 
 ## Problem
 
@@ -167,4 +170,4 @@ Green boxes are the three new algorithmic steps added for filler handling.
 | `fa/postprocess.rs` | Utterance boundary clamping |
 | `fa/mod.rs:update_utterance_bullet` | Utterance bullet from word timings |
 | `fa/tests.rs` | Test for compound filler extraction |
-| `talkbank-model/alignment/helpers/rules.rs` | `counts_for_tier`: fillers included in Wor domain |
+| `talkbank-model/alignment/helpers/rules.rs` | `TierWord::admit`: fillers included in Wor domain |

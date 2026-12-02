@@ -274,7 +274,7 @@ pub(crate) async fn process_localized_utseg_with_evidence(
         document,
         route.language(),
         services,
-        utseg_hooks(),
+        utseg_hooks(split_localized),
         async move |pool, items, _lang| {
             infer_admitted_batch_with_policy(pool, items, route, decision_policy, cancellation)
                 .await
@@ -345,18 +345,22 @@ pub(crate) async fn process_utseg_file(
     run_utseg_batch_impl(std::slice::from_ref(&file), route, pool, cancellation).await
 }
 
-/// The single-file text-pipeline hooks for utterance segmentation.
-fn utseg_hooks() -> TextPipelineHooks<UtsegBatchItem, UtteranceSegmentation, AdmittedUtsegPrediction>
-{
+/// The single-file text-pipeline hooks for utterance segmentation, with the
+/// split that suits the input's standing.
+fn utseg_hooks<Input, Placement>(
+    apply: crate::pipeline::text_infer::ApplyFn<Input, UtteranceSegmentation, Placement>,
+) -> TextPipelineHooks<
+    UtsegBatchItem,
+    UtteranceSegmentation,
+    AdmittedUtsegPrediction,
+    Input,
+    Placement,
+> {
     TextPipelineHooks {
         command: crate::api::ReleasedCommand::Utseg,
         collect: collect_utseg_batch_items,
         integrate: integrate_admitted_segmentations,
-        apply: |file, assignments| {
-            apply_utseg_document(file, assignments)
-                .map(crate::pipeline::post_validate::AppliedLayout::Segmented)
-                .map_err(ServerError::from)
-        },
+        apply,
         provenance: crate::provenance::utseg_provenance,
     }
 }
@@ -377,7 +381,7 @@ where
         document,
         route.language(),
         services,
-        utseg_hooks(),
+        utseg_hooks(split_admitted),
         // The generic pipeline's `infer` signature doesn't carry
         // command-specific state, so capture the admitted route and the
         // cancellation here and bind them onto each `infer_batch` invocation.
@@ -403,7 +407,7 @@ async fn run_utseg_batch_impl(
         TextBatchHooks {
             command: crate::api::ReleasedCommand::Utseg,
             collect: collect_utseg_batch_items,
-            apply: apply_utseg_predictions,
+            apply: crate::pipeline::text_infer::TextBatchApply::Split(apply_utseg_predictions),
             provenance: crate::provenance::utseg_provenance,
         },
         // The batch keeps the admitted predictions rather than projecting them
@@ -425,17 +429,13 @@ async fn run_utseg_batch_impl(
 /// which meant a defect it claimed to handle would have shown up as silently
 /// unsegmented output rather than as the failure admission already produces.
 fn apply_utseg_predictions(
-    chat_file: &mut ChatFile,
+    admitted: talkbank_model::validation::ValidChatFile,
     items: &[(usize, UtsegBatchItem)],
     predictions: &[AdmittedUtsegPrediction],
-) -> Result<(), ServerError> {
+) -> Result<ChatFile, ServerError> {
     let mut segmentations: HashMap<usize, UtteranceSegmentation> = HashMap::new();
     integrate_admitted_segmentations(&mut segmentations, items, predictions);
-    if !segmentations.is_empty() {
-        // The batch path judges each whole file, so the layout is not needed.
-        let _layout = apply_utseg_document(chat_file, &segmentations)?;
-    }
-    Ok(())
+    Ok(apply_utseg_document(admitted, &segmentations)?)
 }
 
 /// Structural input refusal and producer-header failure keep distinct owners.
@@ -444,7 +444,7 @@ pub(crate) enum UtsegDocumentRefusal {
     #[error(transparent)]
     Partition(#[from] batchalign_transform::utseg::UtsegApplyRefusal),
     #[error("generated header was blank: {0}")]
-    GeneratedHeader(#[from] talkbank_model::model::BlankContent),
+    GeneratedHeader(#[from] talkbank_model::model::CommentTextError),
 }
 
 impl From<UtsegDocumentRefusal> for ServerError {
@@ -456,14 +456,44 @@ impl From<UtsegDocumentRefusal> for ServerError {
     }
 }
 
+/// Split an admitted document as `segmentations` say, consuming it, and
+/// record the dependent tiers the splits could not carry.
 pub(crate) fn apply_utseg_document(
-    chat_file: &mut ChatFile,
+    admitted: talkbank_model::validation::ValidChatFile,
     segmentations: &HashMap<usize, UtteranceSegmentation>,
-) -> Result<batchalign_transform::utseg::SegmentationLayout, UtsegDocumentRefusal> {
-    let batchalign_transform::utseg::UtsegApplied {
-        invalidated: losses,
-        layout,
-    } = apply_utseg_results(chat_file, segmentations)?;
+) -> Result<ChatFile, UtsegDocumentRefusal> {
+    let (mut chat_file, applied) = apply_utseg_results(admitted, segmentations)?;
+    record_losses(&mut chat_file, applied)?;
+    Ok(chat_file)
+}
+
+/// The admitted single-file pipeline's split: the whole document is judged
+/// afterwards, so nothing is placed beside it.
+fn split_admitted(
+    admitted: talkbank_model::validation::ValidChatFile,
+    segmentations: &HashMap<usize, UtteranceSegmentation>,
+) -> Result<(ChatFile, ()), ServerError> {
+    Ok((apply_utseg_document(admitted, segmentations)?, ()))
+}
+
+/// The localized pipeline's split: every utterance outside the held-out ones,
+/// with where the held-out ones went, which their judgement needs.
+pub(crate) fn split_localized(
+    localized: crate::pipeline::post_validate::LocalizedDiagnosis,
+    segmentations: &HashMap<usize, UtteranceSegmentation>,
+) -> Result<(ChatFile, crate::pipeline::post_validate::HeldOutInOutput), ServerError> {
+    let (mut file, applied, held_out) = localized.split(segmentations)?;
+    record_losses(&mut file, applied).map_err(ServerError::GeneratedHeader)?;
+    Ok((file, held_out))
+}
+
+/// Record, in the preamble, the dependent tiers a segmentation's splits
+/// invalidated, so a reader knows which analysis to regenerate.
+fn record_losses(
+    chat_file: &mut ChatFile,
+    applied: batchalign_transform::utseg::UtsegApplied,
+) -> Result<(), talkbank_model::model::CommentTextError> {
+    let losses = applied.invalidated;
     if !losses.is_empty() {
         let descriptions: Vec<_> = losses
             .iter()
@@ -483,7 +513,7 @@ pub(crate) fn apply_utseg_document(
         let content = talkbank_model::model::CommentContent::try_from_text(text)?;
         crate::provenance::CommentSlot::in_preamble(chat_file).insert(content);
     }
-    Ok(layout)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1115,17 +1145,20 @@ mod tests {
     #[test]
     fn invalidated_analysis_is_recorded_in_typed_output_without_losing_free_text() {
         let source = include_str!("../../../test-fixtures/eng_hello_world_with_mor_gra_act.cha");
-        let mut chat = batchalign_transform::parse_and_validate(
-            source,
-            talkbank_model::ParseValidateOptions::default().with_validation(),
-        )
-        .expect("valid existing analyzed CHAT");
-        apply_utseg_document(
-            &mut chat,
+        let admitted =
+            batchalign_transform::parse_source_with_parser(&crate::chat_parser(), source)
+                .admit(
+                    talkbank_model::model::TranscriptName::Anonymous,
+                    &talkbank_model::NullErrorSink,
+                )
+                .expect("valid existing analyzed CHAT")
+                .into_valid_file();
+        let chat = apply_utseg_document(
+            admitted,
             &HashMap::from([(0, UtteranceSegmentation::unstated(vec![0, 1]))]),
         )
         .expect("supported partition");
-        let text = batchalign_transform::serialize::to_chat_string(&chat);
+        let text = chat.unvalidated_text().into_unvalidated_string();
         assert!(text.contains("input utterance 1 %mor"));
         assert!(text.contains("input utterance 1 %gra"));
         assert!(text.contains("%act:\tsmiles"));

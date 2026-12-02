@@ -28,8 +28,6 @@ use crate::chat_ops::morphosyntax_ops::{MultilingualPolicy, MwtDict, Tokenizatio
 use crate::morphosyntax::identity::AdmittedMorphosyntaxResponse;
 use crate::pipeline::PipelineServices;
 use crate::worker::pool::{PoolConfig, WorkerPool};
-use batchalign_transform::parse::parse_lenient;
-use batchalign_transform::serialize::to_chat_string;
 
 const ADMISSION_CHAT: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
 @Participants:\tCHI Target_Child\n@ID:\teng|test|CHI||female|||Target_Child|||\n\
@@ -328,8 +326,9 @@ async fn incremental_morphology_discards_invalid_prior_and_analyzes_current() {
 
 fn parse(text: &str) -> talkbank_model::model::ChatFile {
     let parser = crate::chat_parser();
-    let (chat_file, _) = parse_lenient(&parser, text);
-    chat_file
+    talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+        .expect("fixture parses without errors")
+        .into_document()
 }
 
 /// The registry a worker reporting these tests' languages would produce:
@@ -1151,7 +1150,7 @@ async fn explicit_ca_analyze_policy_injects_result_and_clears_stale_morphology()
         .await
         .expect("result application stage");
     let parsed = applied.into_chat();
-    let serialized = to_chat_string(&parsed);
+    let serialized = parsed.unvalidated_text().into_unvalidated_string();
     assert!(serialized.contains("@Options:\tCA"), "CHAT: {serialized}");
     assert!(!serialized.contains("noun|wrong"), "CHAT: {serialized}");
     // The injected response went through the production invariant chain:
@@ -1215,7 +1214,7 @@ async fn pos_hint_evidence_survives_retokenization() {
         .await
         .expect("result application stage");
     let parsed = applied.into_chat();
-    let serialized = to_chat_string(&parsed);
+    let serialized = parsed.unvalidated_text().into_unvalidated_string();
     assert!(serialized.contains("verb|go"), "CHAT: {serialized}");
     assert!(!serialized.contains("verb|not"), "CHAT: {serialized}");
 }
@@ -1290,12 +1289,15 @@ async fn morphosyntax_pos_hints_follow_admitted_mor_positions() {
                     .apply(&options)
                     .await
                     .expect("application");
-                let mut output = applied.into_chat();
-                talkbank_model::validate_chat_file_with_options(
-                    &mut output,
-                    &talkbank_model::ParseValidateOptions::default().with_alignment(),
-                )
-                .expect("fully valid output");
+                let output = applied.into_chat();
+                output
+                    .clone()
+                    .validate_construction(
+                        talkbank_model::RuleSelection::new(),
+                        &talkbank_model::NullErrorSink,
+                        talkbank_model::model::TranscriptName::Anonymous,
+                    )
+                    .expect("fully valid output");
                 let utterance = output.utterances().next().expect("utterance");
                 let mor = utterance.mor_tier().expect("complete morphology");
                 let run_pos = match policy {
@@ -1305,15 +1307,23 @@ async fn morphosyntax_pos_hints_follow_admitted_mor_positions() {
                 let run = mor
                     .items()
                     .iter()
-                    .find(|item| item.main.lemma == MorStem::new("run"))
+                    .find(|item| item.main.lemma == MorStem::new("run").expect("fixture MorStem"))
                     .expect("run has a morphology item");
                 let home = mor
                     .items()
                     .iter()
-                    .find(|item| item.main.lemma == MorStem::new("home"))
+                    .find(|item| item.main.lemma == MorStem::new("home").expect("fixture MorStem"))
                     .expect("home has a morphology item");
-                assert_eq!(run.main.pos, PosCategory::new(run_pos), "{main}");
-                assert_eq!(home.main.pos, PosCategory::new("adv"), "{main}");
+                assert_eq!(
+                    run.main.pos,
+                    PosCategory::new(run_pos).expect("fixture PosCategory"),
+                    "{main}"
+                );
+                assert_eq!(
+                    home.main.pos,
+                    PosCategory::new("adv").expect("fixture PosCategory"),
+                    "{main}"
+                );
                 assert!(utterance.gra_tier().is_some(), "{main}");
             }
         }
@@ -1330,17 +1340,21 @@ fn transcript_diagnosed_in_its_second_utterance()
 *PAR0:\thello .\n\
 *PAR0:\twe took it .\n\
 *PAR0:\tgoodbye .\n@End\n";
-    let (mut file, errors) = parse_lenient(&crate::chat_parser(), GENERATED);
-    assert!(errors.is_empty(), "{errors:?}");
-    let utterance = (&mut file.lines)
-        .into_iter()
+    let mut file = talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+        crate::chat_parser().parse_chat_file(GENERATED),
+    )
+    .into_document();
+    let utterance = file
+        .lines_mut()
+        .as_mut_slice()
+        .iter_mut()
         .filter_map(|line| match line {
             Line::Utterance(utterance) => Some(utterance),
             _ => None,
         })
         .nth(1)
         .expect("three utterances");
-    utterance.main.content.content = TierContentItems::new(
+    utterance.edit_tiers().main.content.content = TierContentItems::new(
         ["we", "took", "b2"]
             .into_iter()
             .map(|word| {
@@ -1458,11 +1472,13 @@ fn an_analysis_that_adds_a_finding_outside_the_held_out_utterances_is_refused() 
         Ok(crate::pipeline::post_validate::ProducedOutput::Diagnosed(_))
     ));
     // The stage "breaks" the first utterance, which it was given.
-    if let Some(Line::Utterance(first)) = (&mut file.lines)
-        .into_iter()
+    if let Some(Line::Utterance(first)) = file
+        .lines_mut()
+        .as_mut_slice()
+        .iter_mut()
         .find(|line| matches!(line, Line::Utterance(_)))
     {
-        first.main.content.content =
+        first.edit_tiers().main.content.content =
             TierContentItems::new(vec![UtteranceContent::Word(Box::new(Word::new(
                 talkbank_model::Location::Unlocated,
                 talkbank_model::WordText::new("c3").expect("nonempty fixture word"),

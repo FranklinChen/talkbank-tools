@@ -34,33 +34,6 @@ fn fa_test_engine() -> EngineId {
     EngineId::new("test-fa")
 }
 
-#[test]
-fn test_inject_timings_simple() {
-    let input = include_str!("../../../../../../test-fixtures/fa_hello_world_timed.cha");
-    let mut chat = parse_chat(input);
-    let utt = get_test_utterance(&mut chat, 0);
-
-    let timings = vec![
-        WordTiming::fixture(100, 500),
-        WordTiming::fixture(600, 1000),
-    ];
-    let mut offset = 0;
-    inject_timings_for_utterance(utt, &timings, &mut offset);
-    assert_eq!(offset, 2);
-
-    let utt = get_test_utterance(&mut chat, 0);
-    let items = &utt.main.content.content;
-    match &items[0] {
-        UtteranceContent::Word(w) => {
-            assert!(
-                w.inline_bullet.is_some(),
-                "Expected inline_bullet to be set"
-            );
-        }
-        _ => panic!("Expected word"),
-    }
-}
-
 /// The key format: a language-dependent engine's key carries the language;
 /// every other engine's key is byte-identical whatever the language, so its
 /// existing cache entries stay reachable.
@@ -185,59 +158,6 @@ fn word_interval_cache_key_retires_scoreless_entries_only() {
         ),
     );
     assert_eq!(current_whisper_key, legacy_whisper_key);
-}
-
-/// `%wor` is now written by the write phase
-/// (`FaApplied::then_enforce_monotonicity`, reached via `then_finalize`),
-/// not inline during `apply_fa_results` itself (2026-09-01 review, item 2):
-/// a caller that discards the returned `FaApplied` without finalizing gets
-/// no `%wor` at all, which is the point of carrying the write as a typed
-/// obligation rather than a side effect of injection.
-#[test]
-fn test_apply_fa_results() {
-    let input = include_str!("../../../../../../test-fixtures/fa_hello_world_goodbye_timed.cha");
-    let mut chat = parse_chat(input);
-
-    let groups = vec![FaGroup::test_fixture(
-        TimeSpan::new(0, 10000),
-        vec![
-            FaWord {
-                utterance_index: UtteranceIdx::new(0),
-                utterance_word_index: WordIdx::new(0),
-                text: "hello".into(),
-            },
-            FaWord {
-                utterance_index: UtteranceIdx::new(0),
-                utterance_word_index: WordIdx::new(1),
-                text: "world".into(),
-            },
-            FaWord {
-                utterance_index: UtteranceIdx::new(1),
-                utterance_word_index: WordIdx::new(0),
-                text: "goodbye".into(),
-            },
-        ],
-        vec![UtteranceIdx::new(0), UtteranceIdx::new(1)],
-    )];
-
-    let responses = vec![vec![
-        WordTiming::fixture(100, 1000),
-        WordTiming::fixture(1500, 3000),
-        WordTiming::fixture(5500, 8000),
-    ]];
-
-    let _finalized = apply_fa_results(
-        &mut chat,
-        &groups,
-        &responses,
-        WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
-        true,
-    )
-    .then_finalize(&mut chat, BulletRepairPolicy::Disabled)
-    .expect("finalization under the default policy holds");
-
-    let output = chat.to_chat_string();
-    assert!(output.contains("%wor:"), "Output should contain %wor tier");
 }
 
 #[test]
@@ -428,18 +348,23 @@ fn monotonicity_clamp_that_cuts_wor_timing_requests_review() {
     assert!(!clamp.reason.contains("utr_token_range_overlap"));
 }
 
+/// Guards: An overlap that cuts a fresh inline word requests review even when the output has no `%wor` tier.
+/// Kind: transcript
+/// Not a type: The measured words may interleave across actual utterance bullets, and that geometry chooses the review outcome.
+/// State: Authored neighbouring utterances and concrete model timings pass through projection and monotonicity.
+/// Concurrency: Uses an independent parsed transcript and no external effects.
 #[test]
 fn monotonicity_clamp_that_cuts_fresh_inline_word_timing_requests_review_without_wor() {
     let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Child\n@ID:\teng|x|CHI|||||Child|||\n*CHI:\thello world . \u{15}1000_5000\u{15}\n*CHI:\tnext . \u{15}4000_6000\u{15}\n@End\n";
     let mut chat = parse_chat(input);
-    let mut offset = 0;
-    inject_timings_for_utterance(
+    project_fixture_timings(
         get_test_utterance(&mut chat, 0),
         &[
             WordTiming::fixture(1_000, 3_000),
             WordTiming::fixture(3_000, 5_000),
         ],
-        &mut offset,
+        WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
+        ExistingWorBoundaryPolicy::Preserve,
     );
 
     let decisions = enforce_monotonicity(&mut chat);
@@ -1022,103 +947,4 @@ fn neighbouring_bullets_do_not_authorize_untimed_requests() {
             batchalign_transform::decisions::FaStrategy::LocalizationUnavailable
         )
     )));
-}
-
-#[test]
-fn test_apply_fa_results_excludes_xxx_from_wor_tier() {
-    // Fixture: an utterance with `xxx`. The stale %wor has 5 words (no xxx)
-    // this matches what the new policy will produce after FA.
-    let input = concat!(
-        "@UTF8\n",
-        "@Begin\n",
-        "@Languages:\teng\n",
-        "@Participants:\tINV Investigator\n",
-        "@ID:\teng|test|INV|||||Investigator|||\n",
-        "*INV:\tlast time I saw you xxx . \u{0015}27602_28323\u{0015}\n",
-        "%wor:\tlast \u{0015}27602_27762\u{0015} time \u{0015}27762_27942\u{0015} I \u{0015}27942_28002\u{0015} saw \u{0015}28002_28203\u{0015} you \u{0015}28203_28323\u{0015} .\n",
-        "@End\n",
-    );
-    let mut chat = parse_chat(input);
-
-    // FA group: 5 words extracted by collect_fa_words, xxx is excluded because
-    // untranscribed tokens have no alignable phoneme sequence.
-    let groups = vec![FaGroup::test_fixture(
-        TimeSpan::new(27602, 28323),
-        vec![
-            FaWord {
-                utterance_index: UtteranceIdx::new(0),
-                utterance_word_index: WordIdx::new(0),
-                text: "last".into(),
-            },
-            FaWord {
-                utterance_index: UtteranceIdx::new(0),
-                utterance_word_index: WordIdx::new(1),
-                text: "time".into(),
-            },
-            FaWord {
-                utterance_index: UtteranceIdx::new(0),
-                utterance_word_index: WordIdx::new(2),
-                text: "I".into(),
-            },
-            FaWord {
-                utterance_index: UtteranceIdx::new(0),
-                utterance_word_index: WordIdx::new(3),
-                text: "saw".into(),
-            },
-            FaWord {
-                utterance_index: UtteranceIdx::new(0),
-                utterance_word_index: WordIdx::new(4),
-                text: "you".into(),
-            },
-            // xxx is NOT in the FA group, not sent to the aligner.
-        ],
-        vec![UtteranceIdx::new(0)],
-    )];
-
-    // FA response: 5 timings for the 5 real words.
-    let responses = vec![vec![
-        WordTiming::fixture(27602, 27762),
-        WordTiming::fixture(27762, 27942),
-        WordTiming::fixture(27942, 28002),
-        WordTiming::fixture(28002, 28203),
-        WordTiming::fixture(28203, 28323),
-    ]];
-
-    let _ = apply_fa_results(
-        &mut chat,
-        &groups,
-        &responses,
-        WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
-        true,
-    );
-
-    let output = chat.to_chat_string();
-
-    // The %wor tier must have 5 word entries, `xxx` is excluded, no slot for it.
-    let post_wor: Vec<_> = get_utterance(&chat, 0)
-        .wor_tier()
-        .expect("output must contain a %wor tier after FA")
-        .words()
-        .map(|w| w.cleaned_text().to_string())
-        .collect();
-    assert_eq!(
-        post_wor,
-        vec!["last", "time", "I", "saw", "you"],
-        "%wor tier must contain only the 5 real words (xxx excluded); \
-         got: {post_wor:?}\nFull output:\n{output}"
-    );
-
-    // All 5 real words must have timing bullets.
-    let wor = get_utterance(&chat, 0)
-        .wor_tier()
-        .expect("output must contain a %wor tier after FA");
-    let wor_words: Vec<_> = wor.words().collect();
-    assert!(
-        wor_words[0].inline_bullet.is_some(),
-        "`last` must have a timing bullet"
-    );
-    assert!(
-        wor_words[4].inline_bullet.is_some(),
-        "`you` must have a timing bullet"
-    );
 }

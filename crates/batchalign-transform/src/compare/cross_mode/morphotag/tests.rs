@@ -1,6 +1,5 @@
 use super::*;
 use talkbank_model::model::TranscriptName;
-use talkbank_model::validation::{AlignmentValidation, ValidationPolicy};
 use talkbank_model::{ErrorCollector, RuleSelection};
 use talkbank_parser::TreeSitterParser;
 
@@ -16,10 +15,7 @@ fn admitted(text: &str) -> ValidChatFile {
     crate::parse_validated_with_parser(
         &parser,
         text,
-        ValidationPolicy::new(
-            RuleSelection::new(),
-            AlignmentValidation::IncludeTierAlignment,
-        ),
+        RuleSelection::new(),
         TranscriptName::Anonymous,
         &errors,
     )

@@ -1,178 +1,226 @@
-//! Admitted source-candidate cache receipts, before model preparation.
+//! Cache admission binds timings to request geometry before preparation is skipped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
+use std::sync::Arc;
 
+use super::resolution::{ReplyRefusal, bind_timings};
 use super::*;
 use crate::fa::cache_storage::read_values;
-use crate::fa::preparation::RequestScope;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::fa) enum CacheEvidenceLayer {
+    Raw,
+    Derived,
+}
+
+impl CacheEvidenceLayer {
+    const fn source(self) -> FaEvidenceSourceTrace {
+        match self {
+            Self::Raw => FaEvidenceSourceTrace::RawEvidenceReplay,
+            Self::Derived => FaEvidenceSourceTrace::Cache,
+        }
+    }
+}
+
+/// Cache evidence for one checked scope, including its request window.
+/// Registry entries and the optional retry share the admitted values until
+/// a projection needs independent ownership of its timings.
+#[derive(Debug, Clone)]
+pub(in crate::fa) struct AdmittedCacheAnswer {
+    scope: RequestScope,
+    timings: Arc<Vec<Option<WordTiming>>>,
+    layer: CacheEvidenceLayer,
+}
+
+impl AdmittedCacheAnswer {
+    pub(in crate::fa) fn bind(
+        request: &ScopedFaRequest<'_>,
+        timings: Vec<Option<WordTiming>>,
+        layer: CacheEvidenceLayer,
+    ) -> Result<Self, ReplyRefusal> {
+        Ok(Self {
+            scope: request.scope().clone(),
+            timings: Arc::new(bind_timings(request.input(), timings)?),
+            layer,
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::fa) const fn layer(&self) -> CacheEvidenceLayer {
+        self.layer
+    }
+
+    pub(in crate::fa) fn into_supplied_retry(
+        self,
+    ) -> crate::chat_ops::fa::supplied_retry::SuppliedRetryAnswer {
+        crate::chat_ops::fa::supplied_retry::SuppliedRetryAnswer::Timings {
+            timings: Arc::unwrap_or_clone(self.timings),
+            source: format!("cache key {}; {:?}", self.scope.key(), self.layer.source()),
+        }
+    }
+}
+
+/// The only way to send an already checked cache answer to a ticket.
+/// Only the registry can build this pair by looking up that ticket's scope.
+pub(super) struct MatchedCacheReply<'unit> {
+    ticket: ReplyTicket<'unit>,
+    answer: AdmittedCacheAnswer,
+}
+
+impl<'unit> MatchedCacheReply<'unit> {
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        ReplyTicket<'unit>,
+        Vec<Option<WordTiming>>,
+        FaEvidenceSourceTrace,
+    ) {
+        let Self { ticket, answer } = self;
+        (
+            ticket,
+            Arc::unwrap_or_clone(answer.timings),
+            answer.layer.source(),
+        )
+    }
+}
 
 enum CandidateReceipt {
-    Admitted(UnitAnswer),
+    Admitted(AdmittedCacheAnswer),
     Miss,
+}
+
+impl From<Option<AdmittedCacheAnswer>> for CandidateReceipt {
+    fn from(answer: Option<AdmittedCacheAnswer>) -> Self {
+        match answer {
+            Some(admitted) => Self::Admitted(admitted),
+            None => Self::Miss,
+        }
+    }
 }
 
 pub(in crate::fa) struct CandidateCacheReceipts {
     entries: HashMap<RequestScope, CandidateReceipt>,
 }
 
-pub(in crate::fa) enum CandidateCacheState<'a> {
-    Admitted(&'a UnitAnswer),
-    Miss,
-    Unexamined,
-}
-
-pub(in crate::fa) enum CandidateCacheAvailability {
-    Admitted(UnitAnswer),
-    Miss,
-}
-
 impl CandidateCacheReceipts {
-    /// A child/context proposal crosses the same cache boundary as an initial
-    /// candidate before receiving any decoder or model-preparation capability.
+    /// A new preparation or optional retry resolves its exact proposal before
+    /// receiving any decoder or model effect. Repeated scopes reuse the result.
     pub(in crate::fa) async fn lookup(
         &mut self,
-        request: GroupUnit<'_>,
+        request: &ScopedFaRequest<'_>,
         context: FaPreparationContext<'_>,
-    ) -> CandidateCacheAvailability {
-        let scope = RequestScope::of(request.words(), request.window(), context);
-        let receipt = match self.entries.entry(scope) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let answer = match context.params.cache_policy {
-                    crate::params::CachePolicy::SkipCache => None,
-                    crate::params::CachePolicy::UseCache
-                    | crate::params::CachePolicy::RequireCache => {
-                        let admission = FaCacheUnitAdmission::proposed(request, context);
-                        let keys = [admission.key.as_str().to_owned()];
-                        let (derived, raw) = read_values(&keys, context.services).await;
-                        resolve_admission(
-                            admission,
-                            context,
-                            raw.get(&keys[0]),
-                            derived.get(&keys[0]),
-                        )
-                        .await
-                    }
-                };
-                entry.insert(match answer {
-                    Some(answer) => CandidateReceipt::Admitted(answer),
-                    None => CandidateReceipt::Miss,
-                })
+    ) -> Option<AdmittedCacheAnswer> {
+        if context.params.cache_policy == crate::params::CachePolicy::SkipCache {
+            return None;
+        }
+        let receipt = match self.entries.entry(request.scope().clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let key = request.scope().key().as_str().to_owned();
+                let (derived, raw) =
+                    read_values(std::slice::from_ref(&key), context.services).await;
+                let answer = resolve(request, context, raw.get(&key), derived.get(&key)).await;
+                entry.insert(answer.into())
             }
         };
         match receipt {
-            CandidateReceipt::Admitted(answer) => {
-                CandidateCacheAvailability::Admitted(answer.clone())
-            }
-            CandidateReceipt::Miss => CandidateCacheAvailability::Miss,
+            CandidateReceipt::Admitted(answer) => Some(answer.clone()),
+            CandidateReceipt::Miss => None,
         }
     }
-    pub(in crate::fa) fn contains(
-        &self,
-        words: &[FaWord],
-        window: FaWindow,
+
+    /// Load only unexamined scopes, in one store batch. Aliases share the
+    /// admitted projection or the same miss.
+    async fn populate<'g>(
+        &mut self,
+        requests: impl IntoIterator<Item = ScopedFaRequest<'g>> + Send,
         context: FaPreparationContext<'_>,
-    ) -> bool {
-        matches!(
-            self.entries.get(&RequestScope::of(words, window, context)),
-            Some(CandidateReceipt::Admitted(_))
-        )
-    }
-    pub(in crate::fa) fn state(&self, unit: &DispatchUnit<'_>) -> CandidateCacheState<'_> {
-        match self.entries.get(&RequestScope::for_unit(unit)) {
-            Some(CandidateReceipt::Admitted(answer)) => CandidateCacheState::Admitted(answer),
-            Some(CandidateReceipt::Miss) => CandidateCacheState::Miss,
-            None => CandidateCacheState::Unexamined,
+    ) {
+        if context.params.cache_policy == crate::params::CachePolicy::SkipCache {
+            return;
         }
+        let requests: HashMap<_, _> = requests
+            .into_iter()
+            .filter(|request| !self.entries.contains_key(request.scope()))
+            .map(|request| (request.scope().clone(), request))
+            .collect();
+        let mut keys: Vec<_> = requests
+            .keys()
+            .map(|scope| scope.key().as_str().to_owned())
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let (derived, raw) = read_values(&keys, context.services).await;
+        for (scope, request) in requests {
+            let key = scope.key().as_str();
+            let answer = resolve(&request, context, raw.get(key), derived.get(key)).await;
+            self.entries.insert(scope, answer.into());
+        }
+    }
+
+    /// Look up each ticket's checked outcome and consume hits. Only misses
+    /// retain the unique completion right needed by inference admission.
+    pub(super) async fn deliver<'unit>(
+        &mut self,
+        replies: Vec<ReplyTicket<'unit>>,
+        context: FaPreparationContext<'_>,
+    ) -> Result<Vec<ReplyTicket<'unit>>, ServerError> {
+        self.populate(replies.iter().map(|reply| reply.unit().scoped()), context)
+            .await;
+        let mut misses = Vec::new();
+        for ticket in replies {
+            match self.entries.get(ticket.unit().scope()) {
+                Some(CandidateReceipt::Admitted(answer)) => {
+                    ReplyTicket::cached(MatchedCacheReply {
+                        ticket,
+                        answer: answer.clone(),
+                    })?;
+                }
+                Some(CandidateReceipt::Miss) | None => misses.push(ticket),
+            }
+        }
+        Ok(misses)
     }
 }
 
-pub(in crate::fa) async fn collect_candidate_cache(
-    groups: &[FaGroup],
+pub(in crate::fa) async fn collect_candidate_cache<'g>(
+    groups: impl IntoIterator<Item = &'g FaGroup>,
     context: FaPreparationContext<'_>,
 ) -> CandidateCacheReceipts {
     let mut receipts = CandidateCacheReceipts {
         entries: HashMap::new(),
     };
-    match context.params.cache_policy {
-        crate::params::CachePolicy::SkipCache => return receipts,
-        crate::params::CachePolicy::UseCache | crate::params::CachePolicy::RequireCache => {}
-    }
-    // Candidate keys describe proposals. They grant no inference capability;
-    // the final dispatch plan is built only after resource geometry is chosen.
-    let candidates = DispatchPlan::build(groups, super::RequestKeying::of(&context));
-    let keys: Vec<_> = candidates
-        .units()
-        .map(|unit| unit.cache_key().as_str().to_owned())
-        .collect();
-    let (derived, raw) = read_values(&keys, context.services).await;
-    for unit in candidates.units() {
-        let scope = RequestScope::for_unit(unit);
-        let answer = resolve(
-            unit,
-            context,
-            raw.get(unit.cache_key().as_str()),
-            derived.get(unit.cache_key().as_str()),
-        )
-        .await;
-        receipts.entries.insert(
-            scope,
-            match answer {
-                Some(answer) => CandidateReceipt::Admitted(answer),
-                None => CandidateReceipt::Miss,
-            },
-        );
+    if context.params.cache_policy != crate::params::CachePolicy::SkipCache {
+        // Proposal evidence grants neither inference nor a delivery capability.
+        let candidates = DispatchPlan::build(groups, super::RequestKeying::of(&context));
+        receipts
+            .populate(candidates.units().map(DispatchUnit::scoped), context)
+            .await;
     }
     receipts
 }
 
-pub(super) async fn resolve(
-    unit: &DispatchUnit<'_>,
+async fn resolve(
+    request: &ScopedFaRequest<'_>,
     context: FaPreparationContext<'_>,
     raw: Option<&serde_json::Value>,
     derived: Option<&serde_json::Value>,
-) -> Option<UnitAnswer> {
-    resolve_admission(
-        FaCacheUnitAdmission::new(
-            unit,
-            context.params.engine,
-            context.services.cache_namespace,
-        ),
-        context,
-        raw,
-        derived,
-    )
-    .await
-}
-
-async fn resolve_admission(
-    admission: FaCacheUnitAdmission<'_>,
-    context: FaPreparationContext<'_>,
-    raw: Option<&serde_json::Value>,
-    derived: Option<&serde_json::Value>,
-) -> Option<UnitAnswer> {
+) -> Option<AdmittedCacheAnswer> {
+    let key = request.scope().key().as_str();
     if context.services.attention_capture_dir.is_some()
         && context.params.engine == crate::types::engines::FaEngineName::Whisper
-        && !crate::fa::attention_capture::cached_available(raw, admission.key.as_str()).await
+        && !crate::fa::attention_capture::cached_available(raw, key).await
     {
         return None;
     }
-    let resolution = admission.resolve(raw, derived);
+    let resolution = FaCacheUnitAdmission::new(
+        request.clone(),
+        context.params.engine,
+        context.services.cache_namespace,
+    )
+    .resolve(raw, derived);
     for refusal in resolution.refusals {
-        warn!(error = %refusal.error, cache_layer = refusal.layer, key = admission.key.as_str(), "Cached FA evidence was refused");
+        warn!(error = %refusal.error, cache_layer = refusal.layer, key, "Cached FA evidence was refused");
     }
-    let (timings, source) = match resolution.admitted {
-        AdmittedFaCacheGroup::RawEvidence(evidence) => (
-            evidence.into_timings(),
-            FaEvidenceSourceTrace::RawEvidenceReplay,
-        ),
-        AdmittedFaCacheGroup::DerivedTimings(timings) => {
-            (timings.into_timings(), FaEvidenceSourceTrace::Cache)
-        }
-        AdmittedFaCacheGroup::Miss => return None,
-    };
-    // Unbound: whoever holds the request binds it (the reply ticket, or the
-    // supplied-retry path), and an entry that does not answer its request is
-    // refused there and aligned again.
-    Some(UnitAnswer::new(timings, source))
+    resolution.admitted
 }

@@ -2,7 +2,7 @@ use talkbank_model::Location;
 
 use talkbank_model::model::{
     Header, IDHeader, LanguageCodes, Line, MediaHeader, MediaType, ParticipantDetails,
-    ParticipantEntries, ParticipantEntry, ParticipantName, ParticipantRole, SpeakerCode,
+    ParticipantEntries, ParticipantEntry, ParticipantRole, SpeakerCode,
 };
 
 use super::BuildChatError;
@@ -50,7 +50,7 @@ fn build_participant_entries(desc: &TranscriptDescription) -> Vec<ParticipantEnt
         .map(|participant| ParticipantEntry {
             speaker_code: SpeakerCode::new(participant.id.as_str()),
             details: ParticipantDetails::Complete {
-                name: participant.name.as_ref().map(ParticipantName::new),
+                name: participant.name.clone(),
                 role: ParticipantRole::new(participant.role.as_str()),
             },
         })

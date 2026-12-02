@@ -75,7 +75,7 @@ impl TierSelection {
 #[must_use]
 pub fn read_utterances(chat_file: &ChatFile, tiers: &TierSelection) -> Vec<TranscriptUtterance> {
     let mut collected = Vec::new();
-    for (line_idx, line) in chat_file.lines.as_slice().iter().enumerate() {
+    for (line_idx, line) in chat_file.lines().as_slice().iter().enumerate() {
         let Line::Utterance(utterance) = line else {
             continue;
         };
@@ -136,8 +136,9 @@ mod tests {
 
     fn parsed() -> ChatFile {
         let parser = crate::chat_parser();
-        let (chat_file, _) = batchalign_transform::parse::parse_lenient(&parser, &sample());
-        chat_file
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(&sample()))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
     /// Bullets are read from the typed model, in file milliseconds.

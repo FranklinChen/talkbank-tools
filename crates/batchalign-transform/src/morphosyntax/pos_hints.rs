@@ -65,7 +65,7 @@ impl PosHint {
 pub fn collect_pos_hints(chat_file: &talkbank_model::model::ChatFile) -> PosHintEvidence {
     let mut by_line = Vec::new();
     let mut utterance_ordinal = 0usize;
-    for (line_idx, line) in chat_file.lines.iter().enumerate() {
+    for (line_idx, line) in chat_file.lines().iter().enumerate() {
         let Line::Utterance(utt) = line else {
             continue;
         };
@@ -108,7 +108,8 @@ pub fn apply_pos_hint_evidence(
     use talkbank_model::model::{DependentTier, Utterance};
 
     fn mor_tier_mut(utt: &mut Utterance) -> Option<&mut MorTier> {
-        utt.dependent_tiers
+        utt.edit_tiers()
+            .dependent_tiers
             .iter_mut()
             .find_map(|t| match &mut t.tier {
                 DependentTier::Mor(m) => Some(m),
@@ -138,7 +139,9 @@ pub fn apply_pos_hint_evidence(
         if stanza == Some(hinted) {
             return HintResolution::Agreed;
         }
-        mor_item.override_main_pos(hinted.to_chat_pos_name());
+        mor_item.override_main_pos(talkbank_model::model::PosCategory::from(
+            hinted.to_chat_pos(),
+        ));
         HintResolution::Overridden
     }
 
@@ -149,7 +152,7 @@ pub fn apply_pos_hint_evidence(
             .iter()
             .find(|trace| trace.utterance_ordinal == line_evidence.utterance_ordinal);
         let Some(line) = chat_file
-            .lines
+            .lines_mut()
             .as_mut_slice()
             .get_mut(line_evidence.line_idx)
         else {

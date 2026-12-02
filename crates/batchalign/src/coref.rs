@@ -457,7 +457,7 @@ fn coref_response_from_v2_annotations(annotations: &[CorefAnnotationV2]) -> Core
 #[cfg(test)]
 mod tests {
     use super::*;
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     const VALID: &str = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Child\n\
         @ID:\teng|test|CHI|||||Child|||\n*CHI:\thello world .\n@End\n";
@@ -625,7 +625,10 @@ mod tests {
                 true,
             ),
         ] {
-            let (file, _) = parse_lenient(&parser, chat);
+            let file =
+                talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+                    .expect("fixture parses without errors")
+                    .into_document();
             assert_eq!(file_has_english(&file).unwrap(), expected);
         }
     }

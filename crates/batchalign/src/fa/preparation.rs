@@ -3,11 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::api::{LanguageCode3, WorkerLanguage};
-use crate::chat_ops::fa::coordinates::FaWindow;
 use crate::chat_ops::fa::resource_partition::{
     self, ResourcePlanError, ResourceProbe, ResourceProbeOutcome,
 };
-use crate::chat_ops::fa::{FaGroup, FaInferItem, FaWord, GroupSpan, GroupUnit};
+use crate::chat_ops::fa::{FaGroup, FaInferItem, FaWord, GroupUnit};
 use crate::error::ServerError;
 use crate::params::{AudioContext, CachePolicy, FaParams};
 use crate::types::engines::FaEngineName;
@@ -24,12 +23,12 @@ use crate::worker::request_builder_v2::{
     PreparedFaRequestIdsV2, build_forced_alignment_request_v2,
 };
 
-use super::{FaServices, units::DispatchUnit};
+use super::reuse::{PreparedFaGroup, PreservedWorTimings, SourceFaGroup};
+use super::units::{ReplyTicket, RequestScope};
+use super::{FaServices, units::ScopedFaRequest};
 use crate::runner::util::{FileStage, ProgressSender, ProgressUpdate};
 mod registry;
-use registry::{
-    PreparationRegistry, PreparationRegistryError, PreparedInputRef, SelectedPreparations,
-};
+use registry::{PreparationAdmitted, PreparationRegistry, PreparationRegistryError};
 pub(super) use registry::{PreparationWorkPermit, ResidualPreparations, RetainedPreparation};
 
 /// The immutable run facts are carried by preparation into cache and dispatch.
@@ -45,43 +44,42 @@ pub(super) struct FaPreparationContext<'a> {
 /// execution inputs move together; callers cannot independently replace them.
 pub(super) struct PreparedFaPopulation<'a> {
     pub(super) context: FaPreparationContext<'a>,
-    pub(super) groups: Vec<FaGroup>,
-    pub(super) requests: PreparedFaRequests,
+    pub(super) groups: Vec<PreparedFaGroup>,
+    pub(super) work: PlannedFaWork,
     pub(super) cached: super::units::CandidateCacheReceipts,
-    pub(super) retry: SourceRetryPreparation,
 }
 
 pub(super) type SourceRetryPreparation =
     ResidualPreparations<crate::chat_ops::fa::SuppliedRetrySource, PreparedFaInput>;
 
-/// Unlike a cache key, a preparation scope also includes stable word identity.
-/// Identical inputs share one preparation and execution even when their
-/// projections own different output ranges.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct RequestScope {
-    semantic_key: String,
-    word_ids: Vec<String>,
+/// Planning has observed preparation outcomes, but only the ledger can say
+/// which of those scopes will actually need a primary answer.
+pub(super) struct PlannedFaWork {
+    registry: PreparationRegistry<PreparedFaInput>,
+    sources: HashMap<RequestScope, crate::chat_ops::fa::SuppliedRetrySource>,
 }
 
-impl RequestScope {
-    pub(super) fn of(
-        words: &[FaWord],
-        window: FaWindow,
-        context: FaPreparationContext<'_>,
-    ) -> Self {
-        let texts: Vec<_> = words.iter().map(|word| word.text.clone()).collect();
-        Self {
-            semantic_key: super::units::RequestKeying::of(&context)
-                .key(&texts, window)
-                .as_str()
-                .to_owned(),
-            word_ids: words.iter().map(FaWord::stable_id).collect(),
-        }
-    }
-    pub(super) fn for_unit(unit: &DispatchUnit<'_>) -> Self {
-        Self {
-            semantic_key: unit.cache_key().as_str().to_owned(),
-            word_ids: unit.words().iter().map(FaWord::stable_id).collect(),
+pub(super) struct BoundFaWork {
+    pub(super) requests: PreparedFaRequests,
+    pub(super) retry: SourceRetryPreparation,
+}
+
+impl PlannedFaWork {
+    pub(super) fn bind(self, replies: &[ReplyTicket<'_>]) -> BoundFaWork {
+        let primary: HashSet<_> = replies.iter().map(|reply| reply.unit().scope()).collect();
+        let (prepared, retry) = self
+            .registry
+            .freeze_retaining(self.sources, |scope| primary.contains(scope));
+        let entries = prepared
+            .into_iter()
+            .filter_map(|(scope, input)| match input {
+                PreparedFaInput::Cached(_) => None,
+                PreparedFaInput::Inference(prepared) => Some((scope, *prepared)),
+            })
+            .collect();
+        BoundFaWork {
+            requests: PreparedFaRequests { entries },
+            retry,
         }
     }
 }
@@ -100,13 +98,13 @@ impl PreparedFaRequests {
         let mut indices: HashMap<RequestScope, usize> = HashMap::new();
         let mut dispatches: Vec<PreparedFaDispatch<'a>> = Vec::new();
         for reply in authorization.into_replies() {
-            let scope = RequestScope::for_unit(reply.unit());
+            let scope = reply.unit().scope();
             match indices.entry(scope.clone()) {
                 std::collections::hash_map::Entry::Occupied(index) => {
                     dispatches[*index.get()].aliases.push(reply)
                 }
                 std::collections::hash_map::Entry::Vacant(index) => {
-                    let prepared = self.entries.remove(&scope).ok_or_else(|| {
+                    let prepared = self.entries.remove(scope).ok_or_else(|| {
                         ServerError::Worker(WorkerError::Protocol(format!(
                             "FA dispatch request {} has no retained preparation",
                             reply.unit().ordinal()
@@ -146,30 +144,46 @@ enum PreparedFaPath {
 }
 
 pub(super) enum PreparedFaExecution {
-    Direct {
-        response: ExecuteResponseV2,
-        fallback: Box<FaFallbackInputs>,
-    },
+    Direct(DirectFaAnswer),
     Fallback {
-        response: ExecuteResponseV2,
+        answer: ExecutedFaAnswer,
         engine: FaEngineName,
         constraint: FaEngineConstraint,
     },
 }
 
-/// Only a direct execution can issue this consuming fallback capability.
-/// Its retained descriptors contain no original media path or decoder access.
-pub(super) struct FaFallbackInputs {
+/// An execution reply with the exact prepared artifacts still owned. The
+/// window-decoded PCM remains available through evidence admission.
+pub(super) struct ExecutedFaAnswer {
+    response: ExecuteResponseV2,
     inputs: MaterializedFaInputs,
 }
 
+impl ExecutedFaAnswer {
+    pub(super) const fn response(&self) -> &ExecuteResponseV2 {
+        &self.response
+    }
+
+    pub(super) const fn audio(&self) -> &crate::worker::request_builder_v2::WindowDecodedFaAudio {
+        self.inputs.candidate.audio()
+    }
+}
+
+/// Only an answer from the direct route can retarget the prepared artifacts.
+pub(super) struct DirectFaAnswer(ExecutedFaAnswer);
+
 pub(super) enum FaFallbackExecution {
-    Response(ExecuteResponseV2),
+    Executed(Box<ExecutedFaAnswer>),
+    PreparationRefused(ExecuteResponseV2),
     Limited(FaResourceConstraintV2),
 }
 
-impl FaFallbackInputs {
-    pub(super) async fn execute(
+impl DirectFaAnswer {
+    pub(super) const fn executed(&self) -> &ExecutedFaAnswer {
+        &self.0
+    }
+
+    pub(super) async fn retry(
         self,
         services: FaServices<'_>,
         language: WorkerLanguage,
@@ -181,8 +195,9 @@ impl FaFallbackInputs {
             .filter(|_| engine == FaEngineName::Whisper)
             .map(|directory| super::attention_capture::request(directory, semantic_key))
             .transpose()?;
-        let candidate = self
-            .inputs
+        let ExecutedFaAnswer { inputs, response } = self.0;
+        drop(response);
+        let candidate = inputs
             .candidate
             .retarget(
                 engine,
@@ -192,15 +207,17 @@ impl FaFallbackInputs {
             .map_err(|error| ServerError::Worker(WorkerError::Protocol(error.to_string())))?;
         let inputs = MaterializedFaInputs {
             candidate,
-            artifacts: self.inputs.artifacts,
+            artifacts: inputs.artifacts,
         };
         match prepare_backend(services, &inputs, GpuTask::FaFallback, language.clone()).await? {
             BackendPreparation::Prepared(bound) => {
-                let response =
-                    dispatch_bound(services, &inputs, bound, language, GpuTask::FaFallback).await?;
-                Ok(FaFallbackExecution::Response(response))
+                let answer =
+                    dispatch_bound(services, inputs, bound, language, GpuTask::FaFallback).await?;
+                Ok(FaFallbackExecution::Executed(Box::new(answer)))
             }
-            BackendPreparation::Refused(response) => Ok(FaFallbackExecution::Response(response)),
+            BackendPreparation::Refused(response) => {
+                Ok(FaFallbackExecution::PreparationRefused(response))
+            }
             BackendPreparation::Limited(constraint) => Ok(FaFallbackExecution::Limited(constraint)),
         }
     }
@@ -223,16 +240,11 @@ impl PreparedFaRequest {
             PreparedFaPath::Direct => GpuTask::Fa,
             PreparedFaPath::Fallback { .. } => GpuTask::FaFallback,
         };
-        let response = dispatch_bound(services, &self.inputs, self.bound, language, task).await?;
+        let answer = dispatch_bound(services, self.inputs, self.bound, language, task).await?;
         Ok(match self.path {
-            PreparedFaPath::Direct => PreparedFaExecution::Direct {
-                response,
-                fallback: Box::new(FaFallbackInputs {
-                    inputs: self.inputs,
-                }),
-            },
+            PreparedFaPath::Direct => PreparedFaExecution::Direct(DirectFaAnswer(answer)),
             PreparedFaPath::Fallback { engine, constraint } => PreparedFaExecution::Fallback {
-                response,
+                answer,
                 engine,
                 constraint,
             },
@@ -242,11 +254,11 @@ impl PreparedFaRequest {
 
 async fn dispatch_bound(
     services: FaServices<'_>,
-    _inputs: &MaterializedFaInputs,
+    inputs: MaterializedFaInputs,
     bound: BoundFaPreparation,
     language: WorkerLanguage,
     task: GpuTask,
-) -> Result<ExecuteResponseV2, ServerError> {
+) -> Result<ExecutedFaAnswer, ServerError> {
     let route = services
         .pipeline
         .pool
@@ -261,7 +273,16 @@ async fn dispatch_bound(
     if let Some(capture) = capture {
         super::attention_capture::admit_response(&capture, &id, &response).await?;
     }
-    Ok(response)
+    let audio = inputs.candidate.audio();
+    tracing::trace!(
+        request_id = %response.request_id(),
+        window_start_ms = audio.window().audio_start().get(),
+        window_end_ms = audio.window().end().get(),
+        pcm_frames = audio.descriptor().frame_count.0,
+        pcm_rate_hz = audio.descriptor().sample_rate_hz.0,
+        "FA reply retained with its window-decoded PCM"
+    );
+    Ok(ExecutedFaAnswer { response, inputs })
 }
 
 struct LiveResourceProbe<'a> {
@@ -271,7 +292,7 @@ struct LiveResourceProbe<'a> {
 }
 
 pub(super) enum PreparedFaInput {
-    Cached(super::units::UnitAnswer),
+    Cached(super::units::AdmittedCacheAnswer),
     Inference(Box<PreparedFaRequest>),
 }
 
@@ -504,22 +525,42 @@ impl LiveResourceProbe<'_> {
     async fn prepare_window(
         &mut self,
         request: GroupUnit<'_>,
-    ) -> Result<ResourceProbeOutcome<PreparedInputRef>, ServerError> {
-        let scope = RequestScope::of(request.words(), request.window(), self.context);
-        let semantic_key = scope.semantic_key.clone();
+    ) -> Result<ResourceProbeOutcome<PreparationAdmitted>, ServerError> {
         let context = self.context;
-        let availability = self.cached.lookup(request, context).await;
-        self.registry.prepare(scope, move |permit| async move {
-            match availability {
-                super::units::CandidateCacheAvailability::Admitted(answer) => Ok(ResourceProbeOutcome::Prepared(PreparedFaInput::Cached(answer))),
-                super::units::CandidateCacheAvailability::Miss => Ok(match materialize_once(request, context, permit, &semantic_key).await? {
-                    ResourceProbeOutcome::Prepared(prepared) => ResourceProbeOutcome::Prepared(PreparedFaInput::Inference(Box::new(prepared))),
-                    ResourceProbeOutcome::Limited(constraint) => ResourceProbeOutcome::Limited(constraint),
-                }),
-            }
-        }).await.map_err(|error| match error {
+        let request = ScopedFaRequest::proposed(request, context);
+        let cached = &mut self.cached;
+        let prepared = self
+            .registry
+            .prepare(request.scope().clone(), move |permit| async move {
+                if let Some(answer) = cached.lookup(&request, context).await {
+                    return Ok(ResourceProbeOutcome::Prepared(PreparedFaInput::Cached(
+                        answer,
+                    )));
+                }
+                let materialized = materialize_once(
+                    request.input(),
+                    context,
+                    permit,
+                    request.scope().key().as_str(),
+                )
+                .await?;
+                Ok(match materialized {
+                    ResourceProbeOutcome::Prepared(input) => {
+                        ResourceProbeOutcome::Prepared(PreparedFaInput::Inference(Box::new(input)))
+                    }
+                    ResourceProbeOutcome::Limited(constraint) => {
+                        ResourceProbeOutcome::Limited(constraint)
+                    }
+                })
+            })
+            .await;
+        prepared.map_err(|error| match error {
             PreparationRegistryError::Operation(error) => error,
-            PreparationRegistryError::UnsettledClaim { attempt } => ServerError::Worker(WorkerError::Protocol(format!("FA preparation {attempt} was already claimed without a settled report; abandon this epoch instead of repeating work"))),
+            PreparationRegistryError::UnsettledClaim { attempt } => {
+                ServerError::Worker(WorkerError::Protocol(format!(
+                    "FA preparation {attempt} was already claimed without a settled report; abandon this epoch instead of repeating work"
+                )))
+            }
         })
     }
 }
@@ -543,7 +584,7 @@ fn preparation_refusal(
 }
 
 impl ResourceProbe for LiveResourceProbe<'_> {
-    type Prepared = PreparedInputRef;
+    type Prepared = PreparationAdmitted;
     type Error = ServerError;
     async fn prepare(
         &mut self,
@@ -556,8 +597,7 @@ impl ResourceProbe for LiveResourceProbe<'_> {
 pub(super) fn prepare_population<'a: 'run, 'run>(
     groups: Vec<FaGroup>,
     sources: crate::chat_ops::fa::SuppliedRetrySources,
-    chat: &'run crate::chat_ops::ChatFile,
-    reusable: &'run HashSet<usize>,
+    preserved: PreservedWorTimings,
     anchors: &'run crate::chat_ops::fa::AnchorIndex,
     context: FaPreparationContext<'a>,
     progress: Option<&'run ProgressSender>,
@@ -569,7 +609,7 @@ pub(super) fn prepare_population<'a: 'run, 'run>(
             .into_iter()
             .map(|source| {
                 (
-                    RequestScope::of(source.words(), source.window(), context),
+                    ScopedFaRequest::proposed(source.request(), context).into_scope(),
                     source,
                 )
             })
@@ -577,19 +617,27 @@ pub(super) fn prepare_population<'a: 'run, 'run>(
         if let Some(tx) = progress {
             let _ = tx.send(ProgressUpdate::new(FileStage::CheckingCache, None, None));
         }
-        let cached = super::units::collect_candidate_cache(&groups, context).await;
+        // `%wor` evidence takes precedence over raw timing cache evidence.
+        let queue: Vec<_> = resource_partition::planning_queue(groups)
+            .map(|input| preserved.classify_source(input))
+            .collect();
+        let cached = super::units::collect_candidate_cache(
+            queue.iter().filter_map(SourceFaGroup::candidate),
+            context,
+        )
+        .await;
         if context.params.cache_policy == CachePolicy::RequireCache {
             return Ok(PreparedFaPopulation {
                 context,
-                groups,
-                requests: PreparedFaRequests {
-                    entries: HashMap::new(),
+                groups: queue
+                    .into_iter()
+                    .map(SourceFaGroup::into_cache_only)
+                    .collect(),
+                work: PlannedFaWork {
+                    registry: PreparationRegistry::new(),
+                    sources: retain,
                 },
                 cached,
-                retry: PreparationRegistry::new()
-                    .freeze_retaining(SelectedPreparations::new(), retain)
-                    .map_err(|_| unknown_selection())?
-                    .1,
             });
         }
         let mut probe = LiveResourceProbe {
@@ -597,9 +645,8 @@ pub(super) fn prepare_population<'a: 'run, 'run>(
             registry: PreparationRegistry::new(),
             cached,
         };
-        let mut selected = SelectedPreparations::new();
-        let total = groups.len() as i64;
-        for (index, input) in resource_partition::planning_queue(groups).enumerate() {
+        let total = queue.len() as i64;
+        for (index, group) in queue.into_iter().enumerate() {
             if let Some(tx) = progress {
                 let _ = tx.send(ProgressUpdate::new(
                     FileStage::PreparingAlignment,
@@ -607,60 +654,28 @@ pub(super) fn prepare_population<'a: 'run, 'run>(
                     Some(total),
                 ));
             }
-            let group = input.group();
-            if group.is_reusable_from(reusable)
-                && super::incremental::collect_preserved_group_timings(chat, group).is_some()
-            {
-                planned.keep(input.into_group());
-                continue;
+            match group {
+                SourceFaGroup::Reused(reused) => planned.keep_reuse(reused),
+                SourceFaGroup::Candidate(input) => planned.plan(
+                    resource_partition::prepare_group(input, anchors, &mut probe, |_, _| {})
+                        .await
+                        .map_err(plan_error)?,
+                    PreparedFaGroup::Requests,
+                    |partition| preserved.classify_partition(partition),
+                ),
             }
-            if let GroupSpan::Single(single) = group.span() {
-                let whole = single.request();
-                if probe
-                    .cached
-                    .contains(whole.words(), whole.window(), context)
-                {
-                    planned.keep(input.into_group());
-                    continue;
-                }
-            }
-            planned.plan(
-                resource_partition::prepare_group(
-                    input,
-                    anchors,
-                    &mut probe,
-                    |_request, reference| selected.select(reference),
-                )
-                .await
-                .map_err(plan_error)?,
-            );
         }
         let planned = planned.finish().map_err(host_too_small)?;
-        let (entries, residual) = probe
-            .registry
-            .freeze_retaining(selected, retain)
-            .map_err(|_| unknown_selection())?;
-        let entries = entries
-            .into_iter()
-            .filter_map(|(scope, input)| match input {
-                PreparedFaInput::Cached(_) => None,
-                PreparedFaInput::Inference(prepared) => Some((scope, *prepared)),
-            })
-            .collect();
         Ok(PreparedFaPopulation {
             context,
             groups: planned,
-            requests: PreparedFaRequests { entries },
+            work: PlannedFaWork {
+                registry: probe.registry,
+                sources: retain,
+            },
             cached: probe.cached,
-            retry: residual,
         })
     })
-}
-
-fn unknown_selection() -> ServerError {
-    ServerError::Worker(WorkerError::Protocol(
-        "FA geometry selected preparation from another epoch".into(),
-    ))
 }
 
 fn plan_error(error: ResourcePlanError<ServerError>) -> ServerError {

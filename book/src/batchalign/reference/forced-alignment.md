@@ -278,19 +278,22 @@ Before alignment can begin, these steps must succeed:
 0. **Input admission**: the transcript is parsed once and admitted, and its
    `@Media` declaration is decided, before any media is resolved or any
    inference runs. See [What align accepts](#what-align-accepts).
-0a. **Route decision** (`fa::AlignRoute::decide`, once per file, at
-   admission): whether the recording is read at all. A declared no-op
+0a. **Language check**. The server checks the file's declared language
+   against the configured engine's language support.
+0b. **Route decision** (`fa::AlignRoute::decide`, once per file). A declared no-op
    (`@Options: NoAlign`) and a file whose every alignable word already
    carries reusable `%wor` (and that did not ask for re-alignment, see
    [Step 0](#step-0-cheap-reuse-for-already-word-timed-files)) finish on
-   `AlignRoute::WithoutRecording`: no recording is resolved, converted or
-   opened, and a missing one is not an error. Every other file takes
+   `AlignRoute::WithoutRecording`: the server needs neither a recording nor a
+   worker on this route. Every other file takes
    `AlignRoute::NeedsAudio`, the only route whose task holds a
    `ResolvedMedia`, and the two steps below run for it alone. Until
    2026-11-03 media resolution ran for every file before this was known, so a
    complete-`%wor` file whose recording was not where the search looked
    failed although nothing on its route reads audio.
-1. **Media resolution** (`NeedsAudio` only): The server locates the audio
+1. **Worker admission and media resolution** (`NeedsAudio` only): The first
+   probe for a language obtains the worker's reported cache namespace and
+   can start the worker. The server locates the audio
    file for the CHAT file from server-visible local paths, either alongside
    it (paths mode), through a shared `source_dir`, via local
    `media_mappings`, or via an explicit `--media-dir`. See
@@ -301,7 +304,8 @@ Before alignment can begin, these steps must succeed:
    automatically converted to 16 kHz mono WAV via ffmpeg and cached at
    `~/.batchalign3/media_cache/`. See [ensure_wav](media-conversion.md#ensure_wav-conversion-cache).
 
-All of this happens in the Rust server before any Python worker is invoked.
+The Rust server owns these decisions. Only `NeedsAudio` submits a file
+inference request.
 
 ### What align accepts
 
@@ -318,7 +322,8 @@ and needs no `@Media`. Every other transcript is admitted or refused by its
 | `@Media: name, audio` | none | aligned; the output must carry timing, because a linked header without timing is invalid CHAT (E544), so if alignment produces none the file is refused with a message saying so and nothing is written |
 | `@Media: name, audio` | only on `[+ diary]` notes | as the row above under `--main-bullets derive`: align never uses a note's timing and `derive` does not write its bullet, so the speech must gain timing, and if none is aligned the file is refused (`evidence_unavailable`) naming the note and the remedies (`--main-bullets keep`, a compatible UTR backend, or `, unlinked`); under `keep` and `exact` the note's given bullet is written as given, so nothing more is owed |
 | none | none | refused before any work: add `@Media: name, audio, unlinked` (or `video`) after the `@ID` headers |
-| `missing` type or status, or `notrans` | any | refused before any work, with the header change named |
+| `missing` status, or `notrans` | any | refused before any work, with the header change named |
+| `missing` as the media type (`@Media: name, missing`) | any | refused by Chatter 0.35 (E535) as invalid CHAT; write `@Media: name, audio, missing` |
 | `name, audio, unlinked` | some | refused by Chatter (E552): `unlinked` beside timing contradicts itself |
 
 A linked header with no usable timing (none, or none but word timing on notes)
@@ -334,7 +339,11 @@ linked to media") is the declaration for a transcript awaiting its first
 alignment; the plain linked form without timing is also accepted, because
 removing exactly that condition is what align is for. It is admitted through
 Chatter's own timing-regeneration validation, which applies every other rule,
-so any other fault in the transcript still refuses it.
+so any other fault in the transcript still refuses it. Only a refusal Chatter
+classifies as invalidity alone (complete parse, no tool failure:
+`ValidationFailure::classify` returning `Invalid`) can enter that route, by
+`InvalidModel::into_timing_regeneration`; BA3 reads no parse-health flag of
+its own.
 
 Align does not write a missing `@Media` header itself. The header's media
 type is a declaration about the recording (audio or video) that the media
@@ -384,8 +393,10 @@ flowchart TD
     direct["DirectHost<br/>inline execution"]
     server["ServerBackend<br/>queued paths_mode job"]
     parse["Parse CHAT → ChatFile AST<br/>(single parse, admission)"]
+    engine["Check language and admit the worker's reported identity"]
     route{"AlignRoute::decide"}
-    norec["WithoutRecording:<br/>NoAlign pass-through, or<br/>refresh_from_complete_wor<br/>(no media, no worker)"]
+    preserve["Keep the exact source CHAT bytes"]
+    norec["Refresh complete word timing without opening the recording"]
     media["NeedsAudio: resolve media<br/>on the execution host"]
     wav["ensure_wav()<br/>container → cached WAV if needed"]
     utr["UTR: observe source<br/>private candidate; no source write"]
@@ -393,13 +404,15 @@ flowchart TD
     inject["Inject timings + %wor"]
     finalize["FaFinalized<br/>optional repair, then typed monotonicity"]
     serial["Serialize ChatFile → CHAT text<br/>(single serialize)"]
+    publish["Publish the admitted CHAT"]
 
     start --> host
     host --> direct --> parse
     host --> server --> parse
-    parse --> route
-    route --> norec --> finalize
-    route --> media --> wav --> utr --> fa --> inject --> finalize --> serial
+    parse --> engine --> route
+    route -->|Declared pass-through| preserve --> publish
+    route -->|Complete tier| norec --> finalize
+    route -->|Needs audio| media --> wav --> utr --> fa --> inject --> finalize --> serial --> publish
 ```
 
 **Key functions:**
@@ -433,8 +446,8 @@ again, and since 2026-11-03 it is its own route
 `fa::refresh_from_complete_wor`): the recording is not resolved or opened, so
 an aligned transcript can be re-run with its recording absent (archived, on
 another machine) and still get its bullets refreshed. The output's stamp says
-so: `timing=refreshed_from_wor` beside `fa=`, a field a run that aligned
-against audio never writes.
+so with `timing=refreshed_from_wor`. Only recording-backed runs obtain a
+worker identity for `fa=` and the debug receipt's optional `engine_version`.
 
 `--override-media-cache` (or `--override-media-cache-tasks forced_alignment`)
 is the request to align such a file again from its recording: the route is
@@ -467,31 +480,24 @@ durable first-class timing bullets. The server therefore:
 4. removes parsed `InternalBullet` tokens, and
 5. refreshes utterance bullets and optionally regenerates `%wor`.
 
-If that verifier succeeds, `align` skips FA entirely for the file.
+If that verifier succeeds, `align` retains the source and admitted slots as
+one refresh capability. It skips audio resolution and applies those same
+slots directly. Each canonical CHAT word gets one interval, even when a
+fresh alignment would split that word's compound filler into model tokens.
 
-When the whole-file check fails, a per-utterance check
-(`find_reusable_utterance_indices`) identifies which utterances still have
-clean `%wor`. Those are refreshed in place; the rest proceed through normal
-FA grouping. During the group partition step, groups where **all** utterances
-are in the reusable set have their timings collected directly from the
-refreshed main tier (no cache lookup or worker call needed).
+When the whole-file check fails, `refresh_submitted_wor` assesses reuse per
+utterance on the working transcript after UTR. It refreshes only admitted
+slots. Groups covered entirely by refreshed intervals carry that decision
+through planning and skip cache lookup and worker inference.
 
 ```mermaid
 flowchart TD
-    start["Parse CHAT"]
-    wor{"Complete reusable<br/>%wor timing?"}
-    map["Verify main↔%wor mapping<br/>and collect word timings"]
-    rehydrate["Rehydrate main-tier word bullets<br/>from %wor"]
-    refresh["Refresh utterance bullets<br/>+ optionally regenerate %wor"]
-    partial{"Any utterances with<br/>clean %wor?"}
-    partial_refresh["Refresh clean utterances<br/>track reusable set"]
-    normal["Continue to UTR/FA pipeline<br/>(stale groups only need workers)"]
-
-    start --> wor
-    wor -->|"yes"| map --> rehydrate --> refresh
-    wor -->|"no"| partial
-    partial -->|"some"| partial_refresh --> normal
-    partial -->|"none"| normal
+    start["Admit source CHAT"] --> verify{"Main tier and %wor admit complete reuse?"}
+    verify -->|Complete| retained["Retain source and exact admitted slots"]
+    retained --> refresh["Refresh each CHAT word without audio"] --> finalize["Enforce ordering and write %wor"]
+    verify -->|Incomplete or refresh overridden| audio["Resolve audio and run UTR if needed"]
+    audio --> partial["Admit and refresh eligible CHAT slots"]
+    partial --> group["Group owns admitted reuse or requests"] --> finalize
 ```
 
 ### Step 1: UTR (detect-and-skip)
@@ -1756,14 +1762,9 @@ that distinction in the decision reason and `needs_review`; the FA evidence
 sidecar retains the original and clamped ends for controlled listening rather
 than attributing every case to UTR. `%wor`, when written, is ALWAYS
 regenerated after monotonicity resolves, never before, on every path: fresh
-alignment (`apply_fa_results_with_projection_policy`), the all-reusable fast
-path (`refresh_reusable_alignment` +
-`projection_without_injection_with_touched`), and per-utterance partial reuse
-(`refresh_reusable_utterances`, folded into the fresh-injection write phase
-via `FaApplied::also_touched`). `add_wor_tier` is `pub(crate)`, and in a
-PRODUCTION build it has exactly one caller, that one write phase
-(`FaApplied::then_enforce_monotonicity`); its only other callers are
-`#[cfg(test)]` (2026-09-01 review, item 12), so a word clamped by
+alignment, `CompleteWorDocument` with no audio, and per-utterance partial
+reuse via `FaApplied::also_touched`. `TimedWorTier` performs the production
+write after ordering. A word clamped by
 `end_clamped_interleaved_words` can never be left stale on `%wor` while the
 main tier (or vice versa) shows the uncut value, on any of those paths. The
 write phase also does not trust its own candidate list: it re-derives, from
@@ -1871,32 +1872,25 @@ See the [Monotonicity Invariant](#monotonicity-invariant) section for full detai
 
 ### Post-processing
 
-After FA injects raw word timings into the AST, word postprocessing precedes
-main-bullet projection. The diagram shows the compatibility boundary update;
-before `%wor` is written, finalization also imposes kept authority, runs optional
-repair, and resolves monotonicity/overlap. The selected policies can therefore
-override or narrow this intermediate coverage; see the
+FA binds the model timings to the words they can update. Word postprocessing
+consumes this projection and writes the settled inline timings before main-bullet
+projection. Before `%wor` is written, finalization also imposes kept authority,
+runs optional repair, and resolves monotonicity and overlap. These policies can
+narrow the intermediate coverage. See the
 [policy reference](bullet-policies.md).
 
 ```mermaid
 flowchart TD
-    inject_words["inject_timings_for_utterance()<br/>Sets word.inline_bullet on each<br/>aligned word in the utterance"]
-
-    inject_words --> postprocess["postprocess_utterance_timings()<br/>Chains word end times;<br/>clamps word timings to utterance bullet range"]
-
-    postprocess --> update["update_utterance_bullet()<br/>Recomputes utterance bullet<br/>from word inline_bullets"]
-
-    update --> source{"utterance bullet<br/>BulletSource?"}
-
-    source -->|"Utr<br/>(UTR provisional hint)"| overwrite["Overwrite: bullet = word span<br/>FA is authoritative.<br/>UTR estimate discarded."]
-    source -->|"Authoritative<br/>(hand-linked or FA-derived)"| union_op["Union: bullet = min(word.start, existing.start)<br/>             ..max(word.end, existing.end)<br/>Never shrink, preserves<br/>filler/gesture coverage"]
-    source -->|"None<br/>(untimed, UTR also failed)"| set_new["Set: bullet = word span"]
-
-    overwrite --> mark["Result marked Authoritative"]
-    union_op --> mark
-    set_new --> mark
-
-    mark --> wor["add_wor_tier()<br/>Generates %wor dependent tier<br/>from word inline_bullets"]
+    bind["Bind model tokens to editable CHAT words"] --> postprocess["Heal and settle pending intervals"]
+    postprocess --> words["Write surviving inline word bullets"]
+    words --> source{"Main-bullet policy and source"}
+    source -->|Kept| retain["Keep the submitted bullet or its absence"]
+    source -->|Derive from word evidence or replace UTR hint| span["Use the word hull"]
+    source -->|Preserve compatible prior coverage| prior["Use word hull and retained coverage"]
+    retain --> finalize["Impose source limits and run ordering and repair"]
+    span --> finalize
+    prior --> finalize
+    finalize --> wor["Write the final word tier if requested"]
 ```
 
 **Why `BulletSource` matters:** utterance bullets can come from two very
@@ -1921,7 +1915,7 @@ different origins with opposite desired behaviors after FA:
 in CHAT output and has no effect on the file format. The distinction lives only
 in memory during the align pipeline.
 
-**Order matters:** `postprocess_utterance_timings` runs before the bullet update
+**Order matters:** `ProjectedUtterance::finish` settles word timings before the bullet update
 so the policy acts on word evidence before projecting utterance coverage.
 An onset-only final word may use a retained transcript boundary, not a
 provisional UTR hint, to extend its end.
@@ -1976,7 +1970,7 @@ flowchart TD
     parse["align dispatch: single parse"] --> bind["MainBulletAuthority::bind<br/>(classify each input bullet;<br/>Backward or unparsed refuses the file)"]
     bind --> utr["UTR pre-pass, rescue, filler expansion<br/>(may widen bullets for grouping)"]
     utr --> resolve["Resolve primary FA observations"]
-    resolve --> apply["apply_fa_results_with_projection_policy<br/>kept: skip the bullet update"]
+    resolve --> apply["Project the resolved groups<br/>Kept main bullets grant no write target"]
     apply --> impose["then_impose<br/>restore kept bullets and clamp words<br/>-> ImposedBullets"]
     impose --> session["SuppliedRetrySession<br/>exclusive document + actual missing slots"]
     session --> missing{"Unobserved missing target<br/>inside an original supplied window?"}
@@ -2058,24 +2052,40 @@ untimed, and the file reports it (see
 [A word with no positive timing](#a-word-with-no-positive-timing)).
 
 The **last word** of each utterance has no next word to chain to. In the
-parser it takes a named fallback (`LAST_WORD_FALLBACK_MS`, 500 ms); in
-post-processing may extend its end to a retained transcript bullet end, but
-never to a provisional runtime UTR hint. The hint helps select an audio window;
-it does not measure where the final word stops. Without a retained boundary,
-the producer's fallback (including any recording-end clamp) and its origin
-survive unchanged, and assumed timing remains visible as requiring review.
-Measured word ends and `--pauses` behavior remain unchanged.
+parser it takes a named fallback (`LAST_WORD_FALLBACK_MS`, 500 ms).
+When the actual decode ends before the nominal request, BA3 can cap this
+assumed duration at the decoded end rounded up to a whole millisecond.
+The resulting origin identifies the decoded-audio clamp. If the cap is at
+or before the onset, the word has no positive timing and stays untimed.
+Measured ends and ends derived from a following onset use their original
+evidence.
 
-The postprocessing pass admits a private, borrowed `TranscriptBoundary` only
+Post-processing can extend an assumed end to a retained transcript bullet
+within its producing limit. A measured decoded limit applies even if the
+initial estimate fit before repair. A provisional runtime UTR hint helps
+select an audio window and provides no authority to extend a word.
+
+The postprocessing pass admits a private `TranscriptBoundary` only
 from `BulletSource::Authoritative`. Both last-word extension and transcript
 clamping consume that same source distinction, preventing one branch from
 treating a provisional hint as authority while another correctly excludes it.
 This does not claim that retained transcript bullets are human ground truth;
 serialized CHAT does not preserve the runtime source marker.
 
+A compound filler can combine tokens from more than one request. The earliest
+part supplies its start limit and the latest part supplies its end limit.
+When endpoints tie, the tighter observed limit wins. Healing stays within
+those limits, including when a retained transcript bullet extends beyond the
+last producing audio request.
+
+A neighbour repair moves one shared boundary. It applies only when both
+words' producing limits admit the new position. If one refuses it, both
+intervals keep their original boundaries. A healing step that leaves an
+endpoint in place also keeps its existing origin.
+
 #### Word timing clamping policy
 
-After end-time chaining, `postprocess_utterance_timings()` optionally clamps
+After end-time chaining, `ProjectedUtterance::finish` optionally clamps
 word timings to the utterance bullet range. This clamping is intentionally
 **restricted** because two very different sources can produce an utterance
 bullet, with opposite implications for whether clamping is safe.
@@ -2130,7 +2140,7 @@ retained coverage or replace a provisional hint with a word hull. Neither
 choice proves acoustic accuracy or complete-file validity.
 
 **Source:** `crates/batchalign/src/chat_ops/fa/postprocess.rs:37`,
-`postprocess_utterance_timings()`.
+`ProjectedUtterance::finish`.
 
 ## What is fast today vs later
 

@@ -138,7 +138,6 @@ impl RevTranscriptEvidence {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn exact_provider_json(&self) -> Option<&str> {
         match &self.retained {
             RetainedRevTranscript::ExactProviderJson(raw_json) => Some(raw_json),

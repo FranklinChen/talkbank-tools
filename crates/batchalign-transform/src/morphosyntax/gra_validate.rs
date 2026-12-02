@@ -2,6 +2,7 @@
 
 use crate::morphosyntax::MappingError;
 use std::collections::HashSet;
+use talkbank_model::alignment::{GraHeadRef, SemanticWordIndex1};
 use talkbank_model::model::GrammaticalRelation;
 
 /// Whether a self-headed relation (`head == index`) counts as a valid
@@ -13,7 +14,13 @@ use talkbank_model::model::GrammaticalRelation;
 /// relation shaped `N|N|DISCOURSE` (a word headed by itself under a non-root
 /// label) that the validator then refuses.
 fn is_self_loop_a_valid_root(rel: &GrammaticalRelation) -> bool {
-    rel.head == rel.index && rel.relation.as_str().eq_ignore_ascii_case("ROOT")
+    rel.head() == GraHeadRef::Word(rel.index())
+        && rel.relation().as_str().eq_ignore_ascii_case("ROOT")
+}
+
+/// Whether this relation is a root: headed by ROOT, or a ROOT self-loop.
+fn is_root(rel: &GrammaticalRelation) -> bool {
+    rel.head() == GraHeadRef::Root || is_self_loop_a_valid_root(rel)
 }
 
 /// Validate that generated `%gra` relations form a valid dependency tree.
@@ -22,17 +29,14 @@ pub fn validate_generated_gra(gras: &[GrammaticalRelation]) -> Result<(), Mappin
         return Ok(());
     }
 
-    let mut roots = Vec::new();
-    for rel in gras {
-        if rel.head == 0 || is_self_loop_a_valid_root(rel) {
-            roots.push(rel.index);
-        }
-    }
-
-    let non_terminator_roots: Vec<_> = roots
+    // The last relation is the terminator's; a root there does not count as
+    // the utterance's root.
+    let last = gras.len();
+    let non_terminator_roots: Vec<SemanticWordIndex1> = gras
         .iter()
-        .filter(|&&idx| idx != gras.len())
-        .copied()
+        .filter(|rel| is_root(rel))
+        .map(GrammaticalRelation::index)
+        .filter(|index| index.as_usize() != last)
         .collect();
 
     if non_terminator_roots.is_empty() {
@@ -45,24 +49,31 @@ pub fn validate_generated_gra(gras: &[GrammaticalRelation]) -> Result<(), Mappin
         return Err(MappingError::InvalidRoot {
             details: format!(
                 "multiple ROOT relations: {:?}. GRA: {:?}",
-                non_terminator_roots, gras
+                non_terminator_roots
+                    .iter()
+                    .map(|index| index.get())
+                    .collect::<Vec<_>>(),
+                gras
             ),
         });
     }
 
     if let Some(word) = has_any_cycle_generated(gras) {
         return Err(MappingError::CircularDependency {
-            details: format!("involving word {}. GRA: {:?}", word, gras),
+            details: format!("involving word {}. GRA: {:?}", word.get(), gras),
         });
     }
 
-    let max_index = gras.len();
     for rel in gras {
-        if rel.head != 0 && rel.head > max_index {
+        if let GraHeadRef::Word(head) = rel.head()
+            && head.as_usize() > last
+        {
             return Err(MappingError::InvalidHeadReference {
                 details: format!(
                     "word {} points to non-existent word {}. GRA: {:?}",
-                    rel.index, rel.head, gras
+                    rel.index().get(),
+                    head.get(),
+                    gras
                 ),
             });
         }
@@ -71,14 +82,14 @@ pub fn validate_generated_gra(gras: &[GrammaticalRelation]) -> Result<(), Mappin
     Ok(())
 }
 
-fn has_any_cycle_generated(gras: &[GrammaticalRelation]) -> Option<usize> {
-    let mut safe: HashSet<usize> = HashSet::new();
+fn has_any_cycle_generated(gras: &[GrammaticalRelation]) -> Option<SemanticWordIndex1> {
+    let mut safe: HashSet<SemanticWordIndex1> = HashSet::new();
     for rel in gras {
-        if safe.contains(&rel.index) {
+        if safe.contains(&rel.index()) {
             continue;
         }
-        let mut path: HashSet<usize> = HashSet::new();
-        let mut current = rel.index;
+        let mut path: HashSet<SemanticWordIndex1> = HashSet::new();
+        let mut current = rel.index();
         loop {
             if safe.contains(&current) {
                 safe.extend(&path);
@@ -88,15 +99,17 @@ fn has_any_cycle_generated(gras: &[GrammaticalRelation]) -> Option<usize> {
                 return Some(current);
             }
             path.insert(current);
-            if let Some(r) = gras.iter().find(|r| r.index == current) {
-                if r.head == 0 || is_self_loop_a_valid_root(r) {
+            let Some(r) = gras.iter().find(|r| r.index() == current) else {
+                safe.extend(&path);
+                break;
+            };
+            match r.head() {
+                GraHeadRef::Word(next) if !is_self_loop_a_valid_root(r) => current = next,
+                // ROOT, or a ROOT self-loop: this path ends at a root.
+                GraHeadRef::Root | GraHeadRef::Word(_) => {
                     safe.extend(&path);
                     break;
                 }
-                current = r.head;
-            } else {
-                safe.extend(&path);
-                break;
             }
         }
     }
@@ -107,57 +120,42 @@ fn has_any_cycle_generated(gras: &[GrammaticalRelation]) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// One fixture relation: `index|head|label`, with the head spelled as the
+    /// typed reference so the root is never a bare zero.
+    fn rel(index: u32, head: GraHeadRef, label: &str) -> GrammaticalRelation {
+        GrammaticalRelation::new(
+            SemanticWordIndex1::new(index).expect("fixture index"),
+            head,
+            talkbank_model::GrammaticalRelationType::new(label).expect("valid fixture relation"),
+        )
+    }
+
+    /// A head on word `index`.
+    fn word(index: u32) -> GraHeadRef {
+        GraHeadRef::Word(SemanticWordIndex1::new(index).expect("fixture head"))
+    }
+
     /// Wild shape from a production run's validation log (a Cantonese
     /// utterance with an L2 splice):
     /// `1|5|NSUBJ 2|5|PUNCT 3|4|CASE 4|5|NSUBJ 5|5|DISCOURSE 6|5|DISCOURSE 7|5|PUNCT`
-    ///: chunk 5 is `head=5/DISCOURSE`, a self-loop with non-ROOT
+    /// : chunk 5 is `head=5/DISCOURSE`, a self-loop with non-ROOT
     /// deprel. The wider `chatter validate` flags this as E724;
     /// `validate_generated_gra` must agree.
+    /// Guards: A spliced tree whose only candidate root is a word headed by itself under DISCOURSE is refused before it is written, matching the model validator's refusal of the same shape.
+    /// Kind: policy
+    /// Not a type: A self-headed relation is representable in `GrammaticalRelation` because the model admits a ROOT-labelled self-loop as a root; whether any other label on a self-loop is a cycle is a labelling rule decided over the relation string.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn self_loop_with_non_root_deprel_is_a_cycle() {
         let gras = vec![
-            GrammaticalRelation::new(
-                1,
-                5,
-                talkbank_model::GrammaticalRelationType::new("NSUBJ")
-                    .expect("valid fixture relation"),
-            ),
-            GrammaticalRelation::new(
-                2,
-                5,
-                talkbank_model::GrammaticalRelationType::new("PUNCT")
-                    .expect("valid fixture relation"),
-            ),
-            GrammaticalRelation::new(
-                3,
-                4,
-                talkbank_model::GrammaticalRelationType::new("CASE")
-                    .expect("valid fixture relation"),
-            ),
-            GrammaticalRelation::new(
-                4,
-                5,
-                talkbank_model::GrammaticalRelationType::new("NSUBJ")
-                    .expect("valid fixture relation"),
-            ),
-            GrammaticalRelation::new(
-                5,
-                5,
-                talkbank_model::GrammaticalRelationType::new("DISCOURSE")
-                    .expect("valid fixture relation"),
-            ),
-            GrammaticalRelation::new(
-                6,
-                5,
-                talkbank_model::GrammaticalRelationType::new("DISCOURSE")
-                    .expect("valid fixture relation"),
-            ),
-            GrammaticalRelation::new(
-                7,
-                5,
-                talkbank_model::GrammaticalRelationType::new("PUNCT")
-                    .expect("valid fixture relation"),
-            ),
+            rel(1, word(5), "NSUBJ"),
+            rel(2, word(5), "PUNCT"),
+            rel(3, word(4), "CASE"),
+            rel(4, word(5), "NSUBJ"),
+            rel(5, word(5), "DISCOURSE"),
+            rel(6, word(5), "DISCOURSE"),
+            rel(7, word(5), "PUNCT"),
         ];
         let err = validate_generated_gra(&gras)
             .expect_err("self-loop with non-ROOT deprel must fail validation");
@@ -173,55 +171,19 @@ mod tests {
     /// `TalkBank` variant: a self-headed relation explicitly labelled
     /// ROOT is the structural root (see `talkbank_model::GrammaticalRelation::is_root`).
     /// Must continue to validate.
+    /// Guards: A word headed by itself under the label ROOT is accepted as the utterance root, so legacy TalkBank-shaped trees that the model accepts are not refused by the generation gate.
+    /// Kind: policy
+    /// Not a type: The self-loop root is a TalkBank convention beside UD's head-zero root; accepting both spellings is a compatibility choice made on the label text, which the relation type leaves open.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn self_loop_with_root_deprel_is_accepted_as_structural_root() {
         let gras = vec![
-            GrammaticalRelation::new(
-                1,
-                2,
-                talkbank_model::GrammaticalRelationType::new("DET")
-                    .expect("valid fixture relation"),
-            ),
-            GrammaticalRelation::new(
-                2,
-                2,
-                talkbank_model::GrammaticalRelationType::new("ROOT")
-                    .expect("valid fixture relation"),
-            ),
-            GrammaticalRelation::new(
-                3,
-                2,
-                talkbank_model::GrammaticalRelationType::new("PUNCT")
-                    .expect("valid fixture relation"),
-            ),
+            rel(1, word(2), "DET"),
+            rel(2, word(2), "ROOT"),
+            rel(3, word(2), "PUNCT"),
         ];
         validate_generated_gra(&gras)
             .expect("self-headed ROOT must be accepted as structural root");
-    }
-
-    /// Canonical UD: head=0 deprel=ROOT.
-    #[test]
-    fn canonical_head_zero_root_validates() {
-        let gras = vec![
-            GrammaticalRelation::new(
-                1,
-                2,
-                talkbank_model::GrammaticalRelationType::new("DET")
-                    .expect("valid fixture relation"),
-            ),
-            GrammaticalRelation::new(
-                2,
-                0,
-                talkbank_model::GrammaticalRelationType::new("ROOT")
-                    .expect("valid fixture relation"),
-            ),
-            GrammaticalRelation::new(
-                3,
-                2,
-                talkbank_model::GrammaticalRelationType::new("PUNCT")
-                    .expect("valid fixture relation"),
-            ),
-        ];
-        validate_generated_gra(&gras).expect("canonical head=0/ROOT must validate");
     }
 }

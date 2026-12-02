@@ -489,7 +489,7 @@ document from before it, also recorded as a shortfall. The
 flowchart TD
     Call["ChatWordText::try_from_lang(s, lang)"]
     MorP{"MOR_PUNCT contains s?\n(',' '‡' '„')"}
-    Parse["TreeSitterParser::parse_word_fragment(s)"]
+    Parse["ChatParser::parse_word(parser, s, 0, errors)"]
     Parsed{"ParseOutcome::Parsed\n&amp; no errors?"}
     Validate["Word::validate(ctx, errors)\nctx = ValidationContext\n(default, declared, tier)\nunder `lang`"]
     LangClean{"validate errors\nempty?"}

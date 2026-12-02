@@ -260,12 +260,12 @@ impl SecondaryReport {
     pub(crate) fn annotate(
         &self,
         chat: &mut crate::chat_ops::ChatFile,
-    ) -> Result<(), talkbank_model::model::BlankContent> {
+    ) -> Result<(), talkbank_model::model::CommentTextError> {
         use talkbank_model::{Header, Line};
         const PREFIX: &str = "[batchalign morphology availability]";
         let preserve = |line: &Line| {
             !matches!(line,
-            Line::Header { header, .. } if matches!(header.as_ref(),
+            Line::Header(header_line) if matches!(header_line.header(),
                 Header::Comment { content } if content.as_bullet_content().to_chat_string().starts_with(PREFIX)))
         };
         let mut notes = Vec::new();
@@ -292,7 +292,7 @@ impl SecondaryReport {
             notes.push(format!("L2 analysis could not be dispatched for {} word(s); see job diagnostics for language or alignment causes", self.unplaced.iter().map(|item| item.words).sum::<u64>()));
         }
         if notes.is_empty() {
-            chat.lines.retain(preserve);
+            chat.lines_mut().retain(preserve);
             return Ok(());
         }
         let text = format!(
@@ -300,7 +300,7 @@ impl SecondaryReport {
             notes.join("; ")
         );
         let content = talkbank_model::model::CommentContent::try_from_text(text)?;
-        chat.lines.retain(preserve);
+        chat.lines_mut().retain(preserve);
         crate::provenance::CommentSlot::in_preamble(chat).insert(content);
         Ok(())
     }
@@ -541,7 +541,8 @@ mod tests {
         talkbank_parser::TreeSitterParser::new()
             .expect("parser init")
             .parse_chat_file(&text)
-            .expect_built()
+            .expect_error_free()
+            .into_document()
     }
 
     /// Guards: Secondary diagnostics sort, bound and count actual spans without conflating exclusions.

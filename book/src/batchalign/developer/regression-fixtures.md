@@ -306,10 +306,9 @@ The command-local `tests/ml_golden/<command>/regressions.rs` modules call
 5. Runs the command via `submit_paths_and_complete_direct` with the
    manifest's language and a `CommandOptions` constructed from the
    command type.
-6. Parses the output CHAT via
-   `talkbank_transform::parse::parse_lenient`
-   (at `../chatter/crates/talkbank-transform/src/parse.rs:17`) into a typed
-   `ChatFile` AST. Asserts no parse errors.
+6. Admits the output CHAT through Chatter's error-free admission
+   (`talkbank_parser_tests::test_error::strict_parse`) into a typed
+   `ChatFile` AST. Any parse error fails the fixture with its diagnostics.
 7. Walks every assertion in the manifest, running each one against the
    typed AST. Some assertions target one main-tier utterance; others
    inspect the whole parsed output. Failures are collected and reported

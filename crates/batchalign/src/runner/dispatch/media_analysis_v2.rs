@@ -419,6 +419,7 @@ impl MediaAnalysisAttempt<'_, '_> {
                             backend: *backend,
                             expected_speakers: *expected_speakers,
                             cache_policy: *cache_policy,
+                            audio_evidence: crate::transcribe::donor::AudioEvidencePolicy::Skip,
                         },
                     )
                     .await?;
@@ -449,6 +450,7 @@ impl MediaAnalysisAttempt<'_, '_> {
                         backend: *backend,
                         expected_speakers: *expected_speakers,
                         cache_policy: *cache_policy,
+                        audio_evidence: crate::transcribe::donor::AudioEvidencePolicy::Skip,
                     },
                 )
                 .await

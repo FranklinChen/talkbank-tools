@@ -91,8 +91,9 @@ pub struct ParticipantDesc {
     /// Speaker code (e.g. `"PAR"`, `"INV"`, `"CHI"`).
     pub id: String,
     /// Participant name for `@Participants` header. `None` omits the name
-    /// field (output: `CODE Role`). `Some("...")` adds it (output: `CODE Name Role`).
-    pub name: Option<String>,
+    /// field (output: `CODE Role`). `Some(name)` adds it (output: `CODE Name Role`).
+    /// The model's one-word name, admitted where the name is first known.
+    pub name: Option<talkbank_model::model::ParticipantName>,
     /// Participant role (e.g. `"Participant"`, `"Investigator"`, `"Target_Child"`).
     /// The ASR bridge derives it from the speaker code.
     pub role: String,
@@ -100,11 +101,46 @@ pub struct ParticipantDesc {
     pub corpus: String,
 }
 
+/// A CHAT speaker code with its producer index when selected by the ASR bridge.
+#[derive(Debug, Clone)]
+pub struct UtteranceSpeaker {
+    code: String,
+    source: Option<asr_postprocess::SpeakerIndex>,
+}
+
+impl UtteranceSpeaker {
+    pub(super) fn from_asr(code: String, source: asr_postprocess::SpeakerIndex) -> Self {
+        Self {
+            code,
+            source: Some(source),
+        }
+    }
+
+    /// The code selected for the written CHAT main tier.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.code
+    }
+
+    pub(super) const fn source(&self) -> Option<asr_postprocess::SpeakerIndex> {
+        self.source
+    }
+}
+
+impl From<&str> for UtteranceSpeaker {
+    fn from(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            source: None,
+        }
+    }
+}
+
 /// An utterance in the transcript.
 #[derive(Debug, Clone)]
 pub struct UtteranceDesc {
     /// Speaker code for this utterance.
-    pub speaker: String,
+    pub speaker: UtteranceSpeaker,
     /// What the utterance is made of.
     pub body: UtteranceBody,
     /// Detected language for this utterance, parsed. When set and different
@@ -171,6 +207,8 @@ pub struct WordDesc {
     pub timing: DescribedTiming,
     /// What role this word plays (regular, retrace, etc.).
     pub kind: asr_postprocess::WordKind,
+    /// Prepared token correspondence carried from the ASR bridge.
+    pub ancestry: asr_postprocess::PreparedTokenAncestry,
 }
 
 /// A described word's or utterance's timing, as the builder may use it: a

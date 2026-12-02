@@ -370,7 +370,7 @@ pub(in crate::runner) async fn run_utr_pass(
         let prepared = work::PreparedRecognition::partial(completed)?;
 
         if context.dumper.is_enabled() {
-            let text = batchalign_transform::serialize::to_chat_string(chat_file);
+            let text = chat_file.unvalidated_text().into_unvalidated_string();
             context.dumper.dump_utr_input(context.filename, &text);
         }
         context
@@ -452,7 +452,7 @@ async fn run_utr_pass_full_inner(
     let prepared = work::PreparedRecognition::full(recognition)?;
 
     if context.dumper.is_enabled() {
-        let text = batchalign_transform::serialize::to_chat_string(chat_file);
+        let text = chat_file.unvalidated_text().into_unvalidated_string();
         context.dumper.dump_utr_input(context.filename, &text);
     }
     context
@@ -561,9 +561,11 @@ fn infer_worker_utr<'run>(
                 extras: &no_extras,
                 gpu: context.services.gpu,
                 decode_budget,
+                audio_evidence: crate::transcribe::donor::AudioEvidencePolicy::Skip,
             },
         )
         .await
+        .map(|inferred| inferred.response)
     })
 }
 
@@ -1442,7 +1444,8 @@ mod utr_evidence_cache_tests {
                  *SPK:\tworld .\n\
                  *SPK:\tthree . \u{15}40000_45000\u{15}\n@End\n",
             )
-            .expect_built();
+            .expect_error_free()
+            .into_document();
         let windows =
             crate::chat_ops::fa::find_untimed_windows(&chat, &Recording::of_audio(duration), 500)
                 .unwrap();
@@ -1593,7 +1596,8 @@ mod utr_evidence_cache_tests {
                      @ID:\teng|test|SPK|||||Speaker|||\n@Media:\trecording, audio\n\
                      *SPK:\thello .\n*SPK:\tworld .\n@End\n",
                 )
-                .expect_built();
+                .expect_error_free()
+                .into_document();
         }
         let source = crate::chat_ops::fa::SourceBoundUtrInput::for_test(&chat);
         let result = run_utr_pass(&source, context, None).await;
@@ -1794,14 +1798,21 @@ mod utr_evidence_cache_tests {
         )
         .await
         .unwrap();
-        let mut model = crate::fa::read_fa_source(
+        let model = crate::fa::read_fa_source(
             "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n@Media:\taudio, audio\n*PAR:\thello . \u{15}100_400\u{15}\n*PAR:\tgoodbye .\n@End\n"
         ).unwrap();
-        let active = model.active_mut().unwrap();
-        let before = batchalign_transform::serialize::to_chat_string(active.document());
+        let before = model
+            .document()
+            .unvalidated_text()
+            .into_unvalidated_string();
+        let crate::fa::AlignRoute::NeedsAudio(alignment) =
+            crate::fa::AlignRoute::decide(model, crate::fa::RealignmentRequest::NotRequested)
+        else {
+            panic!("the source needs recording-backed alignment");
+        };
         let dumper = DebugDumper::new(None);
-        let recovered = active
-            .recover_timing(crate::api::UtrPass::Initial, async |_| {
+        let mut ready = alignment
+            .recover_initial(&UtrEngine::RevAi, async |_| {
                 resolve_rev_utr_asr_response(
                     &request,
                     &cache,
@@ -1813,15 +1824,17 @@ mod utr_evidence_cache_tests {
                 .await
                 .map(|_| panic!("the controlled provider cannot return timing"))
             })
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
-            batchalign_transform::serialize::to_chat_string(active.document()),
+            ready
+                .document()
+                .unvalidated_text()
+                .into_unvalidated_string(),
             before
         );
-        let mut recovery =
-            crate::provenance::UtrRecovery::from_initial(&UtrEngine::RevAi, recovered).unwrap();
-        assert!(recovery.fallback().is_some());
-        let report = recovery.contribution();
+        assert!(ready.fallback().is_some());
+        let report = ready.recovery_report();
         assert!(
             report
                 .completed()

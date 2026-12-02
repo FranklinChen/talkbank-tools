@@ -200,6 +200,11 @@ fn a_multi_word_token_is_not_an_anchor() {
 
 /// THE injection seam: an anchored group's timings, assembled in word order,
 /// write exactly the transcript a single group over the same words writes.
+/// Guards: Timings for an anchored group, assembled in word order, serialize to the same transcript as one plain group over the same words.
+/// Kind: contract
+/// Not a type: `GroupSpan::Anchored` and a plain span are different variants feeding one injector; that the variant changes grouping but not the written result is an equivalence over runtime timings.
+/// State: Two copies of one parsed transcript, a fixture anchor index and five fixed word timings applied to each.
+/// Concurrency: none
 #[test]
 fn an_anchored_group_injects_exactly_as_a_single_group() {
     let text = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n\
@@ -251,6 +256,14 @@ fn an_anchored_group_injects_exactly_as_a_single_group() {
         .expect("default policy finalizes");
     }
 
-    assert_eq!(anchored_chat.to_chat_string(), single_chat.to_chat_string());
-    assert!(anchored_chat.to_chat_string().contains("%wor:"));
+    assert_eq!(
+        anchored_chat.unvalidated_text().into_unvalidated_string(),
+        single_chat.unvalidated_text().into_unvalidated_string()
+    );
+    assert!(
+        anchored_chat
+            .unvalidated_text()
+            .into_unvalidated_string()
+            .contains("%wor:")
+    );
 }

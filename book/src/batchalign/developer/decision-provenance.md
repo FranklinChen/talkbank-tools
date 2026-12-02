@@ -49,7 +49,7 @@ pub struct DecisionRecord {
 }
 ```
 
-`LineIdx` is a newtype over the index into `ChatFile.lines`; it cannot be
+`LineIdx` is a newtype over the index into `ChatFile::lines()`; it cannot be
 silently confused with an utterance ordinal. `DecisionStrategy` is an
 exhaustive enum over module-specific strategy enums. Stable module and strategy
 names are derived from those variants for tracing and serialized evidence.

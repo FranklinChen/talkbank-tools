@@ -444,8 +444,8 @@ Without safeguards the failure surfaces at two layers:
 2. **Orchestrator layer**: the morphosyntax batch catches the
    pool error, logs a warning, substitutes an empty `UdResponse`
    for every utterance in the affected group, and continues to
-   injection. `clear_morphosyntax` already cleared the existing
-   tiers; the empty placeholder is stripped by
+   injection. `clear_morphosyntax` already emptied the existing `%mor`;
+   the empty `%mor` and its `%gra` are removed by
    `remove_empty_morphosyntax_placeholders`. Net effect: file
    serialized with `rc=0` but affected utterances have lost their
    morphosyntactic annotation. Nothing in the log names the file;

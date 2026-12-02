@@ -124,8 +124,11 @@ acoustic evidence. Untimed punctuation is included in those review counts.
 The assignment choices themselves have not changed.
 
 With `--debug-dir`, `_speaker_projection.json` retains each prepared token's
-assignment basis, source address and timing support, separately from raw
-model/cache evidence and `.turns.json`. If requested evidence cannot be written,
+assignment basis, source address and timing support. Overlap records show each
+contributing track and the intersection with each original diarization segment.
+Gap records identify the nearest segment and its distance. These observations
+are separate from raw model/cache evidence and `.turns.json`.
+If requested evidence cannot be written,
 the file fails before CHAT assembly. See the
 [word-assignment contract and schema](../../developer/commands/transcribe.md#word-speaker-assignments-explicit-best-effort-admission).
 
@@ -564,6 +567,20 @@ provider-media digests, preparation recipe, exact multipart presentation,
 language and speaker request, model/request revisions, raw cache key, cache
 outcome, and local projection revision. This sidecar is also fail-closed when
 requested and excludes the Rev credential and machine-local source path.
+
+The primary writer also publishes `*_transcribe_donor.json` for
+`transcribe --debug-dir PATH`. Keep it with the supplied recording and the
+exact CHAT output. The receipt links written main-tier words to their prepared
+ASR tokens even when `%wor` is disabled. With dedicated diarization, it also
+links each contributing token to its speaker observation. For example, when
+`--merge-abbrev` joins `F B I`, each letter keeps its own observation.
+
+Before using the receipt, verify the recording and CHAT digests and check the
+destination's publication status. A destination marked `retained_different`
+kept an earlier CHAT file and has no binding to the current run. A requested
+receipt write can fail after CHAT has already been written. The
+[developer contract](../../developer/commands/transcribe.md#fresh-transcribe-donor-receipt)
+specifies the digest and word coordinates.
 
 For languages with a TalkBank utterance-boundary model, BA3 also writes a
 versioned `*_pre_chat_utseg_evidence.json` sidecar. Normal model-backed

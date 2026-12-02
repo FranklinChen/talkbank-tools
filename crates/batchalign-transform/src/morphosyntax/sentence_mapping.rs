@@ -15,6 +15,7 @@ use crate::morphosyntax::{
 };
 use std::collections::HashMap;
 use std::ops::Range;
+use talkbank_model::alignment::GraHeadRef;
 use talkbank_model::model::dependent_tier::mor::Mor;
 use talkbank_model::model::{GrammaticalRelation, GrammaticalRelationType};
 
@@ -216,35 +217,38 @@ fn build_gra_and_validate(items: &SentenceItems) -> Result<Vec<GrammaticalRelati
             let (head, relation) = match chunk_prov.head() {
                 ChunkHead::Root => {
                     root_chunk = Some(chunk);
-                    (0, GrammaticalRelationType::root())
+                    (GraHeadRef::Root, GrammaticalRelationType::root())
                 }
                 ChunkHead::FromUd(head) => (
-                    *chunk_of
-                        .get(head)
-                        .ok_or_else(|| MappingError::InvalidHeadReference {
+                    GraHeadRef::Word(super::mapping_helpers::chunk_position(*chunk_of.get(head).ok_or_else(|| {
+                        MappingError::InvalidHeadReference {
                             details: format!(
                                 "chunk {chunk} (deprel={}) has UD head {head} not mapped to any chunk",
                                 chunk_prov.deprel()
                             ),
-                        })?,
+                        }
+                    })?)?),
                     chunk_prov.deprel().clone(),
                 ),
-                ChunkHead::OwningMorMain => (main_chunk, chunk_prov.deprel().clone()),
+                ChunkHead::OwningMorMain => (
+                    GraHeadRef::Word(super::mapping_helpers::chunk_position(main_chunk)?),
+                    chunk_prov.deprel().clone(),
+                ),
             };
-            gras.push(GrammaticalRelation {
-                index: chunk,
+            gras.push(GrammaticalRelation::new(
+                super::mapping_helpers::chunk_position(chunk)?,
                 head,
                 relation,
-            });
+            ));
         }
         main_chunk += chunks.len();
     }
 
-    let root_chunk = match (root_chunk, gras.is_empty()) {
-        (Some(root), _) => root,
+    let terminator_head = match (root_chunk, gras.is_empty()) {
+        (Some(root), _) => GraHeadRef::Word(super::mapping_helpers::chunk_position(root)?),
         // An empty sentence has no chunk to root; its terminator attaches to
         // the utterance root.
-        (None, true) => 0,
+        (None, true) => GraHeadRef::Root,
         (None, false) => {
             return Err(MappingError::InvalidRoot {
                 details: format!(
@@ -254,13 +258,13 @@ fn build_gra_and_validate(items: &SentenceItems) -> Result<Vec<GrammaticalRelati
         }
     };
 
-    gras.push(GrammaticalRelation {
-        index: total_chunks + 1,
-        head: root_chunk,
-        relation: crate::morphosyntax::mapping_helpers::normalize_deprel("PUNCT", || {
+    gras.push(GrammaticalRelation::new(
+        super::mapping_helpers::chunk_position(total_chunks + 1)?,
+        terminator_head,
+        crate::morphosyntax::mapping_helpers::normalize_deprel("PUNCT", || {
             "mapped sentence terminator".to_owned()
         })?,
-    });
+    ));
 
     validate_generated_gra(&gras)?;
 

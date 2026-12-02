@@ -320,10 +320,9 @@ speaker evidence received from ASR and diarization.
    AST via `collect_fa_words()`
 2. The FA model processes the audio and returns per-word `[start_ms,
    end_ms]` pairs (or `null` for unaligned words)
-3. Timings are injected back into the AST via
-   `inject_timings_for_utterance()`, stored on each word's
-   `timing_alignment` field
-4. Post-processing (`postprocess_utterance_timings`) preserves measured ends
+3. `ProjectedUtterance` binds the model timings and each word's role to its
+   mutable CHAT word. Multiple model parts may contribute one word interval.
+4. Post-processing preserves measured ends
    by default; `--word-gaps heal` opts into small-gap healing. It **conditionally**
    clamps word timings to the utterance
    bullet range. Clamping only applies when BOTH conditions hold: the bullet is
@@ -333,7 +332,8 @@ speaker evidence received from ASR and diarization.
    occurs, because the utterance bullet came from narrow ASR-derived timestamps
    that may not cover the full speech span. See
    [Word timing clamping policy](forced-alignment.md#word-timing-clamping-policy)
-   for the full rationale.
+   for the full rationale. The same state consumes each pending timing,
+   settles it within its producing limits and writes the inline bullet.
    Version 0.4.0's experimental
    `--existing-wor-boundaries rebuild-from-evidence` policy
    disables this prior-boundary clamp and rebuilds each affected main bullet
@@ -378,7 +378,7 @@ are not counted.
   Centralizes recursive traversal of `UtteranceContent` and `BracketedItem`;
   used by %wor generation, FA extraction, FA injection, and FA postprocessing.
 - **Alignability rules**: `talkbank-model/src/alignment/helpers/rules.rs`,
-  `counts_for_tier()`, `should_skip_group()`,
+  `TierWord::admit()`, `should_skip_group()`,
   `should_align_replaced_word_in_pho_sin()`
 - **%wor tier model**: `talkbank-model/src/model/dependent_tier/wor.rs`,
   `WorWord`, `WorTier`, serialization
@@ -390,11 +390,18 @@ are not counted.
   `talkbank-model/src/model/content/main_tier.rs`,
   `generate_wor_tier()`, `collect_wor_items_content()` (uses `walk_words`)
 - **FA word extraction**: `crates/batchalign/src/chat_ops/fa/extraction.rs`,
-  `collect_fa_words()` (uses `walk_words`)
-- **Timing injection**: `crates/batchalign/src/chat_ops/fa/injection.rs`,
-  `inject_timings_for_utterance()` (uses `walk_words_mut`)
+  `walk_wor_units()` (uses `walk_words`), the one walk every FA pass that
+  asks which words FA aligns goes through (`collect_fa_words`, the completion
+  census, the injection cursor's count). It admits words by
+  `WorSlotMembershipPolicy::admits`, the rule the `%wor` projection admits its
+  slots by, and every other FA site that classifies a word as a `%wor` slot
+  asks the same policy. `fa_units_are_the_wor_projections_slots` checks that
+  the words FA sends are exactly the projection's slots; the projection lends
+  no words, which is why FA still walks the main tier itself.
+- **Model token projection**: `crates/batchalign/src/chat_ops/fa/injection.rs`,
+  `project_word()`
 - **Timing postprocessing**: `crates/batchalign/src/chat_ops/fa/postprocess.rs`,
-  `postprocess_utterance_timings()` (uses both `walk_words` and `walk_words_mut`)
+  `ProjectedUtterance` (binds each mutable CHAT word once)
 - **Word categories**:
   `talkbank-model/src/model/content/word/category.rs`,
   `WordCategory` enum

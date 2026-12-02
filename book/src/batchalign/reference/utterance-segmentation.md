@@ -311,13 +311,13 @@ distinguishes an actual one-pass topology from policy isolation that retains
 both passes while changing only the pre- or post-CHAT decoder policy. See the
 developer transcribe reference for the four typed replay choices.
 
-A post-CHAT split's children are finished by BA3 after Chatter's
-`UtteranceSplitPlan` rebuilds them (`split_source` in
+A post-CHAT split's children are built by Chatter's `UtteranceSplitPlan`
+from the error-free source utterance BA3 hands it (`split_source` in
 `crates/batchalign-transform/src/utseg.rs`): every child but the last ends
-with the terminator the segmentation predicted at the cut after it (the
-plan's period stands when the ends are `Unstated`), the last child keeps the parent's own
-terminator, and a partitioned `%wor` tier is given the same terminator as its
-main tier. For a file whose `@Languages` names English first
+with the terminator the segmentation predicted at the cut after it (a period
+when the ends are `Unstated`), the last child keeps the parent's own
+terminator, and a partitioned `%wor` tier gets the same terminator as its
+main tier. BA3 passes the predicted ends in; the plan writes them. For a file whose `@Languages` names English first
 (`SplitChildOrthography::EnglishInitial`), every non-first child's first
 capitalizable word is capitalized under the same rule the pre-CHAT pass
 applies to every utterance (markers, fillers, fragments, retrace copies and

@@ -850,7 +850,7 @@ flowchart LR
         C2 --> D2["no timing on %wor"]
     end
     subgraph "BA3 (fixed)"
-        A3["&-you_know"] -->|"extract\n(split_compound_filler)"| B3["'you', 'know'"]
+        A3["&-you_know"] -->|"extract\n(model_word_parts)"| B3["'you', 'know'"]
         B3 -->|"DP align"| C3["match ✓"]
         C3 -->|"inject\n(merge N timings)"| D3["you_know 382349_382989"]
     end
@@ -858,7 +858,7 @@ flowchart LR
 
 **Source:** `crates/batchalign/src/chat_ops/fa/extraction.rs::push_fa_word`,
 `crates/batchalign/src/chat_ops/fa/injection.rs::inject_timing_on_word`, shared
-helper `crates/batchalign/src/chat_ops/fa/mod.rs::split_compound_filler`.
+helper `crates/batchalign/src/chat_ops/fa/mod.rs::model_word_parts`.
 
 ### 8.2) Edge filler bullet expansion
 

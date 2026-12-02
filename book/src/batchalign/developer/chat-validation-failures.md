@@ -50,7 +50,9 @@ Chatter owns CHAT validity. Retained input must be admitted before inference,
 including no-work, CA and `NoAlign` branches. A replacement exemption belongs to
 the actual file-bound plan and only to tiers that plan discards and regenerates.
 Recovery is available for diagnostics, not evidence of successful admission.
-Legacy `ValidityLevel` checks are partial workflow checks, not full validity.
+BA3 no longer has a partial output check of its own: Chatter 0.35 removed the
+workflow-level `ValidityLevel` checks, and every output passes construction
+validation.
 
 Invalid submitted CHAT is a client-input failure. An internal parser failure
 does not establish that the submitted file is invalid; preserve that distinction
@@ -180,14 +182,18 @@ removed every finding's cause (it then continues as an admitted document),
 diagnosed if every finding is still the held-out utterances', and refused if
 the stage added a finding of its own outside them, in which case transcribe
 keeps the document from before the stage (`StageNotApplied`). Segmentation
-renumbers utterances, so the held-out ones are found in its output through the
-`SegmentationLayout` the split itself returns (`apply_utseg_results`, carried
-as `AppliedLayout::Segmented` by the hook), never by matching content: a
-held-out utterance stays whole and only moves past the extra children of the
-splits before it. Output positions are their own type, `HeldOutInOutput`,
-which `produced_outside` requires: only `HeldOutUtterances::after` (or
-`in_place`, for morphosyntax, which edits utterances in place) makes one, so
-input positions cannot be judged against a renumbered output. An utterance that fails only in isolation is held out too,
+renumbers utterances, so the held-out ones are found in its output by the
+split itself, never by matching content: `LocalizedDiagnosis::split` consumes
+the localized document, plans every split from the admitted remainder's
+error-free utterances (each paired with its ordinal in the diagnosed
+document), and reports each held-out utterance's output position from the
+planned children (`SplitChildren::whole_output_ordinal`): a held-out
+utterance stays whole and only moves past the extra children of the splits
+before it. Output positions are their own type, `HeldOutInOutput`, which
+`produced_outside` requires: only `LocalizedDiagnosis::split` (or
+`HeldOutUtterances::in_place`, for morphosyntax, which edits utterances in
+place) makes one, so input positions cannot be judged against a renumbered
+output. An utterance that fails only in isolation is held out too,
 which costs it the stage and never its content.
 
 An optional stage's failure is a shortfall only when it is a refusal of the

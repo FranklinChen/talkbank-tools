@@ -84,7 +84,7 @@ rand = "0.10"
 ratatui = { version = "0.30", features = ["serde"] }
 regex = "1.13"
 reqwest = { version = "0.13", features = ["multipart", "json", "blocking"] }
-rstest = { version = "0.29.0", default-features = false }
+rstest = { version = "0.29.1", default-features = false }
 schemars = { version = "1.2", features = ["indexmap2", "smol_str03"] }
 yaml_serde = "0.10"
 
@@ -111,18 +111,18 @@ batchalign-transform = { path = "crates/batchalign-transform" }
 # Keep every CHAT crate on the same revision; never commit path overrides.
 # talkbank-transform is the GENERIC transform;
 # batchalign-transform (above) holds the ML accretion.
-talkbank-transform = { git = "https://github.com/TalkBank/chatter", tag = "v0.34.3", default-features = false }
+talkbank-transform = { git = "https://github.com/TalkBank/chatter", rev = "e8d9027b84adcac480df736a0ecdd3204b3ddebc", default-features = false }
 # Stage 1 dedup: talkbank-tools no longer carries its own copies of these.
-talkbank-model = { git = "https://github.com/TalkBank/chatter", tag = "v0.34.3" }
-talkbank-parser = { git = "https://github.com/TalkBank/chatter", tag = "v0.34.3" }
-talkbank-parser-tests = { git = "https://github.com/TalkBank/chatter", tag = "v0.34.3" }
+talkbank-model = { git = "https://github.com/TalkBank/chatter", rev = "e8d9027b84adcac480df736a0ecdd3204b3ddebc" }
+talkbank-parser = { git = "https://github.com/TalkBank/chatter", rev = "e8d9027b84adcac480df736a0ecdd3204b3ddebc" }
+talkbank-parser-tests = { git = "https://github.com/TalkBank/chatter", rev = "e8d9027b84adcac480df736a0ecdd3204b3ddebc" }
 
 tempfile = "3.27"
 thiserror = "^2.0.21"
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7"
-toml = "^1.2.2"
+toml = "^1.2.3"
 tracing-appender = "0.2"
 tracing-opentelemetry = "0.34"
 tower-http = { version = "0.7", features = ["cors", "fs", "limit", "trace", "compression-gzip", "compression-br", "catch-panic", "timeout"] }

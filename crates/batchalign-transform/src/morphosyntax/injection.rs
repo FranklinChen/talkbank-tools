@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use talkbank_model::alignment::GraHeadRef;
 use talkbank_model::alignment::MorItemIndex;
 use talkbank_model::model::dependent_tier::GrammaticalRelation;
 use talkbank_model::model::dependent_tier::mor::Mor;
@@ -258,13 +259,20 @@ fn star_gras(mors: &[Mor]) -> Result<Vec<GrammaticalRelation>, MappingError> {
         "synthetic special-form terminator".to_owned()
     })?;
     let chunk_count: usize = mors.iter().map(Mor::count_chunks).sum();
-    let mut gras: Vec<GrammaticalRelation> = (1..=chunk_count)
-        .map(|chunk| match chunk {
-            1 => GrammaticalRelation::new(chunk, 0, GrammaticalRelationType::root()),
-            _ => GrammaticalRelation::new(chunk, 1, dependent.clone()),
-        })
-        .collect();
-    gras.push(GrammaticalRelation::new(chunk_count + 1, 1, punctuation));
+    let first = super::mapping_helpers::chunk_position(1)?;
+    let mut gras = Vec::with_capacity(chunk_count + 1);
+    for chunk in 1..=chunk_count {
+        let index = super::mapping_helpers::chunk_position(chunk)?;
+        gras.push(match chunk {
+            1 => GrammaticalRelation::new(index, GraHeadRef::Root, GrammaticalRelationType::root()),
+            _ => GrammaticalRelation::new(index, GraHeadRef::Word(first), dependent.clone()),
+        });
+    }
+    gras.push(GrammaticalRelation::new(
+        super::mapping_helpers::chunk_position(chunk_count + 1)?,
+        GraHeadRef::Word(first),
+        punctuation,
+    ));
     Ok(gras)
 }
 
@@ -304,13 +312,14 @@ fn relabel_special_forms<'w>(
                 WordRole::SpecialForm(form_type) => {
                     *mor = synthesize_special_form_mor(form_type, word.text.as_str())?;
                     if let Some(gra) = gras.get_mut(first_chunk) {
-                        let label = match gra.head {
-                            0 => ROOT_RELATION_LABEL,
-                            _ => DEP_RELATION_LABEL,
+                        let label = match gra.head() {
+                            GraHeadRef::Root => ROOT_RELATION_LABEL,
+                            GraHeadRef::Word(_) => DEP_RELATION_LABEL,
                         };
-                        gra.relation = super::mapping_helpers::normalize_deprel(label, || {
+                        let relation = super::mapping_helpers::normalize_deprel(label, || {
                             "special-form attachment".to_owned()
                         })?;
+                        *gra = GrammaticalRelation::new(gra.index(), gra.head(), relation);
                     }
                 }
             }
@@ -933,7 +942,10 @@ impl SurfaceItems {
         // The relations must be the mapper's: one per chunk, in order, then
         // the terminator's. Anything else cannot be renumbered.
         let in_order = gras.len() == chunk_total + 1
-            && gras.iter().enumerate().all(|(at, gra)| gra.index == at + 1);
+            && gras
+                .iter()
+                .enumerate()
+                .all(|(at, gra)| gra.index().as_usize() == at + 1);
         if !in_order {
             return Err(crate::inject::MisalignmentDiagnostic {
                 chat_words: Vec::new(),
@@ -959,18 +971,35 @@ impl SurfaceItems {
             new_next += count * item_pieces.len();
         }
         let (old_terminator, new_terminator) = (old_next, new_next);
-        let renumber = |chunk: usize| -> usize {
-            match chunk {
-                0 => 0,
-                c if c == old_terminator => new_terminator,
-                c => {
-                    // The item whose chunks hold `c`: the last one starting
-                    // at or before it.
-                    let item = old_first.partition_point(|&first| first <= c) - 1;
-                    new_first[item] + (c - old_first[item])
-                }
+        // A position's new number: the terminator moves to the new terminator,
+        // any other chunk keeps its offset inside its item.
+        let renumber_chunk = |c: usize| -> usize {
+            if c == old_terminator {
+                new_terminator
+            } else {
+                // The item whose chunks hold `c`: the last one starting at or
+                // before it.
+                let item = old_first.partition_point(|&first| first <= c) - 1;
+                new_first[item] + (c - old_first[item])
             }
         };
+        let renumber =
+            |relation: GrammaticalRelation| -> Result<GrammaticalRelation, MappingError> {
+                let index = super::mapping_helpers::chunk_position(renumber_chunk(
+                    relation.index().as_usize(),
+                ))?;
+                let head = match relation.head() {
+                    GraHeadRef::Root => GraHeadRef::Root,
+                    GraHeadRef::Word(word) => GraHeadRef::Word(
+                        super::mapping_helpers::chunk_position(renumber_chunk(word.as_usize()))?,
+                    ),
+                };
+                Ok(GrammaticalRelation::new(
+                    index,
+                    head,
+                    relation.into_relation(),
+                ))
+            };
 
         let mut next = 0;
         let expansion: Vec<_> = pieces
@@ -1001,18 +1030,18 @@ impl SurfaceItems {
         for (item, (mor, item_pieces)) in mors.into_iter().zip(pieces).enumerate() {
             let count = chunks[item];
             for relation in relations.by_ref().take(count) {
-                out.gras.push(GrammaticalRelation::new(
-                    renumber(relation.index),
-                    renumber(relation.head),
-                    relation.relation,
-                ));
+                out.gras.push(renumber(relation)?);
             }
             for (piece_at, piece) in item_pieces.into_iter().enumerate() {
                 if piece_at > 0 {
                     for offset in 0..count {
                         out.gras.push(GrammaticalRelation::new(
-                            new_first[item] + piece_at * count + offset,
-                            new_first[item] + offset,
+                            super::mapping_helpers::chunk_position(
+                                new_first[item] + piece_at * count + offset,
+                            )?,
+                            GraHeadRef::Word(super::mapping_helpers::chunk_position(
+                                new_first[item] + offset,
+                            )?),
                             piece_relation.clone(),
                         ));
                     }
@@ -1023,11 +1052,7 @@ impl SurfaceItems {
         }
         // The terminator's relation, the one left.
         for relation in relations {
-            out.gras.push(GrammaticalRelation::new(
-                renumber(relation.index),
-                renumber(relation.head),
-                relation.relation,
-            ));
+            out.gras.push(renumber(relation)?);
         }
         Ok(out)
     }

@@ -14,7 +14,7 @@ use super::preparation::{
     SourceRetryPreparation, materialize_once,
 };
 use super::transport::{FaWorkerSingle, FaWorkerTransport, OptionalFaInference};
-use super::units::{CandidateCacheReceipts, CandidateCacheState, DispatchUnit};
+use super::units::{CandidateCacheReceipts, DispatchUnit};
 
 pub(super) struct FaRetryInputs<'a> {
     pub(super) preparation: FaPreparationContext<'a>,
@@ -25,7 +25,27 @@ pub(super) struct FaRetryInputs<'a> {
 impl FaRetryInputs<'_> {
     /// Primary projection and kept-bullet imposition happen exactly once.
     /// Only their actual missing slots can release a retry's retained input.
+    ///
+    /// The retry loop's future holds the whole session, so it is boxed here
+    /// once and callers' own futures stay small.
     pub(super) async fn finalize(
+        self,
+        applied: FaApplied,
+        chat: &mut crate::chat_ops::ChatFile,
+        repair: BulletRepairPolicy,
+        progress: Option<&ProgressSender>,
+    ) -> Result<
+        (
+            FaFinalized,
+            Vec<FaFallbackEventTrace>,
+            Vec<crate::types::traces::FaSuppliedRetryTrace>,
+        ),
+        ServerError,
+    > {
+        Box::pin(self.finalize_unboxed(applied, chat, repair, progress)).await
+    }
+
+    async fn finalize_unboxed(
         mut self,
         applied: FaApplied,
         chat: &mut crate::chat_ops::ChatFile,
@@ -171,18 +191,19 @@ async fn infer_missing_input(
             });
         }
         RetainedPreparation::Ready(PreparedFaInput::Cached(answer)) => {
-            return Ok(answer.into_supplied_retry(source.request(), key));
+            return Ok(answer.into_supplied_retry());
         }
         RetainedPreparation::Ready(PreparedFaInput::Inference(prepared)) => {
             AvailableRetryInput::Retained(prepared)
         }
-        RetainedPreparation::Fresh(permit) => AvailableRetryInput::Fresh(permit),
+        RetainedPreparation::Fresh(permit) => {
+            if let Some(answer) = cached.lookup(&unit.scoped(), context).await {
+                return Ok(answer.into_supplied_retry());
+            }
+            AvailableRetryInput::Fresh(permit)
+        }
     };
     let request = source.request();
-    cached.lookup(request, context).await;
-    if let CandidateCacheState::Admitted(answer) = cached.state(unit) {
-        return Ok(answer.clone().into_supplied_retry(request, key));
-    }
     // A missing optional cache entry retains the primary partial output. It
     // cannot acquire a worker-inference permit under RequireCache.
     let authorization =

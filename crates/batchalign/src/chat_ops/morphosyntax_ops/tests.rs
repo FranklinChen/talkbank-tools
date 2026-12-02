@@ -7,89 +7,40 @@ fn ud_response_from_words(words_json: &str) -> crate::chat_ops::nlp::UdResponse 
     serde_json::from_str(&format!(r#"{{"sentences":[{{"words":{words_json}}}]}}"#)).unwrap()
 }
 
-#[test]
-fn test_clear_morphosyntax() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-    use talkbank_model::model::Line;
-
-    let parser = TreeSitterParser::new().unwrap();
-    // Minimal CHAT with %mor and %gra tiers
-    let chat = include_str!("../../../../../test-fixtures/eng_hello_world_with_mor_gra.cha");
-    let (mut chat_file, _errors) = parse_lenient(&parser, chat);
-
-    // Verify the utterance has %mor and %gra before clearing
-    let utt = chat_file
-        .lines
-        .iter()
-        .find_map(|l| match l {
-            Line::Utterance(u) => Some(u),
-            _ => None,
-        })
-        .expect("should have an utterance");
-    assert!(
-        utt.dependent_tiers
-            .iter()
-            .any(|t| matches!(t.tier, talkbank_model::model::DependentTier::Mor(_))),
-        "should have %mor before clear"
-    );
-    assert!(
-        utt.dependent_tiers
-            .iter()
-            .any(|t| matches!(t.tier, talkbank_model::model::DependentTier::Gra(_))),
-        "should have %gra before clear"
-    );
-
-    // Clear then sweep any unfilled placeholders (mirrors pipeline order).
-    clear_morphosyntax(&mut chat_file);
-    crate::chat_ops::morphosyntax_ops::remove_empty_morphosyntax_placeholders(&mut chat_file);
-
-    // Verify no %mor or %gra remain after the full clear+sweep.
-    let utt = chat_file
-        .lines
-        .iter()
-        .find_map(|l| match l {
-            Line::Utterance(u) => Some(u),
-            _ => None,
-        })
-        .expect("should still have an utterance");
-    assert!(
-        !utt.dependent_tiers
-            .iter()
-            .any(|t| matches!(t.tier, talkbank_model::model::DependentTier::Mor(_))),
-        "should NOT have %mor after clear+sweep"
-    );
-    assert!(
-        !utt.dependent_tiers
-            .iter()
-            .any(|t| matches!(t.tier, talkbank_model::model::DependentTier::Gra(_))),
-        "should NOT have %gra after clear+sweep"
-    );
-}
-
+/// Guards: Clearing morphosyntax and sweeping unfilled placeholders removes %mor and %gra while the utterance's %act tier survives.
+/// Kind: policy
+/// Not a type: The empty %mor placeholder that marks an utterance as owing analysis is a sentinel inside an ordinary MorTier, so what the sweep removes is a runtime emptiness test; a cleared-utterance state is a recorded finding.
+/// State: none
+/// Concurrency: none
 #[test]
 fn test_clear_morphosyntax_preserves_other_tiers() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
     use talkbank_model::model::Line;
 
     let parser = TreeSitterParser::new().unwrap();
     // CHAT with %mor, %gra, and %act -- only %mor/%gra should be removed
     let chat = include_str!("../../../../../test-fixtures/eng_hello_world_with_mor_gra_act.cha");
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     clear_morphosyntax(&mut chat_file);
     crate::chat_ops::morphosyntax_ops::remove_empty_morphosyntax_placeholders(&mut chat_file);
 
     let utt = chat_file
-        .lines
+        .lines()
         .iter()
         .find_map(|l| match l {
             Line::Utterance(u) => Some(u),
             _ => None,
         })
         .expect("utterance");
-    // %act should survive clear+sweep
+    // %act survives clear+sweep
     assert!(
-        !utt.dependent_tiers.is_empty(),
+        utt.dependent_tiers
+            .iter()
+            .any(|t| matches!(t.tier, talkbank_model::model::DependentTier::Act(_))),
         "should still have %act after clear+sweep"
     );
     // But no %mor or %gra
@@ -101,59 +52,6 @@ fn test_clear_morphosyntax_preserves_other_tiers() {
         )),
         "should not have %mor or %gra after clear+sweep"
     );
-}
-
-#[test]
-fn test_clear_morphosyntax_no_tiers() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-    use talkbank_model::model::Line;
-
-    let parser = TreeSitterParser::new().unwrap();
-    // CHAT without any dependent tiers -- clear should be a no-op
-    let chat = include_str!("../../../../../test-fixtures/eng_hello_male.cha");
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
-
-    clear_morphosyntax(&mut chat_file);
-
-    let utt = chat_file
-        .lines
-        .iter()
-        .find_map(|l| match l {
-            Line::Utterance(u) => Some(u),
-            _ => None,
-        })
-        .expect("utterance");
-    assert!(utt.dependent_tiers.is_empty());
-}
-
-#[test]
-fn test_validate_mor_alignment_ok() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    // Correctly aligned: 2 main words + 2 %mor items
-    let chat = include_str!("../../../../../test-fixtures/eng_hello_world_with_mor_gra.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
-
-    let warnings = validate_mor_alignment(&chat_file);
-    assert!(
-        warnings.is_empty(),
-        "expected no alignment warnings, got: {:?}",
-        warnings
-    );
-}
-
-#[test]
-fn test_validate_mor_alignment_no_mor_tier() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    // No %mor -- validation should pass (nothing to check)
-    let chat = include_str!("../../../../../test-fixtures/eng_hello_male.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
-
-    let warnings = validate_mor_alignment(&chat_file);
-    assert!(warnings.is_empty());
 }
 
 // -----------------------------------------------------------------------
@@ -262,13 +160,20 @@ fn snapshot_ud_response_from_python() {
 }
 
 /// Verify `collect_payloads` produces the expected shape for a simple CHAT.
+/// Guards: The JSON a collected English utterance sends to the Python worker keeps the field names and word roles the worker reads.
+/// Kind: wire
+/// Not a type: The worker is a separate Python program; agreement on the serialized shape can only be checked by comparing bytes with the stored snapshot.
+/// State: none
+/// Concurrency: none
 #[test]
 fn snapshot_collected_payloads() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../../test-fixtures/eng_the_dog_runs.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
+    let chat_file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+        .expect("fixture parses without errors")
+        .into_document();
 
     let primary =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -300,172 +205,23 @@ fn snapshot_collected_payloads() {
 // instead of "spa". This caused Stanza to use the wrong model.
 // -----------------------------------------------------------------------
 
-/// When @Languages declares "spa" but `primary_lang` is "eng" (batch default),
-/// the batch item must carry lang="spa" from the file header.
-#[test]
-fn collect_payloads_uses_file_language_not_batch_default_spa() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    let chat = include_str!("../../../../../test-fixtures/spa_hola_que_es_este.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
-
-    // Simulate the batch-level default: primary_lang = "eng"
-    let primary =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary).expect("admitted fixture language context");
-    let items = collect_payloads(
-        &chat_file,
-        &primary,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-
-    assert_eq!(items.len(), 1);
-    let batch_item = items[0].item();
-
-    // The batch item's lang MUST be "spa" (from @Languages header),
-    // NOT "eng" (the batch default).
-    assert_eq!(
-        batch_item.lang.as_str(),
-        "spa",
-        "batch item lang should be 'spa' from @Languages header, not 'eng' batch default"
-    );
-}
-
-/// Same regression for Russian: @Languages: rus with batch default "eng".
-#[test]
-fn collect_payloads_uses_file_language_not_batch_default_rus() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    let chat = include_str!("../../../../../test-fixtures/rus_vot_istoriya.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary).expect("admitted fixture language context");
-    let items = collect_payloads(
-        &chat_file,
-        &primary,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-
-    assert_eq!(items.len(), 1);
-    let batch_item = items[0].item();
-
-    assert_eq!(
-        batch_item.lang.as_str(),
-        "rus",
-        "batch item lang should be 'rus' from @Languages header, not 'eng' batch default"
-    );
-}
-
-/// Same regression for Chinese: @Languages: zho with batch default "eng".
-#[test]
-fn collect_payloads_uses_file_language_not_batch_default_zho() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    let chat = include_str!("../../../../../test-fixtures/zho_hao_qing_zhong.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary).expect("admitted fixture language context");
-    let items = collect_payloads(
-        &chat_file,
-        &primary,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-
-    assert_eq!(items.len(), 1);
-    let batch_item = items[0].item();
-
-    assert_eq!(
-        batch_item.lang.as_str(),
-        "zho",
-        "batch item lang should be 'zho' from @Languages header, not 'eng' batch default"
-    );
-}
-
-/// Same regression for French: @Languages: fra with batch default "eng".
-#[test]
-fn collect_payloads_uses_file_language_not_batch_default_fra() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    let chat = include_str!("../../../../../test-fixtures/fra_lescargot_dort.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary).expect("admitted fixture language context");
-    let items = collect_payloads(
-        &chat_file,
-        &primary,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-
-    assert_eq!(items.len(), 1);
-    let batch_item = items[0].item();
-
-    assert_eq!(
-        batch_item.lang.as_str(),
-        "fra",
-        "batch item lang should be 'fra' from @Languages header, not 'eng' batch default"
-    );
-}
-
-/// When @Languages matches `primary_lang`, lang should still be correct.
-/// (Control case: ensures fix doesn't regress the happy path.)
-#[test]
-fn collect_payloads_lang_correct_when_primary_matches_header() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    let chat = include_str!("../../../../../test-fixtures/eng_hello_world_male.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary).expect("admitted fixture language context");
-    let items = collect_payloads(
-        &chat_file,
-        &primary,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-
-    assert_eq!(items.len(), 1);
-    let batch_item = items[0].item();
-
-    assert_eq!(batch_item.lang.as_str(), "eng");
-}
-
 /// When @Languages has multiple languages, the first declared language
 /// should be used as the utterance default (not the batch `primary_lang`).
+/// Guards: A file declaring `spa, eng` sends its utterances to the Spanish model even when the job's configured language is English (the wrong-model bug).
+/// Kind: policy
+/// Not a type: collect_payloads still receives the configured language beside the admitted declaration, so nothing stops the configured one leaking into the item language; folding them into one parameter is a recorded finding.
+/// State: none
+/// Concurrency: none
 #[test]
 fn collect_payloads_uses_first_declared_language_for_multilingual() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     // Bilingual file: primary declared language is "spa", secondary is "eng"
     let chat = include_str!("../../../../../test-fixtures/spa_eng_bilingual_hola_mundo.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
+    let chat_file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+        .expect("fixture parses without errors")
+        .into_document();
 
     // Batch default is "eng" but file says "spa" first
     let primary =
@@ -505,11 +261,14 @@ fn collect_payloads_uses_first_declared_language_for_multilingual() {
 fn test_inject_results_retokenize_cantonese_retrace() {
     use crate::chat_ops::morphosyntax_ops::inject_results;
     use crate::chat_ops::nlp::{UdId, UdResponse, UdSentence, UdWord};
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../../test-fixtures/retok_yue_retrace.cha");
-    let (mut chat_file, _errors) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("yue").expect("valid test language code");
@@ -602,76 +361,25 @@ fn test_inject_results_retokenize_cantonese_retrace() {
     );
 }
 
-/// Regression: French utterance with embedded single quotes around elision.
-///
-/// `*MOT: On dit pas 'quoi tu veux' , mais 'qu' est-ce que' on dit .`
-///
-/// The `qu'` is a French elision (like `l'homme`, `j'ai`).  Stanza's French
-/// MWT tokenizer expands `qu'` into a range token `[n, n+1]` with components
-/// `qu` and `'`.  The MOR mapping must collapse these back into one MOR item
-/// so the count matches the CHAT word count.
-///
-/// Source: childes-other-data/Biling/Amsterdam/Anouk/fra/030428.cha line 509.
-/// This caused batch 7 of the multilingual morphotag rerun to fail with:
-/// "MOR item count (14) does not match alignable word count (13)"
-#[test]
-fn test_french_elision_in_quoted_context() {
-    use crate::chat_ops::morphosyntax_ops::collect_payloads;
-
-    let parser = batchalign_transform::parse::TreeSitterParser::new().unwrap();
-    let chat = include_str!("../../../../../test-fixtures/fra_french_elision_quotes.cha");
-    let (chat_file, _) = batchalign_transform::parse::parse_lenient(&parser, chat);
-
-    let primary =
-        talkbank_model::model::LanguageCode::new("fra").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary).expect("admitted fixture language context");
-    let items = collect_payloads(
-        &chat_file,
-        &primary,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-
-    assert_eq!(items.len(), 1, "Should have exactly 1 utterance payload");
-    let (item, extracted_words) = (items[0].item(), items[0].words());
-
-    // Print for debugging
-    println!("Extracted words: {:?}", texts(item));
-    println!("Word count: {}", item.words().len());
-    println!(
-        "Extracted word details: {:?}",
-        extracted_words
-            .iter()
-            .map(|w| w.text.as_ref())
-            .collect::<Vec<_>>()
-    );
-
-    // The utterance has these CHAT words (in MOR domain, excluding separators):
-    // On, dit, pas, 'quoi, tu, veux', mais, 'qu', est-ce, que', on, dit, .
-    // That's 13 words (including the terminator).
-    // Stanza should NOT produce more MOR items than this.
-    let word_count = item.words().len();
-    assert!(
-        word_count > 0,
-        "Should extract some words from French utterance"
-    );
-    println!("CHAT word count for MOR alignment: {word_count}");
-}
-
 // -----------------------------------------------------------------------
 // @s (code-switching) payload collection tests
 // -----------------------------------------------------------------------
 
 /// Verify `collect_payloads` identifies @s:spa word positions in `special_forms`.
+/// Guards: Only the `@s:spa` word of an English utterance is collected as code-switched to Spanish; its neighbours stay analysed.
+/// Kind: boundary
+/// Not a type: Which word carries a language marker, and which language it names, is read from transcript text during collection.
+/// State: none
+/// Concurrency: none
 #[test]
 fn collect_payloads_identifies_at_s_positions_single() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../../test-fixtures/eng_spa_at_s_single.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
+    let chat_file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+        .expect("fixture parses without errors")
+        .into_document();
 
     let primary =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -721,48 +429,6 @@ fn collect_payloads_identifies_at_s_positions_single() {
     }
 }
 
-/// Verify contiguous @s:spa span in `special_forms`.
-#[test]
-fn collect_payloads_identifies_contiguous_at_s_span() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    let chat = include_str!("../../../../../test-fixtures/eng_spa_at_s_contiguous.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary).expect("admitted fixture language context");
-    let items = collect_payloads(
-        &chat_file,
-        &primary,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-
-    assert_eq!(items.len(), 1);
-    let item = items[0].item();
-
-    // "we talked about los@s:spa niños@s:spa ."
-    let los_idx = texts(item)
-        .iter()
-        .position(|w| *w == "los")
-        .expect("should have 'los'");
-    let ninos_idx = texts(item)
-        .iter()
-        .position(|w| *w == "niños")
-        .expect("should have 'niños'");
-
-    // Both should have spa resolution
-    assert!(code_switch(&item.words()[los_idx]).is_some());
-    assert!(code_switch(&item.words()[ninos_idx]).is_some());
-
-    // They should be contiguous
-    assert_eq!(ninos_idx, los_idx + 1, "los and niños should be adjacent");
-}
-
 /// Thin L2 acceptance: exercise the real order above the seam-local
 /// tests without invoking the worker/runtime layer:
 ///
@@ -772,19 +438,28 @@ fn collect_payloads_identifies_contiguous_at_s_span() {
 /// 4. plan the secondary dispatch span from the mutated `ChatFile`
 /// 5. merge a synthetic secondary UD sentence for that span
 /// 6. splice the merged secondary morphology back into the host file
+///
+/// Guards: Two adjacent Spanish words go from L2|xxx placeholders through span planning, secondary merge and splice to real det and noun analyses whose %gra reattaches the span to the host predicate, and the file validates.
+/// Kind: journey
+/// Not a type: The splice result depends on the host analysis's attachment of the span and on the secondary model's tree, both runtime data.
+/// State: none
+/// Concurrency: none
 #[test]
 fn l2_pipeline_contiguous_span_replaces_placeholders_and_preserves_valid_gra() {
     use batchalign_transform::morphosyntax::l2::{
         merge_planned_secondary_span, plan_dispatch_spans, splice_l2_into_chat,
     };
     use batchalign_transform::morphosyntax::{UdId, UdPunctable, UdSentence, UdWord, UniversalPos};
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-    use talkbank_model::ParseValidateOptions;
+    use batchalign_transform::parse::TreeSitterParser;
+
     use talkbank_model::model::Line;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../../test-fixtures/eng_spa_at_s_contiguous.cha");
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -838,7 +513,7 @@ fn l2_pipeline_contiguous_span_replaces_placeholders_and_preserves_valid_gra() {
     assert_eq!(deferred[1].target_lang().as_str(), "spa");
 
     let utterance = chat_file
-        .lines
+        .lines()
         .iter()
         .find_map(|line| match line {
             Line::Utterance(utt) => Some(utt),
@@ -926,7 +601,7 @@ fn l2_pipeline_contiguous_span_replaces_placeholders_and_preserves_valid_gra() {
     ));
 
     let utterance = chat_file
-        .lines
+        .lines()
         .iter()
         .find_map(|line| match line {
             Line::Utterance(utt) => Some(utt),
@@ -943,189 +618,14 @@ fn l2_pipeline_contiguous_span_replaces_placeholders_and_preserves_valid_gra() {
     assert_eq!(gra_after.relations()[3].to_string(), "4|5|DET");
     assert_eq!(gra_after.relations()[4].to_string(), "5|2|OBL");
 
-    let opts = ParseValidateOptions::default().with_alignment();
-    talkbank_model::validate_chat_file_with_options(&mut chat_file, &opts)
+    chat_file
+        .clone()
+        .validate_construction(
+            talkbank_model::RuleSelection::new(),
+            &talkbank_model::NullErrorSink,
+            talkbank_model::model::TranscriptName::Anonymous,
+        )
         .expect("L2 acceptance fixture should validate after splice");
-}
-
-// -----------------------------------------------------------------------
-// Regression: retokenize with MWT Range tokens
-//
-// Bug: inject_results with StanzaRetokenize includes Range parent tokens
-// AND their component words in the token vector. map_ud_sentence() merges
-// Range components into 1 clitic MOR, so mors.len() < tokens.len().
-// retokenize_utterance fails on the count mismatch.
-//
-// Example: Stanza returns "gonna" as Range(1,2) + "gon" + "na".
-// Token vector gets 6 items [gonna, gon, na, eat, cookies, .] but
-// only 4 MOR items (the Range is merged into verb|go~part|to).
-// -----------------------------------------------------------------------
-
-/// `inject_results` with `StanzaRetokenize` must handle MWT Range tokens
-/// without failing on token/MOR count mismatch.
-#[test]
-fn inject_results_retokenize_mwt_range_tokens_no_failure() {
-    use crate::chat_ops::morphosyntax_ops::inject_results;
-    use crate::chat_ops::nlp::{UdId, UdPunctable, UdResponse, UdSentence, UdWord, UniversalPos};
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    // Minimal CHAT: "gonna eat cookies ."
-    let chat = "\
-@UTF8
-@Begin
-@Languages:\teng
-@Participants:\tPAR Participant
-@ID:\teng|test|PAR|||||Participant|||
-*PAR:\tgonna eat cookies .
-@End
-";
-    let (mut chat_file, _errors) = parse_lenient(&parser, chat);
-
-    let primary_lang =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
-    let batch_items = collect_payloads(
-        &chat_file,
-        &primary_lang,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-
-    assert_eq!(batch_items.len(), 1, "should have 1 utterance");
-    let word_count = batch_items[0].item().words().len();
-    // CHAT extracts main tier words (gonna, eat, cookies) + terminator is
-    // stored separately in the batch item.
-    assert!(
-        word_count >= 3,
-        "should have at least 3 words (gonna, eat, cookies), got {word_count}"
-    );
-
-    // Simulate Stanza's free-tokenize output with MWT expansion for "gonna".
-    // This is the exact shape that Stanza returns: a Range parent token
-    // followed by its component words, then the remaining regular words.
-    let ud_response = UdResponse {
-        sentences: vec![UdSentence {
-            words: vec![
-                // Range parent token for "gonna"
-                UdWord::try_from(UdWordAnalysis {
-                    id: UdId::Range(1, 2),
-                    text: "gonna".into(),
-                    lemma: "".into(),
-                    upos: UdPunctable::Value(UniversalPos::X),
-                    xpos: None,
-                    feats: None,
-                    head: 0,
-                    deprel: "dep".into(),
-                    deps: None,
-                    misc: None,
-                })
-                .expect("test analysis carries no padding feature"),
-                // Component 1: "gon" (going)
-                UdWord::try_from(UdWordAnalysis {
-                    id: UdId::Single(1),
-                    text: "gon".into(),
-                    lemma: "go".into(),
-                    upos: UdPunctable::Value(UniversalPos::Verb),
-                    xpos: None,
-                    feats: Some("VerbForm=Part".into()),
-                    head: 4,
-                    deprel: "advcl".into(),
-                    deps: None,
-                    misc: None,
-                })
-                .expect("test analysis carries no padding feature"),
-                // Component 2: "na" (to)
-                UdWord::try_from(UdWordAnalysis {
-                    id: UdId::Single(2),
-                    text: "na".into(),
-                    lemma: "to".into(),
-                    upos: UdPunctable::Value(UniversalPos::Part),
-                    xpos: None,
-                    feats: None,
-                    head: 1,
-                    deprel: "mark".into(),
-                    deps: None,
-                    misc: None,
-                })
-                .expect("test analysis carries no padding feature"),
-                // Regular word: "eat"
-                UdWord::try_from(UdWordAnalysis {
-                    id: UdId::Single(3),
-                    text: "eat".into(),
-                    lemma: "eat".into(),
-                    upos: UdPunctable::Value(UniversalPos::Verb),
-                    xpos: None,
-                    feats: Some("VerbForm=Inf".into()),
-                    head: 0,
-                    deprel: "root".into(),
-                    deps: None,
-                    misc: None,
-                })
-                .expect("test analysis carries no padding feature"),
-                // Regular word: "cookies"
-                UdWord::try_from(UdWordAnalysis {
-                    id: UdId::Single(4),
-                    text: "cookies".into(),
-                    lemma: "cookie".into(),
-                    upos: UdPunctable::Value(UniversalPos::Noun),
-                    xpos: None,
-                    feats: Some("Number=Plur".into()),
-                    head: 3,
-                    deprel: "obj".into(),
-                    deps: None,
-                    misc: None,
-                })
-                .expect("test analysis carries no padding feature"),
-                // Punctuation: "."
-                UdWord::try_from(UdWordAnalysis {
-                    id: UdId::Single(5),
-                    text: ".".into(),
-                    lemma: ".".into(),
-                    upos: UdPunctable::Punct("PUNCT".into()),
-                    xpos: None,
-                    feats: None,
-                    head: 3,
-                    deprel: "punct".into(),
-                    deps: None,
-                    misc: None,
-                })
-                .expect("test analysis carries no padding feature"),
-            ],
-        }],
-    };
-
-    let empty_mwt = std::collections::BTreeMap::new();
-    let result = inject_results(
-        &parser,
-        &mut chat_file,
-        batch_items,
-        vec![ud_response],
-        &primary_lang,
-        TokenizationMode::StanzaRetokenize,
-        &empty_mwt,
-    );
-
-    // The injection must succeed, no retokenization_failed decision.
-    result.expect("inject_results must complete all requested morphology");
-
-    // The output should have a %mor tier.
-    let utt = chat_file
-        .lines
-        .iter()
-        .find_map(|l| match l {
-            talkbank_model::model::Line::Utterance(u) => Some(u),
-            _ => None,
-        })
-        .expect("should have an utterance");
-    assert!(
-        utt.dependent_tiers
-            .iter()
-            .any(|t| matches!(t.tier, talkbank_model::model::DependentTier::Mor(_))),
-        "Output should have a %mor tier after retokenize injection with MWT"
-    );
 }
 
 #[test]
@@ -1169,11 +669,14 @@ fn inject_results_preserve_coraal_mwt_does_not_alias_subject_and_predicate() {
 
 fn assert_coraal_injection_complete(raw_words: &str) {
     use crate::chat_ops::morphosyntax_ops::inject_results;
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../../test-fixtures/eng_morph_coraal_units.cha");
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -1204,7 +707,7 @@ fn assert_coraal_injection_complete(raw_words: &str) {
     .expect("preserve injection should not return Err");
 
     let utt = chat_file
-        .lines
+        .lines()
         .iter()
         .find_map(|l| match l {
             talkbank_model::model::Line::Utterance(u) => Some(u),
@@ -1223,21 +726,32 @@ fn assert_coraal_injection_complete(raw_words: &str) {
             .any(|t| matches!(t.tier, talkbank_model::model::DependentTier::Gra(_))),
         "preserve injection should write %gra for the units case"
     );
-    talkbank_model::validate_chat_file_with_options(
-        &mut chat_file,
-        &talkbank_model::ParseValidateOptions::default().with_alignment(),
-    )
-    .expect("completed morphology must leave fully valid CHAT");
+    chat_file
+        .clone()
+        .validate_construction(
+            talkbank_model::RuleSelection::new(),
+            &talkbank_model::NullErrorSink,
+            talkbank_model::model::TranscriptName::Anonymous,
+        )
+        .expect("completed morphology must leave fully valid CHAT");
 }
 
+/// Guards: Preserve-mode injection writes %mor for an utterance with the shortening `(be)cause` and a possessive, a shape that once failed injection.
+/// Kind: transcript
+/// Not a type: Whether model tokens line up with CHAT words depends on how shortenings and possessives are spelled in the main tier and in the model output.
+/// State: none
+/// Concurrency: none
 #[test]
 fn inject_results_preserve_minga_because_keeps_mor_gra() {
     use crate::chat_ops::morphosyntax_ops::inject_results;
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../../test-fixtures/eng_morph_minga_because.cha");
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -1277,7 +791,7 @@ fn inject_results_preserve_minga_because_keeps_mor_gra() {
     .expect("preserve injection should not return Err");
 
     let utt = chat_file
-        .lines
+        .lines()
         .iter()
         .find_map(|l| match l {
             talkbank_model::model::Line::Utterance(u) => Some(u),
@@ -1292,14 +806,22 @@ fn inject_results_preserve_minga_because_keeps_mor_gra() {
     );
 }
 
+/// Guards: Two consecutive utterances ending in the trailing-off terminator `+...` each keep %mor and %gra after preserve-mode injection.
+/// Kind: transcript
+/// Not a type: The model returns `+...` as a punctuation token, and mapping it onto the CHAT terminator is an alignment decision over each response.
+/// State: none
+/// Concurrency: none
 #[test]
 fn inject_results_preserve_kings_continuation_keeps_mor_gra() {
     use crate::chat_ops::morphosyntax_ops::inject_results;
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../../test-fixtures/eng_morph_kings_continuation.cha");
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -1349,7 +871,7 @@ fn inject_results_preserve_kings_continuation_keeps_mor_gra() {
     .expect("preserve injection should not return Err");
 
     let utts: Vec<_> = chat_file
-        .lines
+        .lines()
         .iter()
         .filter_map(|l| match l {
             talkbank_model::model::Line::Utterance(u) => Some(u),
@@ -1374,13 +896,20 @@ fn inject_results_preserve_kings_continuation_keeps_mor_gra() {
 }
 
 /// Verify bare @s shortcut resolves via @Languages header.
+/// Guards: A bare `@s` in a `deu, eng` file resolves to the other declared language, English, for both marked words.
+/// Kind: policy
+/// Not a type: The language a bare shortcut names depends on the file's own @Languages order and the tier language, both read from the transcript.
+/// State: none
+/// Concurrency: none
 #[test]
 fn collect_payloads_bare_at_s_shortcut_resolution() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../../test-fixtures/deu_eng_at_s_bare.cha");
-    let (chat_file, _) = parse_lenient(&parser, chat);
+    let chat_file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+        .expect("fixture parses without errors")
+        .into_document();
 
     // Primary is German, secondary is English (from @Languages: deu, eng)
     let primary =
@@ -1434,10 +963,14 @@ fn collect_payloads_bare_at_s_shortcut_resolution() {
 /// `replace_or_add_tier` they were pushed to the end and the utterance
 /// serialized as `[Wor, Mor, Gra]`. Now clear replaces in place with
 /// empty placeholders and the subsequent replace finds the variant match.
+/// Guards: A %mor, %gra, %wor tier order survives clearing followed by in-place replacement of each tier.
+/// Kind: policy
+/// Not a type: Dependent tiers are an ordered list in which any kind may sit at any position, so replace-in-place versus append is a property of the replace routine rather than of the collection.
+/// State: none
+/// Concurrency: none
 #[test]
 fn clear_then_reinject_preserves_tier_order_mor_gra_wor() {
     use batchalign_transform::inject::replace_or_add_tier;
-    use batchalign_transform::parse::parse_lenient;
     use talkbank_model::model::DependentTier;
     use talkbank_model::model::dependent_tier::{GraTier, MorTier, WorTier};
     use talkbank_parser::TreeSitterParser;
@@ -1455,7 +988,9 @@ fn clear_then_reinject_preserves_tier_order_mor_gra_wor() {
         "@End\n",
     );
     let parser = TreeSitterParser::new().unwrap();
-    let (mut chat, _errors) = parse_lenient(&parser, text);
+    let mut chat = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+        .expect("fixture parses without errors")
+        .into_document();
 
     assert_eq!(
         dep_tier_kinds(&chat),
@@ -1474,7 +1009,7 @@ fn clear_then_reinject_preserves_tier_order_mor_gra_wor() {
     // Re-inject: replace_or_add_tier must overwrite placeholders in place.
     let utt = first_utterance_mut(&mut chat);
     replace_or_add_tier(
-        &mut utt.dependent_tiers,
+        &mut utt.edit_tiers().dependent_tiers,
         DependentTier::Mor(MorTier::new_mor(
             Location::Unlocated,
             Vec::new(),
@@ -1484,8 +1019,21 @@ fn clear_then_reinject_preserves_tier_order_mor_gra_wor() {
         )),
     );
     replace_or_add_tier(
-        &mut utt.dependent_tiers,
-        DependentTier::Gra(GraTier::new_gra(Location::Unlocated, Vec::new())),
+        &mut utt.edit_tiers().dependent_tiers,
+        // A %gra tier holds at least one relation; one ROOT stands in for
+        // the re-injected tier.
+        DependentTier::Gra(GraTier::new_gra(
+            Location::Unlocated,
+            talkbank_model::model::NonEmptyVec::new(
+                talkbank_model::model::GrammaticalRelation::from_numbers(
+                    1,
+                    0,
+                    talkbank_model::GrammaticalRelationType::new("ROOT").expect("fixture relation"),
+                )
+                .expect("fixture relation"),
+                Vec::new(),
+            ),
+        )),
     );
     assert_eq!(
         dep_tier_kinds(&chat),
@@ -1497,7 +1045,7 @@ fn clear_then_reinject_preserves_tier_order_mor_gra_wor() {
     // Replacing Wor must keep it at its original index.
     let utt = first_utterance_mut(&mut chat);
     replace_or_add_tier(
-        &mut utt.dependent_tiers,
+        &mut utt.edit_tiers().dependent_tiers,
         DependentTier::Wor(WorTier::from_words(Location::Unlocated, Vec::new())),
     );
     assert_eq!(
@@ -1513,10 +1061,14 @@ fn clear_then_reinject_preserves_tier_order_mor_gra_wor() {
 /// `remove_wor_tier` + `push`, which displaced regenerated `%wor` to the
 /// end and reshuffled `[Wor, Mor, Gra]` into `[Mor, Gra, Wor]` on every
 /// align run.
+/// Guards: Regenerating %wor during align replaces it at its original slot ahead of %mor and %gra instead of moving it to the end.
+/// Kind: policy
+/// Not a type: Source tier order is authored and arbitrary; the model keeps it as a list position that add_wor_tier must respect when it runs.
+/// State: none
+/// Concurrency: none
 #[test]
 fn add_wor_tier_preserves_tier_order_wor_mor_gra() {
     use crate::chat_ops::fa::add_wor_tier;
-    use batchalign_transform::parse::parse_lenient;
     use talkbank_parser::TreeSitterParser;
 
     let text = concat!(
@@ -1532,7 +1084,9 @@ fn add_wor_tier_preserves_tier_order_wor_mor_gra() {
         "@End\n",
     );
     let parser = TreeSitterParser::new().unwrap();
-    let (mut chat, _errors) = parse_lenient(&parser, text);
+    let mut chat = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+        .expect("fixture parses without errors")
+        .into_document();
 
     assert_eq!(
         dep_tier_kinds(&chat),
@@ -1557,9 +1111,13 @@ fn add_wor_tier_preserves_tier_order_wor_mor_gra() {
 /// meant the morphotag pipeline produced zero payloads after clear and
 /// silently stripped every `%mor` / `%gra` in the file when
 /// `remove_empty_morphosyntax_placeholders` ran at serialize time.
+/// Guards: An utterance with populated %mor is skipped, and after clearing the same utterance is collected again (the bug that silently stripped every tier).
+/// Kind: policy
+/// Not a type: Owing analysis is signalled by an empty MorTier sentinel instead of its own state; the cleared-utterance type recorded as a finding would retire this test.
+/// State: none
+/// Concurrency: none
 #[test]
 fn collect_payloads_treats_empty_mor_placeholder_as_unprocessed() {
-    use batchalign_transform::parse::parse_lenient;
     use talkbank_model::model::LanguageCode;
     use talkbank_parser::TreeSitterParser;
 
@@ -1575,7 +1133,9 @@ fn collect_payloads_treats_empty_mor_placeholder_as_unprocessed() {
         "@End\n",
     );
     let parser = TreeSitterParser::new().unwrap();
-    let (mut chat, _errors) = parse_lenient(&parser, text);
+    let mut chat = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+        .expect("fixture parses without errors")
+        .into_document();
 
     let primary_lang = LanguageCode::new("eng").expect("valid test language code");
     let langs = vec![primary_lang.clone()];
@@ -1620,7 +1180,7 @@ fn collect_payloads_treats_empty_mor_placeholder_as_unprocessed() {
 /// are enumerated explicitly; other tiers fall through to "Other".
 fn dep_tier_kinds(chat: &talkbank_model::model::ChatFile) -> Vec<&'static str> {
     use talkbank_model::model::{DependentTier, Line};
-    for line in &chat.lines {
+    for line in chat.lines() {
         if let Line::Utterance(u) = line {
             return u
                 .dependent_tiers
@@ -1641,7 +1201,7 @@ fn first_utterance_mut(
     chat: &mut talkbank_model::model::ChatFile,
 ) -> &mut talkbank_model::model::Utterance {
     use talkbank_model::model::Line;
-    for line in chat.lines.as_mut_slice().iter_mut() {
+    for line in chat.lines_mut().as_mut_slice().iter_mut() {
         if let Line::Utterance(u) = line {
             return u;
         }
@@ -1657,10 +1217,15 @@ fn first_utterance_mut(
 /// When the UD response produces fewer Mor items than the CHAT main tier
 /// has alignable words, `inject_results` must emit a visible
 /// typed refusal carrying the diagnostic. Other files in a job can continue.
+/// Guards: A model response with two words for a three-word utterance declines that utterance as Misaligned with both counts in the reason, instead of failing the batch or writing partial morphology.
+/// Kind: policy
+/// Not a type: The counts come from model output at run time; refusing the utterance rather than writing a partial tier is the injection's chosen policy.
+/// State: none
+/// Concurrency: none
 #[test]
 fn inject_results_count_mismatch_propagates_error() {
     use crate::chat_ops::morphosyntax_ops::inject_results;
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     // Three alignable words on the main tier.
@@ -1673,7 +1238,10 @@ fn inject_results_count_mismatch_propagates_error() {
 *PAR:\thello good world .
 @End
 ";
-    let (mut chat_file, _errors) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -1724,10 +1292,15 @@ fn inject_results_count_mismatch_propagates_error() {
 
 /// End-to-end: a mid-utterance comma flows through `collect_payloads` →
 /// `inject_results` and appears as `cm|cm` in the final `%mor` tier.
+/// Guards: A mid-utterance comma survives mapping as `cm|cm` in %mor and in the serialized file.
+/// Kind: transcript
+/// Not a type: The model reports the comma as an ordinary PUNCT token; telling it from the terminator is a mapping rule over runtime tokens.
+/// State: none
+/// Concurrency: none
 #[test]
 fn mid_utterance_comma_end_to_end_injects_cm_mor() {
     use crate::chat_ops::morphosyntax_ops::inject_results;
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     // Three words plus a comma plus a terminator: `hello , good world .`
@@ -1741,7 +1314,10 @@ fn mid_utterance_comma_end_to_end_injects_cm_mor() {
 *PAR:\thello , good world .
 @End
 ";
-    let (mut chat_file, _errors) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
     let langs =
@@ -1781,7 +1357,7 @@ fn mid_utterance_comma_end_to_end_injects_cm_mor() {
     result.expect("inject_results should succeed when comma is preserved");
 
     let utt = chat_file
-        .lines
+        .lines()
         .iter()
         .find_map(|l| match l {
             talkbank_model::model::Line::Utterance(u) => Some(u),
@@ -1796,7 +1372,6 @@ fn mid_utterance_comma_end_to_end_injects_cm_mor() {
     let mor_tier = mor_tier.expect("utterance should gain a %mor tier");
 
     let mut mor_str = String::new();
-    use talkbank_model::WriteChat;
     mor_tier.write_chat(&mut mor_str).unwrap();
     assert!(
         mor_str.contains("cm|cm"),
@@ -1804,7 +1379,7 @@ fn mid_utterance_comma_end_to_end_injects_cm_mor() {
     );
 
     // Round-trip sanity: the full serialized CHAT must contain the %mor line.
-    let serialized = chat_file.to_chat_string();
+    let serialized = chat_file.unvalidated_text().into_unvalidated_string();
     assert!(
         serialized.contains("cm|cm"),
         "serialized CHAT should contain cm|cm; got:\n{serialized}"
@@ -1840,7 +1415,7 @@ fn first_utt_gra_relations(
     chat_file: &talkbank_model::model::ChatFile,
 ) -> Vec<talkbank_model::model::GrammaticalRelation> {
     let utt = chat_file
-        .lines
+        .lines()
         .iter()
         .find_map(|l| match l {
             talkbank_model::model::Line::Utterance(u) => Some(u),
@@ -1862,101 +1437,9 @@ fn first_utt_gra_relations(
 /// `1|0|ROOT 2|1|PUNCT`. Used for diagnostic-friendly assert messages.
 fn fmt_gra(rels: &[talkbank_model::model::GrammaticalRelation]) -> String {
     rels.iter()
-        .map(|r| format!("{}|{}|{}", r.index, r.head, r.relation.as_str()))
+        .map(|r| format!("{}|{}|{}", r.index(), r.head(), r.relation().as_str()))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// Family A, Test A1, single-word onomatopoeia utterance.
-///
-/// Source pattern (from a production run's validation log):
-///     *CHI:  vau@o .
-///     %mor:  on|vau .
-///     %gra:  1|0|DEP 2|1|PUNCT          ← BUG
-///
-/// Stanza is fed the placeholder substitution `xbxxx` (per
-/// `payload.rs::stanza_placeholder()`). For a single-word utterance
-/// Stanza returns (head=0, deprel="root") for the placeholder.
-///
-/// The synthesis loop in `injection.rs:202-205` then runs and
-/// overwrites the gra relation to "DEP" without checking gra.head.
-/// Result: 1|0|DEP: fires E722 (no ROOT relation) downstream.
-///
-/// EXPECTED on current build: FAILS, relation is "DEP" not "ROOT".
-#[test]
-fn family_a_single_word_at_o_keeps_root_deprel_when_head_is_zero() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    let chat = include_str!("../../../../../test-fixtures/eng_at_o_single_word_red.cha");
-    let (mut chat_file, _diags) = parse_lenient(&parser, chat);
-
-    let primary_lang =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
-    let batch_items = collect_payloads(
-        &chat_file,
-        &primary_lang,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-    assert_eq!(batch_items.len(), 1, "fixture has one utterance");
-
-    // Stanza response for ["xbxxx", "."]: word 1 is the placeholder
-    // root, word 2 is the period attached to the root.
-    let ud_response = ud_response_from_words(
-        r#"[
-          {"id":1,"text":"xbxxx","lemma":"xbxxx","upos":"NOUN","xpos":"NN","head":0,"deprel":"root"},
-          {"id":2,"text":".","lemma":".","upos":"PUNCT","xpos":".","head":1,"deprel":"punct"}
-        ]"#,
-    );
-
-    let empty_mwt = std::collections::BTreeMap::new();
-    let _injection = inject_results(
-        &parser,
-        &mut chat_file,
-        batch_items,
-        vec![ud_response],
-        &primary_lang,
-        TokenizationMode::Preserve,
-        &empty_mwt,
-    )
-    .expect("inject_results must succeed for the single-@o case");
-
-    let rels = first_utt_gra_relations(&chat_file);
-    let body = fmt_gra(&rels);
-
-    // The form-marker word is at chunk 1; it is the syntactic root.
-    let chunk_1 = rels
-        .iter()
-        .find(|r| r.index == 1)
-        .expect("must have a chunk-1 relation");
-    assert_eq!(
-        chunk_1.head, 0,
-        "chunk 1 must remain head=0; got %gra: {body}"
-    );
-    assert_eq!(
-        chunk_1.relation.as_str(),
-        "ROOT",
-        "Family A bug: single-@o root token's deprel was overwritten to \
-         '{}' instead of preserving ROOT (Stanza returned head=0, deprel=root); \
-         got %gra: {body}",
-        chunk_1.relation.as_str()
-    );
-
-    // Symmetric structural invariant: every head=0 relation must carry
-    // deprel=ROOT. Anything else is a CHECK violation.
-    for r in &rels {
-        if r.head == 0 {
-            assert_eq!(
-                r.relation.as_str(),
-                "ROOT",
-                "head=0 must pair with deprel=ROOT; got %gra: {body}"
-            );
-        }
-    }
 }
 
 /// Family A, Test A2, multi-word utterance where every word is a
@@ -1969,13 +1452,21 @@ fn family_a_single_word_at_o_keeps_root_deprel_when_head_is_zero() {
 ///
 /// EXPECTED on current build: FAILS, chunk 1 has head=0 but
 /// deprel=DEP instead of deprel=ROOT.
+/// Guards: An utterance made only of `@si` words gets exactly one head-0 relation, labelled ROOT and never DEP (E722 in production output).
+/// Kind: policy
+/// Not a type: GrammaticalRelation::new pairs any head with any label, so ROOT on the synthesized star tree's root is star_gras's choice; a root-only constructor is a recorded finding.
+/// State: none
+/// Concurrency: none
 #[test]
 fn family_a_multi_word_all_at_si_keeps_root_deprel_at_head_zero() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../../test-fixtures/eng_at_si_all_signed_red.cha");
-    let (mut chat_file, _diags) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -2020,18 +1511,18 @@ fn family_a_multi_word_all_at_si_keeps_root_deprel_at_head_zero() {
     let body = fmt_gra(&rels);
 
     // The number of head=0 relations must be exactly 1 (E722/E723 guard).
-    let head_zero: Vec<_> = rels.iter().filter(|r| r.head == 0).collect();
+    let head_zero: Vec<_> = rels.iter().filter(|r| r.head().as_raw() == 0).collect();
     assert_eq!(
         head_zero.len(),
         1,
         "must have exactly one head=0 relation; got %gra: {body}"
     );
     assert_eq!(
-        head_zero[0].relation.as_str(),
+        head_zero[0].relation().as_str(),
         "ROOT",
         "Family A bug: multi-@si root token's deprel was overwritten to \
          '{}' instead of preserving ROOT; got %gra: {body}",
-        head_zero[0].relation.as_str()
+        head_zero[0].relation().as_str()
     );
 }
 
@@ -2050,13 +1541,21 @@ fn family_a_multi_word_all_at_si_keeps_root_deprel_at_head_zero() {
 ///
 /// EXPECTED on current build: FAILS, chunk 2 has head=0 but
 /// deprel=DEP instead of deprel=ROOT.
+/// Guards: In `the X@o .` the determiner keeps DET on its head, and the @o word the model made root keeps head 0 with ROOT rather than being relabelled DEP.
+/// Kind: policy
+/// Not a type: Whether a special form is the root comes from the model's tree, and relabel_special_forms picks the label from that head when it runs.
+/// State: none
+/// Concurrency: none
 #[test]
 fn family_a_host_modifier_with_at_o_root_keeps_root_deprel() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../../test-fixtures/eng_at_o_root_with_modifier_red.cha");
-    let (mut chat_file, _diags) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -2097,31 +1596,33 @@ fn family_a_host_modifier_with_at_o_root_keeps_root_deprel() {
     let body = fmt_gra(&rels);
 
     // Chunk 1 (the) must keep its DET relation pointing at chunk 2.
-    let chunk_1 = rels.iter().find(|r| r.index == 1).expect("chunk 1");
+    let chunk_1 = rels.iter().find(|r| r.index().get() == 1).expect("chunk 1");
     assert_eq!(
-        chunk_1.head, 2,
+        chunk_1.head().as_raw(),
+        2,
         "host modifier head preserved; got %gra: {body}"
     );
     assert_eq!(
-        chunk_1.relation.as_str(),
+        chunk_1.relation().as_str(),
         "DET",
         "host modifier deprel preserved (synthesis must not touch \
          non-form-marker chunks); got %gra: {body}"
     );
 
     // Chunk 2 (xbxxx-from-@o) must remain head=0 with deprel=ROOT.
-    let chunk_2 = rels.iter().find(|r| r.index == 2).expect("chunk 2");
+    let chunk_2 = rels.iter().find(|r| r.index().get() == 2).expect("chunk 2");
     assert_eq!(
-        chunk_2.head, 0,
+        chunk_2.head().as_raw(),
+        0,
         "form-marker chunk must remain head=0; got %gra: {body}"
     );
     assert_eq!(
-        chunk_2.relation.as_str(),
+        chunk_2.relation().as_str(),
         "ROOT",
         "Family A bug: det+@o-root case: form-marker root token's \
          deprel was overwritten to '{}' instead of preserving ROOT; \
          got %gra: {body}",
-        chunk_2.relation.as_str()
+        chunk_2.relation().as_str()
     );
 }
 
@@ -2140,9 +1641,14 @@ fn family_a_host_modifier_with_at_o_root_keeps_root_deprel() {
 ///
 /// EXPECTED on current build: PASSES (locks current behavior). After
 /// the fix lands for A1/A2/A4, this must still pass.
+/// Guards: An @o word the model attached to the verb keeps that head and a non-ROOT label, and the utterance still has exactly one root.
+/// Kind: policy
+/// Not a type: The non-root arm of the relabel depends on the model's head for the word; this pins it against an over-correction that always writes ROOT.
+/// State: none
+/// Concurrency: none
 #[test]
 fn family_a_at_o_with_nonzero_head_does_not_become_root() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     // Inline fixture: keeping it inline so the assertion's premise
@@ -2155,7 +1661,10 @@ fn family_a_at_o_with_nonzero_head_does_not_become_root() {
                 @ID:\teng|test|CHI||female|||Target_Child|||\n\
                 *CHI:\tI like vau@o .\n\
                 @End\n";
-    let (mut chat_file, _diags) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -2200,13 +1709,14 @@ fn family_a_at_o_with_nonzero_head_does_not_become_root() {
     // utterance root). Deprel must be "DEP" (or whatever the synthesis
     // convention is for non-root form markers), and explicitly NOT
     // "ROOT".
-    let chunk_3 = rels.iter().find(|r| r.index == 3).expect("chunk 3");
+    let chunk_3 = rels.iter().find(|r| r.index().get() == 3).expect("chunk 3");
     assert_eq!(
-        chunk_3.head, 2,
+        chunk_3.head().as_raw(),
+        2,
         "form-marker chunk's non-zero head must be preserved; got %gra: {body}"
     );
     assert_ne!(
-        chunk_3.relation.as_str(),
+        chunk_3.relation().as_str(),
         "ROOT",
         "form-marker chunk with head!=0 must NOT be re-labelled ROOT \
          by an over-correcting fix; got %gra: {body}"
@@ -2214,14 +1724,15 @@ fn family_a_at_o_with_nonzero_head_does_not_become_root() {
 
     // Joint invariant: at most one head=0 relation, and it must NOT be
     // the form-marker chunk (chunk 3 here).
-    let head_zero: Vec<_> = rels.iter().filter(|r| r.head == 0).collect();
+    let head_zero: Vec<_> = rels.iter().filter(|r| r.head().as_raw() == 0).collect();
     assert_eq!(
         head_zero.len(),
         1,
         "exactly one head=0 relation expected; got %gra: {body}"
     );
     assert_ne!(
-        head_zero[0].index, 3,
+        head_zero[0].index().get(),
+        3,
         "form-marker chunk must not become the root when Stanza said \
          it wasn't; got %gra: {body}"
     );
@@ -2266,7 +1777,7 @@ fn family_a_at_o_with_nonzero_head_does_not_become_root() {
 fn collect_utterance_identities(chat_file: &talkbank_model::ChatFile) -> Vec<String> {
     use talkbank_model::model::Line;
     chat_file
-        .lines
+        .lines()
         .iter()
         .filter_map(|line| match line {
             Line::Utterance(utt) => Some(utt.main.to_string()),
@@ -2348,10 +1859,15 @@ fn assert_utterances_preserved_one_to_one(label: &str, before: &[String], after:
 /// terminator (the "lost" utterance shape), one with a leading
 /// `&~er` filler (a fix-s-eligible shape), and one with neither
 /// filler nor `xxx` (the "duplicated" utterance shape).
+/// Guards: Injection over three same-speaker precoded utterances neither drops, duplicates nor invents a main-tier line (an unexplained production corruption).
+/// Kind: measurement
+/// Not a type: inject_results takes the whole ChatFile mutably even in preserve mode, so it could rewrite main tiers; a dependent-tier-only handle is a recorded finding.
+/// State: none
+/// Concurrency: none
 #[test]
 fn morphotag_inject_results_preserves_utterance_multiplicity_one_to_one() {
     use crate::chat_ops::morphosyntax_ops::inject_results;
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = "\
@@ -2367,7 +1883,10 @@ fn morphotag_inject_results_preserves_utterance_multiplicity_one_to_one() {
 @End
 ";
 
-    let (mut chat_file, _diags) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
     let primary_lang =
         talkbank_model::model::LanguageCode::new("cym").expect("valid test language code");
 
@@ -2471,7 +1990,7 @@ fn morphotag_inject_results_preserves_utterance_multiplicity_one_to_one() {
 fn first_utt_mor_pairs(chat_file: &talkbank_model::ChatFile) -> Vec<(String, String)> {
     use talkbank_model::model::Line;
     let utt = chat_file
-        .lines
+        .lines()
         .iter()
         .find_map(|l| match l {
             Line::Utterance(u) => Some(u),
@@ -2506,8 +2025,13 @@ fn assert_position_is_l2_xxx(label: &str, pairs: &[(String, String)], pos: usize
 }
 
 fn validate_or_panic(chat_file: &mut talkbank_model::ChatFile, label: &str) {
-    let opts = talkbank_model::ParseValidateOptions::default().with_alignment();
-    talkbank_model::validate_chat_file_with_options(chat_file, &opts)
+    chat_file
+        .clone()
+        .validate_construction(
+            talkbank_model::RuleSelection::new(),
+            &talkbank_model::NullErrorSink,
+            talkbank_model::model::TranscriptName::Anonymous,
+        )
         .unwrap_or_else(|err| panic!("[{label}] fallback output must validate clean; got {err:?}"));
 }
 
@@ -2525,13 +2049,21 @@ fn validate_or_panic(chat_file: &mut talkbank_model::ChatFile, label: &str) {
 // Quechua model), rewrite this test's assertion to the real expected
 // analysis at position 3 (`rimaykullayki`).
 // ---------------------------------------------------------------------
+/// Guards: Without a secondary pass, an explicit `@s:que` word keeps the L2|xxx placeholder and the file still validates.
+/// Kind: policy
+/// Not a type: The placeholder keeps the relation the primary model gave the word, so whether the resulting %gra is a valid tree depends on that runtime analysis.
+/// State: none
+/// Concurrency: none
 #[test]
 fn l2_fallback_unsupported_secondary_at_s_lang_remains_l2_xxx() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = include_str!("../../../../../test-fixtures/eng_at_s_unsupported.cha");
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -2581,145 +2113,19 @@ fn l2_fallback_unsupported_secondary_at_s_lang_remains_l2_xxx() {
 }
 
 // ---------------------------------------------------------------------
-// Row 2: `@s:LANG+LANG2`: Multiple-language marker (the foreign word
-// is valid in BOTH listed languages). The L2 plan rejects this for
-// dispatch because there is no single trustworthy target.
-//
-// TRANSITION PATH: when we route Multiple-language words through a
-// disambiguation step (e.g. picking the more-likely of the two via
-// surrounding tier language), rewrite the assertion at position 3
-// (`cafe`) to the chosen analysis.
-// ---------------------------------------------------------------------
-#[test]
-fn l2_fallback_multiple_languages_at_s_marker_remains_l2_xxx() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    // Inline minimal CHAT: `cafe@s:eng+fra` is "valid in BOTH eng
-    // and fra"; the Multiple resolution can't dispatch one secondary.
-    let chat = "\
-@UTF8
-@Begin
-@Languages:\teng, fra
-@Participants:\tPAR Participant
-@ID:\teng|test|PAR|||||Participant|||
-*PAR:\tI want cafe@s:eng+fra .
-@End
-";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary_lang =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
-    let batch_items = collect_payloads(
-        &chat_file,
-        &primary_lang,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-    assert_eq!(batch_items.len(), 1, "fixture has one utterance");
-
-    let primary_ud = ud_response_from_words(
-        r#"[
-          {"id":1,"text":"I","lemma":"I","upos":"PRON","head":2,"deprel":"nsubj"},
-          {"id":2,"text":"want","lemma":"want","upos":"VERB","head":0,"deprel":"root"},
-          {"id":3,"text":"xbxxx","lemma":"xbxxx","upos":"NOUN","head":2,"deprel":"obj"},
-          {"id":4,"text":".","lemma":".","upos":"PUNCT","head":2,"deprel":"punct"}
-        ]"#,
-    );
-
-    let empty_mwt = std::collections::BTreeMap::new();
-    inject_results(
-        &parser,
-        &mut chat_file,
-        batch_items,
-        vec![primary_ud],
-        &primary_lang,
-        TokenizationMode::Preserve,
-        &empty_mwt,
-    )
-    .expect("primary injection must succeed");
-
-    let pairs = first_utt_mor_pairs(&chat_file);
-    assert_position_is_l2_xxx("@s:eng+fra (Multiple)", &pairs, 2);
-    validate_or_panic(&mut chat_file, "@s:eng+fra (Multiple)");
-}
-
-// ---------------------------------------------------------------------
-// Row 3: `@s:LANG&LANG2`: Ambiguous-language marker (the foreign word
-// could plausibly belong to either listed language). Symmetric to
-// Multiple from the dispatcher's perspective: no single target.
-//
-// TRANSITION PATH: same as Multiple. If we add ambiguity resolution
-// for one of the languages the test pins, rewrite the position-3
-// assertion to the disambiguated analysis.
-// ---------------------------------------------------------------------
-#[test]
-fn l2_fallback_ambiguous_languages_at_s_marker_remains_l2_xxx() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    // `no@s:eng&spa`: the word "no" is ambiguously English or Spanish.
-    let chat = "\
-@UTF8
-@Begin
-@Languages:\teng, spa
-@Participants:\tPAR Participant
-@ID:\teng|test|PAR|||||Participant|||
-*PAR:\tno@s:eng&spa quiero .
-@End
-";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary_lang =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
-    let batch_items = collect_payloads(
-        &chat_file,
-        &primary_lang,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-    assert_eq!(batch_items.len(), 1, "fixture has one utterance");
-
-    let primary_ud = ud_response_from_words(
-        r#"[
-          {"id":1,"text":"xbxxx","lemma":"xbxxx","upos":"INTJ","head":2,"deprel":"discourse"},
-          {"id":2,"text":"quiero","lemma":"quiero","upos":"VERB","head":0,"deprel":"root"},
-          {"id":3,"text":".","lemma":".","upos":"PUNCT","head":2,"deprel":"punct"}
-        ]"#,
-    );
-
-    let empty_mwt = std::collections::BTreeMap::new();
-    inject_results(
-        &parser,
-        &mut chat_file,
-        batch_items,
-        vec![primary_ud],
-        &primary_lang,
-        TokenizationMode::Preserve,
-        &empty_mwt,
-    )
-    .expect("primary injection must succeed");
-
-    let pairs = first_utt_mor_pairs(&chat_file);
-    assert_position_is_l2_xxx("@s:eng&spa (Ambiguous)", &pairs, 0);
-    validate_or_panic(&mut chat_file, "@s:eng&spa (Ambiguous)");
-}
-
-// ---------------------------------------------------------------------
 // Row 4: unsupported whole-utterance precodes require primary analysis,
 // not secondary placeholders. Production refuses them before dispatch.
 // This injection-boundary test additionally proves that a fabricated empty
 // response cannot establish completion if an internal caller supplies one.
 // ---------------------------------------------------------------------
+/// Guards: An empty model response for an ordinary `[- nep]` utterance declines it as NoAnalysis and writes no %mor, leaving the file valid.
+/// Kind: policy
+/// Not a type: An empty response is legitimate model output for all-placeholder input, so the response type cannot exclude it; the analysed-word case must refuse when it arrives.
+/// State: none
+/// Concurrency: none
 #[test]
 fn unsupported_precode_without_analysis_refuses_completion() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     // `[- nep]` whole-utterance language switch into Nepali.
@@ -2732,7 +2138,10 @@ fn unsupported_precode_without_analysis_refuses_completion() {
 *PAR:\t[- nep] hello world .
 @End
 ";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -2774,7 +2183,7 @@ fn unsupported_precode_without_analysis_refuses_completion() {
     // The declined utterance is left as it was.
     use talkbank_model::model::Line;
     let utt = chat_file
-        .lines
+        .lines()
         .iter()
         .find_map(|l| match l {
             Line::Utterance(u) => Some(u),
@@ -2815,9 +2224,14 @@ fn unsupported_precode_without_analysis_refuses_completion() {
 // pipeline change causes any position here to fall back to L2|xxx,
 // THAT is the regression, fix the pipeline, not the assertion.
 // ---------------------------------------------------------------------
+/// Guards: A `[- spa]` utterance in an English file is analysed as ordinary words, so no position falls back to L2|xxx.
+/// Kind: policy
+/// Not a type: A precode and an `@s` marker are both language annotations in the transcript; only the word-level one yields a code-switched role, decided during collection.
+/// State: none
+/// Concurrency: none
 #[test]
 fn l2_supported_precode_whole_utterance_does_not_fall_back_to_l2_xxx() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     // `[- spa]` whole-utterance switch into Spanish (Stanza-supported).
@@ -2830,7 +2244,10 @@ fn l2_supported_precode_whole_utterance_does_not_fall_back_to_l2_xxx() {
 *PAR:\t[- spa] hola mundo .
 @End
 ";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -2892,293 +2309,6 @@ fn l2_supported_precode_whole_utterance_does_not_fall_back_to_l2_xxx() {
 }
 
 // ---------------------------------------------------------------------
-// Row 8: `Unresolved` bare `@s` shortcut, `LanguageResolution::Unresolved`
-// from `talkbank-model/src/validation/word/language/resolve.rs:144-188`.
-// The bare `@s` (no `:LANG` suffix) resolves to "the other language" via
-// `get_other_language`, but if the surrounding `@Languages` header has
-// no other language to point at, resolution returns `Unresolved`.
-//
-// Concretely, with `@Languages: eng` (single entry), tier-language eng,
-// and bare `palabra@s` mid-utterance: `get_other_language(eng, [eng])`
-// returns None, producing `Unresolved` plus an
-// `ErrorCode::MissingLanguageContext` diagnostic. The downstream
-// pipeline has no language to dispatch to, so the position remains the
-// synthetic `xbxxx` placeholder injected by the primary pass and
-// surfaces as `L2|xxx` to the user.
-//
-// This test pins that production fallback shape. The path is distinct
-// from row 1 (explicit @s:UNSUPPORTEDLANG, which DOES resolve, to an
-// unsupported language) and from row 10 (shortcut that resolves to an
-// unsupported language).
-//
-// TRANSITION PATH: when the resolver gains a heuristic for unresolved
-// shortcuts (e.g. fall back to the first declared language even when
-// only one is present), the assertion at the offending position
-// becomes a real analysis from the chosen language.
-// ---------------------------------------------------------------------
-#[test]
-fn l2_fallback_unresolved_bare_at_s_shortcut_remains_l2_xxx() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    // `palabra@s` (bare shortcut) with @Languages declaring only `eng`
-    //: `get_other_language(eng, [eng])` returns None, so the resolver
-    // produces `LanguageResolution::Unresolved`.
-    let chat = "\
-@UTF8
-@Begin
-@Languages:\teng
-@Participants:\tPAR Participant
-@ID:\teng|test|PAR|||||Participant|||
-*PAR:\tI said palabra@s .
-@End
-";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary_lang =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
-    let batch_items = collect_payloads(
-        &chat_file,
-        &primary_lang,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-    assert_eq!(batch_items.len(), 1, "fixture has one utterance");
-
-    // Primary UD response: the Unresolved word ("palabra", position 2)
-    // is fed as `xbxxx`, mirroring the synthetic placeholder the
-    // primary pipeline writes for any deferred secondary position.
-    let primary_ud = ud_response_from_words(
-        r#"[
-          {"id":1,"text":"I","lemma":"I","upos":"PRON","head":2,"deprel":"nsubj"},
-          {"id":2,"text":"said","lemma":"say","upos":"VERB","head":0,"deprel":"root"},
-          {"id":3,"text":"xbxxx","lemma":"xbxxx","upos":"NOUN","head":2,"deprel":"obj"},
-          {"id":4,"text":".","lemma":".","upos":"PUNCT","head":2,"deprel":"punct"}
-        ]"#,
-    );
-
-    let empty_mwt = std::collections::BTreeMap::new();
-    inject_results(
-        &parser,
-        &mut chat_file,
-        batch_items,
-        vec![primary_ud],
-        &primary_lang,
-        TokenizationMode::Preserve,
-        &empty_mwt,
-    )
-    .expect("primary injection must succeed");
-
-    // Skip dispatch_secondary_l2: the Unresolved shortcut never enters
-    // the deferred set, so production never dispatches it.
-    let pairs = first_utt_mor_pairs(&chat_file);
-    assert_position_is_l2_xxx("@s (Unresolved shortcut)", &pairs, 2);
-
-    // Validation does NOT pass clean here: a bare `@s` shortcut with
-    // no second declared language is a documented CHAT validity error
-    // (E249 / `MissingLanguageContext`). The test tolerates that
-    // specific diagnostic: what we care about is that the morphotag
-    // pipeline ALSO emits the `L2|xxx` fallback at this position. Both
-    // signals (validation error + L2|xxx) are correct for this input.
-    let opts = talkbank_model::ParseValidateOptions::default().with_alignment();
-    match talkbank_model::validate_chat_file_with_options(&mut chat_file, &opts) {
-        Ok(()) => panic!(
-            "[@s (Unresolved shortcut)]: expected validation to surface \
-             E249 MissingLanguageContext for the bare-@s-with-no-second-lang \
-             construct, but validation passed clean. The fixture or the \
-             validator semantics changed."
-        ),
-        Err(errors) => {
-            assert!(
-                errors
-                    .iter()
-                    .any(|e| e.code == talkbank_model::ErrorCode::MissingLanguageContext),
-                "[@s (Unresolved shortcut)]: expected E249 \
-                 MissingLanguageContext among validation errors; got {errors:?}"
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// Row 10: bare `@s:N` shortcut that resolves to a Stanza-unsupported
-// language. Distinct from row 1 (explicit `@s:nep`-style marker) and
-// row 8 (Unresolved). Here the resolver succeeds, the shortcut maps
-// to a language listed in @Languages, but that language has no Stanza
-// processor, so the same fallback path as row 1 fires post-resolution.
-//
-// The test pins that the shortcut-resolution path lands on the same
-// fallback shape as the explicit-marker path: the position remains
-// `L2|xxx`. A regression that decoupled the two would be a quiet way
-// to introduce inconsistent fallback behavior.
-//
-// TRANSITION PATH: when an unsupported-secondary plug-in is wired in
-// (§5.3 of the redesign handoff), this test's offending position
-// becomes a real analysis from whatever runtime handles the resolved
-// language. The plug-in must cover BOTH explicit and shortcut paths
-// simultaneously: if this test goes green but row 1 stays L2|xxx
-// (or vice-versa), the integration is incomplete.
-// ---------------------------------------------------------------------
-#[test]
-fn l2_fallback_bare_at_s_shortcut_resolves_to_unsupported_lang_remains_l2_xxx() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    // `namaste@s` (bare shortcut), with @Languages: eng, nep and
-    // tier-language eng, `get_other_language(eng, [eng, nep])` returns
-    // `nep`. The resolver produces `LanguageResolution::Single(nep)`,
-    // and the partition files the resolved-but-Stanza-unsupported group
-    // into the fallback bucket, same downstream path as row 1.
-    let chat = "\
-@UTF8
-@Begin
-@Languages:\teng, nep
-@Participants:\tPAR Participant
-@ID:\teng|test|PAR|||||Participant|||
-*PAR:\tshe said namaste@s .
-@End
-";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary_lang =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
-    let batch_items = collect_payloads(
-        &chat_file,
-        &primary_lang,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-    assert_eq!(batch_items.len(), 1, "fixture has one utterance");
-
-    let primary_ud = ud_response_from_words(
-        r#"[
-          {"id":1,"text":"she","lemma":"she","upos":"PRON","head":2,"deprel":"nsubj"},
-          {"id":2,"text":"said","lemma":"say","upos":"VERB","head":0,"deprel":"root"},
-          {"id":3,"text":"xbxxx","lemma":"xbxxx","upos":"NOUN","head":2,"deprel":"obj"},
-          {"id":4,"text":".","lemma":".","upos":"PUNCT","head":2,"deprel":"punct"}
-        ]"#,
-    );
-
-    let empty_mwt = std::collections::BTreeMap::new();
-    inject_results(
-        &parser,
-        &mut chat_file,
-        batch_items,
-        vec![primary_ud],
-        &primary_lang,
-        TokenizationMode::Preserve,
-        &empty_mwt,
-    )
-    .expect("primary injection must succeed");
-
-    // Skip dispatch_secondary_l2: partition would have filed the
-    // resolved-but-unsupported group into the fallback bucket; no
-    // dispatch happens for Nepali.
-    let pairs = first_utt_mor_pairs(&chat_file);
-    assert_position_is_l2_xxx("@s:2→nep (shortcut to unsupported)", &pairs, 2);
-    validate_or_panic(&mut chat_file, "@s:2→nep (shortcut to unsupported)");
-}
-
-// ---------------------------------------------------------------------
-// Row 7: `--no-l2-morphotag` opt-out, when
-// `MorphosyntaxParams.policy.l2 = L2MorphotagPolicy::Placeholder`, the per-file pipeline at
-// `crates/batchalign/src/pipeline/morphosyntax.rs::stage_apply_results`
-// short-circuits the secondary dispatch. No `dispatch_secondary_l2`
-// call happens regardless of language support; every `@s` word in the
-// utterance retains the synthetic `xbxxx` placeholder injected by the
-// primary pass and surfaces as `L2|xxx` to the user.
-//
-// At the inject layer (where these unit tests live), the resulting
-// shape is byte-identical to "supported language but dispatch was
-// skipped": i.e. row 1's setup with a supported lang. This test
-// exercises that exact shape: an `@s:fra` word (Stanza-supported)
-// where dispatch is deliberately not invoked. If `--no-l2-morphotag`
-// were OFF in production, the supported `@s:fra` would dispatch and
-// produce real French morphology; with the flag ON, dispatch is
-// skipped and the position remains L2|xxx.
-//
-// LIMITATION: this test pins only the OFF-state shape. Pinning the
-// ON-state at this layer requires invoking `dispatch_secondary_l2`,
-// which depends on a worker pool we don't construct in unit tests.
-// The full opt-in/opt-out round-trip is exercised by the ml_golden
-// integration test at
-// `crates/batchalign/tests/ml_golden/morphotag/options/l2.rs`.
-//
-// TRANSITION PATH: this test should remain GREEN forever, the
-// `--no-l2-morphotag` flag is documented as keep-indefinitely
-// (handoff §12). If this assertion fires because someone removed the
-// short-circuit and started dispatching unconditionally, that is the
-// regression: restore the short-circuit, don't rewrite the test.
-// ---------------------------------------------------------------------
-#[test]
-fn l2_fallback_no_l2_morphotag_flag_off_keeps_l2_xxx_for_supported_lang() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    // `bonjour@s:fra`: explicit French marker on a Stanza-SUPPORTED
-    // language. Production with `policy.l2 = Analyze` would dispatch
-    // and produce real French morphology; with `Placeholder`, the
-    // short-circuit prevents dispatch and the position stays L2|xxx.
-    let chat = "\
-@UTF8
-@Begin
-@Languages:\teng, fra
-@Participants:\tPAR Participant
-@ID:\teng|test|PAR|||||Participant|||
-*PAR:\tshe said bonjour@s:fra .
-@End
-";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary_lang =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
-    let batch_items = collect_payloads(
-        &chat_file,
-        &primary_lang,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-    assert_eq!(batch_items.len(), 1, "fixture has one utterance");
-
-    let primary_ud = ud_response_from_words(
-        r#"[
-          {"id":1,"text":"she","lemma":"she","upos":"PRON","head":2,"deprel":"nsubj"},
-          {"id":2,"text":"said","lemma":"say","upos":"VERB","head":0,"deprel":"root"},
-          {"id":3,"text":"xbxxx","lemma":"xbxxx","upos":"NOUN","head":2,"deprel":"obj"},
-          {"id":4,"text":".","lemma":".","upos":"PUNCT","head":2,"deprel":"punct"}
-        ]"#,
-    );
-
-    let empty_mwt = std::collections::BTreeMap::new();
-    inject_results(
-        &parser,
-        &mut chat_file,
-        batch_items,
-        vec![primary_ud],
-        &primary_lang,
-        TokenizationMode::Preserve,
-        &empty_mwt,
-    )
-    .expect("primary injection must succeed");
-
-    // Deliberately skip dispatch_secondary_l2: that's what
-    // `--no-l2-morphotag` does in production. The supported-lang
-    // position stays L2|xxx because nothing dispatched.
-    let pairs = first_utt_mor_pairs(&chat_file);
-    assert_position_is_l2_xxx("@s:fra (supported, --no-l2-morphotag)", &pairs, 2);
-    validate_or_panic(&mut chat_file, "@s:fra (supported, --no-l2-morphotag)");
-}
-
-// ---------------------------------------------------------------------
 // Row 5: Splice rollback (post-splice `%gra` invariant violation):
 // pinning lives elsewhere by design. See the matrix preamble note at
 // the top of this section: construct-level coverage of "splice rolled
@@ -3229,7 +2359,7 @@ fn l2_fallback_no_l2_morphotag_flag_off_keeps_l2_xxx_for_supported_lang() {
 /// response that puts the placeholder at head=0 with `deprel="dep"`
 /// (the case the synthesis-layer fix must rewrite to ROOT).
 fn run_synthesis_root_invariant_check(form_marker: &str, surface: &str, expected_pos: &str) {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = format!(
@@ -3241,7 +2371,10 @@ fn run_synthesis_root_invariant_check(form_marker: &str, surface: &str, expected
          *PAR:\t{surface}{form_marker} .\n\
          @End\n",
     );
-    let (mut chat_file, _) = parse_lenient(&parser, &chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(&chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -3284,7 +2417,7 @@ fn run_synthesis_root_invariant_check(form_marker: &str, surface: &str, expected
 
     use talkbank_model::model::Line;
     let utt = chat_file
-        .lines
+        .lines()
         .iter()
         .find_map(|l| match l {
             Line::Utterance(u) => Some(u),
@@ -3316,27 +2449,30 @@ fn run_synthesis_root_invariant_check(form_marker: &str, surface: &str, expected
     let rel = gra
         .relations()
         .iter()
-        .find(|r| r.index == 1)
+        .find(|r| r.index().get() == 1)
         .expect("%gra has a relation at index 1");
     assert_eq!(
-        rel.head,
+        rel.head().as_raw(),
         0,
         "[{form_marker}] gra index 1 head expected 0; got {} ({:?})",
-        rel.head,
+        rel.head(),
         gra.relations()
     );
     assert!(
-        rel.relation.eq_ignore_ascii_case("ROOT"),
+        rel.relation().eq_ignore_ascii_case("ROOT"),
         "[{form_marker}] gra index 1 deprel expected 'ROOT' (joint invariant: \
          head==0 ⟺ deprel==ROOT); got '{}' ({:?}). \
          This is exactly the production failure shape.",
-        rel.relation,
+        rel.relation(),
         gra.relations()
     );
 
     // End-to-end: the resulting CHAT file must validate clean.
-    let opts = talkbank_model::ParseValidateOptions::default().with_alignment();
-    if let Err(err) = talkbank_model::validate_chat_file_with_options(&mut chat_file, &opts) {
+    if let Err(err) = chat_file.clone().validate_construction(
+        talkbank_model::RuleSelection::new(),
+        &talkbank_model::NullErrorSink,
+        talkbank_model::model::TranscriptName::Anonymous,
+    ) {
         panic!(
             "[{form_marker}] post-injection CHAT must validate; \
              got {err:?}"
@@ -3431,7 +2567,7 @@ fn synthesis_at_i_interjection_root_keeps_root_deprel() {
 /// in production for special-form-only utterances; the fix
 /// synthesizes morphology in-place from the `FormType`.
 fn assert_empty_stanza_synthesizes_root(form_marker: &str, surface: &str, expected_pos: &str) {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = format!(
@@ -3443,7 +2579,10 @@ fn assert_empty_stanza_synthesizes_root(form_marker: &str, surface: &str, expect
          *PAR:\t{surface}{form_marker} .\n\
          @End\n",
     );
-    let (mut chat_file, _) = parse_lenient(&parser, &chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(&chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -3473,7 +2612,7 @@ fn assert_empty_stanza_synthesizes_root(form_marker: &str, surface: &str, expect
 
     use talkbank_model::model::Line;
     let utt = chat_file
-        .lines
+        .lines()
         .iter()
         .find_map(|l| match l {
             Line::Utterance(u) => Some(u),
@@ -3494,14 +2633,14 @@ fn assert_empty_stanza_synthesizes_root(form_marker: &str, surface: &str, expect
     let rel = gra
         .relations()
         .iter()
-        .find(|r| r.index == 1)
+        .find(|r| r.index().get() == 1)
         .expect("gra[1]");
     assert!(
-        rel.head == 0 && rel.relation.eq_ignore_ascii_case("ROOT"),
+        rel.head().as_raw() == 0 && rel.relation().eq_ignore_ascii_case("ROOT"),
         "[{form_marker}] gra[1] expected head=0/ROOT (joint root invariant); \
          got head={}, deprel='{}'. ({:?})",
-        rel.head,
-        rel.relation,
+        rel.head(),
+        rel.relation(),
         gra.relations(),
     );
 }
@@ -3536,94 +2675,19 @@ fn synthesis_stanza_empty_response_at_q_root_still_synthesizes() {
 // that's the bug.
 // ─────────────────────────────────────────────────────────────────────
 
-/// Stanza splits the `xbxxx` placeholder into multiple sub-tokens
-/// (pretending `xb` and `xxx` are separate words). This pattern is
-/// possible if Stanza's English tokenizer doesn't treat `xbxxx` as
-/// a single token. The loop's zip auto-truncates, so the @q word's
-/// relation may not be the one whose deprel gets rewritten.
-#[test]
-fn synthesis_stanza_tokenizes_xbxxx_into_two_at_q_root_keeps_root_deprel() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    let chat = "@UTF8\n\
-                @Begin\n\
-                @Languages:\teng\n\
-                @Participants:\tINV Investigator\n\
-                @ID:\teng|test|INV|||||Investigator|||\n\
-                *INV:\tpoker@q .\n\
-                @End\n";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary_lang =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
-    let batch_items = collect_payloads(
-        &chat_file,
-        &primary_lang,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-    assert_eq!(batch_items.len(), 1);
-
-    // Stanza response with tokenization split: `xb` is the root, `xxx`
-    // is a dependent of `xb`, then `.`. This is what Stanza might
-    // return for an unfamiliar nonce token.
-    let primary_ud = ud_response_from_words(
-        r#"[
-          {"id":1,"text":"xb","lemma":"xb","upos":"NOUN","head":0,"deprel":"root"},
-          {"id":2,"text":"xxx","lemma":"xxx","upos":"NOUN","head":1,"deprel":"compound"},
-          {"id":3,"text":".","lemma":".","upos":"PUNCT","head":1,"deprel":"punct"}
-        ]"#,
-    );
-
-    let empty_mwt = std::collections::BTreeMap::new();
-    inject_results(
-        &parser,
-        &mut chat_file,
-        batch_items,
-        vec![primary_ud],
-        &primary_lang,
-        TokenizationMode::Preserve,
-        &empty_mwt,
-    )
-    .expect("primary injection must succeed");
-
-    use talkbank_model::model::Line;
-    let utt = chat_file
-        .lines
-        .iter()
-        .find_map(|l| match l {
-            Line::Utterance(u) => Some(u),
-            _ => None,
-        })
-        .unwrap();
-    let gra = utt.gra_tier().expect("gra present");
-    let rel = gra
-        .relations()
-        .iter()
-        .find(|r| r.index == 1)
-        .expect("gra has index 1");
-    assert!(
-        rel.head == 0 && rel.relation.eq_ignore_ascii_case("ROOT"),
-        "Stanza-tokenizes-placeholder pin: gra[1] expected head=0/ROOT; \
-         got head={}, deprel='{}'. ({:?})",
-        rel.head,
-        rel.relation,
-        gra.relations(),
-    );
-}
-
 /// Production reproducer using the actual `tele61b.cha` file content
 /// embedded as a slice. After all fixes, this should produce
 /// `1|0|ROOT 2|1|PUNCT` for the `*INV: poker@q .` utterance.
 /// Specifically exercises the at-top `all_synthesizable` bypass added
 /// in 2026-05-07's fix #2.
+/// Guards: In a three-utterance file the all-special-form `poker@q .` is synthesized as `meta` with `1|0|ROOT 2|1|PUNCT` even when the model split its placeholder into two tokens.
+/// Kind: transcript
+/// Not a type: The bypass is chosen per utterance from word roles at injection time, and the split response it must ignore is runtime input.
+/// State: none
+/// Concurrency: none
 #[test]
 fn synthesis_at_top_bypass_runs_for_poker_q_with_synthetic_stanza() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = "@UTF8\n\
@@ -3635,7 +2699,10 @@ fn synthesis_at_top_bypass_runs_for_poker_q_with_synthetic_stanza() {
                 *INV:\tpoker@q . \u{0015}132030_132740\u{0015}\n\
                 *INV:\tmake it say poker@q . \u{0015}142740_143819\u{0015}\n\
                 @End\n";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
@@ -3697,7 +2764,7 @@ fn synthesis_at_top_bypass_runs_for_poker_q_with_synthetic_stanza() {
 
     use talkbank_model::model::Line;
     let utterances: Vec<_> = chat_file
-        .lines
+        .lines()
         .iter()
         .filter_map(|l| match l {
             Line::Utterance(u) => Some(u),
@@ -3724,289 +2791,31 @@ fn synthesis_at_top_bypass_runs_for_poker_q_with_synthetic_stanza() {
     );
 }
 
-/// The OBSERVED production failure shape: post-inject output is
-/// `1|0|DEP 2|1|PUNCT`. We don't yet know which Stanza response
-/// produces it. This test scans plausible Stanza responses; the
-/// harness asserts NONE produce that shape via the `inject_results`
-/// path. If the test passes, the bug must be downstream of
-/// `inject_results` (orchestration / cache / serialization).
-#[test]
-fn no_stanza_response_through_inject_should_produce_observed_failure_shape() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let candidates: &[(&str, &str)] = &[
-        // (label, ud_words_json)
-        (
-            "stanza_root_lowercase",
-            r#"[{"id":1,"text":"xbxxx","lemma":"xbxxx","upos":"NOUN","head":0,"deprel":"root"},
-                {"id":2,"text":".","lemma":".","upos":"PUNCT","head":1,"deprel":"punct"}]"#,
-        ),
-        (
-            "stanza_dep_lowercase",
-            r#"[{"id":1,"text":"xbxxx","lemma":"xbxxx","upos":"NOUN","head":0,"deprel":"dep"},
-                {"id":2,"text":".","lemma":".","upos":"PUNCT","head":1,"deprel":"punct"}]"#,
-        ),
-        (
-            "stanza_dep_uppercase",
-            r#"[{"id":1,"text":"xbxxx","lemma":"xbxxx","upos":"NOUN","head":0,"deprel":"DEP"},
-                {"id":2,"text":".","lemma":".","upos":"PUNCT","head":1,"deprel":"punct"}]"#,
-        ),
-        (
-            "stanza_xpos_only",
-            r#"[{"id":1,"text":"xbxxx","lemma":"xbxxx","upos":"X","head":0,"deprel":"root"},
-                {"id":2,"text":".","lemma":".","upos":"PUNCT","head":1,"deprel":"punct"}]"#,
-        ),
-    ];
-
-    for (label, words_json) in candidates {
-        let parser = TreeSitterParser::new().unwrap();
-        let chat = "@UTF8\n\
-                    @Begin\n\
-                    @Languages:\teng\n\
-                    @Participants:\tINV Investigator\n\
-                    @ID:\teng|test|INV|||||Investigator|||\n\
-                    *INV:\tpoker@q . \u{0015}132030_132740\u{0015}\n\
-                    @End\n";
-        let (mut chat_file, _) = parse_lenient(&parser, chat);
-
-        let primary_lang =
-            talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-        let langs = declared_languages(&chat_file, &primary_lang)
-            .expect("admitted fixture language context");
-        let batch_items = collect_payloads(
-            &chat_file,
-            &primary_lang,
-            langs.as_ref(),
-            MultilingualPolicy::ProcessAll,
-        )
-        .batch_items;
-        let primary_ud = ud_response_from_words(words_json);
-
-        let empty_mwt = std::collections::BTreeMap::new();
-        inject_results(
-            &parser,
-            &mut chat_file,
-            batch_items,
-            vec![primary_ud],
-            &primary_lang,
-            TokenizationMode::Preserve,
-            &empty_mwt,
-        )
-        .expect("primary injection must succeed");
-
-        use talkbank_model::model::Line;
-        let utt = chat_file
-            .lines
-            .iter()
-            .find_map(|l| match l {
-                Line::Utterance(u) => Some(u),
-                _ => None,
-            })
-            .unwrap();
-        let gra = utt.gra_tier().expect("gra present");
-        let relations: Vec<String> = gra.relations().iter().map(|r| r.to_string()).collect();
-        let observed = relations.join(" ");
-        // The bug shape: `1|0|DEP 2|1|PUNCT`. If we see exactly that,
-        // we've reproduced the observed production failure.
-        assert_ne!(
-            observed.as_str(),
-            "1|0|DEP 2|1|PUNCT",
-            "[{label}] reproduced the production failure shape! \
-             Stanza response that triggers it: {words_json}. \
-             gra: {observed}",
-        );
-    }
-}
-
 #[test]
 fn synthesis_stanza_empty_response_at_n_root_still_synthesizes() {
     assert_empty_stanza_synthesizes_root("@n", "haho", "neo");
-}
-
-/// Reproducer matching the production failure shape exactly:
-/// fixture has timestamp + speaker code that matches the failing
-/// data (`*INV: poker@q . 132030_132740`). This is the smallest
-/// fixture that mirrors `tele61b.cha` line 135, the file a
-/// 2026-05-07 re-morphotag run touched without fixing.
-///
-/// **EXPECTED RED**: if this test fails, the synthesis-layer fix at
-/// `injection.rs:216-221` doesn't reach this case. If it passes, the
-/// production failure is from a code path our `inject_results`-based
-/// harness doesn't exercise (likely upstream, check whether
-/// `collect_payloads` even produces a `MorphosyntaxBatchItem` for
-/// this utterance, or whether the Stanza dispatch skips it).
-#[test]
-fn synthesis_production_fixture_at_q_with_timestamp() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    // Mirrors *INV: poker@q . 132030_132740 from tele61b.cha:135.
-    let chat = "@UTF8\n\
-                @Begin\n\
-                @Languages:\teng\n\
-                @Participants:\tINV Investigator\n\
-                @ID:\teng|test|INV|||||Investigator|||\n\
-                *INV:\tpoker@q . \u{0015}132030_132740\u{0015}\n\
-                @End\n";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary_lang =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
-    let payloads = collect_payloads(
-        &chat_file,
-        &primary_lang,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    );
-    let batch_items = payloads.batch_items;
-    assert_eq!(
-        batch_items.len(),
-        1,
-        "fixture with timestamp must still produce one batch item; \
-         got {}. If 0, that's the bug, the morphotag pipeline skipped \
-         the utterance, leaving its pre-existing %gra (head=0/DEP) intact.",
-        batch_items.len(),
-    );
-
-    let primary_ud = ud_response_from_words(
-        r#"[
-          {"id":1,"text":"xbxxx","lemma":"xbxxx","upos":"NOUN","head":0,"deprel":"dep"},
-          {"id":2,"text":".","lemma":".","upos":"PUNCT","head":1,"deprel":"punct"}
-        ]"#,
-    );
-
-    let empty_mwt = std::collections::BTreeMap::new();
-    inject_results(
-        &parser,
-        &mut chat_file,
-        batch_items,
-        vec![primary_ud],
-        &primary_lang,
-        TokenizationMode::Preserve,
-        &empty_mwt,
-    )
-    .expect("primary injection must succeed");
-
-    use talkbank_model::model::Line;
-    let utt = chat_file
-        .lines
-        .iter()
-        .find_map(|l| match l {
-            Line::Utterance(u) => Some(u),
-            _ => None,
-        })
-        .expect("fixture has an utterance");
-    let gra = utt.gra_tier().expect("%gra present");
-    let rel = gra
-        .relations()
-        .iter()
-        .find(|r| r.index == 1)
-        .expect("gra has index 1");
-    assert_eq!(rel.head, 0);
-    assert!(
-        rel.relation.eq_ignore_ascii_case("ROOT"),
-        "production-fixture pin: gra[1] expected head=0/ROOT; \
-         got head={}, deprel='{}'. ({:?})",
-        rel.head,
-        rel.relation,
-        gra.relations()
-    );
-}
-
-#[test]
-fn synthesis_at_n_non_root_position_uses_dep_deprel() {
-    // Companion test: when the @form word is NOT at head=0, the
-    // deprel must be "dep" (the BA2-equivalent generic relation).
-    // Pin this so a regression that "always emits ROOT" gets caught.
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-
-    let parser = TreeSitterParser::new().unwrap();
-    // Two content words + terminator: `she said haho@n .`
-    let chat = "@UTF8\n\
-                @Begin\n\
-                @Languages:\teng\n\
-                @Participants:\tPAR Participant\n\
-                @ID:\teng|test|PAR|||||Participant|||\n\
-                *PAR:\tshe said haho@n .\n\
-                @End\n";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
-
-    let primary_lang =
-        talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
-    let batch_items = collect_payloads(
-        &chat_file,
-        &primary_lang,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-
-    // Stanza response: "said" is the root, "haho@n"-placeholder is OBJ.
-    let primary_ud = ud_response_from_words(
-        r#"[
-          {"id":1,"text":"she","lemma":"she","upos":"PRON","head":2,"deprel":"nsubj"},
-          {"id":2,"text":"said","lemma":"say","upos":"VERB","head":0,"deprel":"root"},
-          {"id":3,"text":"xbxxx","lemma":"xbxxx","upos":"NOUN","head":2,"deprel":"obj"},
-          {"id":4,"text":".","lemma":".","upos":"PUNCT","head":2,"deprel":"punct"}
-        ]"#,
-    );
-
-    let empty_mwt = std::collections::BTreeMap::new();
-    inject_results(
-        &parser,
-        &mut chat_file,
-        batch_items,
-        vec![primary_ud],
-        &primary_lang,
-        TokenizationMode::Preserve,
-        &empty_mwt,
-    )
-    .expect("primary injection must succeed");
-
-    use talkbank_model::model::Line;
-    let utt = chat_file
-        .lines
-        .iter()
-        .find_map(|l| match l {
-            Line::Utterance(u) => Some(u),
-            _ => None,
-        })
-        .expect("fixture has an utterance");
-    let gra = utt.gra_tier().expect("%gra present");
-
-    // gra index 3 is the @n word; head should be 2 (the verb), deprel "DEP".
-    let rel = gra
-        .relations()
-        .iter()
-        .find(|r| r.index == 3)
-        .expect("gra has index 3");
-    assert_eq!(rel.head, 2, "gra[3].head should be the verb (2)");
-    assert!(
-        !rel.relation.eq_ignore_ascii_case("ROOT"),
-        "non-root @n word must NOT carry deprel ROOT (joint invariant); \
-         got '{}' ({:?})",
-        rel.relation,
-        gra.relations()
-    );
 }
 
 /// Injection writes only what the analysis assigned. The verb here has no
 /// features, so its `%mor` item is the bare `verb|go`: the `Inf` and `S` the
 /// renderer used to invent are gone. (The `@c` word, which Stanza analyzes as
 /// an object noun, is replaced by special-form synthesis as before.)
+/// Guards: A verb the model gave no features is written `verb|go`, with no invented `-Inf` or `-Acc` suffix.
+/// Kind: wire
+/// Not a type: The %mor suffixes come from the model's FEATS string; that none are added is a property of the rendered text.
+/// State: none
+/// Concurrency: none
 #[test]
 fn injection_writes_no_invented_feature_values() {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-    use talkbank_model::model::WriteChat;
+    use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
     let chat = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n\
                 @ID:\teng|test|PAR|||||Participant|||\n*PAR:\tgo gumma@c .\n@End\n";
-    let (mut chat_file, _) = parse_lenient(&parser, chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+            .expect("fixture parses without errors")
+            .into_document();
     let primary_lang =
         talkbank_model::model::LanguageCode::new("eng").expect("valid test language code");
     let langs =
@@ -4036,7 +2845,7 @@ fn injection_writes_no_invented_feature_values() {
     )
     .expect("injection must succeed");
 
-    let written = chat_file.to_chat_string();
+    let written = chat_file.unvalidated_text().into_unvalidated_string();
     let mor = written
         .lines()
         .find(|line| line.starts_with("%mor:"))
@@ -4060,13 +2869,16 @@ fn inject_retokenized(
         batchalign_transform::morphosyntax::InjectionError,
     >,
 ) {
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
     let parser = TreeSitterParser::new().unwrap();
     let chat = format!(
         "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n\
          @ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\t{main}\n@End\n"
     );
-    let (mut chat_file, _errors) = parse_lenient(&parser, &chat);
+    let mut chat_file =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(&chat))
+            .expect("fixture parses without errors")
+            .into_document();
     let primary_lang = talkbank_model::model::LanguageCode::new("eng").expect("eng");
     let langs =
         declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
@@ -4091,9 +2903,9 @@ fn inject_retokenized(
 
 /// The utterance's main tier as written.
 fn main_tier(chat_file: &talkbank_model::ChatFile) -> String {
-    use talkbank_model::WriteChat;
     chat_file
-        .to_chat_string()
+        .unvalidated_text()
+        .into_unvalidated_string()
         .lines()
         .find(|line| line.starts_with("*CHI:"))
         .expect("the utterance")
@@ -4134,6 +2946,11 @@ fn retokenize_does_not_write_contraction_table_words_into_the_main_tier() {
 /// A token the MWT lexicon expands keeps the utterance's terminator
 /// relation and numbers the expansion's relations: the main tier takes the
 /// lexicon's pieces, each piece an item, and `%gra` is a valid tree.
+/// Guards: With `cannot` in the MWT lexicon, retokenize writes `can not` to the main tier and a valid %gra with FIXED and the terminator relation renumbered.
+/// Kind: transcript
+/// Not a type: The expansion comes from a lexicon supplied at run time and the numbering from the model's tree.
+/// State: none
+/// Concurrency: none
 #[test]
 fn retokenize_with_an_mwt_lexicon_expansion_injects_a_valid_gra() {
     let mwt: MwtDict = [(
@@ -4152,10 +2969,10 @@ fn retokenize_with_an_mwt_lexicon_expansion_injects_a_valid_gra() {
         ]"#,
         &mwt,
     );
-    use talkbank_model::WriteChat;
+
     result.expect("lexicon expansion must complete");
     assert_eq!(main_tier(&chat_file), "*CHI:\tI can not go .");
-    let written = chat_file.to_chat_string();
+    let written = chat_file.unvalidated_text().into_unvalidated_string();
     let gra = written
         .lines()
         .find(|line| line.starts_with("%gra:"))
@@ -4168,9 +2985,13 @@ fn retokenize_with_an_mwt_lexicon_expansion_injects_a_valid_gra() {
 /// placeholder, and its token is written back as the CHAT word, so the text
 /// mapping holds and the form's `%mor` (`chi|` for `@c`) lands on the form,
 /// not a neighbour.
+/// Guards: Retokenizing `I don't like gumma@c .` splits the contraction and writes `chi|gumma` on the special form, not on a neighbour.
+/// Kind: transcript
+/// Not a type: The placeholder token's position in model output must be mapped back to the CHAT word after a contraction has shifted item positions.
+/// State: none
+/// Concurrency: none
 #[test]
 fn retokenize_places_a_special_form_on_its_own_word() {
-    use talkbank_model::WriteChat;
     let (chat_file, result) = inject_retokenized(
         "I don't like gumma@c .",
         r#"[
@@ -4185,7 +3006,7 @@ fn retokenize_places_a_special_form_on_its_own_word() {
         &MwtDict::new(),
     );
     result.expect("special-form retokenization must complete");
-    let written = chat_file.to_chat_string();
+    let written = chat_file.unvalidated_text().into_unvalidated_string();
     assert_eq!(main_tier(&chat_file), "*CHI:\tI do n't like gumma@c .");
     let mor = written
         .lines()

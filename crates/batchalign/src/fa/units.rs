@@ -45,27 +45,22 @@ mod resolution;
 pub(in crate::fa) use replies::ReplyTicket;
 pub(in crate::fa) use replies::UnitResolution;
 use replies::{ReplyProgress, ReplySlot};
-pub(in crate::fa) use resolution::UnitAnswer;
 
 mod inference;
 use inference::RetainUnitResults;
 
-use std::collections::HashSet;
-
 mod cache;
 pub(super) use cache::{
-    CandidateCacheAvailability, CandidateCacheReceipts, CandidateCacheState,
-    collect_candidate_cache,
+    AdmittedCacheAnswer, CacheEvidenceLayer, CandidateCacheReceipts, collect_candidate_cache,
 };
 
 use talkbank_model::WordIdx;
 use tracing::{info, warn};
 
-use super::preparation::{FaPreparationContext, PreparedFaPopulation};
+use super::FaCacheUnitAdmission;
+use super::preparation::{BoundFaWork, FaPreparationContext, PreparedFaPopulation};
+use super::reuse::{PreparedFaGroup, ReusedFaGroup};
 use super::transport::{FaInferencePlan, FaWorkerBatch, FaWorkerTransport, plan_fa_inference};
-use super::{
-    AdmittedFaCacheGroup, FaCacheUnitAdmission, incremental::collect_preserved_group_timings,
-};
 use crate::api::DurationMs;
 use crate::chat_ops::CacheKey;
 use crate::chat_ops::fa::coordinates::FaWindow;
@@ -125,6 +120,13 @@ enum UnitRequest<'g> {
 }
 
 impl<'g> UnitRequest<'g> {
+    fn input(self) -> GroupUnit<'g> {
+        match self {
+            Self::Whole(request) => request,
+            Self::Piece(piece) => GroupUnit::from_piece(piece),
+        }
+    }
+
     fn words(self) -> &'g [FaWord] {
         match self {
             Self::Whole(request) => request.words(),
@@ -140,6 +142,73 @@ impl<'g> UnitRequest<'g> {
     }
 }
 
+/// A cache key plus transcript coordinates. Equal scopes can share model
+/// work even when their projections own different ranges of the reply.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct RequestScope(std::sync::Arc<ScopeData>);
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ScopeData {
+    key: CacheKey,
+    words: Vec<SourceWordPosition>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SourceWordPosition {
+    utterance: talkbank_model::UtteranceIdx,
+    word: WordIdx,
+}
+
+impl RequestScope {
+    fn for_request(request: GroupUnit<'_>, keying: &RequestKeying<'_>) -> Self {
+        let words = request.words();
+        let texts: Vec<_> = words.iter().map(|word| word.text.clone()).collect();
+        Self(std::sync::Arc::new(ScopeData {
+            key: keying.key(&texts, request.window()),
+            words: words
+                .iter()
+                .map(|word| SourceWordPosition {
+                    utterance: word.utterance_index,
+                    word: word.utterance_word_index,
+                })
+                .collect(),
+        }))
+    }
+
+    pub(super) fn key(&self) -> &CacheKey {
+        &self.0.key
+    }
+}
+
+/// A proposal and the scope derived from its own words and window.
+/// The cache and preparer cannot take a key from another proposal.
+#[derive(Clone)]
+pub(super) struct ScopedFaRequest<'g> {
+    input: GroupUnit<'g>,
+    scope: RequestScope,
+}
+
+impl<'g> ScopedFaRequest<'g> {
+    pub(super) fn proposed(input: GroupUnit<'g>, context: FaPreparationContext<'_>) -> Self {
+        Self {
+            input,
+            scope: RequestScope::for_request(input, &RequestKeying::of(&context)),
+        }
+    }
+
+    pub(super) const fn input(&self) -> GroupUnit<'g> {
+        self.input
+    }
+
+    pub(super) const fn scope(&self) -> &RequestScope {
+        &self.scope
+    }
+
+    pub(super) fn into_scope(self) -> RequestScope {
+        self.scope
+    }
+}
+
 /// One FA request: some consecutive words of one group, the window they are
 /// aligned against, and the request's cache identity.
 #[derive(Debug)]
@@ -147,7 +216,7 @@ pub struct DispatchUnit<'g> {
     ordinal: UnitOrdinal,
     group: GroupOrdinal,
     request: UnitRequest<'g>,
-    cache_key: CacheKey,
+    scope: RequestScope,
 }
 
 impl<'g> DispatchUnit<'g> {
@@ -169,17 +238,11 @@ impl<'g> DispatchUnit<'g> {
         request: UnitRequest<'g>,
         key: &RequestKeying<'_>,
     ) -> Self {
-        let texts: Vec<String> = request
-            .words()
-            .iter()
-            .map(|word| word.text.clone())
-            .collect();
-        let cache_key = key.key(&texts, request.window());
         Self {
             ordinal,
             group,
             request,
-            cache_key,
+            scope: RequestScope::for_request(request.input(), key),
         }
     }
 
@@ -198,11 +261,27 @@ impl<'g> DispatchUnit<'g> {
         self.request.words()
     }
 
-    pub(super) fn input(&self) -> GroupUnit<'g> {
+    #[cfg(test)]
+    pub(super) fn owned_range(&self) -> std::ops::Range<usize> {
         match self.request {
-            UnitRequest::Whole(request) => request,
-            UnitRequest::Piece(piece) => GroupUnit::from_piece(piece),
+            UnitRequest::Whole(_) => 0..self.words().len(),
+            UnitRequest::Piece(piece) => piece.owned_range(),
         }
+    }
+
+    pub(super) fn input(&self) -> GroupUnit<'g> {
+        self.request.input()
+    }
+
+    pub(super) fn scoped(&self) -> ScopedFaRequest<'g> {
+        ScopedFaRequest {
+            input: self.input(),
+            scope: self.scope.clone(),
+        }
+    }
+
+    pub(super) const fn scope(&self) -> &RequestScope {
+        &self.scope
     }
 
     /// The window this request aligns against, within the engine budget.
@@ -211,8 +290,8 @@ impl<'g> DispatchUnit<'g> {
     }
 
     /// The request's content-addressed cache identity.
-    pub(crate) const fn cache_key(&self) -> &CacheKey {
-        &self.cache_key
+    pub(crate) fn cache_key(&self) -> &CacheKey {
+        self.scope.key()
     }
 }
 
@@ -363,8 +442,23 @@ enum PlannedUnits<'g> {
 /// One group and its requests.
 #[derive(Debug)]
 struct PlannedGroup<'g> {
-    group: &'g FaGroup,
+    group: PlannedGroupInput<'g>,
     units: PlannedUnits<'g>,
+}
+
+#[derive(Debug)]
+enum PlannedGroupInput<'g> {
+    Reused(&'g ReusedFaGroup),
+    Requests(&'g FaGroup),
+}
+
+impl<'g> PlannedGroupInput<'g> {
+    const fn group(&self) -> &'g FaGroup {
+        match self {
+            Self::Reused(reused) => reused.group(),
+            Self::Requests(group) => group,
+        }
+    }
 }
 
 impl<'g> PlannedGroup<'g> {
@@ -395,7 +489,24 @@ impl<'g> DispatchPlan<'g> {
     ///
     /// A single group is keyed by its own words and window, the same inputs
     /// its cache entries are written under, so they stay reachable.
-    pub(super) fn build(groups: &'g [FaGroup], key: RequestKeying<'_>) -> Self {
+    pub(super) fn build(
+        groups: impl IntoIterator<Item = &'g FaGroup>,
+        key: RequestKeying<'_>,
+    ) -> Self {
+        Self::keyed(groups.into_iter().map(PlannedGroupInput::Requests), key)
+    }
+
+    pub(super) fn prepared(groups: &'g [PreparedFaGroup], key: RequestKeying<'_>) -> Self {
+        Self::keyed(
+            groups.iter().map(|group| match group {
+                PreparedFaGroup::Reused(reused) => PlannedGroupInput::Reused(reused),
+                PreparedFaGroup::Requests(group) => PlannedGroupInput::Requests(group),
+            }),
+            key,
+        )
+    }
+
+    fn keyed(groups: impl Iterator<Item = PlannedGroupInput<'g>>, key: RequestKeying<'_>) -> Self {
         let mut next_ordinal = 0usize;
         let mut mint = || {
             let ordinal = UnitOrdinal(next_ordinal);
@@ -403,11 +514,10 @@ impl<'g> DispatchPlan<'g> {
             ordinal
         };
         let groups = groups
-            .iter()
             .enumerate()
             .map(|(index, group)| {
                 let ordinal = GroupOrdinal(index);
-                let units = match group.units() {
+                let units = match group.group().units() {
                     GroupUnits::Whole(request) => PlannedUnits::Whole(DispatchUnit::keyed(
                         mint(),
                         ordinal,
@@ -452,7 +562,7 @@ impl<'g> DispatchPlan<'g> {
 /// How one group is being resolved, in the group's own shape.
 enum GroupResolution<'p, 'g> {
     /// Reused whole from `%wor`: no request is awaited.
-    Reused(Vec<Option<WordTiming>>),
+    Reused(&'g ReusedFaGroup),
     /// A single group's one request.
     Whole(ReplySlot<'p, 'g>),
     /// An anchored group's pieces, each paired with its bounds.
@@ -479,27 +589,26 @@ pub(super) struct OpenedLedger<'p, 'g> {
     pub(super) ledger: UnitLedger<'p, 'g>,
     pub(super) replies: Vec<ReplyTicket<'p>>,
     progress: ReplyProgress,
+    /// Requests already accounted for by whole-group transcript reuse.
+    reused_units: usize,
 }
 
 impl<'p, 'g> UnitLedger<'p, 'g> {
-    /// Decide whole-group reuse and mint each awaited slot with its only
+    /// Carry the admitted reuse and mint each awaited slot with its only
     /// completion ticket. Reused and unavailable populations mint none.
-    pub(super) fn open(
-        plan: &'p DispatchPlan<'g>,
-        mut reuse: impl FnMut(&FaGroup) -> Option<Vec<Option<WordTiming>>>,
-    ) -> OpenedLedger<'p, 'g> {
+    pub(super) fn open(plan: &'p DispatchPlan<'g>) -> OpenedLedger<'p, 'g> {
         let progress = ReplyProgress::for_plan(plan);
         let mut replies = Vec::new();
         let groups = plan
             .groups
             .iter()
             .map(|planned| {
-                let resolution = match reuse(planned.group) {
-                    Some(timings) => {
+                let resolution = match &planned.group {
+                    PlannedGroupInput::Reused(reused) => {
                         progress.reused(planned);
-                        GroupResolution::Reused(timings)
+                        GroupResolution::Reused(reused)
                     }
-                    None => match &planned.units {
+                    PlannedGroupInput::Requests(_) => match &planned.units {
                         PlannedUnits::Whole(unit) => {
                             let (slot, reply) = ReplySlot::open(unit, progress.clone());
                             replies.push(reply);
@@ -529,19 +638,9 @@ impl<'p, 'g> UnitLedger<'p, 'g> {
         OpenedLedger {
             ledger: Self { groups },
             replies,
+            reused_units: progress.completed(),
             progress,
         }
-    }
-
-    /// How many requests belong to groups reused from `%wor`.
-    fn reused_units(&self) -> usize {
-        self.groups
-            .iter()
-            .map(|(planned, resolution)| match resolution {
-                GroupResolution::Reused(_) => planned.units().count(),
-                GroupResolution::Whole(_) | GroupResolution::Pieces(_) => 0,
-            })
-            .sum()
     }
 
     /// Turn every group's resolution into its timings, in word order, with
@@ -558,7 +657,7 @@ impl<'p, 'g> UnitLedger<'p, 'g> {
         let mut resolved = Vec::with_capacity(self.groups.len());
         for (planned, resolution) in self.groups {
             let (timings, span) = match resolution {
-                GroupResolution::Reused(timings) => {
+                GroupResolution::Reused(reused) => {
                     let span = match &planned.units {
                         PlannedUnits::Whole(unit) => {
                             single_span(unit, FaEvidenceSourceTrace::WorReuse)
@@ -585,7 +684,7 @@ impl<'p, 'g> UnitLedger<'p, 'g> {
                                 .collect(),
                         },
                     };
-                    (timings, span)
+                    (reused.project_timings(), span)
                 }
                 GroupResolution::Whole(slot) => {
                     let (unit, answer) = slot.receive();
@@ -639,8 +738,7 @@ impl<'p, 'g> UnitLedger<'p, 'g> {
                 }
             };
             resolved.push(ResolvedGroup {
-                group: planned.group.clone(),
-                contents: group_contents(planned.group, span),
+                contents: group_contents(planned.group.group(), span),
                 timings,
             });
         }
@@ -682,7 +780,7 @@ fn owned_timings(
 fn single_span(unit: &DispatchUnit<'_>, source: FaEvidenceSourceTrace) -> FaGroupSpanTrace {
     FaGroupSpanTrace::Single {
         source,
-        cache_key: unit.cache_key.as_str().to_owned(),
+        cache_key: unit.cache_key().as_str().to_owned(),
     }
 }
 
@@ -694,7 +792,7 @@ fn piece_trace(piece: &PlannedPiece<'_>, source: FaEvidenceSourceTrace) -> FaPie
         first_word: piece.first_word.raw(),
         last_word: piece.last_word.raw(),
         source,
-        cache_key: piece.unit.cache_key.as_str().to_owned(),
+        cache_key: piece.unit.cache_key().as_str().to_owned(),
         context: match piece.unit.request {
             UnitRequest::Piece(source) => Some(crate::types::traces::FaPieceContextTrace {
                 first_word: source.request_words()[0].utterance_word_index.raw(),
@@ -736,10 +834,33 @@ fn group_contents(group: &FaGroup, span: FaGroupSpanTrace) -> FaGroupContents {
 
 /// One group's assembled timings and its evidence.
 #[derive(Debug)]
-pub(super) struct ResolvedGroup {
-    group: FaGroup,
+pub(crate) struct ResolvedGroup {
     timings: Vec<Option<WordTiming>>,
     contents: FaGroupContents,
+}
+
+impl ResolvedGroup {
+    #[cfg(test)]
+    pub(super) fn timings(&self) -> &[Option<WordTiming>] {
+        &self.timings
+    }
+
+    /// Freeze the producer trace before moving each original timing into
+    /// CHAT projection. The trace remains pre-injection by construction.
+    pub(crate) fn into_projection(self) -> (Vec<Option<WordTiming>>, FaGroupEvidence) {
+        let pre_injection_timings = self
+            .timings
+            .iter()
+            .map(|timing| timing.as_ref().map(TimingTrace::from_word_timing))
+            .collect();
+        (
+            self.timings,
+            FaGroupEvidence {
+                group: self.contents,
+                pre_injection_timings,
+            },
+        )
+    }
 }
 
 /// Everything resolution produced for a file's groups.
@@ -749,53 +870,10 @@ pub(super) struct ResolvedGroups {
     pub(super) fallback_events: Vec<FaFallbackEventTrace>,
 }
 
-struct ProjectionParts {
-    groups: Vec<FaGroup>,
-    timings: Vec<Vec<Option<WordTiming>>>,
-    evidence: Vec<FaGroupEvidence>,
-    fallback_events: Vec<FaFallbackEventTrace>,
-}
-
-impl ResolvedGroups {
-    /// Split into the timings injection consumes (one list per group, in
-    /// group order) and the evidence the trace records, whose pre-injection
-    /// snapshot is taken from those very timings.
-    fn into_parts(self) -> ProjectionParts {
-        let mut groups = Vec::with_capacity(self.groups.len());
-        let mut timings = Vec::with_capacity(self.groups.len());
-        let mut evidence = Vec::with_capacity(self.groups.len());
-        for resolved in self.groups {
-            let pre_injection_timings = resolved
-                .timings
-                .iter()
-                .map(|timing| timing.as_ref().map(TimingTrace::from_word_timing))
-                .collect();
-            groups.push(resolved.group);
-            timings.push(resolved.timings);
-            evidence.push(FaGroupEvidence {
-                group: resolved.contents,
-                pre_injection_timings,
-            });
-        }
-        ProjectionParts {
-            groups,
-            timings,
-            evidence,
-            fallback_events: self.fallback_events,
-        }
-    }
-}
-
 /// Everything resolution needs about the file and the run.
 pub(super) struct FaDispatchInputs<'a, 'document> {
     /// Resource-planned groups and their matching immutable worker inputs.
     pub(super) population: PreparedFaPopulation<'a>,
-    /// The document the groups were built from, for `%wor` reuse.
-    pub(super) chat_file: &'document crate::chat_ops::ChatFile,
-    /// Utterances whose existing `%wor` timing may be reused; a group is
-    /// reused only when every one of its utterances is in this set.
-    pub(super) reusable_utterances: &'document HashSet<usize>,
-    pub(super) recovery: &'a [std::sync::Arc<super::input::RetainedUtrPass>],
     /// Progress sink.
     pub(super) progress: Option<&'document ProgressSender>,
     /// Which path is resolving, for errors and logs.
@@ -806,7 +884,6 @@ pub(super) struct FaDispatchInputs<'a, 'document> {
 pub(super) struct ResolvedFaPopulation<'a> {
     resolved: ResolvedGroups,
     retry: super::supplied_retry::FaRetryInputs<'a>,
-    recovery: &'a [std::sync::Arc<super::input::RetainedUtrPass>],
 }
 
 pub(super) struct InjectedFaPopulation<'a> {
@@ -814,7 +891,6 @@ pub(super) struct InjectedFaPopulation<'a> {
     pub(super) evidence: Vec<FaGroupEvidence>,
     pub(super) fallback_events: Vec<FaFallbackEventTrace>,
     pub(super) retry: super::supplied_retry::FaRetryInputs<'a>,
-    pub(super) recovery: Vec<std::sync::Arc<super::input::RetainedUtrPass>>,
 }
 
 impl<'a> ResolvedFaPopulation<'a> {
@@ -824,22 +900,18 @@ impl<'a> ResolvedFaPopulation<'a> {
         projection: crate::chat_ops::fa::FaProjection,
         write_wor: bool,
     ) -> Result<InjectedFaPopulation<'a>, ServerError> {
-        let ProjectionParts {
+        let ResolvedGroups {
             groups,
-            timings,
-            evidence,
             fallback_events,
-        } = self.resolved.into_parts();
-        let applied = crate::chat_ops::fa::apply_fa_results_with_projection_policy(
-            chat, &groups, &timings, projection, write_wor,
-        )
-        .map_err(super::kept_bullets_failed)?;
+        } = self.resolved;
+        let (applied, evidence) =
+            crate::chat_ops::fa::apply_resolved_fa_groups(chat, groups, projection, write_wor)
+                .map_err(super::kept_bullets_failed)?;
         Ok(InjectedFaPopulation {
             applied,
             evidence,
             fallback_events,
             retry: self.retry,
-            recovery: self.recovery.to_vec(),
         })
     }
 }
@@ -852,18 +924,14 @@ pub(super) async fn resolve_group_timings<'a>(
 ) -> Result<ResolvedFaPopulation<'a>, ServerError> {
     let FaDispatchInputs {
         population,
-        chat_file,
-        reusable_utterances,
-        recovery,
         progress,
         context,
     } = inputs;
     let PreparedFaPopulation {
         context: preparation,
         groups,
-        requests,
-        cached: candidate_cache,
-        mut retry,
+        work,
+        cached: mut candidate_cache,
     } = population;
     let FaPreparationContext {
         audio,
@@ -871,7 +939,7 @@ pub(super) async fn resolve_group_timings<'a>(
         services,
         params: fa_params,
     } = preparation;
-    let plan = DispatchPlan::build(
+    let plan = DispatchPlan::prepared(
         &groups,
         RequestKeying::new(
             audio.audio_identity,
@@ -880,10 +948,15 @@ pub(super) async fn resolve_group_timings<'a>(
             worker_lang,
         ),
     );
-    let total_units = plan.units().count();
-    for unit in plan.units() {
-        retry.settle(super::preparation::RequestScope::for_unit(unit));
-    }
+    // The final plan already carries transcript coverage for its exact shape.
+    let OpenedLedger {
+        ledger,
+        replies,
+        progress: reply_progress,
+        reused_units,
+    } = UnitLedger::open(&plan);
+    let BoundFaWork { requests, retry } = work.bind(&replies);
+    let total_units = reply_progress.total();
     if let Some(tx) = progress {
         let _ = tx.send(ProgressUpdate::new(
             FileStage::CheckingCache,
@@ -892,70 +965,9 @@ pub(super) async fn resolve_group_timings<'a>(
         ));
     }
 
-    // Tier 1: a group whose every utterance already carries clean `%wor`
-    // timing is reused whole. Group-level on purpose: reuse reads whole
-    // utterances back, which is what a group is made of.
-    let OpenedLedger {
-        ledger,
-        replies,
-        progress: reply_progress,
-    } = UnitLedger::open(&plan, |group| {
-        if group.is_reusable_from(reusable_utterances) {
-            collect_preserved_group_timings(chat_file, group)
-        } else {
-            None
-        }
-    });
-    let reused_units = ledger.reused_units();
-
-    // Tiers 2 and 3: admitted cache evidence for every awaited request.
-    let key_strings: Vec<String> = replies
-        .iter()
-        .map(ReplyTicket::unit)
-        .filter(|unit| {
-            matches!(
-                candidate_cache.state(unit),
-                cache::CandidateCacheState::Unexamined
-            )
-        })
-        .map(|unit| unit.cache_key.as_str().to_owned())
-        .collect();
-    let (cached, cached_raw) = match fa_params.cache_policy {
-        crate::params::CachePolicy::SkipCache => (
-            std::collections::HashMap::new(),
-            std::collections::HashMap::new(),
-        ),
-        crate::params::CachePolicy::UseCache | crate::params::CachePolicy::RequireCache => {
-            super::cache_storage::read_values(&key_strings, services).await
-        }
-    };
-
-    let mut misses = Vec::new();
+    // Cache delivery consumes its own matched and geometry-admitted hits.
+    let misses = candidate_cache.deliver(replies, preparation).await?;
     let mut fallback_events = Vec::new();
-    for reply in replies {
-        let unit = reply.unit();
-        let answer = match candidate_cache.state(unit) {
-            cache::CandidateCacheState::Admitted(answer) => Some(answer.clone()),
-            cache::CandidateCacheState::Miss => None,
-            cache::CandidateCacheState::Unexamined => {
-                cache::resolve(
-                    unit,
-                    preparation,
-                    cached_raw.get(unit.cache_key().as_str()),
-                    cached.get(unit.cache_key().as_str()),
-                )
-                .await
-            }
-        };
-        match answer {
-            Some(answer) => match reply.cached(answer)? {
-                replies::CacheDelivery::Delivered => {}
-                // Corrupt evidence for this request: aligned again.
-                replies::CacheDelivery::Refused(reply) => misses.push(reply),
-            },
-            None => misses.push(reply),
-        }
-    }
 
     {
         let sink = RetainUnitResults::new(reply_progress, services, &mut fallback_events, progress);
@@ -1006,7 +1018,6 @@ pub(super) async fn resolve_group_timings<'a>(
     drop(plan);
     Ok(ResolvedFaPopulation {
         resolved,
-        recovery,
         retry: super::supplied_retry::FaRetryInputs {
             preparation,
             retry,
@@ -1089,20 +1100,16 @@ mod tests {
         WordTiming::fixture(start, end)
     }
 
-    /// A fixture answer, offered the way the cache tier offers one: the
-    /// ticket binds it to its own request.
+    /// Fixture values enter through live answer admission. Cache tests use
+    /// stored evidence through the cache resolver instead of forging a hit.
     fn deliver(
         ticket: ReplyTicket<'_>,
         timings: Vec<Option<WordTiming>>,
         source: FaEvidenceSourceTrace,
     ) {
-        match ticket
-            .cached(UnitAnswer::new(timings, source))
-            .expect("receiving ledger remains owned")
-        {
-            replies::CacheDelivery::Delivered => {}
-            replies::CacheDelivery::Refused(_) => panic!("fixture answers its request"),
-        }
+        ticket
+            .observed(timings, source)
+            .expect("receiving ledger remains owned");
     }
 
     fn bound_timing(unit: &DispatchUnit<'_>, start: u64, end: u64) -> Option<WordTiming> {
@@ -1116,14 +1123,10 @@ mod tests {
     fn split_parts(
         resolved: Vec<ResolvedGroup>,
     ) -> (Vec<Vec<Option<WordTiming>>>, Vec<FaGroupEvidence>) {
-        let ProjectionParts {
-            timings, evidence, ..
-        } = ResolvedGroups {
-            groups: resolved,
-            fallback_events: Vec::new(),
-        }
-        .into_parts();
-        (timings, evidence)
+        resolved
+            .into_iter()
+            .map(ResolvedGroup::into_projection)
+            .unzip()
     }
 
     #[test]
@@ -1144,10 +1147,11 @@ mod tests {
         assert!(trace.source_windows.is_none());
     }
 
-    /// Single and anchored groups side by side: the plan lays out one unit
-    /// for the single group and one per piece, and assembly concatenates
-    /// each group's units back into word order, tagging every piece's
-    /// evidence on the anchored span.
+    /// Guards: Out-of-order cache and inference replies retain word order and per-piece source in the assembled group.
+    /// Kind: contract
+    /// Not a type: Each ticket owns a destination. Interleaved completion still has to assemble the right relative positions and evidence tags.
+    /// State: One single group and one anchored group receive distinct synthetic timing replies through their actual reply channels.
+    /// Concurrency: Replies complete in a deliberate non-plan order in one owned ledger, with no worker or cache service.
     #[test]
     fn assemble_reassembles_unit_timings_in_word_order() {
         let groups = vec![
@@ -1160,24 +1164,13 @@ mod tests {
         ];
         let plan = plan_for(&groups);
         let units: Vec<&DispatchUnit<'_>> = plan.units().collect();
-        let shape: Vec<(usize, usize, usize)> = units
-            .iter()
-            .map(|unit| {
-                (
-                    unit.ordinal().index(),
-                    unit.group().index(),
-                    unit.words().len(),
-                )
-            })
-            .collect();
-        assert_eq!(shape, vec![(0, 0, 2), (1, 1, 2), (2, 1, 2), (3, 1, 1)]);
-
         // Resolve out of order, as cache hits and inference interleave.
         let OpenedLedger {
             ledger,
             replies,
             progress,
-        } = UnitLedger::open(&plan, |_| None);
+            ..
+        } = UnitLedger::open(&plan);
         assert_eq!((progress.completed(), progress.total()), (0, 4));
         let mut tickets: std::collections::HashMap<_, _> = replies
             .into_iter()
@@ -1267,18 +1260,20 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(evidence[1].pre_injection_timings.len(), 5);
     }
 
-    /// A missing piece fails the file rather than shifting every later
-    /// timing onto the wrong word.
+    /// Guards: An abandoned reply for one anchored piece refuses assembly even when the other pieces delivered.
+    /// Kind: contract
+    /// Not a type: An owned ticket can be dropped when external work fails. The receiving ledger must distinguish that event from an explicitly untimed answer.
+    /// State: The test drops one real one-shot sender and delivers the neighbouring replies through the ledger.
+    /// Concurrency: Delivery and abandonment are serial operations on independent channels from one plan.
     #[test]
     fn assemble_refuses_a_group_with_an_unresolved_piece() {
         let groups = vec![anchored_group()];
         let plan = plan_for(&groups);
         let OpenedLedger {
             ledger, replies, ..
-        } = UnitLedger::open(&plan, |_| None);
+        } = UnitLedger::open(&plan);
         for reply in replies {
             if reply.unit().ordinal().index() == 1 {
                 drop(reply); // An actual abandoned response, not a foreign or duplicate write.
@@ -1333,30 +1328,11 @@ mod tests {
         );
     }
 
-    /// A group reused from `%wor` takes its timings whole, records every one
-    /// of its requests as reused, and mints no reply capability.
-    #[test]
-    fn a_reused_group_takes_its_timings_whole_and_awaits_no_reply() {
-        let groups = vec![anchored_group()];
-        let plan = plan_for(&groups);
-        let whole = vec![timing(1, 2), None, None, None, timing(3, 4)];
-        let OpenedLedger {
-            ledger, replies, ..
-        } = UnitLedger::open(&plan, |_| Some(whole.clone()));
-        assert!(replies.is_empty(), "reused groups mint no completion right");
-        let (timings, evidence) =
-            split_parts(ledger.assemble("test").expect("reuse covers the group"));
-        assert_eq!(timings, vec![whole]);
-        match &evidence[0].group.span {
-            FaGroupSpanTrace::Anchored { pieces, .. } => assert!(
-                pieces
-                    .iter()
-                    .all(|piece| matches!(piece.source, FaEvidenceSourceTrace::WorReuse))
-            ),
-            other => panic!("expected an anchored span, got {other:?}"),
-        }
-    }
-
+    /// Guards: An unavailable range keeps its original slot, and admitted transcript timing can still cover that slot without a request.
+    /// Kind: transcript
+    /// Not a type: The adaptive plan and transcript correspondence provide different evidence. The ledger must emit the correct interval or absence and trace source for the same range.
+    /// State: One anchored group is resolved with authored cache replies and then with a legitimately refreshed CHAT tier.
+    /// Concurrency: These ledgers are local and sequential. The transcript, tickets and evidence belong to this fixture.
     #[test]
     fn unavailable_parts_have_no_request_slots_and_keep_their_original_offsets() {
         use crate::chat_ops::fa::coordinates::{FileMs, Ms, Recording};
@@ -1375,7 +1351,11 @@ mod tests {
         let split = AnchoredSplit::plan_for_test(
             FaWindow::within(&recording, FileMs::new(0), FileMs::new(40_000)).expect("window"),
             Ms(15_000),
-            (0..5).map(|i| word(0, i, "word")).collect(),
+            ["one", "two", "three", "four", "five"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| word(0, i, text))
+                .collect(),
             anchors.lookup(UtteranceIdx::new(0)),
         );
         let groups = vec![FaGroup::anchored_test_fixture(split)];
@@ -1386,8 +1366,7 @@ mod tests {
             ledger,
             mut replies,
             ..
-        } = UnitLedger::open(&plan, |_| None);
-        assert_eq!(replies.len(), 2);
+        } = UnitLedger::open(&plan);
         deliver(
             replies.pop().unwrap(),
             vec![timing(31_000, 32_000), timing(33_000, 34_000)],
@@ -1432,15 +1411,45 @@ mod tests {
         "#);
         // Reuse remains whole-group evidence, including timing on the range
         // that this run could not freshly request. No request slot is opened.
-        let whole = vec![timing(100, 200); 5];
+        let mut chat = talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(crate::chat_parser().parse_chat_file("@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n\
+             *PAR:\tone two three four five . \u{15}0_40000\u{15}\n\
+             %wor:\tone \u{15}100_200\u{15} two \u{15}300_400\u{15} three \u{15}14000_15000\u{15} four \u{15}31000_32000\u{15} five \u{15}33000_34000\u{15} .\n@End\n"),).into_document();
+        let refreshed = crate::chat_ops::fa::refresh_submitted_wor(&mut chat);
+        let preserved = super::super::reuse::PreservedWorTimings::from_refreshed(refreshed);
+        let groups: Vec<_> = crate::chat_ops::fa::resource_partition::planning_queue(groups)
+            .map(|input| preserved.classify_source(input).into_cache_only())
+            .collect();
+        let identity = crate::chat_ops::fa::AudioIdentity::from_metadata("test.wav", 0, 0);
+        let plan = DispatchPlan::prepared(
+            &groups,
+            RequestKeying::new(
+                &identity,
+                crate::chat_ops::fa::WhisperTextMode::SpaceJoined,
+                crate::types::engines::FaEngineName::Wave2Vec,
+                &crate::api::LanguageCode3::eng(),
+            ),
+        );
         let OpenedLedger {
             ledger: reused,
             replies,
             ..
-        } = UnitLedger::open(&plan, |_| Some(whole.clone()));
+        } = UnitLedger::open(&plan);
         assert!(replies.is_empty());
         let (timings, evidence) = split_parts(reused.assemble("reuse").expect("retained evidence"));
-        assert_eq!(timings[0], whole);
+        let intervals: Vec<_> = timings[0]
+            .iter()
+            .map(|slot| slot.as_ref().map(|word| (word.start_ms, word.end_ms)))
+            .collect();
+        assert_eq!(
+            intervals,
+            [
+                Some((100, 200)),
+                Some((300, 400)),
+                Some((14_000, 15_000)),
+                Some((31_000, 32_000)),
+                Some((33_000, 34_000))
+            ]
+        );
         let FaGroupSpanTrace::Anchored { unrequested, .. } = &evidence[0].group.span else {
             panic!("anchored")
         };

@@ -18,13 +18,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+use batchalign_transform::parse::{TreeSitterParser, parse_strict};
 use talkbank_model::alignment::TierDomain;
 use talkbank_model::alignment::helpers::{
-    MorAlignableWordCount, MorItemCount, WordItem, counts_for_tier, walk_words,
+    MorAlignableWordCount, MorItemCount, TierWord, WordItem, walk_words,
 };
 use talkbank_model::model::{
-    ChatFile, GrammaticalRelationType, Line, MorFeature, PosCategory,
+    ChatFile, GrammaticalRelationType, Line, MorFeatures, PosCategory,
     content::word::WordLanguageMarker,
 };
 
@@ -39,10 +39,11 @@ use super::types::{
 
 /// Errors produced by the file-level analyzer.
 ///
-/// `Io` covers missing/unreadable files. `Parse` covers parser-init failure
-/// and fatal parse errors. `UnresolvedLanguage` signals a malformed
-/// `@Languages` header that cannot yield an effective language, the
-/// analyzer cannot produce a `pair_key`-labelled record without one.
+/// `Io` covers missing/unreadable files. `ParserInit` covers parser-init
+/// failure and `Unparsed` a file that does not parse without errors.
+/// `UnresolvedLanguage` signals a malformed `@Languages` header that cannot
+/// yield an effective language: the analyzer cannot produce a
+/// `pair_key`-labelled record without one.
 #[derive(thiserror::Error, Debug)]
 pub enum AnalysisError {
     /// Filesystem read failure.
@@ -57,6 +58,14 @@ pub enum AnalysisError {
     /// Parser initialization failure.
     #[error("failed to initialize CHAT parser: {0}")]
     ParserInit(String),
+    /// The transcript did not parse without errors, so it is not analysed.
+    #[error("{path} does not parse without errors ({count} error(s))")]
+    Unparsed {
+        /// Path of the refused transcript.
+        path: PathBuf,
+        /// How many errors the parse reported.
+        count: usize,
+    },
     /// The transcript cannot supply a unique, usable language context.
     #[error("unusable @Languages declaration: {0}")]
     UnresolvedLanguage(talkbank_model::LanguageDeclarationError),
@@ -76,7 +85,10 @@ pub fn analyze_file(path: &Path, pair_key: PairKey) -> Result<FileAnalysis, Anal
         path: path.to_path_buf(),
         source,
     })?;
-    let (chat_file, _warnings) = parse_lenient(&parser, &text);
+    let chat_file = parse_strict(&parser, &text).map_err(|errors| AnalysisError::Unparsed {
+        path: path.to_path_buf(),
+        count: errors.len(),
+    })?;
     analyze_chat_file(&chat_file, path.to_path_buf(), pair_key)
 }
 
@@ -96,7 +108,7 @@ pub fn analyze_chat_file(
     let mut analyses = Vec::new();
     let mut utterance_outcomes: Vec<UtteranceOutcome> = Vec::new();
 
-    for line in chat.lines.as_slice() {
+    for line in chat.lines().as_slice() {
         let utt = match line {
             Line::Utterance(u) => u,
             _ => continue,
@@ -122,7 +134,7 @@ pub fn analyze_chat_file(
         // counts toward the MOR position stream, nonwords (`&~`),
         // phonological fragments (`&+`), and untranscribed placeholders
         // (`xxx`/`yyy`/`www`) are excluded from `%mor` by the alignment
-        // rules. We apply `counts_for_tier(TierDomain::Mor)` to each
+        // rules. We apply `TierWord::admit(_, TierDomain::Mor)` to each
         // `Word` so the counter stays in lockstep with `mor_tier.items`.
         //
         // Separators (commas, tag markers, vocatives) always count, they
@@ -137,7 +149,7 @@ pub fn analyze_chat_file(
             &mut |item| {
                 let (surface, marker) = match item {
                     WordItem::Word(w) => {
-                        if !counts_for_tier(w, TierDomain::Mor) {
+                        if !TierWord::admit(w, TierDomain::Mor).is_some() {
                             // Nonword / fragment / untranscribed, skipped
                             // by %mor alignment; do NOT advance counter.
                             return;
@@ -207,7 +219,7 @@ pub fn analyze_chat_file(
                 ),
                 None => (None, None, None),
             };
-            let gra_deprel = gra_at.map(|g| g.relation.clone());
+            let gra_deprel = gra_at.map(|g| g.relation().clone());
 
             let occurrence = AtSOccurrence {
                 file: path.clone(),
@@ -308,7 +320,7 @@ fn mor_item_to_text(mor: &talkbank_model::model::dependent_tier::mor::Mor) -> Mo
         mor.main.pos.as_str(),
         mor.main.lemma.as_str()
     );
-    for feat in &mor.main.features {
+    for feat in mor.main.features.iter() {
         out.push('-');
         write_feature(&mut out, feat);
     }
@@ -320,7 +332,7 @@ fn mor_item_to_text(mor: &talkbank_model::model::dependent_tier::mor::Mor) -> Mo
             clitic.pos.as_str(),
             clitic.lemma.as_str()
         );
-        for feat in &clitic.features {
+        for feat in clitic.features.iter() {
             out.push('-');
             write_feature(&mut out, feat);
         }
@@ -329,8 +341,8 @@ fn mor_item_to_text(mor: &talkbank_model::model::dependent_tier::mor::Mor) -> Mo
 }
 
 /// Serialize one morphological feature (`Plur` or `Number=Plur`).
-fn write_feature(out: &mut String, feat: &MorFeature) {
-    // `MorFeature` exposes Display matching CHAT text.
+fn write_feature(out: &mut String, feat: impl std::fmt::Display) {
+    // `MorFeatureRef` exposes Display matching CHAT text.
     use std::fmt::Write as _;
     let _ = write!(out, "{}", feat);
 }
@@ -339,14 +351,14 @@ fn write_feature(out: &mut String, feat: &MorFeature) {
 fn gra_relation_to_text(rel: &talkbank_model::model::GrammaticalRelation) -> GraItemText {
     GraItemText::new(format!(
         "{}|{}|{}",
-        rel.index,
-        rel.head,
-        rel.relation.as_str()
+        rel.index().get(),
+        rel.head().as_raw(),
+        rel.relation().as_str()
     ))
 }
 
 /// Reconstruct the dash-joined feature string from a typed feature list.
-fn features_to_set(features: &[MorFeature]) -> FeatureSet {
+fn features_to_set(features: &MorFeatures) -> FeatureSet {
     use std::fmt::Write as _;
     let mut out = String::new();
     for (i, f) in features.iter().enumerate() {

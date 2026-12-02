@@ -41,7 +41,7 @@ fn prepared(tokens: &[(&str, u64, u64)]) -> PreparedUtrTokens {
 }
 
 fn bullet(document: &talkbank_model::model::ChatFile) -> Option<(u64, u64)> {
-    document.lines.iter().find_map(|line| match line {
+    document.lines().iter().find_map(|line| match line {
         Line::Utterance(utterance) => utterance
             .main
             .content

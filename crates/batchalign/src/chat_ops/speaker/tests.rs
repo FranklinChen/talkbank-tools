@@ -6,40 +6,6 @@ fn word(text: &str, start_ms: Option<i64>, end_ms: Option<i64>) -> AsrWord {
 }
 
 #[test]
-fn splits_at_diarization_boundary_and_attaches_punctuation_backward() {
-    let chunks = vec![PreparedMonologueChunk {
-        speaker: SpeakerIndex(0),
-        words: vec![
-            word("hello", Some(0), Some(500)),
-            word("world", Some(500), Some(1_000)),
-            word(".", None, None),
-        ],
-    }];
-    let segments = vec![
-        SpeakerSegment {
-            interval: batchalign_types::interval::AdmittedInterval::admit_millis(0, 500)
-                .expect("an ordered fixture span"),
-            speaker: "A".into(),
-        },
-        SpeakerSegment {
-            interval: batchalign_types::interval::AdmittedInterval::admit_millis(500, 1_000)
-                .expect("an ordered fixture span"),
-            speaker: "B".into(),
-        },
-    ];
-
-    let observation = project_speakers_onto_chunks(chunks, &segments);
-    let stats = observation.stats();
-    let projected = observation.admit(SpeakerProjectionPolicy::BestEffortWithReviewEvidenceV1);
-
-    assert_eq!(projected.chunks().len(), 2);
-    assert_eq!(projected.chunks()[0].speaker, SpeakerIndex(0));
-    assert_eq!(projected.chunks()[1].speaker, SpeakerIndex(1));
-    assert_eq!(projected.chunks()[1].words.len(), 2);
-    assert_eq!(stats.speaker_boundaries, 1);
-}
-
-#[test]
 fn speaker_indices_use_the_same_lexical_label_coordinates_as_turn_artifacts() {
     let chunks = vec![PreparedMonologueChunk {
         speaker: SpeakerIndex(0),
@@ -133,33 +99,6 @@ fn gaps_choose_the_nearest_dedicated_segment_without_phantom_speakers() {
 }
 
 #[test]
-fn reports_contested_words_and_uses_greatest_total_overlap() {
-    let chunks = vec![PreparedMonologueChunk {
-        speaker: SpeakerIndex(0),
-        words: vec![word("hello", Some(0), Some(1_000))],
-    }];
-    let segments = vec![
-        SpeakerSegment {
-            interval: batchalign_types::interval::AdmittedInterval::admit_millis(0, 700)
-                .expect("an ordered fixture span"),
-            speaker: "A".into(),
-        },
-        SpeakerSegment {
-            interval: batchalign_types::interval::AdmittedInterval::admit_millis(600, 1_000)
-                .expect("an ordered fixture span"),
-            speaker: "B".into(),
-        },
-    ];
-
-    let observation = project_speakers_onto_chunks(chunks, &segments);
-    let stats = observation.stats();
-    let projected = observation.admit(SpeakerProjectionPolicy::BestEffortWithReviewEvidenceV1);
-
-    assert_eq!(projected.chunks()[0].speaker, SpeakerIndex(0));
-    assert_eq!(stats.contested_timed_words, 1);
-}
-
-#[test]
 fn empty_segments_preserve_chunks_exactly() {
     let chunks = vec![PreparedMonologueChunk {
         speaker: SpeakerIndex(4),
@@ -191,17 +130,27 @@ fn segment(start: i64, end: i64, label: &str) -> SpeakerSegment {
     }
 }
 
+/// Guards: Untimed or malformed leading and trailing tokens retain the correct
+/// timed fallback witness directly, switch witnesses at the next timed word and
+/// use the first lexical label only in an entirely unresolved chunk.
+/// Kind: policy
+/// Not a type: A neighbor's address and the first label depend on the projection's actual intervals and chunk order.
+/// State: none
+/// Concurrency: none
 #[test]
 fn speaker_evidence_retains_untimed_default_and_neighbor_witnesses() {
-    let segments = [segment(0, 500, "B"), segment(500, 1000, "A")];
+    let segments = [segment(0, 80, "B"), segment(500, 1000, "A")];
     let chunks = vec![
         PreparedMonologueChunk {
             speaker: SpeakerIndex(7),
             words: vec![
                 word("leading", None, None),
-                word("timed", Some(0), Some(500)),
+                word("also leading", None, None),
+                word("timed", Some(100), Some(400)),
                 word(".", None, None),
                 word("broken", Some(-1), Some(100)),
+                word("direct", Some(600), Some(650)),
+                word("following", None, None),
             ],
         },
         PreparedMonologueChunk {
@@ -213,38 +162,72 @@ fn speaker_evidence_retains_untimed_default_and_neighbor_witnesses() {
         .admit(SpeakerProjectionPolicy::BestEffortWithReviewEvidenceV1);
     let evidence = admitted.evidence().observations();
     let entries = evidence.assignments();
+    let anchor = SourceWordAddress::new(0, 2);
+    for leading in &entries[..2] {
+        assert_eq!(
+            leading.basis(),
+            AssignmentBasis::FollowingWord { witness: anchor }
+        );
+    }
+    assert_eq!(entries[2].basis(), AssignmentBasis::NearestSegment);
     assert_eq!(
-        entries[0].basis(),
-        &AssignmentBasis::FollowingWord {
-            witness: SourceWordAddress { chunk: 0, word: 1 },
+        entries[2].timing(),
+        TimingSupport::Gap {
+            segment: SourceSegmentOrdinal(0),
+            distance_ms: 20
         }
     );
+    for trailing in &entries[3..5] {
+        assert_eq!(
+            trailing.basis(),
+            AssignmentBasis::PreviousWord { witness: anchor }
+        );
+    }
+    assert_eq!(entries[4].timing(), TimingSupport::InvalidInterval);
     assert_eq!(
-        entries[2].basis(),
-        &AssignmentBasis::PreviousWord {
-            witness: SourceWordAddress { chunk: 0, word: 1 },
-        }
+        entries[6].basis(),
+        AssignmentBasis::PreviousWord {
+            witness: SourceWordAddress::new(0, 5)
+        },
     );
-    assert_eq!(entries[3].timing(), &TimingSupport::InvalidInterval);
+    assert_eq!(entries[6].coordinate(), SpeakerCoordinate::Diarization(0));
+    assert_eq!(entries[7].basis(), AssignmentBasis::FirstLabelDefault);
+    assert_eq!(entries[7].coordinate(), SpeakerCoordinate::Diarization(0));
+    let [preceding_run, following_run, default_run] = admitted.chunks() else {
+        panic!("a speaker change splits the first chunk and preserves the second chunk");
+    };
+    assert_eq!(preceding_run.speaker, SpeakerIndex(1));
+    assert_eq!(following_run.speaker, SpeakerIndex(0));
+    assert_eq!(default_run.speaker, SpeakerIndex(0));
+    let texts = |run: &PreparedMonologueChunk| {
+        run.words
+            .iter()
+            .map(|word| word.text.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        entries[3].basis(),
-        &AssignmentBasis::PreviousWord {
-            witness: SourceWordAddress { chunk: 0, word: 1 },
-        }
+        texts(preceding_run),
+        ["leading", "also leading", "timed", ".", "broken"]
     );
-    assert_eq!(entries[4].basis(), &AssignmentBasis::FirstLabelDefault);
-    assert_eq!(entries[4].coordinate(), SpeakerCoordinate::Diarization(0));
-    assert_eq!(admitted.chunks()[0].speaker, SpeakerIndex(1));
-    assert_eq!(admitted.chunks()[1].speaker, SpeakerIndex(0));
+    assert_eq!(texts(following_run), ["direct", "following"]);
+    assert_eq!(texts(default_run), ["untimed"]);
     assert_eq!(
         evidence.summary(),
         SpeakerAssignmentSummary {
-            words: 5,
+            words: 8,
             directly_supported: 1,
             contested: 0,
-            inferred: 3,
+            inferred: 6,
             defaulted: 1,
             retained_asr: 0,
+        }
+    );
+    assert_eq!(
+        evidence.stats(),
+        SpeakerProjectionStats {
+            unattested_timed_words: 2,
+            speaker_boundaries: 1,
+            ..SpeakerProjectionStats::default()
         }
     );
     assert!(
@@ -256,6 +239,11 @@ fn speaker_evidence_retains_untimed_default_and_neighbor_witnesses() {
     );
 }
 
+/// Guards: Equal overlaps choose the lower label coordinate, while an equal gap chooses the earlier original segment, with both overlap contributions retained.
+/// Kind: policy
+/// Not a type: Both tie policies and the inverse ordinal-to-label relationship depend on actual measured input segments.
+/// State: none
+/// Concurrency: none
 #[test]
 fn speaker_evidence_distinguishes_contested_ties_and_nearest_gap_fallback() {
     let chunks = vec![PreparedMonologueChunk {
@@ -272,22 +260,28 @@ fn speaker_evidence_distinguishes_contested_ties_and_nearest_gap_fallback() {
     let entries = admitted.evidence().observations().assignments();
     assert_eq!(entries[0].coordinate(), SpeakerCoordinate::Diarization(0));
     assert_eq!(
-        entries[0].timing(),
-        &TimingSupport::Overlap {
-            speakers: 2,
-            tied_winners: 2,
-            winning_overlap_ms: 100,
-        }
+        serde_json::to_value(entries[0].timing()).expect("serialize the overlap"),
+        serde_json::json!({
+            "kind": "overlap", "speakers": 2, "tied_winners": 2, "winning_overlap_ms": 100,
+            "labels": [
+                {"diarization_index": 0, "total_overlap_ms": 100, "segments": [
+                    {"segment": 1, "start_ms": 0, "overlap_ms": 100}
+                ]},
+                {"diarization_index": 1, "total_overlap_ms": 100, "segments": [
+                    {"segment": 0, "start_ms": 0, "overlap_ms": 100}
+                ]}
+            ],
+        })
     );
     assert_eq!(entries[1].coordinate(), SpeakerCoordinate::Diarization(1));
     assert_eq!(
         entries[1].timing(),
-        &TimingSupport::Gap {
-            segment: 0,
+        TimingSupport::Gap {
+            segment: SourceSegmentOrdinal(0),
             distance_ms: 100
         }
     );
-    assert_eq!(entries[1].basis(), &AssignmentBasis::NearestSegment);
+    assert_eq!(entries[1].basis(), AssignmentBasis::NearestSegment);
     assert_eq!(
         admitted.evidence().observations().stats(),
         SpeakerProjectionStats {
@@ -299,6 +293,11 @@ fn speaker_evidence_distinguishes_contested_ties_and_nearest_gap_fallback() {
     assert!(admitted.evidence().needs_review());
 }
 
+/// Guards: The standalone projection wire reports a direct single-label assignment without a review warning.
+/// Kind: wire
+/// Not a type: The selected policy is explicit, but observed support and its serialized summary still depend on the input intersections.
+/// State: none
+/// Concurrency: none
 #[test]
 fn speaker_evidence_wire_summary_is_derived_and_has_an_explicit_policy() {
     let chunks = vec![PreparedMonologueChunk {
@@ -308,7 +307,7 @@ fn speaker_evidence_wire_summary_is_derived_and_has_an_explicit_policy() {
     let admitted = project_speakers_onto_chunks(chunks, &[segment(0, 100, "A")])
         .admit(SpeakerProjectionPolicy::BestEffortWithReviewEvidenceV1);
     let wire = serde_json::to_value(admitted.evidence()).expect("speaker evidence wire");
-    assert_eq!(wire["schema_version"], 1);
+    assert_eq!(wire["schema_version"], 2);
     assert_eq!(wire["policy"], "best_effort_with_review_evidence_v1");
     assert_eq!(wire["needs_review"], false);
     assert_eq!(wire["summary"]["words"], 1);

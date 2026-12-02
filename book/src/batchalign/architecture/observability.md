@@ -384,7 +384,7 @@ which adds stable utterance ordinals to numeric monotonicity decisions while
 retaining the schema-2 input-line coordinates for debugging.
 
 The two coordinates deliberately name different spaces. `line_idx` addresses
-the exact input `ChatFile.lines` collection. It must never be used to index the
+the exact input `ChatFile::lines()` collection. It must never be used to index the
 final document: provenance serialization may insert an `@Comment` header and
 shift every following line without changing any utterance. The utterance
 ordinal survives that header-only transformation. Research tooling therefore

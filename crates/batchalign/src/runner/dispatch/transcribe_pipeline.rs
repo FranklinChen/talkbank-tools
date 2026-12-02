@@ -15,6 +15,7 @@ use tracing::warn;
 
 use crate::store::RunnerJobSnapshot;
 use crate::transcribe::TranscribeOptions;
+use crate::transcribe::donor::SuppliedRecording;
 
 use super::super::util::{
     FileRunTracker, FileStage, FileTaskOutcome, RunnerEventSink, drain_supervised_file_tasks,
@@ -169,24 +170,17 @@ pub async fn dispatch_transcribe_infer(
     }
 }
 
-async fn prepare_transcribe_media_input(
-    filesystem: &crate::store::RunnerFilesystemConfig,
-    file: &crate::store::PendingJobFile,
-    filename: &str,
-) -> Result<PreparedAsrMediaInput, crate::error::ServerError> {
-    let original_audio_path = file
-        .input_path(&filesystem.staging_dir)
-        .as_path()
-        .to_owned();
-    let media_name = preserved_media_name_for_chat(&original_audio_path, &original_audio_path);
-    prepare_asr_media_input(original_audio_path, media_name, filename).await
-}
-
 struct TranscribeAudioTask<'a> {
     audio_path: PathBuf,
     services: PipelineServices<'a>,
     opts: TranscribeOptions,
-    debug_dir: Option<&'a Path>,
+    donor: Option<RetainedDonorInput<'a>>,
+}
+
+struct RetainedDonorInput<'a> {
+    recording: SuppliedRecording,
+    debug_dir: &'a Path,
+    identity: &'a str,
 }
 
 #[async_trait]
@@ -202,7 +196,12 @@ impl AudioFileTask for TranscribeAudioTask<'_> {
             self.services,
             &self.opts,
             Some(progress_tx),
-            self.debug_dir,
+            self.donor
+                .as_ref()
+                .map(|donor| crate::pipeline::transcribe::TranscribeDebug {
+                    directory: donor.debug_dir,
+                    identity: donor.identity,
+                }),
         )
         .await
     }
@@ -211,12 +210,21 @@ impl AudioFileTask for TranscribeAudioTask<'_> {
         &mut self,
         output: Self::AttemptOutput,
     ) -> Result<FileOutput, crate::error::ServerError> {
-        Ok(FileOutput::Chat(ChatOutput {
-            document: output.document,
-            shortfalls: output.shortfalls,
-            // Transcription aligns nothing it could leave out.
-            exclusions: Vec::new(),
-        }))
+        match self.donor.take() {
+            Some(RetainedDonorInput {
+                recording,
+                debug_dir,
+                ..
+            }) => Ok(FileOutput::TranscribeDonor(
+                output.retain_donor(recording, debug_dir)?,
+            )),
+            None => Ok(FileOutput::Chat(ChatOutput {
+                document: output.document,
+                shortfalls: output.shortfalls,
+                // Transcription aligns nothing it could leave out.
+                exclusions: Vec::new(),
+            })),
+        }
     }
 }
 
@@ -237,17 +245,45 @@ async fn process_one_transcribe_file(
         .begin_first_attempt(WorkUnitKind::FileInfer, FileStage::ResolvingAudio)
         .await;
 
-    let prepared_media = match prepare_transcribe_media_input(&job.filesystem, file, filename).await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let err_msg = error.to_string();
-            return lifecycle
-                .fail(&err_msg, FailureCategory::Validation)
-                .await
-                .into();
+    let debug_dir = job.dispatch.options.common().debug_dir.as_deref();
+    let original = file
+        .input_path(&job.filesystem.staging_dir)
+        .as_path()
+        .to_owned();
+    let media_name = preserved_media_name_for_chat(&original, &original);
+    let donor = if let Some(debug_dir) = debug_dir {
+        match SuppliedRecording::capture(original.clone()).await {
+            Ok(recording) => Some(RetainedDonorInput {
+                recording,
+                debug_dir,
+                identity: filename,
+            }),
+            Err(error) => {
+                return lifecycle
+                    .fail(
+                        &format!("Capturing supplied recording: {error}"),
+                        FailureCategory::Validation,
+                    )
+                    .await
+                    .into();
+            }
         }
+    } else {
+        None
     };
+    let source = donor
+        .as_ref()
+        .map_or(original.as_path(), |donor| donor.recording.path());
+    let prepared_media =
+        match prepare_asr_media_input(source.to_owned(), media_name, filename).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return lifecycle
+                    .fail(&error.to_string(), FailureCategory::Validation)
+                    .await
+                    .into();
+            }
+        };
     let PreparedAsrMediaInput {
         original_audio_path: _,
         inference_audio_path: audio_path,
@@ -276,13 +312,12 @@ async fn process_one_transcribe_file(
         "Starting transcribe for file"
     );
 
-    let debug_dir = job.dispatch.options.common().debug_dir.as_deref();
     let shell_sink = sink.clone();
     let mut task = TranscribeAudioTask {
         audio_path,
         services,
         opts: opts.clone(),
-        debug_dir,
+        donor,
     };
 
     run_audio_file_task(

@@ -186,8 +186,9 @@ For the boundary contract itself, see
 
 The server runs three validation gates before writing CHAT output:
 
-1. **Pre-validation**: rejects malformed input early based on the
-   command's required `ValidityLevel`.
+1. **Pre-validation**: rejects malformed input early through the command's
+   admission: error-free and validated, or, for `morphotag` and `align`,
+   replacing the tier the command regenerates.
 2. **Alignment validation**: checks tier word counts (`%mor`/`%gra`/`%wor`
    must match the main tier). ParseHealth-aware: utterances flagged
    as unparseable are excluded.

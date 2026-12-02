@@ -40,25 +40,23 @@ pub enum CliError {
         #[source]
         refusal: crate::cli::output::BinaryResultRefusal,
     },
-    /// Complete named CHAT admission failed before offline analysis. Invalid
-    /// input exits 2; an internal producer failure exits 6, never bad input.
-    #[error(transparent)]
-    ChatAdmission(crate::error::SourceRefusal<batchalign_transform::ValidatedParseError>),
+    /// Chatter refused a CHAT artifact, or a document an offline command
+    /// rebuilt, before offline analysis. Invalid input exits 2; a tool fault
+    /// (an internal failure, an unreported parser recovery or validation
+    /// Chatter could not complete) exits 6, never bad input.
+    #[error("{origin}: {refusal}")]
+    ChatAdmission {
+        /// The artifact or rebuilt representation Chatter refused.
+        origin: ChatParseOrigin,
+        /// The refusal, each finding located in the refused text.
+        #[source]
+        refusal: crate::error::SourceRefusal<batchalign_transform::ValidatedParseError>,
+    },
 
     /// The local CHAT grammar could not be initialized. This is a runtime
     /// failure, not an invalid command argument or invalid submitted CHAT.
     #[error(transparent)]
     ParserInitialization(#[from] talkbank_parser::ParserInitError),
-
-    /// Offline parsing failed internally; this is not invalid input. Exit 6.
-    #[error("{origin}: {failure}")]
-    ChatParserFailure {
-        /// The artifact or produced representation whose parser failed.
-        origin: ChatParseOrigin,
-        /// Complete internal-failure evidence, without severity filtering.
-        #[source]
-        failure: talkbank_model::InternalFailure,
-    },
 
     /// ASR backend admission failed before inference. Exit code 2.
     #[error(transparent)]
@@ -445,13 +443,11 @@ impl CliError {
     #[must_use]
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::ChatAdmission(refusal) => match refusal.fault() {
+            Self::ChatAdmission { refusal, .. } => match refusal.fault() {
                 crate::error::RefusalFault::InvalidInput => Self::EXIT_USAGE,
                 crate::error::RefusalFault::ToolFailure => Self::EXIT_LOCAL_RUNTIME,
             },
-            Self::ParserInitialization(_)
-            | Self::ChatParserFailure { .. }
-            | Self::HostUnreadable(_) => Self::EXIT_LOCAL_RUNTIME,
+            Self::ParserInitialization(_) | Self::HostUnreadable(_) => Self::EXIT_LOCAL_RUNTIME,
             Self::NoInputPaths
             | Self::InputMissing(_)
             | Self::FileListMissing(_)

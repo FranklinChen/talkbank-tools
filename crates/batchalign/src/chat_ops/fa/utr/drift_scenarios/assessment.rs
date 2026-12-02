@@ -40,7 +40,7 @@ impl DriftObservation {
     ) -> Self {
         const SLACK_MS: u64 = 500;
         let utterances: Vec<_> = chat
-            .lines
+            .lines()
             .iter()
             .filter_map(|line| match line {
                 Line::Utterance(utterance) => Some(utterance),

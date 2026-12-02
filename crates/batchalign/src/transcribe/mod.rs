@@ -10,6 +10,7 @@
 //! - [`asr_output`]: ASR response conversion, participant IDs, CHAT helpers
 
 mod asr_output;
+pub(crate) mod donor;
 mod evidence_cache;
 mod infer;
 pub(crate) mod replay;
@@ -25,7 +26,7 @@ pub use types::*;
 use std::path::Path;
 
 use crate::pipeline::PipelineServices;
-use crate::pipeline::transcribe::run_transcribe_pipeline;
+use crate::pipeline::transcribe::{TranscribeDebug, run_transcribe_pipeline};
 use crate::runner::util::ProgressSender;
 
 // ---------------------------------------------------------------------------
@@ -53,10 +54,10 @@ pub(crate) fn process_transcribe<'a>(
     services: PipelineServices<'a>,
     opts: &'a TranscribeOptions,
     progress: Option<ProgressSender>,
-    debug_dir: Option<&'a Path>,
+    debug: Option<TranscribeDebug<'a>>,
 ) -> crate::pipeline::plan::StageFuture<'a, crate::pipeline::transcribe::TranscribeOutput> {
     Box::pin(run_transcribe_pipeline(
-        audio_path, services, opts, progress, debug_dir,
+        audio_path, services, opts, progress, debug,
     ))
 }
 
@@ -70,7 +71,6 @@ mod tests {
     use crate::api::{AudioPositionSeconds, LanguageCode3};
     use batchalign_transform::asr_postprocess::{self, SpeakerIndex};
     use batchalign_transform::build_chat;
-    use batchalign_transform::serialize::to_chat_string;
 
     /// A fixture position; every literal in this module is a valid one.
     fn at(seconds: f64) -> Option<AudioPositionSeconds> {
@@ -776,11 +776,16 @@ mod tests {
         let chat_file = build_chat::build_chat(desc)
             .expect("build_chat must succeed")
             .into_file();
-        to_chat_string(&chat_file)
+        chat_file.unvalidated_text().into_unvalidated_string()
     }
 
     /// Full pipeline test: canned Rev.AI 2-speaker response produces valid
     /// multi-speaker CHAT with correct headers and timing.
+    /// Guards: A canned two-speaker Rev.AI response runs through post-processing and build_chat to a file naming PAR0 and PAR1 with one @ID each, timed utterances from both, an @Media header and no parse errors.
+    /// Kind: journey
+    /// Not a type: build_chat returns an unvalidated ChatFile, so nothing typed proves the assembled document parses; a BuiltChat that carried its own validation would hold the reparse half.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn canned_revai_response_produces_multi_speaker_chat() {
         let response = canned_revai_two_speaker_response();
@@ -827,15 +832,18 @@ mod tests {
 
         // Must reparse cleanly
         let parser = batchalign_transform::parse::TreeSitterParser::new().unwrap();
-        let (_parsed, errors) = batchalign_transform::parse::parse_lenient(&parser, &chat);
-        assert!(
-            errors.is_empty(),
-            "generated CHAT must reparse cleanly: {errors:?}"
+        talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+            parser.parse_chat_file(&chat),
         );
     }
 
     /// Full pipeline test: canned Whisper response (no speaker labels) produces
     /// single-speaker CHAT with exactly 1 participant.
+    /// Guards: A Whisper response with no speaker labels yields exactly one participant, every utterance on PAR0, timing bullets present, and a file that reparses cleanly.
+    /// Kind: journey
+    /// Not a type: The absent speaker field is an engine fact carried as None through several stages; only the written document shows that none of them invented a second speaker.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn canned_whisper_response_produces_single_speaker_chat() {
         let response = canned_whisper_no_speaker_response();
@@ -873,10 +881,8 @@ mod tests {
 
         // Must reparse cleanly
         let parser = batchalign_transform::parse::TreeSitterParser::new().unwrap();
-        let (_parsed, errors) = batchalign_transform::parse::parse_lenient(&parser, &chat);
-        assert!(
-            errors.is_empty(),
-            "generated CHAT must reparse cleanly: {errors:?}"
+        talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+            parser.parse_chat_file(&chat),
         );
     }
 

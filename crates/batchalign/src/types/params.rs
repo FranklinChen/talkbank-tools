@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::chat_ops::CacheTaskName;
+use crate::chat_ops::fa::AudioIdentity;
 use crate::chat_ops::fa::coordinates::Recording;
-use crate::chat_ops::fa::{AudioIdentity, WordGapHealing};
 use crate::chat_ops::morphosyntax_ops::{MultilingualPolicy, MwtDict, TokenizationMode};
 use crate::ensure_wav::MeasuredAudio;
 use crate::error::{RecordingDurationError, ServerError};
@@ -476,19 +476,10 @@ impl<'a> AudioContext<'a> {
 /// through `run_fa_from_ast` and `process_fa_incremental`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaParams {
-    /// Whether post-processing heals small gaps between words (explicit opt-in).
-    pub gap_healing: WordGapHealing,
+    /// The admitted job's boundary policy, carried together into execution.
+    pub boundaries: crate::options::AlignBoundaryOptions,
     /// Whisper input shaping, independent of downstream gap healing.
     pub whisper_text: crate::chat_ops::fa::WhisperTextMode,
-    /// How admitted word evidence treats boundaries inherited from prior `%wor`.
-    pub existing_wor_boundaries: crate::chat_ops::fa::ExistingWorBoundaryPolicy,
-    /// How adjacent utterance end overlap is projected.
-    pub end_overlap_policy: crate::chat_ops::fa::EndOverlapPolicy,
-    /// Whether a main bullet the input carried may be changed by projection.
-    /// Bound to the input's bullets at the parse
-    /// (`chat_ops::fa::MainBulletAuthority::bind`), not part of
-    /// [`Self::projection_policy`].
-    pub main_bullets: crate::chat_ops::fa::MainBulletPolicy,
     /// Which FA engine to use: the engine itself, never a strategy derived
     /// from it. See [`FaEngineName`] for why that distinction matters.
     pub engine: FaEngineName,
@@ -509,7 +500,7 @@ impl FaParams {
     /// cannot disagree with it.
     #[must_use]
     pub fn word_end_policy(&self) -> crate::chat_ops::fa::WordEndPolicy {
-        crate::chat_ops::fa::WordEndPolicy::for_engine(self.engine, self.gap_healing)
+        crate::chat_ops::fa::WordEndPolicy::for_engine(self.engine, self.boundaries.word_gaps)
     }
 
     /// Complete downstream projection policy for this run.
@@ -517,8 +508,8 @@ impl FaParams {
     pub fn projection_policy(&self) -> crate::chat_ops::fa::FaProjectionPolicy {
         crate::chat_ops::fa::FaProjectionPolicy::new(
             self.word_end_policy(),
-            self.existing_wor_boundaries,
-            self.end_overlap_policy,
+            self.boundaries.existing_wor_boundaries,
+            self.boundaries.end_overlap_policy,
         )
     }
 

@@ -12,8 +12,8 @@ use batchalign_transform::asr_postprocess::{PreparedMonologueChunk, SpeakerIndex
 mod evidence;
 mod projection;
 pub use evidence::{
-    AdmittedSpeakerProjectionEvidence, AssignmentBasis, SourceWordAddress,
-    SpeakerAssignmentSummary, SpeakerCoordinate, SpeakerProjectionEvidence,
+    AdmittedSpeakerProjectionEvidence, AssignmentBasis, OverlapEvidence, SourceSegmentOrdinal,
+    SourceWordAddress, SpeakerAssignmentSummary, SpeakerCoordinate, SpeakerProjectionEvidence,
     SpeakerProjectionPolicy, TimingSupport, WordAssignmentEvidence,
 };
 pub use projection::project_speakers_onto_chunks;
@@ -101,10 +101,13 @@ impl AdmittedSpeakerProjection {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
 pub(crate) struct DiarizationSpeakerIndex(usize);
 
 impl DiarizationSpeakerIndex {
+    const FIRST: Self = Self(0);
+
     const fn flatten(self) -> SpeakerIndex {
         SpeakerIndex(self.0)
     }
@@ -169,10 +172,6 @@ impl DiarizationLabelCoordinates {
     /// Resolve one label into the shared anonymous-speaker coordinate system.
     pub(crate) fn index_for(&self, label: &str) -> Option<DiarizationSpeakerIndex> {
         self.index_by_label.get(label).copied()
-    }
-
-    fn len(&self) -> usize {
-        self.index_by_label.len()
     }
 }
 

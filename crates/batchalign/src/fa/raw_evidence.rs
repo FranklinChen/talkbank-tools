@@ -4,11 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::ReportedEngineName;
 use crate::chat_ops::CacheKey;
+use crate::chat_ops::fa::coordinates::{DecodedTerminalOffset, FaProjectionWindow, FaWindow};
 use crate::engine_reports::FaCacheNamespace;
 use crate::types::engines::{FaEngineName, FaTimingResolution};
 use crate::types::worker_v2::ExecuteResponseV2;
 
 const FA_RAW_EVIDENCE_SCHEMA_VERSION: u8 = 2;
+const FA_RAW_EVIDENCE_WITH_DECODE_LIMIT: u8 = 3;
 
 /// Where the request-engine namespace attached to raw evidence came from.
 ///
@@ -109,6 +111,8 @@ pub(super) struct FaRawEvidence {
     effective_engine: FaEngineName,
     expected_words: ExpectedFaWords,
     cache_key: CacheKey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decoded_terminal_offset_ms: Option<DecodedTerminalOffset>,
     /// The constraint the fallback answered, written as its reason. Only
     /// fresh evidence can carry one: it never reaches the cache
     /// ([`Self::into_replayable`]).
@@ -141,12 +145,16 @@ struct RawFaRawEvidence {
     effective_engine: FaEngineName,
     expected_words: ExpectedFaWords,
     cache_key: CacheKey,
+    #[serde(default)]
+    decoded_terminal_offset_ms: Option<DecodedTerminalOffset>,
     fallback_reason: Option<String>,
     response: ExecuteResponseV2,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum FaRawEvidenceError {
+    #[error("raw FA evidence has an incompatible decoded terminal limit")]
+    InvalidDecodedTerminalLimit,
     #[error("forced-alignment raw evidence JSON is invalid: {0}")]
     InvalidJson(#[from] serde_json::Error),
     #[error("unsupported forced-alignment raw evidence schema version {0}")]
@@ -300,10 +308,32 @@ impl FaRawEvidence {
             effective_engine,
             expected_words,
             cache_key: cache_key.clone(),
+            decoded_terminal_offset_ms: None,
             fallback_reason,
             response: response.clone(),
             payload,
         })
+    }
+
+    pub(super) fn retain_projection_window(mut self, window: FaProjectionWindow) -> Self {
+        if let FaTimingResolution::TokenOnsets = self.effective_engine.timing_resolution()
+            && let Some(offset) = window.decoded_offset()
+        {
+            self.schema_version = FA_RAW_EVIDENCE_WITH_DECODE_LIMIT;
+            self.decoded_terminal_offset_ms = Some(offset);
+        }
+        self
+    }
+
+    pub(super) fn replay_window(
+        &self,
+        window: FaWindow,
+    ) -> Result<FaProjectionWindow, FaRawEvidenceError> {
+        match self.decoded_terminal_offset_ms {
+            None => Ok(FaProjectionWindow::nominal(window)),
+            Some(offset) => FaProjectionWindow::with_decoded_offset(window, offset)
+                .ok_or(FaRawEvidenceError::InvalidDecodedTerminalLimit),
+        }
     }
 
     /// Close fresh evidence into the persistence-capable state.
@@ -344,6 +374,11 @@ impl FaRawEvidence {
 }
 
 impl ReplayableFaRawEvidence {
+    /// This reply can supply a decoded terminal limit to its derived timings.
+    pub(super) const fn has_decoded_terminal_limit(&self) -> bool {
+        self.0.decoded_terminal_offset_ms.is_some()
+    }
+
     /// Decode persisted evidence only after proving it still matches the request.
     pub(super) fn decode(
         value: serde_json::Value,
@@ -359,10 +394,13 @@ impl ReplayableFaRawEvidence {
                 origin: FaRequestEngineVersionOrigin::LegacyCacheNamespace,
             },
             (1, Some(_)) => return Err(FaRawEvidenceError::UnexpectedLegacyEngineIdentity),
-            (FA_RAW_EVIDENCE_SCHEMA_VERSION, Some(identity)) => identity,
-            (FA_RAW_EVIDENCE_SCHEMA_VERSION, None) => {
+            (
+                FA_RAW_EVIDENCE_SCHEMA_VERSION | FA_RAW_EVIDENCE_WITH_DECODE_LIMIT,
+                Some(identity),
+            ) => identity,
+            (FA_RAW_EVIDENCE_SCHEMA_VERSION | FA_RAW_EVIDENCE_WITH_DECODE_LIMIT, None) => {
                 return Err(FaRawEvidenceError::MissingEngineIdentity {
-                    schema_version: FA_RAW_EVIDENCE_SCHEMA_VERSION,
+                    schema_version: raw.schema_version,
                 });
             }
             (version, _) => return Err(FaRawEvidenceError::SchemaVersion(version)),
@@ -414,9 +452,22 @@ impl ReplayableFaRawEvidence {
                 proven: admitted.effective_engine,
             });
         }
+        match (raw.schema_version, raw.decoded_terminal_offset_ms) {
+            (FA_RAW_EVIDENCE_WITH_DECODE_LIMIT, Some(_))
+                if admitted.effective_engine.timing_resolution()
+                    == FaTimingResolution::TokenOnsets => {}
+            (1 | FA_RAW_EVIDENCE_SCHEMA_VERSION, None) => {}
+            _ => return Err(FaRawEvidenceError::InvalidDecodedTerminalLimit),
+        }
         let replayable = admitted.into_replayable()?;
         Ok(Self(FaRawEvidence {
             request_engine_identity,
+            schema_version: if raw.schema_version == 1 {
+                FA_RAW_EVIDENCE_SCHEMA_VERSION
+            } else {
+                raw.schema_version
+            },
+            decoded_terminal_offset_ms: raw.decoded_terminal_offset_ms,
             ..replayable.0
         }))
     }

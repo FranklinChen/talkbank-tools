@@ -101,8 +101,8 @@ impl<'ctx, 'source> AdmittedExpansion<'ctx, 'source> {
                 // Do not drop suffixes, content markings or timing in order
                 // to make an expansion fit. Plain contractions are splittable.
                 if word.word_id.is_some()
-                    || word.category.is_some()
-                    || word.suffix.is_some()
+                    || word.category().is_some()
+                    || word.suffix().is_some()
                     || word.part_of_speech.is_some()
                     || word.inline_bullet.is_some()
                     || word.content().len() != 1
@@ -244,7 +244,7 @@ mod tests {
         )
         .expect("valid source");
         let word = chat
-            .lines
+            .lines()
             .iter()
             .find_map(|line| match line {
                 talkbank_model::model::Line::Utterance(utterance) => {
@@ -321,13 +321,24 @@ mod tests {
         });
     }
 
+    /// Guards: an expansion mapped for `can't` is refused for any other word
+    ///   arriving at that slot, and the refusal commits no model token or cursor.
+    /// Kind: boundary
+    /// Not a type: `admit` takes any `&Word` beside a bare `word_counter`, so the
+    ///   pairing of slot and word is checked by text equality at runtime. The
+    ///   owed change hands `admit` a scoped source minted with its original-word
+    ///   index by the same walk, deleting `WrongSource`, that comparison and
+    ///   this test.
+    /// State: one parsed `can't` utterance with its two-token mapping, built by
+    ///   `with_context`.
+    /// Concurrency: none
     #[test]
     fn a_different_source_word_cannot_acquire_the_expansion() {
         with_context(|_word, mut ctx| {
             let refusal = AdmittedExpansion::admit(
                 &Word::new(
                     talkbank_model::Location::Unlocated,
-                    talkbank_model::non_empty_literal!("dog").into(),
+                    talkbank_model::model::WordText::from(talkbank_model::word_text!("dog")),
                 ),
                 &mut ctx,
             )

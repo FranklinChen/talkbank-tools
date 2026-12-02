@@ -79,7 +79,7 @@ struct UtteranceFillerSummary {
 pub fn expand_bullets_for_edge_fillers(chat_file: &mut ChatFile) {
     // Single pass: collect boundaries + edge filler status together.
     let utterance_data: Vec<UtteranceFillerSummary> = chat_file
-        .lines
+        .lines()
         .iter()
         .filter_map(|line| match line {
             Line::Utterance(u) => {
@@ -101,13 +101,14 @@ pub fn expand_bullets_for_edge_fillers(chat_file: &mut ChatFile) {
 
     // Mutation pass: expand bullets using collected neighbor data.
     let mut utt_idx = 0;
-    for line in &mut chat_file.lines {
+    for line in chat_file.lines_mut() {
         let utt = match line {
             Line::Utterance(u) => u,
             _ => continue,
         };
 
         let bullet = match utt
+            .edit_tiers()
             .main
             .content
             .bullet
@@ -187,7 +188,7 @@ pub fn detect_edge_fillers(content: &[UtteranceContent]) -> EdgeFillers {
     let mut last: Option<Edge> = None;
 
     super::extraction::walk_wor_units(content, &mut |word| {
-        let edge = match word.category {
+        let edge = match word.category() {
             Some(WordCategory::Filler) => Edge::Filler,
             _ => Edge::Ordinary,
         };
@@ -222,9 +223,10 @@ mod tests {
                 "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Child\n\
                  @ID:\teng|test|CHI|||||Child|||\n*CHI:\t{main_tier}\n@End\n"
             ))
-            .expect_built();
+            .expect_error_free()
+            .into_document();
         let utterance = chat
-            .lines
+            .lines()
             .iter()
             .find_map(|line| match line {
                 Line::Utterance(utterance) => Some(utterance),
@@ -236,7 +238,7 @@ mod tests {
 
     /// Guards: The edge-filler pass classifies the first and last words that occupy a `%wor` slot, so an untranscribed word, a phonological fragment or a nonword at an utterance edge never hides a filler beside it from bullet expansion.
     /// Kind: policy
-    /// Not a type: `walk_wor_units` is now the only walk the pass can use and owns the `%wor` predicate, so no caller can read a domain-gated walk as filtered; which word categories occupy `%wor` is chatter's `counts_for_tier` policy, and only classifying real parsed words shows the pass applies it.
+    /// Not a type: `walk_wor_units` is now the only walk the pass can use and owns the `%wor` predicate, so no caller can read a domain-gated walk as filtered; which word categories occupy `%wor` is chatter's `WorSlotMembershipPolicy`, and only classifying real parsed words shows the pass applies it.
     /// State: None. Main tiers parsed in memory by chatter's parser; no audio, worker or file.
     /// Concurrency: None. Each main tier is parsed into its own file value and its edges read once; nothing is shared between rows.
     #[test]

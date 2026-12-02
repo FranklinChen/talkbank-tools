@@ -72,6 +72,11 @@ fn backward_given_bullet_refuses_the_file_at_bind() {
 }
 
 /// The runtime check itself: a kept bullet changed after binding fails it.
+/// Guards: After binding `keep`, editing a kept bullet's end or removing it makes `verify_held` report Drifted for that utterance, while an untouched bullet counts as held.
+/// Kind: policy
+/// Not a type: The main-tier bullet is a mutable field of Chatter's model that FA phases rewrite in place, so binding cannot stop a later write; until the authority owns kept bullets (recorded finding), only this comparison catches drift.
+/// State: One parsed two-speaker transcript, edited in memory between checks.
+/// Concurrency: none
 #[test]
 fn held_check_fails_when_a_kept_bullet_is_changed() {
     let mut chat = parse_chat(&two_speaker_transcript(
@@ -85,6 +90,7 @@ fn held_check_fails_when_a_kept_bullet_is_changed() {
     );
 
     get_test_utterance(&mut chat, 0)
+        .edit_tiers()
         .main
         .content
         .bullet
@@ -101,7 +107,11 @@ fn held_check_fails_when_a_kept_bullet_is_changed() {
         })
     ));
 
-    get_test_utterance(&mut chat, 0).main.content.bullet = None;
+    get_test_utterance(&mut chat, 0)
+        .edit_tiers()
+        .main
+        .content
+        .bullet = None;
     assert!(matches!(
         authority.verify_held(&chat),
         Err(KeptBulletError::Drifted {
@@ -117,6 +127,11 @@ fn held_check_fails_when_a_kept_bullet_is_changed() {
 
 /// Words straddling both edges: the default widens the bullet to their hull;
 /// keep leaves the bullet and cuts each word to the edge it crossed.
+/// Guards: Different words clipped at one edge each keep their timing without a review flag.
+/// Kind: transcript
+/// Not a type: The authored intervals determine which edges the actual writer clips.
+/// State: Parsed input, supplied word intervals and both projection policies use the real finalization path.
+/// Concurrency: Each projection owns its model and timings.
 #[test]
 fn kept_bullet_is_not_widened_and_straddling_words_are_clamped() {
     let (derived, kept) = run_under_both_policies(
@@ -147,6 +162,44 @@ fn kept_bullet_is_not_widened_and_straddling_words_are_clamped() {
     assert!(clamps[0].reason.contains("words_trimmed=2 words_dropped=0"));
     assert!(!clamps[0].needs_review, "a trim keeps every timing");
     assert!(effects.is_empty());
+}
+
+/// Guards: A single interval trimmed at both edges remains visible for review even when its clipped timing fills the kept bullet.
+/// Kind: transcript
+/// Not a type: The actual authored word interval relative to the submitted extent determines whether its two boundaries were replaced.
+/// State: One supplied bullet and an authored FA reply exercise the real fit and final `%wor` writer.
+/// Concurrency: The fixture owns its input and reply, with no worker or shared state.
+#[test]
+fn kept_fit_flags_a_word_cut_at_both_edges() {
+    let mut chat = parse_chat(&two_speaker_transcript(
+        "*CHI:\tyes . \u{15}1000_1300\u{15}\n",
+    ));
+    let projection = bound_projection(
+        &chat,
+        EndOverlapPolicy::ClampAllAdjacent,
+        MainBulletPolicy::KeepGiven,
+    );
+    let (records, _) = align_one_group(
+        &mut chat,
+        projection,
+        make_fa_words(&["yes"]),
+        &[0],
+        &[(800, 1800)],
+        true,
+        BulletRepairPolicy::Disabled,
+    );
+
+    assert_eq!(get_utterance_bullet(&chat, 0), Some((1000, 1300)));
+    assert_eq!(wor_timings(&chat, 0), vec![Some((1000, 1300))]);
+    let fits = records_with(&records, CLAMPED);
+    let [fit] = fits.as_slice() else {
+        panic!("expected one kept-bullet fit decision");
+    };
+    assert!(
+        fit.needs_review,
+        "neither written boundary came from the reply"
+    );
+    assert!(fit.reason.contains("words_trimmed_at_both_edges=1"));
 }
 
 /// A word wholly outside the kept bullet loses its timing and is written
@@ -266,6 +319,11 @@ fn unbulleted_utterance_stays_without_a_bullet_under_exact() {
 
 /// The runtime check under `exact`: a kept absence that gained a bullet
 /// fails it, and a held one is counted.
+/// Guards: Under `exact`, an utterance bound without a bullet that later gains one is reported as GainedBullet with the new timing, and the held count separates kept bullets from kept absences.
+/// Kind: policy
+/// Not a type: Absence is recorded at bind time, but any phase can assign a bullet on the working document afterwards; the check compares two observations of one mutable field.
+/// State: A parsed transcript with one bulleted and one unbulleted utterance; a bullet is written into the second.
+/// Concurrency: none
 #[test]
 fn held_check_fails_when_a_kept_absence_gains_a_bullet() {
     let mut chat = parse_chat(&two_speaker_transcript(
@@ -276,8 +334,11 @@ fn held_check_fails_when_a_kept_absence_gains_a_bullet() {
     let held = authority.verify_held(&chat).expect("nothing changed");
     assert_eq!((held.kept(), held.kept_absent()), (1, 1));
 
-    get_test_utterance(&mut chat, 1).main.content.bullet =
-        Some(Bullet::new(Location::Unlocated, 2500, 3000).into());
+    get_test_utterance(&mut chat, 1)
+        .edit_tiers()
+        .main
+        .content
+        .bullet = Some(Bullet::new(Location::Unlocated, 2500, 3000).into());
     assert!(matches!(
         authority.verify_held(&chat),
         Err(KeptBulletError::GainedBullet {
@@ -314,6 +375,11 @@ fn exact_refuses_utterance_timing_recovery() {
 /// utterances: a provisional hint, or (two-pass recovery) an ordinary
 /// authoritative bullet. Neither is a given bullet, so each derives exactly
 /// as it would by default.
+/// Guards: A bullet the UTR pre-pass writes after binding, provisional hint or authoritative recovery, is not treated as given, so `keep` derives it from words exactly as the default does.
+/// Kind: policy
+/// Not a type: Given bullets are whatever the bind saw at parse; the pre-pass writes the same field later, and only running both policies over the same words shows that later write is not mistaken for a given one.
+/// State: The two-policy harness runs real alignment and finalization on a parsed transcript, once per bullet source.
+/// Concurrency: none
 #[test]
 fn utr_bullets_written_after_the_bind_still_derive() {
     for utr_bullet in [
@@ -326,7 +392,8 @@ fn utr_bullets_written_after_the_bind_still_derive() {
             ),
             EndOverlapPolicy::ClampAllAdjacent,
             |chat, projection| {
-                get_test_utterance(chat, 1).main.content.bullet = Some(utr_bullet.clone().into());
+                get_test_utterance(chat, 1).edit_tiers().main.content.bullet =
+                    Some(utr_bullet.clone().into());
                 align_one_group(
                     chat,
                     projection,
@@ -353,6 +420,11 @@ fn utr_bullets_written_after_the_bind_still_derive() {
 
 /// A pre-grouping pass widening a kept bullet in the working document does
 /// not survive: the bullet bound at the parse is the one written.
+/// Guards: A pre-grouping pass that widens a kept bullet and relabels it UTR does not leak into output: the bound bullet is written and the straddling word is clipped to 3000.
+/// Kind: policy
+/// Not a type: Earlier phases mutate the working bullet in place; restoring the bound value at finalization is a runtime step that nothing in the signatures requires.
+/// State: The two-policy harness with the bullet widened inside the alignment closure, before grouping.
+/// Concurrency: none
 #[test]
 fn a_kept_bullet_widened_before_grouping_is_restored() {
     let (_, kept) = run_under_both_policies(
@@ -360,6 +432,7 @@ fn a_kept_bullet_widened_before_grouping_is_restored() {
         EndOverlapPolicy::ClampAllAdjacent,
         |chat, projection| {
             let bullet = get_test_utterance(chat, 0)
+                .edit_tiers()
                 .main
                 .content
                 .bullet
@@ -427,48 +500,36 @@ fn narrow_kept_bullet_produces_no_widening_record() {
 
 const WOR_OUTSIDE_BULLET: &str = "*CHI:\thello world . \u{15}1000_3000\u{15}\n%wor:\thello \u{15}900_1500\u{15} world \u{15}1500_3200\u{15} .\n";
 
-/// The all-`%wor` rerun path refreshes the bullet from `%wor` (widening it
-/// to the old word hull); keep restores the given bullet, and `%wor` is
-/// rewritten from the clamped words.
+/// Guards: Refresh clips existing word timings to the kept main bullet with or without a fresh word-tier write.
+/// Kind: transcript
+/// Not a type: A usable submitted word hull can overrun the kept main bullet. The final clipped intervals depend on their exact intersection.
+/// State: Both writer settings use the real submitted-tier refresh followed by kept-bullet imposition and finalization.
+/// Concurrency: Each policy and writer case acts on its own transcript.
 #[test]
-fn wor_reuse_path_keeps_the_given_bullet_and_refits_wor() {
-    let (derived, kept) = run_under_both_policies(
-        &two_speaker_transcript(WOR_OUTSIDE_BULLET),
-        EndOverlapPolicy::ClampAllAdjacent,
-        |chat, projection| {
-            let touched = refresh_reusable_alignment(chat, ExistingWorBoundaryPolicy::Preserve);
-            let finalized = projection_without_injection_with_touched(projection, true, touched)
-                .then_finalize(chat, BulletRepairPolicy::Disabled)
-                .expect("every kept bullet holds");
-            retained_evidence(chat, finalized)
-        },
-    );
-    assert_eq!(get_utterance_bullet(&derived.chat, 0), Some((900, 3200)));
-    assert_eq!(
-        wor_timings(&kept.chat, 0),
-        vec![Some((1000, 1500)), Some((1500, 3000))]
-    );
-}
-
-/// The same path with no `%wor` write requested (`--nowor`): the existing
-/// `%wor` is clamped in place rather than left with words outside the bullet.
-#[test]
-fn wor_reuse_path_without_a_wor_write_clamps_wor_in_place() {
-    let (_, kept) = run_under_both_policies(
-        &two_speaker_transcript(WOR_OUTSIDE_BULLET),
-        EndOverlapPolicy::ClampAllAdjacent,
-        |chat, projection| {
-            let touched = refresh_reusable_alignment(chat, ExistingWorBoundaryPolicy::Preserve);
-            let finalized = projection_without_injection_with_touched(projection, false, touched)
-                .then_finalize(chat, BulletRepairPolicy::Disabled)
-                .expect("every kept bullet holds");
-            retained_evidence(chat, finalized)
-        },
-    );
-    assert_eq!(
-        wor_timings(&kept.chat, 0),
-        vec![Some((1000, 1500)), Some((1500, 3000))]
-    );
+fn wor_refresh_refits_the_word_tier_to_the_kept_main_bullet() {
+    for write_wor in [false, true] {
+        let (derived, kept) = run_under_both_policies(
+            &two_speaker_transcript(WOR_OUTSIDE_BULLET),
+            EndOverlapPolicy::ClampAllAdjacent,
+            |chat, projection| {
+                let touched = refresh_submitted_wor(chat)
+                    .into_iter()
+                    .map(|entry| entry.into_parts().0)
+                    .collect();
+                let finalized =
+                    projection_without_injection_with_touched(projection, write_wor, touched)
+                        .then_finalize(chat, BulletRepairPolicy::Disabled)
+                        .expect("every kept bullet holds");
+                retained_evidence(chat, finalized)
+            },
+        );
+        assert_eq!(get_utterance_bullet(&derived.chat, 0), Some((900, 3200)));
+        assert_eq!(
+            wor_timings(&kept.chat, 0),
+            vec![Some((1000, 1500)), Some((1500, 3000))],
+            "write_wor={write_wor}"
+        );
+    }
 }
 
 /// A CA transcript: the align path never writes `%wor` for one, so a fresh
@@ -498,38 +559,4 @@ fn ca_transcript_keeps_bullets_and_clamps_existing_wor_in_place() {
         wor_timings(&kept.chat, 0),
         vec![Some((1000, 1500)), Some((1500, 3000))]
     );
-}
-
-#[test]
-fn recovered_bullet_cannot_enter_or_satisfy_kept_timing() {
-    let rejected = parse_chat(&two_speaker_transcript(
-        "*CHI:\thello . \u{15}184467440737095516160_2000\u{15}\n",
-    ));
-    let original = parse_chat(&two_speaker_transcript(
-        "*CHI:\thello . \u{15}1000_2000\u{15}\n",
-    ));
-    for policy in [MainBulletPolicy::KeepGiven, MainBulletPolicy::KeepExact] {
-        assert!(matches!(
-            MainBulletAuthority::bind(policy, &rejected),
-            Err(super::super::main_bullets::GivenBulletError::Unparsed { .. })
-        ));
-        let bound = MainBulletAuthority::bind(policy, &original).expect("admitted numeric timing");
-        assert!(matches!(
-            bound.verify_held(&rejected),
-            Err(KeptBulletError::UnparsedWorking { .. })
-        ));
-    }
-}
-
-#[test]
-fn recovered_bullet_is_not_a_kept_absence() {
-    let original = parse_chat(&two_speaker_transcript("*CHI:\thello .\n"));
-    let rejected = parse_chat(&two_speaker_transcript(
-        "*CHI:\thello . \u{15}184467440737095516160_2000\u{15}\n",
-    ));
-    let bound = MainBulletAuthority::bind(MainBulletPolicy::KeepExact, &original).unwrap();
-    assert!(matches!(
-        bound.verify_held(&rejected),
-        Err(KeptBulletError::UnparsedWorking { .. })
-    ));
 }

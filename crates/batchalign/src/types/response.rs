@@ -1297,8 +1297,8 @@ pub enum UntimedCauseRecord {
     LocalizationUnavailable,
     /// Requests covered it and no positive interval resulted for these
     /// words. The counts are what those requests yielded, from the run's
-    /// own group evidence. A word whose interval the run measured and then
-    /// removed is never here: it is [`Self::Removed`].
+    /// own group evidence. A removal located against the untimed output is
+    /// reported through [`Self::Removed`].
     Requested {
         /// Requests that returned timing evidence (a worker's answer, the
         /// cache, a replayed response, or reused `%wor`).
@@ -1316,12 +1316,9 @@ pub enum UntimedCauseRecord {
         /// could not be sent.
         unrequested: u64,
     },
-    /// The run measured intervals for words of this utterance and removed
-    /// them itself while enforcing timing order (a start regression strip,
-    /// a same-speaker end clamp, or a yield to a kept bullet), so the words
-    /// are untimed because of the finalizer, not because no interval was
-    /// measured. Each removal names the rule, the boundary it enforced and
-    /// every interval it took away, recorded at the moment it did so.
+    /// The run removed timing from words of this utterance during
+    /// kept-bullet fit or ordering. Each removal names the rule, its
+    /// boundary and the intervals it took away.
     Removed {
         /// Every finalization effect that removed timing from this
         /// utterance, in the order the run applied them; at least one, each
@@ -1329,11 +1326,8 @@ pub enum UntimedCauseRecord {
         removals: Vec<crate::types::traces::WordTimingRemovalTrace>,
     },
     /// The run refreshed the file's bullets from its complete `%wor` without
-    /// opening the recording, and removed this utterance's retained timing
-    /// while enforcing timing order (it was backward). Nothing in such a run
-    /// could measure the words again, so they need a run with the recording:
-    /// a `batchalign3 align` with the recording present re-times them, since
-    /// the stripped `%wor` leaves the file partly timed.
+    /// opening the recording, and finalization removed retained timing.
+    /// Measuring it again requires alignment with the recording.
     NeedsRecording {
         /// Every finalization effect that removed the retained timing, in
         /// the order the run applied them; at least one, each with at least
@@ -2410,10 +2404,12 @@ mod tests {
 
     /// The first main tier of `chat_text`, as the parser builds it.
     fn first_main_tier(chat_text: &str) -> talkbank_model::model::MainTier {
-        use talkbank_parser_tests::test_error::ParseProductTestExt;
         let parser = talkbank_parser::TreeSitterParser::new().expect("parser init");
-        let chat = parser.parse_chat_file(chat_text).expect_built();
-        chat.lines
+        let chat =
+            talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat_text))
+                .expect("fixture parses without errors")
+                .into_document();
+        chat.lines()
             .iter()
             .find_map(|line| match line {
                 talkbank_model::model::Line::Utterance(utterance) => Some(utterance.main.clone()),
@@ -2602,6 +2598,11 @@ mod tests {
 
     /// A locator is made from the document that holds the utterance; an index
     /// past its utterances is refused, never a position with no text.
+    /// Guards: `UtteranceLocator::of` resolves a position against its own document, stores it 1-based with that utterance's text, and refuses a position past the last utterance.
+    /// Kind: boundary
+    /// Not a type: `UtteranceIdx` is a bare position tied to no document; the bound is that document's utterance count, known only at run time.
+    /// State: A two-utterance transcript parsed in memory.
+    /// Concurrency: none
     #[test]
     fn a_locator_names_the_utterance_of_its_own_document() {
         use talkbank_parser_tests::test_error::ParseProductTestExt;
@@ -2611,7 +2612,8 @@ mod tests {
                 "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n\
                  @ID:\teng|test|PAR|||||Participant|||\n*PAR:\tone .\n*PAR:\ttwo words .\n@End\n",
             )
-            .expect_built();
+            .expect_error_free()
+            .into_document();
         let second = UtteranceLocator::of(&chat, talkbank_model::UtteranceIdx::new(1))
             .expect("the second utterance");
         let location = StoredUtteranceLocation::from(second);

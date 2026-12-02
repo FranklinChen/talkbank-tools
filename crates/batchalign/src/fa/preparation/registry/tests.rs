@@ -17,33 +17,31 @@ use std::{
 #[tokio::test]
 async fn source_retry_retains_unused_owner_and_cannot_repeat_selected_input() {
     let mut registry = PreparationRegistry::new();
-    let mut selected = SelectedPreparations::new();
     for key in ["exact-source", "padded-primary"] {
-        let ResourceProbeOutcome::Prepared(reference) = registry
+        let ResourceProbeOutcome::Prepared(_) = registry
             .prepare(scope(key), |_| async {
                 Ok::<_, Infallible>(ResourceProbeOutcome::Prepared(key.to_owned()))
             })
             .await
             .unwrap()
         else {
-            panic!("prepared control")
+            panic!("prepared control");
         };
-        if key == "padded-primary" {
-            selected.select(reference);
-        }
     }
-    let (primary, residual) = registry
-        .freeze_retaining(
-            selected,
-            [
-                (scope("exact-source"), "exact-source"),
-                (scope("padded-primary"), "padded-primary"),
-            ]
-            .into_iter()
-            .collect(),
-        )
-        .unwrap();
-    assert_eq!(primary.len(), 1);
+    let primary_scope = scope("padded-primary");
+    let (primary, residual) = registry.freeze_retaining(
+        [
+            (scope("exact-source"), "exact-source"),
+            (primary_scope.clone(), "padded-primary"),
+        ]
+        .into_iter()
+        .collect(),
+        |scope| scope == &primary_scope,
+    );
+    assert_eq!(
+        primary.get(&primary_scope).map(String::as_str),
+        Some("padded-primary")
+    );
     let outcomes: HashMap<_, _> = residual.into_scoped().collect();
     assert!(
         matches!(outcomes.get("exact-source"), Some(RetainedPreparation::Ready(value)) if value == "exact-source")
@@ -55,54 +53,21 @@ async fn source_retry_retains_unused_owner_and_cannot_repeat_selected_input() {
 }
 
 fn scope(key: &str) -> RequestScope {
-    RequestScope {
-        semantic_key: key.into(),
-        word_ids: vec!["u0w0".into()],
-    }
-}
+    use crate::chat_ops::fa::{FaGroup, FaWord, TimeSpan};
+    use talkbank_model::{UtteranceIdx, WordIdx};
 
-/// Guards: Repeated request scope executes the actual preparation factory only once.
-/// Kind: policy
-/// Not a type: Equal runtime scopes can arrive repeatedly even when each caller is individually valid.
-/// State: One typed scope and a counter-backed materialization closure.
-/// Concurrency: One async registry serializes requests.
-#[tokio::test]
-async fn repeated_scope_constructs_and_runs_the_preparation_factory_once() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut registry = PreparationRegistry::new();
-    let mut selected = SelectedPreparations::new();
-    let mut references = Vec::new();
-    for _ in 0..3 {
-        let calls = Arc::clone(&calls);
-        let ResourceProbeOutcome::Prepared(reference) = registry
-            .prepare(scope("same-input"), move |_permit| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async {
-                    Ok::<_, Infallible>(ResourceProbeOutcome::Prepared(
-                        "owned-input-artifacts".to_owned(),
-                    ))
-                }
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("declared successful preparation")
-        };
-        selected.select(reference);
-        references.push(reference);
-    }
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "even the expensive factory may only be constructed once"
-    );
-    assert_eq!(references[0], references[1]);
-    assert_eq!(references[1], references[2]);
-    assert_eq!(
-        registry.freeze(selected).unwrap().len(),
-        1,
-        "one owner serves every projection of the same input"
-    );
+    let utterance_index = UtteranceIdx::new(0);
+    let groups = [FaGroup::test_fixture(
+        TimeSpan::new(10, 100),
+        vec![FaWord {
+            utterance_index,
+            utterance_word_index: WordIdx::new(0),
+            text: key.to_owned(),
+        }],
+        vec![utterance_index],
+    )];
+    let plan = crate::fa::units::test_support::plan_for(&groups);
+    plan.units().next().unwrap().scope().clone()
 }
 
 /// Guards: Changed request scope gets a new preparation and drops unselected owners.
@@ -114,10 +79,9 @@ async fn repeated_scope_constructs_and_runs_the_preparation_factory_once() {
 async fn changed_input_is_a_new_preparation_and_unselected_inputs_are_dropped() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = PreparationRegistry::new();
-    let mut selected = SelectedPreparations::new();
-    for key in ["first-window", "changed-window"] {
+    for key in ["before-edit", "after-edit"] {
         let calls = Arc::clone(&calls);
-        let ResourceProbeOutcome::Prepared(reference) = registry
+        let ResourceProbeOutcome::Prepared(_) = registry
             .prepare(scope(key), move |_permit| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -129,14 +93,12 @@ async fn changed_input_is_a_new_preparation_and_unselected_inputs_are_dropped() 
         else {
             panic!("successful control")
         };
-        if key == "changed-window" {
-            selected.select(reference);
-        }
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let frozen = registry.freeze(selected).unwrap();
+    let changed = scope("after-edit");
+    let frozen = registry.freeze(|scope| scope == &changed);
     assert_eq!(frozen.len(), 1);
-    assert!(frozen.contains_key(&scope("changed-window")));
+    assert!(frozen.contains_key(&changed));
 }
 
 /// Guards: Cancelling an unsettled preparation cannot reissue its capability.
@@ -201,10 +163,5 @@ async fn an_unchanged_refused_input_cannot_repeat_materialization_or_model_prepa
         ));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(
-        registry
-            .freeze(SelectedPreparations::new())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(registry.freeze(|_| true).is_empty());
 }

@@ -323,9 +323,10 @@ fn materialize_released(
 }
 
 fn strip_mor_gra_tiers(chat_file: &mut crate::chat_ops::ChatFile) {
-    for line in &mut chat_file.lines {
+    for line in chat_file.lines_mut() {
         if let Line::Utterance(utterance) = line {
             utterance
+                .edit_tiers()
                 .dependent_tiers
                 .retain(|tier| !matches!(tier.tier, DependentTier::Mor(_) | DependentTier::Gra(_)));
         }
@@ -340,21 +341,21 @@ fn apply_media_header_from_main(
         return;
     };
 
-    for line in &mut gold_file.lines {
-        if let Line::Header { header, .. } = line
-            && matches!(header.as_ref(), Header::Media(_))
+    for line in gold_file.lines_mut() {
+        if let Line::Header(header_line) = line
+            && matches!(header_line.header(), Header::Media(_))
         {
-            **header = Header::Media(media.clone());
+            *header_line.header_mut() = Header::Media(media.clone());
             return;
         }
     }
 
     let insert_at = gold_file
-        .lines
+        .lines()
         .iter()
         .position(|line| matches!(line, Line::Utterance(_)))
-        .unwrap_or(gold_file.lines.len());
-    gold_file.lines.insert(
+        .unwrap_or(gold_file.lines().len());
+    gold_file.lines_mut().insert(
         insert_at,
         Line::header(
             talkbank_model::Location::Unlocated,
@@ -412,7 +413,6 @@ pub fn is_gold_file(filename: &str) -> bool {
 mod tests {
     use super::*;
     use batchalign_transform::parse::TreeSitterParser;
-    use batchalign_transform::parse::parse_lenient;
 
     /// Build a comparison the way production does: out of a morphotag PROOF.
     ///
@@ -567,19 +567,22 @@ mod tests {
     /// Preservation detects new losses, while complete admission also refuses
     /// inherited invalidity. Neither case can authorize malformed output.
     /// Guards: Complete comparison refuses retained invalidity in the main output.
-    /// Kind: transcript
+    /// Kind: policy
     /// Not a type: A parseable original utterance can lack a terminator and fail the actual output gate.
-    /// State: A malformed main source, valid companion and real materialization.
-    /// Concurrency: One local comparison owns all inputs.
+    /// State: An intact parsed document and a copy with its terminators removed, passed straight to the output gate.
+    /// Concurrency: none
     #[test]
     fn comparison_requires_validity_even_when_input_already_lacked_a_terminator() {
         let parser = TreeSitterParser::new().expect("parser");
         let intact = make_chat(&[("PAR", "hello world today .")]);
-        let (intact_file, _) = parse_lenient(&parser, &intact);
+        let intact_file =
+            talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(&intact))
+                .expect("fixture parses without errors")
+                .into_document();
         let mut stripped_file = intact_file.clone();
-        for line in &mut stripped_file.lines {
+        for line in stripped_file.lines_mut() {
             if let Line::Utterance(utt) = line {
-                utt.main.content.terminator = None;
+                utt.edit_tiers().main.content.terminator = None;
             }
         }
 

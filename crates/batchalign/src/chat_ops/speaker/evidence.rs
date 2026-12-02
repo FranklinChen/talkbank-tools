@@ -1,29 +1,13 @@
 //! Source-bound word assignment observations and explicit best-effort admission.
 
-use batchalign_transform::asr_postprocess::{PreparedMonologueChunk, WordKind};
+use std::num::NonZeroU64;
+
+use batchalign_transform::asr_postprocess::{PreparedMonologueChunk, SpeakerIndex, WordKind};
 use serde::Serialize;
 
-use super::{SpeakerProjectionStats, SpeakerSegment};
+use super::{DiarizationSpeakerIndex, SpeakerProjectionStats, SpeakerSegment};
 
-/// Address in the prepared ASR input, before speaker or utterance splitting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct SourceWordAddress {
-    pub(super) chunk: usize,
-    pub(super) word: usize,
-}
-
-impl SourceWordAddress {
-    /// Zero-based chunk address before speaker and utterance splitting.
-    #[must_use]
-    pub const fn chunk(&self) -> usize {
-        self.chunk
-    }
-    /// Zero-based token-slot address within that prepared chunk.
-    #[must_use]
-    pub const fn word(&self) -> usize {
-        self.word
-    }
-}
+pub use batchalign_transform::asr_postprocess::PreparedTokenAddress as SourceWordAddress;
 
 /// The coordinate space matters: ASR index zero is not diarization index zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -35,10 +19,150 @@ pub enum SpeakerCoordinate {
     Diarization(usize),
 }
 
-/// Observed timing support, distinct from the policy that selected a label.
+/// The producer's namespace for the index carried into CHAT assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProjectionSpace {
+    Asr,
+    Diarization,
+}
+
+impl ProjectionSpace {
+    const fn coordinate(self, index: usize) -> SpeakerCoordinate {
+        match self {
+            Self::Asr => SpeakerCoordinate::Asr(index),
+            Self::Diarization => SpeakerCoordinate::Diarization(index),
+        }
+    }
+}
+
+/// Zero-based position in the exact ordered diarization input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct SourceSegmentOrdinal(pub(super) usize);
+
+/// A positive intersection measured once against an original segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(super) struct SegmentOverlap {
+    segment: SourceSegmentOrdinal,
+    start_ms: u64,
+    overlap_ms: NonZeroU64,
+}
+
+impl SegmentOverlap {
+    pub(super) fn observe(
+        segment: SourceSegmentOrdinal,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> Option<Self> {
+        NonZeroU64::new(end_ms.saturating_sub(start_ms)).map(|overlap_ms| Self {
+            segment,
+            start_ms,
+            overlap_ms,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct LabelOverlap {
+    #[serde(rename = "diarization_index")]
+    speaker: DiarizationSpeakerIndex,
+    total_overlap_ms: u64,
+    segments: Vec<SegmentOverlap>,
+}
+
+impl LabelOverlap {
+    pub(super) fn first(speaker: DiarizationSpeakerIndex, segment: SegmentOverlap) -> Self {
+        Self {
+            speaker,
+            total_overlap_ms: segment.overlap_ms.get(),
+            segments: vec![segment],
+        }
+    }
+
+    pub(super) const fn speaker(&self) -> DiarizationSpeakerIndex {
+        self.speaker
+    }
+
+    pub(super) fn add(&mut self, segment: SegmentOverlap) {
+        self.total_overlap_ms += segment.overlap_ms.get();
+        self.segments.push(segment);
+    }
+}
+
+/// Positive segment intersections with the aggregate used for selection.
+/// Only an observed positive intersection can start a label or the population.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlapEvidence {
+    labels: Box<[LabelOverlap]>,
+    tied_winners: usize,
+    winning_overlap_ms: u64,
+}
+
+impl OverlapEvidence {
+    /// Consume the measured evidence and select the greatest accumulated overlap.
+    /// Earlier labels win ties after ordering by anonymous diarization index.
+    pub(super) fn select(
+        first: LabelOverlap,
+        others: impl Iterator<Item = LabelOverlap>,
+    ) -> (DiarizationSpeakerIndex, Self) {
+        let mut winner = first.speaker;
+        let mut winning_overlap_ms = first.total_overlap_ms;
+        let mut tied_winners = 1;
+        let mut labels = vec![first];
+        for label in others {
+            match label.total_overlap_ms.cmp(&winning_overlap_ms) {
+                std::cmp::Ordering::Greater => {
+                    winner = label.speaker;
+                    winning_overlap_ms = label.total_overlap_ms;
+                    tied_winners = 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    winner = winner.min(label.speaker);
+                    tied_winners += 1;
+                }
+                std::cmp::Ordering::Less => {}
+            }
+            labels.push(label);
+        }
+        labels.sort_unstable_by_key(|label| label.speaker);
+        (
+            winner,
+            Self {
+                labels: labels.into_boxed_slice(),
+                tied_winners,
+                winning_overlap_ms,
+            },
+        )
+    }
+
+    fn contested(&self) -> bool {
+        self.labels.len() > 1
+    }
+}
+
+impl Serialize for OverlapEvidence {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            speakers: usize,
+            tied_winners: usize,
+            winning_overlap_ms: u64,
+            labels: &'a [LabelOverlap],
+        }
+        View {
+            speakers: self.labels.len(),
+            tied_winners: self.tied_winners,
+            winning_overlap_ms: self.winning_overlap_ms,
+            labels: &self.labels,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// Observed timing support, distinct from the policy that selected a label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TimingSupport {
+pub enum TimingSupport<'a> {
     /// No dedicated intervals were supplied to the projection producer.
     NotObserved,
     /// Neither timing endpoint was available for this token slot.
@@ -48,23 +172,16 @@ pub enum TimingSupport {
     /// No positive overlap; a nearest segment supplied a best-effort label.
     Gap {
         /// Zero-based position in the exact ordered segment input.
-        segment: usize,
+        segment: SourceSegmentOrdinal,
         /// Gap between the token interval and selected segment in milliseconds.
         distance_ms: u64,
     },
     /// Positive accumulated overlap was observed in dedicated label space.
-    Overlap {
-        /// Number of labels with positive overlap, including losing labels.
-        speakers: usize,
-        /// Number of labels tied for the greatest accumulated overlap.
-        tied_winners: usize,
-        /// Sum of the winning label's overlapping segment milliseconds.
-        winning_overlap_ms: u64,
-    },
+    Overlap(&'a OverlapEvidence),
 }
 
 /// The producer's actual selection or fallback, not an acoustic accuracy claim.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AssignmentBasis {
     /// Greatest accumulated overlap, with lexical-label tie-breaking.
@@ -87,49 +204,215 @@ pub enum AssignmentBasis {
     RetainedAsr,
 }
 
-/// One prepared input token's coordinates, timing support and assignment basis.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnusableTiming {
+    Untimed,
+    InvalidInterval,
+}
+
+impl UnusableTiming {
+    const fn support(self) -> TimingSupport<'static> {
+        match self {
+            Self::Untimed => TimingSupport::Untimed,
+            Self::InvalidInterval => TimingSupport::InvalidInterval,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TimedAssignment {
+    Overlap {
+        speaker: DiarizationSpeakerIndex,
+        overlap: OverlapEvidence,
+    },
+    Nearest(NearestSegment),
+}
+
+/// The label, ordinal and distance come from the same measured segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NearestSegment {
+    pub(super) speaker: DiarizationSpeakerIndex,
+    pub(super) ordinal: SourceSegmentOrdinal,
+    pub(super) distance_ms: u64,
+}
+
+impl TimedAssignment {
+    const fn speaker(&self) -> DiarizationSpeakerIndex {
+        match self {
+            Self::Overlap { speaker, .. } => *speaker,
+            Self::Nearest(segment) => segment.speaker,
+        }
+    }
+
+    pub(super) const fn witness(&self, source: SourceWordAddress) -> TimedWitness {
+        TimedWitness {
+            source,
+            speaker: self.speaker(),
+        }
+    }
+}
+
+/// Only a timed assignment can issue a witness. Inheriting a coordinate
+/// preserves its timed source and cannot issue another witness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TimedWitness {
+    source: SourceWordAddress,
+    speaker: DiarizationSpeakerIndex,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DedicatedAssignment {
+    Timed(TimedAssignment),
+    Previous {
+        timing: UnusableTiming,
+        witness: TimedWitness,
+    },
+    Following {
+        timing: UnusableTiming,
+        witness: TimedWitness,
+    },
+    Default(UnusableTiming),
+}
+
+impl DedicatedAssignment {
+    pub(super) const fn speaker(&self) -> DiarizationSpeakerIndex {
+        match self {
+            Self::Timed(selection) => selection.speaker(),
+            Self::Previous { witness, .. } | Self::Following { witness, .. } => witness.speaker,
+            Self::Default(_) => DiarizationSpeakerIndex::FIRST,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WordAssignment {
+    RetainedAsr(SpeakerIndex),
+    Dedicated(DedicatedAssignment),
+}
+
+/// One prepared token with the producer decision that determines its
+/// coordinate, timing support and assignment basis as a unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordAssignmentEvidence {
-    pub(super) source: SourceWordAddress,
-    pub(super) coordinate: SpeakerCoordinate,
-    pub(super) timing: TimingSupport,
-    pub(super) basis: AssignmentBasis,
+    source: SourceWordAddress,
+    assignment: WordAssignment,
 }
 
 impl WordAssignmentEvidence {
+    pub(super) const fn retained_asr(source: SourceWordAddress, speaker: SpeakerIndex) -> Self {
+        Self {
+            source,
+            assignment: WordAssignment::RetainedAsr(speaker),
+        }
+    }
+
+    pub(super) const fn dedicated(
+        source: SourceWordAddress,
+        assignment: DedicatedAssignment,
+    ) -> Self {
+        Self {
+            source,
+            assignment: WordAssignment::Dedicated(assignment),
+        }
+    }
+
     /// Locate this token slot in the exact prepared input.
     #[must_use]
     pub const fn source(&self) -> SourceWordAddress {
         self.source
     }
+
     /// Read the selected index together with its coordinate space.
     #[must_use]
     pub const fn coordinate(&self) -> SpeakerCoordinate {
-        self.coordinate
+        match &self.assignment {
+            WordAssignment::RetainedAsr(speaker) => SpeakerCoordinate::Asr(speaker.as_usize()),
+            WordAssignment::Dedicated(assignment) => {
+                SpeakerCoordinate::Diarization(assignment.speaker().as_usize())
+            }
+        }
     }
-    /// Inspect the available timing evidence independently of fallback policy.
+
+    /// Read the timing evidence derived from the admitted selection.
     #[must_use]
-    pub const fn timing(&self) -> &TimingSupport {
-        &self.timing
+    pub const fn timing(&self) -> TimingSupport<'_> {
+        match &self.assignment {
+            WordAssignment::RetainedAsr(_) => TimingSupport::NotObserved,
+            WordAssignment::Dedicated(assignment) => match assignment {
+                DedicatedAssignment::Timed(TimedAssignment::Overlap { overlap, .. }) => {
+                    TimingSupport::Overlap(overlap)
+                }
+                DedicatedAssignment::Timed(TimedAssignment::Nearest(segment)) => {
+                    TimingSupport::Gap {
+                        segment: segment.ordinal,
+                        distance_ms: segment.distance_ms,
+                    }
+                }
+                DedicatedAssignment::Previous { timing, .. }
+                | DedicatedAssignment::Following { timing, .. }
+                | DedicatedAssignment::Default(timing) => timing.support(),
+            },
+        }
     }
-    /// Inspect the producer's actual assignment decision.
+
+    /// Read the producer's assignment basis, derived from the same outcome.
     #[must_use]
-    pub const fn basis(&self) -> &AssignmentBasis {
-        &self.basis
+    pub const fn basis(&self) -> AssignmentBasis {
+        match &self.assignment {
+            WordAssignment::RetainedAsr(_) => AssignmentBasis::RetainedAsr,
+            WordAssignment::Dedicated(assignment) => match assignment {
+                DedicatedAssignment::Timed(TimedAssignment::Overlap { .. }) => {
+                    AssignmentBasis::DirectOverlap
+                }
+                DedicatedAssignment::Timed(TimedAssignment::Nearest(_)) => {
+                    AssignmentBasis::NearestSegment
+                }
+                DedicatedAssignment::Previous { witness, .. } => AssignmentBasis::PreviousWord {
+                    witness: witness.source,
+                },
+                DedicatedAssignment::Following { witness, .. } => AssignmentBasis::FollowingWord {
+                    witness: witness.source,
+                },
+                DedicatedAssignment::Default(_) => AssignmentBasis::FirstLabelDefault,
+            },
+        }
+    }
+}
+
+impl Serialize for WordAssignmentEvidence {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            source: SourceWordAddress,
+            coordinate: SpeakerCoordinate,
+            timing: TimingSupport<'a>,
+            basis: AssignmentBasis,
+        }
+        View {
+            source: self.source,
+            coordinate: self.coordinate(),
+            timing: self.timing(),
+            basis: self.basis(),
+        }
+        .serialize(serializer)
     }
 }
 
 /// Observations are constructed by projection, never by its consumers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SpeakerProjectionEvidence {
+    #[serde(skip)]
+    space: ProjectionSpace,
     input_chunks_blake3: String,
     segments_blake3: String,
     assignments: Vec<WordAssignmentEvidence>,
     speaker_boundaries: usize,
+    #[serde(skip)]
+    totals: ProjectionTotals,
 }
 
 /// Disjoint counts of prepared token slots, including untimed punctuation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct SpeakerAssignmentSummary {
     /// Total original prepared token slots; not a lexical accuracy denominator.
     pub words: usize,
@@ -145,6 +428,55 @@ pub struct SpeakerAssignmentSummary {
     pub retained_asr: usize,
 }
 
+impl SpeakerAssignmentSummary {
+    const fn needs_review(self) -> bool {
+        self.directly_supported != self.words
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ProjectionTotals {
+    summary: SpeakerAssignmentSummary,
+    unattested_timed_words: usize,
+}
+
+impl ProjectionTotals {
+    fn record(&mut self, assignment: &WordAssignment) {
+        self.summary.words += 1;
+        let WordAssignment::Dedicated(assignment) = assignment else {
+            self.summary.retained_asr += 1;
+            return;
+        };
+        let unusable = match assignment {
+            DedicatedAssignment::Timed(TimedAssignment::Overlap { overlap, .. }) => {
+                if overlap.contested() {
+                    self.summary.contested += 1;
+                } else {
+                    self.summary.directly_supported += 1;
+                }
+                return;
+            }
+            DedicatedAssignment::Timed(TimedAssignment::Nearest(_)) => {
+                self.summary.inferred += 1;
+                self.unattested_timed_words += 1;
+                return;
+            }
+            DedicatedAssignment::Previous { timing, .. }
+            | DedicatedAssignment::Following { timing, .. } => {
+                self.summary.inferred += 1;
+                timing
+            }
+            DedicatedAssignment::Default(timing) => {
+                self.summary.defaulted += 1;
+                timing
+            }
+        };
+        if matches!(unusable, UnusableTiming::InvalidInterval) {
+            self.unattested_timed_words += 1;
+        }
+    }
+}
+
 /// This policy admits existing choices only WITH retained review evidence.
 /// It does not certify acoustic accuracy or a named person's identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -155,7 +487,7 @@ pub enum SpeakerProjectionPolicy {
 }
 
 /// Producer-created observations consumed under an explicit output policy.
-/// Serialization derives its summary; deserialization cannot forge admission.
+/// Serialization uses the carried summary; deserialization cannot forge admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedSpeakerProjectionEvidence {
     policy: SpeakerProjectionPolicy,
@@ -166,6 +498,7 @@ impl SpeakerProjectionEvidence {
     pub(super) fn source_bound(
         chunks: &[PreparedMonologueChunk],
         segments: &[SpeakerSegment],
+        space: ProjectionSpace,
     ) -> Self {
         let mut input = blake3::Hasher::new();
         input.update(b"speaker-word-input-v1\0");
@@ -204,14 +537,17 @@ impl SpeakerProjectionEvidence {
             acoustic.update(segment.speaker.as_bytes());
         }
         Self {
+            space,
             input_chunks_blake3: input.finalize().to_hex().to_string(),
             segments_blake3: acoustic.finalize().to_hex().to_string(),
             assignments: Vec::new(),
             speaker_boundaries: 0,
+            totals: ProjectionTotals::default(),
         }
     }
 
     pub(super) fn record(&mut self, assignment: WordAssignmentEvidence) {
+        self.totals.record(&assignment.assignment);
         self.assignments.push(assignment);
     }
 
@@ -225,50 +561,27 @@ impl SpeakerProjectionEvidence {
         &self.assignments
     }
 
-    /// Derive the historical aggregate projection counters.
+    /// Read the counters accumulated while recording the assignments.
     #[must_use]
-    pub fn stats(&self) -> SpeakerProjectionStats {
+    pub const fn stats(&self) -> SpeakerProjectionStats {
         SpeakerProjectionStats {
-            contested_timed_words: self.assignments.iter().filter(|entry| {
-                matches!(entry.timing, TimingSupport::Overlap { speakers, .. } if speakers > 1)
-            }).count(),
-            unattested_timed_words: self.assignments.iter().filter(|entry| {
-                matches!(entry.timing, TimingSupport::InvalidInterval | TimingSupport::Gap { .. })
-            }).count(),
+            contested_timed_words: self.totals.summary.contested,
+            unattested_timed_words: self.totals.unattested_timed_words,
             speaker_boundaries: self.speaker_boundaries,
         }
     }
 
-    /// Derive disjoint support/fallback counts rather than cache caller claims.
+    /// Read the disjoint support and fallback counts from the producer.
     #[must_use]
-    pub fn summary(&self) -> SpeakerAssignmentSummary {
-        let mut summary = SpeakerAssignmentSummary {
-            words: self.assignments.len(),
-            directly_supported: 0,
-            contested: 0,
-            inferred: 0,
-            defaulted: 0,
-            retained_asr: 0,
-        };
-        for entry in &self.assignments {
-            match entry.basis {
-                AssignmentBasis::DirectOverlap => match entry.timing {
-                    TimingSupport::Overlap { speakers: 1, .. } => summary.directly_supported += 1,
-                    _ => summary.contested += 1,
-                },
-                AssignmentBasis::FirstLabelDefault => summary.defaulted += 1,
-                AssignmentBasis::RetainedAsr => summary.retained_asr += 1,
-                _ => summary.inferred += 1,
-            }
-        }
-        summary
+    pub const fn summary(&self) -> SpeakerAssignmentSummary {
+        self.totals.summary
     }
 
     /// Whether any slot lacks positive overlap with exactly one label.
     /// False does not certify model accuracy or named-person identity.
     #[must_use]
     pub fn needs_review(&self) -> bool {
-        self.summary().directly_supported != self.assignments.len()
+        self.summary().needs_review()
     }
 
     pub(super) const fn admit(
@@ -288,6 +601,14 @@ impl AdmittedSpeakerProjectionEvidence {
     pub const fn observations(&self) -> &SpeakerProjectionEvidence {
         &self.evidence
     }
+    /// Restore the original namespace of the index passed into CHAT assembly.
+    pub(crate) fn source_coordinate(
+        &self,
+        index: batchalign_transform::asr_postprocess::SpeakerIndex,
+    ) -> SpeakerCoordinate {
+        self.evidence.space.coordinate(index.as_usize())
+    }
+
     /// Derive the review requirement from the producer-owned observations.
     #[must_use]
     pub fn needs_review(&self) -> bool {
@@ -296,10 +617,10 @@ impl AdmittedSpeakerProjectionEvidence {
 
     /// The warning is derived from the admitted observations, not caller prose.
     pub(crate) fn review_warning(&self) -> Option<String> {
-        if !self.needs_review() {
+        let summary = self.evidence.summary();
+        if !summary.needs_review() {
             return None;
         }
-        let summary = self.evidence.summary();
         Some(format!(
             "WARNING: Speaker projection requires review (best-effort-v1): contested={}, inferred={}, defaulted={}, retained-ASR={}. These assignments are not complete acoustic evidence.",
             summary.contested, summary.inferred, summary.defaulted, summary.retained_asr
@@ -317,11 +638,12 @@ impl Serialize for AdmittedSpeakerProjectionEvidence {
             summary: SpeakerAssignmentSummary,
             evidence: &'a SpeakerProjectionEvidence,
         }
+        let summary = self.evidence.summary();
         View {
-            schema_version: 1,
+            schema_version: 2,
             policy: self.policy,
-            needs_review: self.needs_review(),
-            summary: self.evidence.summary(),
+            needs_review: summary.needs_review(),
+            summary,
             evidence: &self.evidence,
         }
         .serialize(serializer)

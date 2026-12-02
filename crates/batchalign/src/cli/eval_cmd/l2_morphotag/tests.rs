@@ -63,7 +63,7 @@ fn make_analysis(
     };
     AtSAnalysis {
         occurrence: occ,
-        pos: pos.map(PosCategory::new),
+        pos: pos.map(|pos| PosCategory::new(pos).expect("fixture PosCategory")),
         lemma: Some(surface.to_string()),
         features: features.map(FeatureSet::new),
         gra_deprel: None,

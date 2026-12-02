@@ -1,20 +1,8 @@
-//! Rust-side request builders for the staged worker protocol V2.
-//!
-//! The V2 schema already exists and is drift-tested across Rust and Python, but
-//! production worker dispatch still uses the legacy request format. This module
-//! is the next migration seam:
-//!
-//! - take an existing production-domain infer item
-//! - materialize prepared artifacts owned by Rust
-//! - build a typed V2 request without changing live worker dispatch yet
-//!
-//! Forced alignment is the first target because it has historically depended on
-//! Python-side audio loading and window extraction. The builder below makes the
-//! future contract explicit: Rust prepares the audio window and the token arrays
-//! before Python sees the request.
+//! Rust-side preparation of FA text and audio for worker protocol V2.
 
 use std::path::Path;
 
+use crate::chat_ops::fa::coordinates::FaWindow;
 use crate::chat_ops::fa::{FaInferItem, WhisperTextMode};
 use crate::types::engines::FaEngineName;
 use serde::{Deserialize, Serialize};
@@ -22,7 +10,7 @@ use thiserror::Error;
 
 use crate::types::worker_v2::{
     ArtifactRefV2, ExecuteRequestV2, FaBackendV2, FaTextModeV2, ForcedAlignmentRequestV2,
-    InferenceTaskV2, TaskRequestV2, WorkerArtifactIdV2, WorkerRequestIdV2,
+    InferenceTaskV2, PreparedAudioRefV2, TaskRequestV2, WorkerArtifactIdV2, WorkerRequestIdV2,
 };
 
 use super::artifacts_v2::{PreparedArtifactErrorV2, PreparedArtifactStoreV2};
@@ -84,8 +72,26 @@ pub struct PreparedFaCandidateV2 {
     request_id: WorkerRequestIdV2,
     backend: FaCandidateBackend,
     payload: crate::types::worker_v2::PreparedTextRefV2,
-    audio: crate::types::worker_v2::PreparedAudioRefV2,
+    audio: WindowDecodedFaAudio,
     whisper_text: WhisperTextMode,
+}
+
+/// PCM produced by FFmpeg's input-side window decode. The nominal recording
+/// clock and the measured descriptor travel together through worker retargeting.
+#[derive(Debug)]
+pub(crate) struct WindowDecodedFaAudio {
+    window: FaWindow,
+    descriptor: PreparedAudioRefV2,
+}
+
+impl WindowDecodedFaAudio {
+    pub(crate) const fn window(&self) -> FaWindow {
+        self.window
+    }
+
+    pub(crate) const fn descriptor(&self) -> &PreparedAudioRefV2 {
+        &self.descriptor
+    }
 }
 
 #[derive(Debug)]
@@ -118,6 +124,10 @@ impl FaCandidateBackend {
 }
 
 impl PreparedFaCandidateV2 {
+    pub(crate) const fn audio(&self) -> &WindowDecodedFaAudio {
+        &self.audio
+    }
+
     /// Reuse immutable prepared PCM and source text under another model.
     pub(crate) fn retarget(mut self, engine: FaEngineName, request_id: WorkerRequestIdV2) -> Self {
         self.backend = FaCandidateBackend::of(engine);
@@ -165,12 +175,12 @@ impl PreparedFaCandidateV2 {
                 attention_capture,
                 backend,
                 payload_ref_id: self.payload.id.clone(),
-                audio_ref_id: self.audio.id.clone(),
+                audio_ref_id: self.audio.descriptor.id.clone(),
                 text_mode: text_mode_for(backend, self.whisper_text),
             }),
             attachments: vec![
                 ArtifactRefV2::PreparedText(self.payload.clone()),
-                ArtifactRefV2::PreparedAudio(self.audio.clone()),
+                ArtifactRefV2::PreparedAudio(self.audio.descriptor.clone()),
             ],
         }
     }
@@ -193,12 +203,12 @@ impl PreparedFaCandidateV2 {
                 attention_capture,
                 backend,
                 payload_ref_id: self.payload.id.clone(),
-                audio_ref_id: self.audio.id.clone(),
+                audio_ref_id: self.audio.descriptor.id.clone(),
                 text_mode: text_mode_for(backend, self.whisper_text),
             }),
             attachments: vec![
                 ArtifactRefV2::PreparedText(self.payload),
-                ArtifactRefV2::PreparedAudio(self.audio),
+                ArtifactRefV2::PreparedAudio(self.audio.descriptor),
             ],
         }
     }
@@ -269,12 +279,8 @@ pub enum ForcedAlignmentRequestBuildErrorV2 {
 /// Build a staged worker-protocol V2 forced-alignment request from the
 /// existing production infer item.
 ///
-/// This function intentionally does not dispatch the request. Its only job is
-/// to prove that Rust can already build the future V2 request shape:
-///
-/// - write the FA word arrays as a Rust-owned prepared text artifact
-/// - extract the model-ready audio window as prepared PCM
-/// - return a typed V2 `ExecuteRequest`
+/// The returned candidate carries the prepared artifacts and the admitted
+/// decode window into model preparation.
 pub async fn build_forced_alignment_request_v2(
     store: &PreparedArtifactStoreV2,
     input: ForcedAlignmentBuildInputV2<'_>,
@@ -308,7 +314,10 @@ pub async fn build_forced_alignment_request_v2(
         request_id: input.ids.request_id.clone(),
         backend: FaCandidateBackend::of(input.engine),
         payload: payload_attachment,
-        audio: audio_attachment,
+        audio: WindowDecodedFaAudio {
+            window: input.infer_item.window,
+            descriptor: audio_attachment,
+        },
         whisper_text: input.infer_item.whisper_text,
     })
 }

@@ -190,12 +190,6 @@ impl UtrProducer {
     pub(crate) fn model_stamp(&self) -> Option<StampSafeText> {
         self.models.stamp_value()
     }
-
-    /// A producer as a recorded pass would leave it, for tests of the stamp.
-    #[cfg(test)]
-    pub(crate) const fn for_test(engine: UtrEngine, models: UtrModels) -> Self {
-        Self { engine, models }
-    }
 }
 
 /// One file's report and its fallback permission have one owner. A pending

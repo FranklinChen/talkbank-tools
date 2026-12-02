@@ -61,7 +61,7 @@ pub fn copy_dependent_tiers(
     let tiers_to_copy: Vec<DependentTier> = {
         let mut utt_count = 0usize;
         let mut result = Vec::new();
-        for line in &before.lines {
+        for line in before.lines() {
             if let Line::Utterance(utt) = line {
                 if utt_count == before_idx.raw() {
                     for tier in utt.dependent_tiers.iter() {
@@ -85,11 +85,11 @@ pub fn copy_dependent_tiers(
 
     // Then inject them into the "after" file.
     let mut utt_count = 0usize;
-    for line in after.lines.as_mut_slice().iter_mut() {
+    for line in after.lines_mut().as_mut_slice().iter_mut() {
         if let Line::Utterance(utt) = line {
             if utt_count == after_idx.raw() {
                 for tier in tiers_to_copy {
-                    replace_or_add_tier(&mut utt.dependent_tiers, tier);
+                    replace_or_add_tier(&mut utt.edit_tiers().dependent_tiers, tier);
                 }
                 break;
             }

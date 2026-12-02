@@ -1267,18 +1267,19 @@ fn smoke_batch_items(
 
     let parser = talkbank_parser::TreeSitterParser::new()
         .map_err(|e| format!("chatter's parser failed to load: {e}"))?;
-    let errors = talkbank_model::ErrorCollector::new();
-    let chat_file = parser.parse_chat_file_streaming(&document, &errors);
-
-    let reported = errors.to_vec();
-    if let Some(first) = reported.first() {
-        return Err(format!(
-            "the doctor's own probe transcript no longer parses ({} error(s), \
-             first: {first:?}). That is a chatter defect or a CHAT rule change, \
-             not a worker fault.",
-            reported.len()
-        ));
-    }
+    let chat_file = match batchalign_transform::parse::parse_strict(&parser, &document) {
+        Ok(admitted) => admitted,
+        Err(errors) => {
+            let reported = errors.errors;
+            let first = reported.first();
+            return Err(format!(
+                "the doctor's own probe transcript no longer parses ({} error(s), \
+                 first: {first:?}). That is a chatter defect or a CHAT rule change, \
+                 not a worker fault.",
+                reported.len()
+            ));
+        }
+    };
 
     let collection = crate::chat_ops::morphosyntax_ops::collect_payloads(
         &chat_file,

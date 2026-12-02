@@ -218,9 +218,16 @@ fill, and the traced path is held to the same answer by
 `snapshot_and_plain_preparation_agree`, which is the test that would catch its
 digit fast path diverging on number expansion.
 
-The replay input check still parses leniently and calls `validate_to_level`
-with the parse errors. This legacy check is weaker than production's complete
-source-bound admission. A replay result establishes reproduction under its
+The replay admits its input through the complete named source admission the
+`utseg` command runs on its own input (`parse_source_with_parser(..).admit`),
+so it refuses exactly what that command refuses, and the split reads the
+admitted utterances as production does. The retained output and the rebuilt
+document need only parse without errors (Chatter's error-free admission),
+because comparing lines needs lines and gating an output would refuse files
+the run itself produced. Every refusal is a `SourceRefusal`, so its findings
+carry their lines and its fault (the artifact's, or the tool's when the parser
+failed internally or kept a recovery without reporting it) comes from the one
+classifier every BA3 command reads. A replay result establishes reproduction under its
 recorded comparison contract; it does not certify current production admission. The
 pre-ASR pass additionally refuses a retained output whose `@Languages` names
 anything but the single language the evidence records, or that carries a

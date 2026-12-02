@@ -519,7 +519,7 @@ fn run_two_pass_inner<C: WorkControl + ?Sized>(
     // matched). The onset fraction still helps narrow recovery windows.
     let utt_infos = collect_utr_utterance_info(chat_file, asr_tokens.units());
     let utt_line_indices = chat_file
-        .lines
+        .lines()
         .iter()
         .enumerate()
         .filter(|(_, line)| matches!(line, Line::Utterance(_)))
@@ -528,7 +528,7 @@ fn run_two_pass_inner<C: WorkControl + ?Sized>(
 
     // Collect current bullets (after pass 1) for window lookup.
     let utt_bullets: Vec<Option<(u64, u64)>> = chat_file
-        .lines
+        .lines()
         .iter()
         .filter_map(|line| {
             if let Line::Utterance(utt) = line {
@@ -592,12 +592,13 @@ fn run_two_pass_inner<C: WorkControl + ?Sized>(
     if !pass2_bullets.is_empty() {
         let mut utt_idx = 0;
         let mut bullet_iter = pass2_bullets.iter().peekable();
-        for line in &mut chat_file.lines {
+        for line in chat_file.lines_mut() {
             if let Line::Utterance(utt) = line {
                 if let Some(recovered) = bullet_iter.peek()
                     && utt_idx == recovered.utterance_index.index()
                 {
-                    utt.main.content.bullet = Some(recovered.interval.into_hint().into());
+                    utt.edit_tiers().main.content.bullet =
+                        Some(recovered.interval.into_hint().into());
                     bullet_iter.next();
                 }
                 utt_idx += 1;
@@ -711,7 +712,7 @@ impl UtrBulletsAfter {
     fn from_chat(chat_file: &ChatFile) -> Self {
         Self(
             chat_file
-                .lines
+                .lines()
                 .iter()
                 .filter_map(|line| match line {
                     Line::Utterance(utterance) => Some(utterance.main.content.bullet.is_some()),
@@ -743,7 +744,7 @@ enum UtrPopulationChanged {
 /// Count utterances that have a bullet (timed) in the chat file.
 fn count_timed_utterances(chat_file: &ChatFile) -> usize {
     chat_file
-        .lines
+        .lines()
         .iter()
         .filter(|line| {
             if let Line::Utterance(utt) = line {
@@ -1029,7 +1030,6 @@ mod proof_only_tests;
 mod tests {
     use super::*;
     use crate::chat_ops::fa::coordinates::Ms;
-    use talkbank_parser_tests::test_error::ParseProductTestExt;
 
     pub(super) fn expected_interval(start_ms: u64, end_ms: u64) -> PositiveUtrInterval {
         PositiveUtrInterval::admit(start_ms, end_ms).expect("positive expected interval")
@@ -1326,113 +1326,15 @@ mod tests {
         assert_eq!(with, Some(expected_interval(16000, 16300)));
     }
 
-    /// When pass 2 leaves more unmatched than global would, the best-of-both
-    /// fallback should use global results instead.
-    #[test]
-    fn test_best_of_both_falls_back_to_global() {
-        use talkbank_parser::TreeSitterParser;
-
-        let chat_text = "\
-@UTF8
-@Begin
-@Languages:\teng
-@Participants:\tPAR Participant, INV Investigator
-@ID:\teng|test|PAR|||||Participant|||
-@ID:\teng|test|INV|||||Investigator|||
-@Media:\ttest, audio
-*PAR:\tI went to the store yesterday .
-*INV:\t+< ja .
-*PAR:\tand bought some groceries .
-@End
-";
-        let parser = TreeSitterParser::new().unwrap();
-        let mut chat = parser.parse_chat_file(chat_text).expect_built();
-
-        // ASR tokens: PAR's words + "ja" appears far from predecessor window.
-        // The global DP can match "ja" because it sees the full stream.
-        // Pass 2 windowed recovery can't find "ja" near the predecessor.
-        let tokens = vec![
-            AsrTimingToken {
-                text: "I".into(),
-                start_ms: 100,
-                end_ms: 300,
-            },
-            AsrTimingToken {
-                text: "went".into(),
-                start_ms: 400,
-                end_ms: 800,
-            },
-            AsrTimingToken {
-                text: "to".into(),
-                start_ms: 900,
-                end_ms: 1100,
-            },
-            AsrTimingToken {
-                text: "the".into(),
-                start_ms: 1200,
-                end_ms: 1400,
-            },
-            AsrTimingToken {
-                text: "store".into(),
-                start_ms: 1500,
-                end_ms: 2000,
-            },
-            AsrTimingToken {
-                text: "yesterday".into(),
-                start_ms: 2300,
-                end_ms: 3000,
-            },
-            // "ja" appears 50 seconds later (simulating poor ASR timing for non-English)
-            AsrTimingToken {
-                text: "ja".into(),
-                start_ms: 50000,
-                end_ms: 50500,
-            },
-            AsrTimingToken {
-                text: "and".into(),
-                start_ms: 5000,
-                end_ms: 5300,
-            },
-            AsrTimingToken {
-                text: "bought".into(),
-                start_ms: 5400,
-                end_ms: 5800,
-            },
-            AsrTimingToken {
-                text: "some".into(),
-                start_ms: 5900,
-                end_ms: 6200,
-            },
-            AsrTimingToken {
-                text: "groceries".into(),
-                start_ms: 6300,
-                end_ms: 7000,
-            },
-        ];
-
-        let result = TwoPassOverlapUtr::new().inject(
-            &mut chat,
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-        );
-
-        // The fallback should have kicked in: global can match "ja" at 50000ms,
-        // while pass 2 can't find "ja" in the predecessor window (100-3000ms ± buffer).
-        // With best-of-both, all 3 utterances should be timed.
-        println!(
-            "injected={} skipped={} unmatched={}",
-            result.injected, result.skipped, result.unmatched
-        );
-        assert_eq!(
-            result.unmatched, 0,
-            "best-of-both should fall back to global and time all utterances"
-        );
-        assert_eq!(result.injected, 3);
-    }
-
     /// The overlap pass never matches a token the first pass gave another
     /// utterance: PAR's `yeah` is the only one recognized, so INV's
     /// overlapping `yeah` stays untimed instead of being timed from PAR's
     /// word (2026-11-12 review).
+    /// Guards: A `+<` utterance is never timed from a token the first pass already gave another speaker, so INV's `yeah` stays untimed instead of copying PAR's.
+    /// Kind: policy
+    /// Not a type: `ClaimedTokens` forces the overlap search to take the first pass's ledger, but whether `claimed_tokens()` lists the right token and whether the window filter honours it are runtime set operations over provider tokens.
+    /// State: Five parsed utterances (overlap density under the default threshold, so pass 1 really excludes INV) and fixed ASR tokens; no audio or worker.
+    /// Concurrency: none
     #[test]
     fn the_overlap_pass_never_reuses_a_token_the_first_pass_gave_another_speaker() {
         use talkbank_parser::TreeSitterParser;
@@ -1453,7 +1355,10 @@ mod tests {
 @End
 ";
         let parser = TreeSitterParser::new().unwrap();
-        let mut chat = parser.parse_chat_file(chat_text).expect_built();
+        let mut chat =
+            talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat_text))
+                .expect("fixture parses without errors")
+                .into_document();
         // One `yeah` is recognized, inside PAR's first turn: PAR's own.
         let tokens = make_asr_tokens(&[
             ("I", 100, 300),
@@ -1481,7 +1386,7 @@ mod tests {
         );
 
         let bullets: Vec<Option<(u64, u64)>> = chat
-            .lines
+            .lines()
             .iter()
             .filter_map(|line| match line {
                 Line::Utterance(utterance) => Some(
@@ -1506,6 +1411,11 @@ mod tests {
     /// Two `+<` utterances in one window never share a token: INV's
     /// recovery claims the one recognized `yeah`, so MOT's `yeah` stays
     /// untimed instead of carrying INV's timing (2026-11-12 review 1.2).
+    /// Guards: When two `+<` utterances compete for one recognized token, the first recovery claims it and the second stays untimed instead of carrying the same timing.
+    /// Kind: policy
+    /// Not a type: The ledger grows only through `ClaimedTokens::claim`, yet the order recoveries claim in and the window's exclusion of held tokens are runtime choices over one token stream.
+    /// State: Six parsed utterances with two overlapping backchannels and a single recognized `yeah` among fixed tokens.
+    /// Concurrency: none
     #[test]
     fn two_overlap_recoveries_never_share_a_token() {
         use talkbank_parser::TreeSitterParser;
@@ -1528,7 +1438,10 @@ mod tests {
 @End
 ";
         let parser = TreeSitterParser::new().unwrap();
-        let mut chat = parser.parse_chat_file(chat_text).expect_built();
+        let mut chat =
+            talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat_text))
+                .expect("fixture parses without errors")
+                .into_document();
         let tokens = make_asr_tokens(&[
             ("I", 100, 300),
             ("went", 400, 800),
@@ -1555,7 +1468,7 @@ mod tests {
         );
 
         let bullets: Vec<Option<(u64, u64)>> = chat
-            .lines
+            .lines()
             .iter()
             .filter_map(|line| match line {
                 Line::Utterance(utterance) => Some(
@@ -1578,6 +1491,11 @@ mod tests {
     /// 1000 and 8000) bounds nothing: the untimed turn after it is still
     /// projected where its words were recognized. Its end used to become the
     /// floor of every later hint, leaving nothing to project into.
+    /// Guards: A transcript bullet contradicting its neighbours (90000 between 1000 and 8000) does not become the floor for later hints, so the next untimed turn is still projected where its words were heard.
+    /// Kind: policy
+    /// Not a type: Authored bullets can be out of order in parseable CHAT; deciding which of them bound a hint is a choice over that external data, not a shape a type can refuse.
+    /// State: Four parsed utterances, three carrying authored bullets, and fixed tokens; the strategy runs in memory.
+    /// Concurrency: none
     #[test]
     fn an_out_of_order_bullet_does_not_block_later_hints() {
         use talkbank_parser::TreeSitterParser;
@@ -1596,7 +1514,10 @@ mod tests {
 @End
 ";
         let parser = TreeSitterParser::new().unwrap();
-        let mut chat = parser.parse_chat_file(chat_text).expect_built();
+        let mut chat =
+            talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat_text))
+                .expect("fixture parses without errors")
+                .into_document();
         let tokens = make_asr_tokens(&[
             ("I", 1000, 1200),
             ("went", 1300, 1500),
@@ -1619,7 +1540,7 @@ mod tests {
         );
 
         let third = chat
-            .lines
+            .lines()
             .iter()
             .filter_map(|line| match line {
                 Line::Utterance(utterance) => Some(utterance),
@@ -1641,116 +1562,13 @@ mod tests {
         );
     }
 
-    /// When grouping context is provided and two-pass creates fewer FA groups
-    /// than global (the wider-window regression), the fallback should use
-    /// global results even if two-pass timed more utterances.
-    #[test]
-    fn test_grouping_fallback_prefers_more_groups() {
-        // Construct a scenario where two-pass changes bullet placement enough
-        // to merge FA groups. We use a file with a +< backchannel between two
-        // main-speaker utterances. The ASR tokens are positioned so two-pass
-        // recovers the +< at a different time window than global would.
-        let chat_text = "\
-@UTF8
-@Begin
-@Languages:\teng
-@Participants:\tPAR Participant, INV Investigator
-@ID:\teng|test|PAR|||||Participant|||
-@ID:\teng|test|INV|||||Investigator|||
-@Media:\ttest, audio
-*PAR:\tI went to the store yesterday .
-*INV:\t+< ja .
-*PAR:\tand bought some groceries .
-@End
-";
-        let parser = TreeSitterParser::new().unwrap();
-        let mut chat = parser.parse_chat_file(chat_text).expect_built();
-
-        // ASR tokens: "ja" far from predecessor → two-pass can't find it,
-        // global can. This means two-pass leaves "ja" untimed, which changes
-        // estimated boundaries and could create fewer groups.
-        let tokens = vec![
-            AsrTimingToken {
-                text: "I".into(),
-                start_ms: 100,
-                end_ms: 300,
-            },
-            AsrTimingToken {
-                text: "went".into(),
-                start_ms: 400,
-                end_ms: 800,
-            },
-            AsrTimingToken {
-                text: "to".into(),
-                start_ms: 900,
-                end_ms: 1100,
-            },
-            AsrTimingToken {
-                text: "the".into(),
-                start_ms: 1200,
-                end_ms: 1400,
-            },
-            AsrTimingToken {
-                text: "store".into(),
-                start_ms: 1500,
-                end_ms: 2000,
-            },
-            AsrTimingToken {
-                text: "yesterday".into(),
-                start_ms: 2300,
-                end_ms: 3000,
-            },
-            // "ja" at 50s: too far for two-pass windowed recovery
-            AsrTimingToken {
-                text: "ja".into(),
-                start_ms: 50000,
-                end_ms: 50500,
-            },
-            AsrTimingToken {
-                text: "and".into(),
-                start_ms: 5000,
-                end_ms: 5300,
-            },
-            AsrTimingToken {
-                text: "bought".into(),
-                start_ms: 5400,
-                end_ms: 5800,
-            },
-            AsrTimingToken {
-                text: "some".into(),
-                start_ms: 5900,
-                end_ms: 6200,
-            },
-            AsrTimingToken {
-                text: "groceries".into(),
-                start_ms: 6300,
-                end_ms: 7000,
-            },
-        ];
-
-        // With grouping context: the recording covers the full range,
-        // aggregation_target is small enough to create multiple groups when
-        // all utterances are timed.
-        let strategy = TwoPassOverlapUtr::with_grouping_context(
-            sixty_second_recording(),
-            crate::options::FaEngineName::Wave2Vec.aggregation_target(),
-        );
-        let result = strategy.inject(
-            &mut chat,
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-        );
-
-        // Global should be preferred because it can time "ja" (creating
-        // tighter groups), while two-pass leaves it untimed (wider groups).
-        assert_eq!(
-            result.unmatched, 0,
-            "grouping fallback should choose global which times all utterances"
-        );
-        assert_eq!(result.injected, 3);
-    }
-
     /// When two-pass creates equal or more FA groups than global, two-pass
     /// should be preferred (better backchannel placement).
+    /// Guards: With grouping context and equal FA group counts, best-of-both keeps the two-pass result, whose evidence records the excluded overlap and its 1800-2200 recovery with no stale unmatched decision.
+    /// Kind: policy
+    /// Not a type: Selection compares runtime group and timed-utterance counts of two candidate documents; the `prefer_two_pass` boolean is the policy under test (a verdict enum is recorded as a finding).
+    /// State: Three parsed utterances, a declared 60-second recording and fixed tokens, with exclusion density raised to MAX so pass 1 really excludes the backchannel.
+    /// Concurrency: none
     #[test]
     fn test_grouping_keeps_two_pass_when_groups_equal_or_better() {
         let chat_text = "\
@@ -1767,7 +1585,10 @@ mod tests {
 @End
 ";
         let parser = TreeSitterParser::new().unwrap();
-        let mut chat = parser.parse_chat_file(chat_text).expect_built();
+        let mut chat =
+            talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat_text))
+                .expect("fixture parses without errors")
+                .into_document();
 
         // "mhm" close to predecessor → two-pass windowed recovery succeeds.
         // Both strategies should create the same groups.

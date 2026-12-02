@@ -277,6 +277,120 @@ async fn e2e_noalign_file_passthrough() {
     );
 }
 
+/// Guards: Both transcript-only routes publish exact CHAT receipts with an unavailable worker, and forcing fresh alignment requires that worker.
+/// Kind: journey
+/// Not a type: Selecting the local route leaves no engine identity to carry. The success response and independently published debug artifact still depend on real dispatch and filesystem effects.
+/// State: The live loopback runner has an isolated registry and missing interpreter. Two authored transcripts exercise publication and the same fully timed transcript exercises a forced rerun.
+/// Concurrency: This test owns its loopback listener and scratch paths and shuts the runner down after both jobs finish.
+#[tokio::test]
+async fn align_without_recordings_runs_with_no_worker_interpreter() {
+    const COMPLETE_WOR: &str = "\
+@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n\
+@ID:\teng|test|PAR|||||Participant|||\n@Media:\trefresh, audio\n\
+*PAR:\thello world . \u{15}0_600\u{15}\n\
+%wor:\thello \u{15}0_200\u{15} world \u{15}300_550\u{15} .\n@End\n";
+    const PRESERVED: &str = "\
+@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@Options:\tNoAlign\n\
+@ID:\teng|test|PAR|||||Participant|||\n*PAR:\thello .\n@End\n";
+    let scratch = tempfile::tempdir().expect("test evidence directory");
+    let interpreter = scratch.path().join("unavailable-python");
+    let server = cli_common::start_live_server(interpreter.to_str().unwrap(), Vec::new())
+        .await
+        .expect("start managed runner with a private worker registry");
+    let options = CommandOptions::Align(batchalign::options::AlignOptions {
+        common: CommonOptions {
+            debug_dir: Some(scratch.path().to_path_buf()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let client = reqwest::Client::new();
+    let (info, results) = run_job_to_completion(
+        &client,
+        server.base_url(),
+        ReleasedCommand::Align,
+        "per-file",
+        vec![
+            FilePayload {
+                filename: "refresh.cha".into(),
+                content: COMPLETE_WOR.into(),
+            },
+            FilePayload {
+                filename: "preserve.cha".into(),
+                content: PRESERVED.into(),
+            },
+        ],
+        options,
+    )
+    .await;
+    let (forced, forced_results) = run_job_to_completion(
+        &client,
+        server.base_url(),
+        ReleasedCommand::Align,
+        "per-file",
+        vec![FilePayload {
+            filename: "refresh.cha".into(),
+            content: COMPLETE_WOR.into(),
+        }],
+        CommandOptions::Align(batchalign::options::AlignOptions {
+            common: CommonOptions {
+                override_media_cache: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    )
+    .await;
+    server.shutdown().await;
+    assert_eq!(forced.status, JobStatus::Failed, "{forced_results:?}");
+    let forced_error = forced_results[0].error.as_ref().expect("worker refusal");
+    assert!(
+        forced_error.contains("unavailable-python"),
+        "{forced_error}"
+    );
+    assert_eq!(info.status, JobStatus::Completed, "{results:?}");
+    assert_eq!(results.len(), 2);
+    let result = |filename: &str| {
+        let file = results
+            .iter()
+            .find(|file| file.filename == filename)
+            .unwrap();
+        assert!(file.error.is_none(), "{file:?}");
+        file.content.as_text().expect("align produced CHAT")
+    };
+    let preserved = result("preserve.cha");
+    assert_eq!(preserved, PRESERVED);
+    let refreshed = result("refresh.cha");
+    assert!(
+        refreshed.contains("timing=refreshed_from_wor"),
+        "{refreshed}"
+    );
+    assert!(!refreshed.contains("fa="), "{refreshed}");
+
+    for (stem, written) in [("refresh", refreshed), ("preserve", preserved)] {
+        let evidence: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(scratch.path().join(format!("{stem}_fa_evidence.json"))).unwrap(),
+        )
+        .unwrap();
+        assert!(evidence.get("engine_version").is_none(), "{evidence}");
+        let companion =
+            std::fs::read(scratch.path().join(format!("{stem}_fa_output.cha"))).unwrap();
+        assert_eq!(companion, written.as_bytes());
+        assert_eq!(
+            evidence["written_timing"]["chat_blake3"],
+            blake3::hash(&companion).to_hex().as_str()
+        );
+        if stem == "preserve" {
+            let timing = &evidence["written_timing"];
+            assert_eq!(timing["input_chat_blake3"], timing["chat_blake3"]);
+            assert_eq!(
+                timing["utterances"][0].get("wor"),
+                Some(&serde_json::Value::Null)
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Options propagation
 // ---------------------------------------------------------------------------

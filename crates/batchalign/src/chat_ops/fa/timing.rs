@@ -105,6 +105,7 @@ pub enum SpanFault {
 pub struct WordSpan {
     start: RecordedInstant,
     end: RecordedInstant,
+    decoded_limit: Option<super::coordinates::DecodedTerminalEnd>,
 }
 
 impl WordSpan {
@@ -114,9 +115,17 @@ impl WordSpan {
     /// forget and no caller can re-implement the check. Both faults are
     /// returned rather than corrected, because correcting either one invents a
     /// number.
-    fn between(start: RecordedInstant, end: RecordedInstant) -> Result<Self, SpanFault> {
+    fn between(
+        start: RecordedInstant,
+        end: RecordedInstant,
+        decoded_limit: Option<super::coordinates::DecodedTerminalEnd>,
+    ) -> Result<Self, SpanFault> {
         match end.at().cmp(&start.at()) {
-            std::cmp::Ordering::Greater => Ok(Self { start, end }),
+            std::cmp::Ordering::Greater => Ok(Self {
+                start,
+                end,
+                decoded_limit,
+            }),
             std::cmp::Ordering::Equal => Err(SpanFault::NoExtent { at: start.at() }),
             std::cmp::Ordering::Less => Err(SpanFault::Inverted {
                 start: start.at(),
@@ -130,7 +139,7 @@ impl WordSpan {
     /// The strongest span available: a word-interval engine reported where the
     /// word began and where it ended, and both survived containment.
     pub fn measured(start: RecordedInstant, end: RecordedInstant) -> Result<Self, SpanFault> {
-        Self::between(start, end)
+        Self::between(start, end, None)
     }
 
     /// The end taken from the NEXT word's onset.
@@ -150,7 +159,7 @@ impl WordSpan {
         next_onset: &RecordedInstant,
     ) -> Result<Self, SpanFault> {
         let end = next_onset.relabelled(Origin::DerivedFromNextOnset);
-        Self::between(start, end)
+        Self::between(start, end, None)
     }
 
     /// No successor exists, so a duration is ASSUMED.
@@ -170,15 +179,28 @@ impl WordSpan {
         assumed: Ms,
         window: &super::coordinates::FaWindow,
     ) -> Result<Clamped<Self>, SpanFault> {
-        let proposed = FileMs::new(start.at().get() + assumed.0);
-        let clamped_end = window.clamp_derived_end(proposed, Origin::FallbackDuration { assumed });
+        Self::end_assumed_in(
+            start,
+            assumed,
+            super::coordinates::FaProjectionWindow::nominal(*window),
+        )
+    }
+
+    pub(super) fn end_assumed_in(
+        start: RecordedInstant,
+        assumed: Ms,
+        window: super::coordinates::FaProjectionWindow,
+    ) -> Result<Clamped<Self>, SpanFault> {
+        let proposed = FileMs::new(start.at().get().saturating_add(assumed.0));
+        let clamped_end = window.place_assumed_end(proposed, assumed);
         match clamped_end {
-            Clamped::AsGiven(end) => Self::between(start, end).map(Clamped::AsGiven),
+            Clamped::AsGiven(end) => {
+                Self::between(start, end, window.decoded_end()).map(Clamped::AsGiven)
+            }
             // The overshoot rides on `bound`'s own origin, so forwarding the
             // span is all this arm has to do.
-            Clamped::ClampedTo { bound } => {
-                Self::between(start, bound).map(|span| Clamped::ClampedTo { bound: span })
-            }
+            Clamped::ClampedTo { bound } => Self::between(start, bound, window.decoded_end())
+                .map(|span| Clamped::ClampedTo { bound: span }),
         }
     }
 
@@ -208,6 +230,23 @@ impl WordSpan {
     #[must_use]
     pub fn into_parts(self) -> (RecordedInstant, RecordedInstant) {
         (self.start, self.end)
+    }
+
+    /// Transfer the positive extent, both origins and the terminal bound
+    /// already admitted by the span. Attribution may wrap the origins.
+    pub(super) fn into_timing(self, attribute: impl Fn(Origin) -> Origin) -> super::WordTiming {
+        let (start, start_origin) = self.start.into_parts();
+        let (end, end_origin) = self.end.into_parts();
+        super::WordTiming {
+            span: super::TimeSpan::new(start.get(), end.get()),
+            request_bounds: super::WordRequestBounds::from_limits(
+                None,
+                self.decoded_limit.map(super::RequestEndLimit::Decoded),
+            ),
+            model_score: None,
+            start_origin: attribute(start_origin),
+            end_origin: attribute(end_origin),
+        }
     }
 }
 

@@ -250,11 +250,12 @@ pub fn rescue_narrow_bullets(
         };
 
         // Apply the expansion.
-        let Some(Line::Utterance(utt)) = chat_file.lines.as_mut_slice().get_mut(obs.line_idx)
+        let Some(Line::Utterance(utt)) = chat_file.lines_mut().as_mut_slice().get_mut(obs.line_idx)
         else {
             continue;
         };
         let Some(bullet) = utt
+            .edit_tiers()
             .main
             .content
             .bullet
@@ -378,7 +379,7 @@ fn collect_rescue_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
 
     /// Build a small CHAT file with three utterances. The middle one has a
     /// 22-word main tier compressed into a 380 ms bullet, exactly the
@@ -401,9 +402,10 @@ mod tests {
 
     fn parse_chat(source: &str) -> ChatFile {
         let parser = TreeSitterParser::new().expect("parser construct");
-        let (file, errors) = parse_lenient(&parser, source);
-        assert!(errors.is_empty(), "parse errors: {errors:?}");
-        file
+        talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+            parser.parse_chat_file(source),
+        )
+        .into_document()
     }
 
     fn nth_utterance_bullet(file: &ChatFile, n: usize) -> (u64, u64) {

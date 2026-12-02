@@ -40,7 +40,7 @@ pub fn provenance_for_ud_word(ud: &UdWord) -> Result<ChunkProvenance, MappingErr
 /// relation the model gave it, so its `%gra` is unchanged.
 pub fn map_ud_word_item(ud: &UdWord, ctx: &MappingContext) -> Result<MappedItem, MappingError> {
     let mor = match TagMarker::classify(ud) {
-        Classified::Marker(marker) => marker.mor(ctx),
+        Classified::Marker(marker) => marker.mor(ctx)?,
         Classified::Lexical(word) => map_ud_mor_word(word, ctx)?,
     };
     Ok(MappedItem::word(mor, provenance_for_ud_word(ud)?))
@@ -73,5 +73,18 @@ pub fn assemble_mors(
                 Classified::Lexical(word) => word,
             };
             Ok(item.with_post_clitic(map_ud_mor_word(word, ctx)?, provenance_for_ud_word(comp)?))
+        })
+}
+
+/// The `%gra` position of a 1-based chunk number. Chunks are counted from 1,
+/// so only a count past `u32` is refused.
+pub(crate) fn chunk_position(
+    chunk: usize,
+) -> Result<talkbank_model::alignment::SemanticWordIndex1, MappingError> {
+    u32::try_from(chunk)
+        .ok()
+        .and_then(|value| talkbank_model::alignment::SemanticWordIndex1::new(value).ok())
+        .ok_or_else(|| MappingError::InvalidHeadReference {
+            details: format!("chunk {chunk} has no %gra position"),
         })
 }

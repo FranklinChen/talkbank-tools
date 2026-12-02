@@ -15,7 +15,7 @@ fn transcript(body: &str) -> talkbank_model::model::ChatFile {
 }
 
 fn bullets(chat: &talkbank_model::model::ChatFile) -> Vec<Option<(u64, u64)>> {
-    chat.lines
+    chat.lines()
         .iter()
         .filter_map(|line| match line {
             Line::Utterance(utterance) => Some(
@@ -124,6 +124,11 @@ fn a_diary_note_is_not_untimed_work() {
 /// utterance, which keeps the timing the aligner measured. Before, the note's
 /// bullet was restored at imposition, ahead of monotonicity, which then cut
 /// the spoken utterance back to the note's end and stripped it.
+/// Guards: Under keep and keep-exact, a `[+ diary]` note's given 2500_6000 is written back exactly while the spoken utterance after it keeps its measured start instead of being cut back to the note's end and stripped.
+/// Kind: policy
+/// Not a type: RecordingPresence already separates the note from speech; whether its kept bullet is restored before or after ordering is a phase choice observed only in the final bullets.
+/// State: none
+/// Concurrency: none
 #[test]
 fn a_kept_diary_bullet_is_restored_after_ordering_and_orders_nothing() {
     let input = parse_chat(&two_speaker_transcript(
@@ -132,14 +137,16 @@ fn a_kept_diary_bullet_is_restored_after_ordering_and_orders_nothing() {
          *CHI:\tcome here .\n",
     ));
     for policy in [MainBulletPolicy::KeepGiven, MainBulletPolicy::KeepExact] {
-        let keep = bound_projection(&input, EndOverlapPolicy::ClampAllAdjacent, policy);
-        // As input admission leaves the working model.
-        let mut chat = input.clone();
-        crate::chat_ops::fa::strip_off_record_timing(&mut chat);
+        // The given file. `exact` keeps an unbulleted utterance unbulleted,
+        // so under it the spoken one gets a bullet of its own and both
+        // policies time it.
+        let mut given = input.clone();
         if let MainBulletPolicy::KeepExact = policy {
-            // `exact` keeps an unbulleted utterance unbulleted: give the
-            // spoken one a bullet of its own so both policies time it.
-            get_test_utterance(&mut chat, 2).main.content.bullet = Some(
+            get_test_utterance(&mut given, 2)
+                .edit_tiers()
+                .main
+                .content
+                .bullet = Some(
                 talkbank_model::model::Bullet::new(
                     talkbank_model::Location::Unlocated,
                     3_400,
@@ -148,20 +155,10 @@ fn a_kept_diary_bullet_is_restored_after_ordering_and_orders_nothing() {
                 .into(),
             );
         }
-        let keep = if let MainBulletPolicy::KeepExact = policy {
-            let mut given = input.clone();
-            get_test_utterance(&mut given, 2).main.content.bullet = Some(
-                talkbank_model::model::Bullet::new(
-                    talkbank_model::Location::Unlocated,
-                    3_400,
-                    4_600,
-                )
-                .into(),
-            );
-            bound_projection(&given, EndOverlapPolicy::ClampAllAdjacent, policy)
-        } else {
-            keep
-        };
+        let keep = bound_projection(&given, EndOverlapPolicy::ClampAllAdjacent, policy);
+        // As input admission leaves the working model.
+        let mut chat = given;
+        crate::chat_ops::fa::strip_off_record_timing(&mut chat);
         align_one_group(
             &mut chat,
             keep,

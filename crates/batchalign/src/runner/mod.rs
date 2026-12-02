@@ -26,6 +26,8 @@ pub(crate) use dispatch::{
     AbandonedPartialAttempt, CompletedRecognition, UtrRecognitionRoute, UtrTokenConversion,
 };
 #[cfg(test)]
+pub(crate) use dispatch::{FileOutput, write_primary_output_artifact};
+#[cfg(test)]
 pub(crate) use dispatch::{
     PreparedRecognition, convert_utr_for_test, prepare_after_partial_failure_for_test,
 };

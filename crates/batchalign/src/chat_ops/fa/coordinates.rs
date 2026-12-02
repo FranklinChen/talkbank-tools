@@ -564,28 +564,6 @@ impl FaWindow {
         self.end.since(self.start)
     }
 
-    /// Bound a derived end to the audio supplied, retaining both the
-    /// assumption and the adjustment. Engine measurements still use
-    /// `to_file`, which refuses an out-of-window report instead of clamping.
-    pub(super) fn clamp_derived_end(&self, at: FileMs, origin: Origin) -> Clamped<RecordedInstant> {
-        if at <= self.end {
-            self.recording.clamp(at, origin)
-        } else {
-            Clamped::ClampedTo {
-                bound: RecordedInstant {
-                    at: self.end,
-                    recording: self.recording,
-                    origin: Origin::ClampedTo {
-                        bound: ClampBound::RequestEnd,
-                        was: Box::new(origin),
-                        original: at,
-                        overshoot: at.since(self.end),
-                    },
-                },
-            }
-        }
-    }
-
     /// THE transition from engine coordinates into file coordinates.
     ///
     /// This is the single place where a window-relative time becomes a
@@ -593,10 +571,9 @@ impl FaWindow {
     /// unforgettable: there is no other constructor, so every engine report in
     /// the codebase passes through this check.
     ///
-    /// A report beyond the window's own end is refused rather than clamped. The
-    /// engine was given exactly this audio; a time past its end is not a
-    /// measurement that needs trimming, it is evidence that the engine did not
-    /// align, and the honest result is no timing for that word.
+    /// A report beyond the nominal window is refused. Actual PCM can finish
+    /// early, so this check proves nominal request containment. The decoded
+    /// bound has separate authority over an assumed terminal duration.
     pub fn to_file(
         &self,
         reported: WindowMs,
@@ -627,6 +604,120 @@ impl FaWindow {
                     window_len,
                     exceeds_by,
                 }),
+            }
+        }
+    }
+}
+
+/// A replayable rounded decoded length, relative to the nominal request.
+/// It must be bound to that request before it can constrain a projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(crate) struct DecodedTerminalOffset(std::num::NonZeroU64);
+
+/// A whole-millisecond decoded end that can constrain a terminal assumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(super) struct DecodedTerminalEnd(FileMs);
+
+impl DecodedTerminalEnd {
+    pub(super) const fn at(self) -> FileMs {
+        self.0
+    }
+
+    /// Read an older derived cache's bound from its applied-clamp origin.
+    pub(super) fn from_stored_clamp(original: FileMs, overshoot: Ms) -> Option<Self> {
+        original
+            .get()
+            .checked_sub(overshoot.0)
+            .map(|at| Self(FileMs::new(at)))
+    }
+}
+
+/// The nominal window admits worker reports. A separately admitted decode
+/// limit may tighten only the terminal duration invented by the projector.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FaProjectionWindow {
+    nominal: FaWindow,
+    terminal: TerminalAssumptionBound,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TerminalAssumptionBound {
+    Nominal,
+    Decoded {
+        end: DecodedTerminalEnd,
+        offset: DecodedTerminalOffset,
+    },
+}
+
+impl FaProjectionWindow {
+    pub(crate) const fn nominal(window: FaWindow) -> Self {
+        Self {
+            nominal: window,
+            terminal: TerminalAssumptionBound::Nominal,
+        }
+    }
+
+    pub(crate) const fn request(self) -> FaWindow {
+        self.nominal
+    }
+
+    pub(crate) fn from_decoded_length(window: FaWindow, rounded: Ms) -> Self {
+        std::num::NonZeroU64::new(rounded.0)
+            .and_then(|offset| Self::with_decoded_offset(window, DecodedTerminalOffset(offset)))
+            .unwrap_or_else(|| Self::nominal(window))
+    }
+
+    pub(crate) fn with_decoded_offset(
+        window: FaWindow,
+        offset: DecodedTerminalOffset,
+    ) -> Option<Self> {
+        (offset.0.get() < window.len().0).then(|| Self {
+            nominal: window,
+            terminal: TerminalAssumptionBound::Decoded {
+                end: DecodedTerminalEnd(FileMs::new(window.audio_start().get() + offset.0.get())),
+                offset,
+            },
+        })
+    }
+
+    pub(crate) const fn decoded_offset(self) -> Option<DecodedTerminalOffset> {
+        match self.terminal {
+            TerminalAssumptionBound::Nominal => None,
+            TerminalAssumptionBound::Decoded { offset, .. } => Some(offset),
+        }
+    }
+
+    pub(super) const fn decoded_end(self) -> Option<DecodedTerminalEnd> {
+        match self.terminal {
+            TerminalAssumptionBound::Nominal => None,
+            TerminalAssumptionBound::Decoded { end, .. } => Some(end),
+        }
+    }
+
+    /// Only an assumed duration enters this transition. Every engine report
+    /// still passes through the nominal window's `to_file`.
+    pub(super) fn place_assumed_end(self, at: FileMs, assumed: Ms) -> Clamped<RecordedInstant> {
+        let (end, bound) = match self.terminal {
+            TerminalAssumptionBound::Nominal => (self.nominal.end(), ClampBound::RequestEnd),
+            TerminalAssumptionBound::Decoded { end, .. } => (end.at(), ClampBound::DecodedPcmEnd),
+        };
+        let origin = Origin::FallbackDuration { assumed };
+        if at <= end {
+            self.nominal.recording.clamp(at, origin)
+        } else {
+            Clamped::ClampedTo {
+                bound: RecordedInstant {
+                    at: end,
+                    recording: self.nominal.recording,
+                    origin: Origin::ClampedTo {
+                        bound,
+                        was: Box::new(origin),
+                        original: at,
+                        overshoot: at.since(end),
+                    },
+                },
             }
         }
     }

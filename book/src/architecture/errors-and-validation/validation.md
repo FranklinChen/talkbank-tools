@@ -14,10 +14,10 @@ For CHAT error codes, sinks and severity, see
 
 ## Validity Levels
 
-Legacy `ValidityLevel` checks describe narrower workflow prerequisites. They
-are not a certificate of complete CHAT validity and are not a substitute for
-Chatter's checked document admission. In particular, a recovered AST or a
-successful `parse_lenient` call does not authorize downstream semantic work.
+Chatter 0.35 removed the narrower workflow checks (`ValidityLevel`) and the
+lenient parse. Chatter's checked document admission is the only route to
+downstream semantic work; a recovered AST is read-only and authorizes
+nothing.
 
 Morphotag admits the document under its replacement-tier policy, so tiers it
 will replace are distinguished from content it must preserve. Its

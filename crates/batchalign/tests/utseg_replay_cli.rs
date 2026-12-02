@@ -16,8 +16,7 @@ use std::collections::HashMap;
 
 use crate::cli_common;
 
-use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
-use batchalign_transform::serialize::to_chat_string;
+use batchalign_transform::parse::TreeSitterParser;
 use batchalign_transform::utseg::apply_utseg_results;
 use cli_common::CliHarness;
 
@@ -48,15 +47,21 @@ fn evidence_json(assignments: &[usize]) -> String {
 /// The document a run applying `assignments` to `INPUT` would have written.
 fn retained_output(assignments: Vec<usize>) -> String {
     let parser = TreeSitterParser::new().expect("CHAT grammar");
-    let (mut chat, errors) = parse_lenient(&parser, INPUT);
-    assert!(errors.is_empty(), "fixture must parse cleanly");
+    // The admission the replay applies to its segmentation input.
+    let admitted = batchalign_transform::parse_source_with_parser(&parser, INPUT)
+        .admit(
+            talkbank_model::model::TranscriptName::for_path(std::path::Path::new("input.cha")),
+            &talkbank_model::NullErrorSink,
+        )
+        .expect("fixture is valid CHAT")
+        .into_valid_file();
     let mut map = HashMap::new();
     map.insert(
         0,
         batchalign_types::segmentation::UtteranceSegmentation::unstated(assignments),
     );
-    apply_utseg_results(&mut chat, &map).expect("admitted replay partition");
-    to_chat_string(&chat)
+    let (chat, _) = apply_utseg_results(admitted, &map).expect("admitted replay partition");
+    chat.unvalidated_text().into_unvalidated_string()
 }
 
 /// Write the three artifacts of one retained run into `harness`.

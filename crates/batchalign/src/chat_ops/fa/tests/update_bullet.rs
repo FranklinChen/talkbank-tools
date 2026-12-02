@@ -4,11 +4,15 @@
 
 use super::*;
 
-use crate::chat_ops::fa::injection::InjectedTimings;
 use talkbank_model::UtteranceIdx;
 use talkbank_model::model::{Line, UtteranceContent, WriteChat};
 use talkbank_parser::TreeSitterParser;
 
+/// Guards: Compatibility projection preserves the submitted start that covers an untimed leading filler.
+/// Kind: transcript
+/// Not a type: The amount of earlier coverage depends on the actual submitted edge and the first settled word.
+/// State: Authored CHAT with a leading filler and model-free timings produces a concrete main bullet.
+/// Concurrency: Uses its own parsed model and fixed timing population.
 #[test]
 fn test_update_utterance_bullet_preserves_start_with_leading_fillers() {
     let input = include_str!("../../../../../../test-fixtures/fa_pretimed_with_fillers.cha");
@@ -33,15 +37,11 @@ fn test_update_utterance_bullet_preserves_start_with_leading_fillers() {
         WordTiming::fixture(42582, 42782),
         WordTiming::fixture(42782, 42983),
     ];
-    let mut offset = 0;
-    inject_timings_for_utterance(utt, &timings, &mut offset);
-
-    let utt = get_test_utterance(&mut chat, 0);
-    let injected = InjectedTimings::from_transcript(utt);
-    postprocess_utterance_timings(
+    project_fixture_timings(
         utt,
+        &timings,
         WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
-        &injected,
+        ExistingWorBoundaryPolicy::Preserve,
     );
     update_utterance_bullet(utt);
 
@@ -64,6 +64,11 @@ fn test_update_utterance_bullet_preserves_start_with_leading_fillers() {
     );
 }
 
+/// Guards: Compatibility projection retains trailing gesture coverage beyond the last timed word.
+/// Kind: transcript
+/// Not a type: The gesture and the last model endpoint can occupy different parts of the source bullet's span.
+/// State: A parsed utterance with a gesture receives concrete word timings and publishes its main bullet.
+/// Concurrency: The transcript and timings are test-owned.
 #[test]
 fn test_update_utterance_bullet_preserves_end_with_trailing_gesture() {
     let input = include_str!("../../../../../../test-fixtures/fa_pretimed_trailing_gesture.cha");
@@ -89,15 +94,11 @@ fn test_update_utterance_bullet_preserves_end_with_trailing_gesture() {
         WordTiming::fixture(54637, 55718),
         WordTiming::fixture(55718, 55898),
     ];
-    let mut offset = 0;
-    inject_timings_for_utterance(utt, &timings, &mut offset);
-
-    let utt = get_test_utterance(&mut chat, 0);
-    let injected = InjectedTimings::from_transcript(utt);
-    postprocess_utterance_timings(
+    project_fixture_timings(
         utt,
+        &timings,
         WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
-        &injected,
+        ExistingWorBoundaryPolicy::Preserve,
     );
     update_utterance_bullet(utt);
 
@@ -118,36 +119,6 @@ fn test_update_utterance_bullet_preserves_end_with_trailing_gesture() {
         "Bullet end must be preserved from original (covers trailing gesture), got {}",
         bullet.timing.end_ms,
     );
-}
-
-#[test]
-fn test_update_utterance_bullet_sets_new_bullet_when_none_existed() {
-    let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n@Media:\ttest, audio\n*CHI:\thello world .\n@End\n";
-    let mut chat = parse_chat(input);
-    let utt = get_test_utterance(&mut chat, 0);
-
-    // No pre-existing bullet
-    assert!(utt.main.content.bullet.is_none());
-
-    let timings = vec![
-        WordTiming::fixture(100, 500),
-        WordTiming::fixture(600, 1000),
-    ];
-    let mut offset = 0;
-    inject_timings_for_utterance(utt, &timings, &mut offset);
-
-    let utt = get_test_utterance(&mut chat, 0);
-    update_utterance_bullet(utt);
-
-    let bullet = utt
-        .main
-        .content
-        .bullet
-        .as_ref()
-        .and_then(talkbank_model::BulletState::as_parsed)
-        .unwrap();
-    assert_eq!(bullet.timing.start_ms, 100);
-    assert_eq!(bullet.timing.end_ms, 1000);
 }
 
 #[test]
@@ -211,6 +182,11 @@ fn test_apply_fa_results_preserves_pretimed_bullet() {
     );
 }
 
+/// Guards: Updating a revisable main bullet expands it to cover the observed inline word hull.
+/// Kind: policy
+/// Not a type: The relative geometry of the existing main bullet and the observed words is discovered in the parsed transcript.
+/// State: Projects authored intervals onto words before running the compatibility update.
+/// Concurrency: No external state or shared resources.
 #[test]
 fn test_update_utterance_bullet_expands_when_words_exceed_original() {
     let input = include_str!("../../../../../../test-fixtures/fa_pretimed_with_fillers.cha");
@@ -224,11 +200,12 @@ fn test_update_utterance_bullet_expands_when_words_exceed_original() {
         WordTiming::fixture(38000, 43500),
         WordTiming::fixture(43500, 44000),
     ];
-    let mut offset = 0;
-    inject_timings_for_utterance(utt, &timings, &mut offset);
-
-    let utt = get_test_utterance(&mut chat, 0);
-    // Skip postprocess (it would clamp to utterance boundary), test update only
+    project_fixture_timings(
+        utt,
+        &timings,
+        WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
+        ExistingWorBoundaryPolicy::RebuildFromEvidence,
+    );
     update_utterance_bullet(utt);
 
     let bullet = utt
@@ -250,6 +227,11 @@ fn test_update_utterance_bullet_expands_when_words_exceed_original() {
     );
 }
 
+/// Guards: A long stale lead is dropped when a rerun has direct word timing and no remaining filler coverage.
+/// Kind: policy
+/// Not a type: The duration of the lead is compared to the actual first timed word at runtime.
+/// State: Uses an authored rerun with a prior word tier and exact fresh intervals.
+/// Concurrency: Owns its full model and timing state.
 #[test]
 fn test_update_utterance_bullet_discards_large_stale_start_on_rerun_without_leading_filler() {
     let input = "\
@@ -271,10 +253,12 @@ fn test_update_utterance_bullet_discards_large_stale_start_on_rerun_without_lead
         WordTiming::fixture(9643, 9783),
         WordTiming::fixture(9783, 9970),
     ];
-    let mut offset = 0;
-    inject_timings_for_utterance(utt, &timings, &mut offset);
-
-    let utt = get_test_utterance(&mut chat, 0);
+    project_fixture_timings(
+        utt,
+        &timings,
+        WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
+        ExistingWorBoundaryPolicy::RebuildFromEvidence,
+    );
     update_utterance_bullet(utt);
 
     let bullet = utt
@@ -296,6 +280,11 @@ fn test_update_utterance_bullet_discards_large_stale_start_on_rerun_without_lead
     );
 }
 
+/// Guards: A timed leading filler supplies its own boundary and cannot authorize an extra stale lead.
+/// Kind: policy
+/// Not a type: Whether the leading filler got a timing depends on the actual supplied answer.
+/// State: An authored filler, prior word tier and concrete model intervals determine the revised main bullet.
+/// Concurrency: Uses isolated parsed CHAT and no external inference.
 #[test]
 fn test_update_utterance_bullet_discards_large_stale_start_when_leading_filler_is_timed() {
     let input = "\
@@ -323,10 +312,12 @@ fn test_update_utterance_bullet_discards_large_stale_start_when_leading_filler_i
         WordTiming::fixture(10216, 10437),
         WordTiming::fixture(10437, 10590),
     ];
-    let mut offset = 0;
-    inject_timings_for_utterance(utt, &timings, &mut offset);
-
-    let utt = get_test_utterance(&mut chat, 0);
+    project_fixture_timings(
+        utt,
+        &timings,
+        WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
+        ExistingWorBoundaryPolicy::RebuildFromEvidence,
+    );
     update_utterance_bullet(utt);
 
     let bullet = utt

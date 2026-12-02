@@ -57,7 +57,7 @@ fn reply(call: usize, evidence: SpeakerInferenceEvidenceV2) -> SpeakerInferenceR
         TaskResultV2::SpeakerResult(SpeakerResultV2 { evidence }),
         crate::api::NonNegativeSeconds::try_from(0.01).expect("elapsed"),
     );
-    SpeakerInferenceReply::admit(response).expect("speaker reply admitted")
+    SpeakerInferenceReply::admit(response, None).expect("speaker reply admitted")
 }
 
 fn segment(speaker: &str) -> SpeakerSegmentV2 {

@@ -233,7 +233,7 @@ pub fn select_strategy(
     chat_file: &ChatFile,
     grouping_context: Option<GroupingContext>,
 ) -> Box<dyn UtrStrategy> {
-    let has_overlap = chat_file.lines.iter().any(|line| {
+    let has_overlap = chat_file.lines().iter().any(|line| {
         if let Line::Utterance(utt) = line {
             // Check for +< linker (explicit overlap marker)
             if super::overlaps_previous_utterance(utt) {
@@ -586,7 +586,7 @@ impl<'a> PreparedGlobalUtr<'a> {
             plan_global_utr_alignment_for(&census, tokens, match_mode, participation, control)?;
         let anchors = AnchorIndex::from_plan(&plan);
         let line_indices: Vec<_> = source
-            .lines
+            .lines()
             .iter()
             .enumerate()
             .filter_map(|(index, line)| matches!(line, Line::Utterance(_)).then_some(index))
@@ -655,7 +655,7 @@ impl<'a> PreparedGlobalUtr<'a> {
                         needs_review: bool|
          -> Option<batchalign_transform::decisions::DecisionRecord> {
             let line_idx = *utt_line_indices.get(utt_idx)?;
-            let Some(Line::Utterance(utt)) = chat_file.lines.get(line_idx) else {
+            let Some(Line::Utterance(utt)) = chat_file.lines().get(line_idx) else {
                 return None;
             };
             Some(batchalign_transform::decisions::DecisionRecord {
@@ -915,13 +915,13 @@ impl<'a> PreparedGlobalUtr<'a> {
 
         // Apply bullets to the actual ChatFile utterances
         let mut utt_idx = 0;
-        for line in &mut chat_file.lines {
+        for line in chat_file.lines_mut() {
             if let Line::Utterance(utt) = line {
                 if let Some(interval) = bullets_to_set[utt_idx] {
                     // Mark as a provisional UTR hint so that update_utterance_bullet
                     // (called after FA injection) overwrites this bullet with the
                     // FA word span instead of union-expanding from it.
-                    utt.main.content.bullet = Some(interval.into_hint().into());
+                    utt.edit_tiers().main.content.bullet = Some(interval.into_hint().into());
                     result.injected += 1;
                 }
                 utt_idx += 1;
@@ -965,7 +965,7 @@ pub(super) fn collect_utr_utterance_info(
     units: UtrLexicalUnits,
 ) -> Vec<UtrUtteranceInfo> {
     let mut utt_infos = Vec::new();
-    for line in &chat_file.lines {
+    for line in chat_file.lines() {
         if let Line::Utterance(utt) = line {
             // An utterance not in the recording keeps its place in the census
             // (ordinals are utterance indices) but offers recovery no word to
@@ -1817,7 +1817,7 @@ pub fn find_untimed_windows(
     // Collect bullet info for each utterance in order. One not in the
     // recording needs no timing and bounds no window: it is left out.
     let mut utt_bullets: Vec<Option<(u64, u64)>> = Vec::new();
-    for line in &chat_file.lines {
+    for line in chat_file.lines() {
         if let Line::Utterance(utt) = line {
             match RecordingPresence::of(utt) {
                 RecordingPresence::InRecording => {}
@@ -1925,11 +1925,12 @@ pub fn find_untimed_windows(
 mod tests {
     use super::*;
     use talkbank_parser::TreeSitterParser;
-    use talkbank_parser_tests::test_error::ParseProductTestExt;
 
     fn parse_chat(text: &str) -> ChatFile {
         let parser = TreeSitterParser::new().unwrap();
-        parser.parse_chat_file(text).expect_built()
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
     fn recording(duration_ms: u64) -> Recording {
@@ -2099,7 +2100,7 @@ mod tests {
 
     /// Every utterance's terminal bullet, in document order.
     fn utterance_bullets(chat: &ChatFile) -> Vec<Option<(u64, u64)>> {
-        chat.lines
+        chat.lines()
             .iter()
             .filter_map(|line| match line {
                 Line::Utterance(utt) => Some(
@@ -2538,6 +2539,11 @@ mod tests {
     /// legacy-timed utterance without a hint is a coverage regression, and so
     /// is either of these two gaining or losing a hint without this list
     /// changing.
+    /// Guards: On a trimmed real transcript that once starved later utterances of ASR tokens, global UTR times every utterance the legacy output timed except two pinned interior-only crops, and each hint stays near its legacy span.
+    /// Kind: measurement
+    /// Not a type: Coverage and timing neighbourhood are measured against captured legacy output on real provider tokens; the declined endpoints depend on what the ASR stream actually contains.
+    /// State: Transcript, tokens and legacy timings are compiled-in fixtures; the transcript is admitted through the named-file boundary and UTR runs in memory.
+    /// Concurrency: none
     #[test]
     fn test_utr_real_world_trimmed_regression() {
         let chat_input =
@@ -2569,7 +2575,7 @@ mod tests {
 
         // Collect actual timing
         let mut actual_timing: Vec<Option<(u64, u64)>> = Vec::new();
-        for line in &chat.lines {
+        for line in chat.lines() {
             if let Line::Utterance(utt) = line {
                 actual_timing.push(
                     utt.main

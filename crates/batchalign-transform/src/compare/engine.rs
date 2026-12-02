@@ -743,7 +743,7 @@ pub(in crate::compare) fn collect_utterance_terminators(
     chat_file: &ChatFile,
 ) -> Vec<Option<String>> {
     let mut terminators = Vec::new();
-    for line in &chat_file.lines {
+    for line in chat_file.lines() {
         if let Line::Utterance(utt) = line {
             terminators.push(
                 utt.main

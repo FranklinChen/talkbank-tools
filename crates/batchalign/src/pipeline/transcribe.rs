@@ -154,6 +154,51 @@ pub struct TranscribeOutput {
     pub(crate) document: ProducedOutput,
     /// Requested work it does not carry, in the order it was recorded.
     pub(crate) shortfalls: Vec<Shortfall>,
+    donor: Option<Box<crate::transcribe::donor::TranscribeDonorEvidence>>,
+}
+
+/// The final output and its source-bound receipt move into the writer together.
+#[derive(Debug)]
+pub struct TranscribeDonorOutput {
+    output: ProducedOutput,
+    shortfalls: Vec<Shortfall>,
+    receipt: crate::transcribe::donor::PendingDonorReceipt,
+}
+
+impl TranscribeOutput {
+    pub(crate) fn retain_donor(
+        self,
+        recording: crate::transcribe::donor::SuppliedRecording,
+        directory: &Path,
+    ) -> Result<TranscribeDonorOutput, ServerError> {
+        let Self {
+            document,
+            shortfalls,
+            donor,
+        } = self;
+        let donor = donor.ok_or_else(|| {
+            ServerError::Persistence(
+                "Transcription did not retain the requested donor evidence".into(),
+            )
+        })?;
+        Ok(TranscribeDonorOutput {
+            output: document,
+            shortfalls,
+            receipt: donor.bind_recording(recording, directory),
+        })
+    }
+}
+
+impl TranscribeDonorOutput {
+    pub(crate) fn into_writer_parts(
+        self,
+    ) -> (
+        ProducedOutput,
+        Vec<Shortfall>,
+        crate::transcribe::donor::PendingDonorReceipt,
+    ) {
+        (self.output, self.shortfalls, self.receipt)
+    }
 }
 
 /// No dedicated operation is distinct from an operation with empty evidence.
@@ -199,14 +244,53 @@ struct TranscribePipelineContext<'a, S, P: TranscribePlan = TranscribeAsrPlan> {
     audio_path: &'a Path,
     speaker_segments: Option<Vec<SpeakerSegmentV2>>,
     dumper: DebugDumper,
-    utseg_evidence_sink: UtsegEvidenceSink,
-    utseg_execution: TranscribeUtsegExecution,
-    rev_evidence: Option<RevAsrEvidenceTrace>,
+    utseg: UtsegStage,
+    evidence: RunEvidence,
+    debug_identity: Option<&'a str>,
     asr_pipeline_snapshot: Option<AsrPipelineSnapshot>,
     state: S,
 }
 
+/// The utterance segmentation stage's two handles: how it runs and where its
+/// evidence goes. They are chosen together when the run is planned.
+struct UtsegStage {
+    evidence_sink: UtsegEvidenceSink,
+    execution: TranscribeUtsegExecution,
+}
+
+/// What the stages observed about how this transcript was produced, gathered
+/// as they run and read once, by the donor receipt. Each stage fills only its
+/// own field; a run that collects no word ancestry writes no receipt.
+struct RunEvidence {
+    /// The hosted recogniser's trace, when Rev.AI produced the words.
+    rev: Option<RevAsrEvidenceTrace>,
+    /// The speaker engine's trace, when a dedicated engine labelled speakers.
+    speaker: Option<crate::transcribe::SpeakerEvidenceTrace>,
+    /// Which recognised token each written word came from.
+    emitted_ancestry: Option<build_chat::EmittedWordAncestry>,
+    /// The audio the recogniser decoded, where that could be observed.
+    asr_audio: crate::transcribe::donor::AsrAudioObservation,
+}
+
+impl RunEvidence {
+    const fn none_yet() -> Self {
+        Self {
+            rev: None,
+            speaker: None,
+            emitted_ancestry: None,
+            asr_audio: crate::transcribe::donor::AsrAudioObservation::NotCollected,
+        }
+    }
+}
+
 impl<'a, S, P: TranscribePlan> TranscribePipelineContext<'a, S, P> {
+    fn debug_source(&self) -> std::borrow::Cow<'a, str> {
+        self.debug_identity.map_or_else(
+            || self.audio_path.to_string_lossy(),
+            std::borrow::Cow::Borrowed,
+        )
+    }
+
     /// Take the state out, leaving the context to be given a new one with
     /// [`Self::map_state`]: how a branch on the state keeps the context.
     fn split_state(self) -> (S, TranscribePipelineContext<'a, (), P>) {
@@ -216,9 +300,9 @@ impl<'a, S, P: TranscribePlan> TranscribePipelineContext<'a, S, P> {
             audio_path,
             speaker_segments,
             dumper,
-            utseg_evidence_sink,
-            utseg_execution,
-            rev_evidence,
+            utseg,
+            evidence,
+            debug_identity,
             asr_pipeline_snapshot,
             state,
         } = self;
@@ -230,9 +314,9 @@ impl<'a, S, P: TranscribePlan> TranscribePipelineContext<'a, S, P> {
                 audio_path,
                 speaker_segments,
                 dumper,
-                utseg_evidence_sink,
-                utseg_execution,
-                rev_evidence,
+                utseg,
+                evidence,
+                debug_identity,
                 asr_pipeline_snapshot,
                 state: (),
             },
@@ -246,9 +330,9 @@ impl<'a, S, P: TranscribePlan> TranscribePipelineContext<'a, S, P> {
             audio_path,
             speaker_segments,
             dumper,
-            utseg_evidence_sink,
-            utseg_execution,
-            rev_evidence,
+            utseg,
+            evidence,
+            debug_identity,
             asr_pipeline_snapshot,
             state,
         } = self;
@@ -258,9 +342,9 @@ impl<'a, S, P: TranscribePlan> TranscribePipelineContext<'a, S, P> {
             audio_path,
             speaker_segments,
             dumper,
-            utseg_evidence_sink,
-            utseg_execution,
-            rev_evidence,
+            utseg,
+            evidence,
+            debug_identity,
             asr_pipeline_snapshot,
             state: transition(state),
         }
@@ -281,9 +365,12 @@ impl<'a, S, P: TranscribePlan> TranscribePipelineContext<'a, S, P> {
             audio_path,
             speaker_segments: None,
             dumper,
-            utseg_evidence_sink,
-            utseg_execution,
-            rev_evidence: None,
+            utseg: UtsegStage {
+                evidence_sink: utseg_evidence_sink,
+                execution: utseg_execution,
+            },
+            evidence: RunEvidence::none_yet(),
+            debug_identity: None,
             asr_pipeline_snapshot: std::env::var("BA3_DUMP_ASR_PIPELINE")
                 .ok()
                 .map(|_| AsrPipelineSnapshot::default()),
@@ -450,49 +537,25 @@ fn prepare_tail<P: TranscribePlan>(
     )
 }
 
+/// Keep the submitted name for debug artifacts even when the input has been
+/// snapshotted or the media converter uses a content-addressed filename.
+pub(crate) struct TranscribeDebug<'a> {
+    pub directory: &'a Path,
+    pub identity: &'a str,
+}
+
 /// Run the transcribe pipeline for a single audio file.
-pub async fn run_transcribe_pipeline(
-    audio_path: &Path,
-    services: PipelineServices<'_>,
-    opts: &TranscribeOptions,
-    progress: Option<ProgressSender>,
-    debug_dir: Option<&Path>,
-) -> Result<TranscribeOutput, ServerError> {
-    let completed = run_transcribe_pipeline_with_rev_inference(
-        audio_path,
-        services,
-        opts,
-        progress,
-        debug_dir,
-        &PRODUCTION_REV_INFERENCE,
-    )
-    .await?;
-    let CompletedTranscribePipeline {
-        output,
-        rev_evidence: _rev_evidence,
-        speaker_assignments: _speaker_assignments,
-    } = completed;
-    Ok(output)
-}
-
-#[derive(Debug)]
-struct CompletedTranscribePipeline {
-    output: TranscribeOutput,
-    rev_evidence: Option<RevAsrEvidenceTrace>,
-    speaker_assignments: SpeakerAssignmentOutcome,
-}
-
-async fn run_transcribe_pipeline_with_rev_inference<'a>(
+pub(crate) async fn run_transcribe_pipeline<'a>(
     audio_path: &'a Path,
     services: PipelineServices<'a>,
     opts: &'a TranscribeOptions,
     progress: Option<ProgressSender>,
-    debug_dir: Option<&Path>,
-    rev_inference: &'a dyn RevAsrEvidenceInference,
-) -> Result<CompletedTranscribePipeline, ServerError> {
+    debug: Option<TranscribeDebug<'a>>,
+) -> Result<TranscribeOutput, ServerError> {
+    let debug_dir = debug.as_ref().map(|debug| debug.directory);
     let execution = TranscribeUtsegExecution::production(opts.plan.with_utseg());
     let (tail, mut progress) = prepare_tail(&services, opts, execution, progress);
-    let ctx = TranscribePipelineContext::new(
+    let mut ctx = TranscribePipelineContext::new(
         audio_path,
         services,
         opts,
@@ -501,13 +564,15 @@ async fn run_transcribe_pipeline_with_rev_inference<'a>(
         execution,
         PendingAsr,
     );
+    ctx.debug_identity = debug.map(|debug| debug.identity);
     let ctx = progress
         .run(
             StageId::AsrInfer,
-            Box::pin(stage_asr_infer(ctx, rev_inference)),
+            Box::pin(stage_asr_infer(ctx, &PRODUCTION_REV_INFERENCE)),
         )
         .await?;
-    finish_transcribe(ctx, tail, progress).await
+    // Keep the full continuation off the entry point's worker stack.
+    Box::pin(finish_transcribe(ctx, tail, progress)).await
 }
 
 /// Replay options cannot be supplied to the live entry point.
@@ -535,14 +600,15 @@ pub async fn run_transcribe_pipeline_with_legacy_replay<'a>(
         }
         Ok(ctx)
     })).await?;
-    Ok(finish_transcribe(ctx, tail, progress).await?.output)
+    // Keep the full continuation off the entry point's worker stack.
+    Box::pin(finish_transcribe(ctx, tail, progress)).await
 }
 
 async fn finish_transcribe<P: TranscribePlan>(
     mut ctx: TranscribePipelineContext<'_, Recognized, P>,
     tail: TranscribeTail,
     mut progress: TranscribeProgress,
-) -> Result<CompletedTranscribePipeline, ServerError> {
+) -> Result<TranscribeOutput, ServerError> {
     if ctx.opts.speakers.dedicated().is_some() {
         progress
             .run(
@@ -551,6 +617,15 @@ async fn finish_transcribe<P: TranscribePlan>(
             )
             .await?;
     }
+    finish_with_speaker_observation(ctx, tail, progress, SpeakerNaming::Numbered).await
+}
+
+async fn finish_with_speaker_observation<P: TranscribePlan>(
+    ctx: TranscribePipelineContext<'_, Recognized, P>,
+    tail: TranscribeTail,
+    mut progress: TranscribeProgress,
+    naming: SpeakerNaming,
+) -> Result<TranscribeOutput, ServerError> {
     let ctx = progress
         .run(
             StageId::AsrPostprocess,
@@ -558,7 +633,7 @@ async fn finish_transcribe<P: TranscribePlan>(
         )
         .await?;
     let ctx = progress
-        .run(StageId::BuildChat, Box::pin(stage_build_chat(ctx)))
+        .run(StageId::BuildChat, Box::pin(stage_build_chat(ctx, naming)))
         .await?;
     let (built, ctx) = ctx.split_state();
     match built {
@@ -656,14 +731,13 @@ async fn finish_transcribe<P: TranscribePlan>(
                 .run(
                     StageId::Serialize,
                     Box::pin(async {
-                        Ok(CompletedTranscribePipeline {
-                            output: TranscribeOutput {
-                                document,
-                                shortfalls,
-                            },
-                            rev_evidence: ctx.rev_evidence,
+                        Ok(transcribe_output(
+                            document,
+                            shortfalls,
+                            ctx.evidence,
+                            asr.identity,
                             speaker_assignments,
-                        })
+                        ))
                     }),
                 )
                 .await
@@ -677,7 +751,8 @@ async fn finish_admitted<P: TranscribePlan>(
     ctx: TranscribePipelineContext<'_, ChatReady, P>,
     morphosyntax: MorphosyntaxTail,
     mut progress: TranscribeProgress,
-) -> Result<CompletedTranscribePipeline, ServerError> {
+) -> Result<TranscribeOutput, ServerError> {
+    let asr = ctx.asr_identity();
     let ctx = match morphosyntax {
         MorphosyntaxTail::Run => {
             progress
@@ -705,17 +780,52 @@ async fn finish_admitted<P: TranscribePlan>(
                 // Admitted already: assembly was judged by the producer
                 // transition, and every later stage ends in the strict gate or
                 // kept its admitted predecessor.
-                Ok(CompletedTranscribePipeline {
-                    output: TranscribeOutput {
-                        document: ProducedOutput::Admitted(ctx.state.document),
-                        shortfalls: ctx.state.shortfalls,
-                    },
-                    rev_evidence: ctx.rev_evidence,
-                    speaker_assignments: ctx.state.speaker_assignments,
-                })
+                Ok(transcribe_output(
+                    ProducedOutput::Admitted(ctx.state.document),
+                    ctx.state.shortfalls,
+                    ctx.evidence,
+                    asr,
+                    ctx.state.speaker_assignments,
+                ))
             }),
         )
         .await
+}
+
+fn transcribe_output(
+    document: ProducedOutput,
+    shortfalls: Vec<Shortfall>,
+    evidence: RunEvidence,
+    asr: crate::transcribe::types::AsrIdentity,
+    assignments: SpeakerAssignmentOutcome,
+) -> TranscribeOutput {
+    let RunEvidence {
+        rev,
+        speaker,
+        emitted_ancestry,
+        asr_audio,
+    } = evidence;
+    let donor = emitted_ancestry.map(|ancestry| {
+        Box::new(
+            crate::transcribe::donor::TranscribeDonorEvidence::of_output(
+                ancestry,
+                &document,
+                asr,
+                asr_audio,
+                rev,
+                speaker,
+                match assignments {
+                    SpeakerAssignmentOutcome::AsrOnly => None,
+                    SpeakerAssignmentOutcome::Dedicated(evidence) => Some(evidence),
+                },
+            ),
+        )
+    });
+    TranscribeOutput {
+        document,
+        shortfalls,
+        donor,
+    }
 }
 
 /// Map transcribe-pipeline stage ids onto the shared file-progress stage
@@ -859,7 +969,7 @@ async fn stage_run_utseg<'a, P: TranscribePlan>(
         .and_then(|n| n.to_str())
         .unwrap_or("unknown");
     ctx.dumper.dump_pre_utseg_chat(filename, document.as_str());
-    let evidence_filename = ctx.audio_path.to_string_lossy();
+    let evidence_filename = ctx.debug_source();
     // Kept so a refused segmentation leaves the admitted document it started
     // from: one clone per file, against losing the whole transcript.
     let before = document.clone();
@@ -870,7 +980,7 @@ async fn stage_run_utseg<'a, P: TranscribePlan>(
             services: ctx.services,
             decision_policy: post_chat_policy,
             evidence_filename: evidence_filename.as_ref(),
-            evidence_sink: &ctx.utseg_evidence_sink,
+            evidence_sink: &ctx.utseg.evidence_sink,
             cancellation: crate::infer_retry::Cancellation::NotWired {
                 reason: "TranscribePipelineContext has no job cancellation token wired yet",
             },
@@ -976,7 +1086,7 @@ async fn stage_run_localized_utseg<P: TranscribePlan>(
         .and_then(|n| n.to_str())
         .unwrap_or("unknown");
     ctx.dumper.dump_pre_utseg_chat(filename, localized.as_str());
-    let evidence_filename = ctx.audio_path.to_string_lossy();
+    let evidence_filename = ctx.debug_source();
     let held_out = held_out_shortfall(OptionalStage::UtteranceSegmentation, &localized)?;
     // Kept so a refused segmentation leaves the document it started from.
     let before = localized.clone().into_diagnosed();
@@ -987,7 +1097,7 @@ async fn stage_run_localized_utseg<P: TranscribePlan>(
             services: ctx.services,
             decision_policy: post_chat_policy,
             evidence_filename: evidence_filename.as_ref(),
-            evidence_sink: &ctx.utseg_evidence_sink,
+            evidence_sink: &ctx.utseg.evidence_sink,
             cancellation: crate::infer_retry::Cancellation::NotWired {
                 reason: "TranscribePipelineContext has no job cancellation token wired yet",
             },
@@ -1213,7 +1323,7 @@ mod assembly;
 mod inference;
 mod preprocessing;
 mod word_segmentation;
-use assembly::stage_build_chat;
+use assembly::{SpeakerNaming, stage_build_chat};
 use inference::{stage_asr_infer, stage_speaker_diarization};
 #[cfg(test)]
 use preprocessing::prepare_asr_chunks_with_snapshot;

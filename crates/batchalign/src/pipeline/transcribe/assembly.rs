@@ -2,8 +2,15 @@
 
 use super::*;
 
+pub(super) enum SpeakerNaming {
+    Numbered,
+    #[cfg(test)]
+    Explicit(Vec<String>),
+}
+
 pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
     mut ctx: TranscribePipelineContext<'a, Postprocessed, P>,
+    naming: SpeakerNaming,
 ) -> Result<TranscribePipelineContext<'a, Built, P>, ServerError> {
     let resolved_lang = ctx.state.asr.language.clone();
     let utterances = &mut ctx.state.utterances;
@@ -44,11 +51,15 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
             .collect(),
     };
 
-    let transcript = build_chat::NamedAsrUtterances::numbered(utterances).into_transcript(
-        &langs,
-        ctx.opts.media_name.clone(),
-        ctx.opts.write_wor,
-    )?;
+    let named = match naming {
+        SpeakerNaming::Numbered => build_chat::NamedAsrUtterances::numbered(utterances),
+        #[cfg(test)]
+        SpeakerNaming::Explicit(ids) => {
+            build_chat::NamedAsrUtterances::with_participant_ids(utterances, &ids)?
+        }
+    };
+    let transcript =
+        named.into_transcript(&langs, ctx.opts.media_name.clone(), ctx.opts.write_wor)?;
 
     // The gate hands back every token it refused and we emitted anyway.
     // Saying so here is the point: an operator reading this run now learns
@@ -98,7 +109,10 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
     })?;
     report_synthesized_terminators(&ctx, &built.synthesized_ends);
     let synthesized_terminators = std::num::NonZeroUsize::new(built.synthesized_ends.len());
-    let mut chat_file = built.into_file();
+    let mut chat_file = built.file;
+    if ctx.dumper.is_enabled() && !P::REPLAY {
+        ctx.evidence.emitted_ancestry = Some(built.ancestry);
+    }
     // A seam the recognizer's windows could not reconcile by evidence is in
     // the transcript as a comment; it is also the job's business, as the one
     // shortfall this stage can record, so the file finishes diagnosed and a
@@ -126,11 +140,11 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
     // producer-derived caveat even when no debug directory was requested.
     if let Some(warning) = ctx.state.speaker_assignments.review_warning() {
         let position = chat_file
-            .lines
+            .lines()
             .iter()
             .position(|line| matches!(line, crate::chat_ops::Line::Utterance(_)))
-            .unwrap_or(chat_file.lines.len());
-        chat_file.lines.insert(
+            .unwrap_or(chat_file.lines().len());
+        chat_file.lines_mut().insert(
             position,
             crate::chat_ops::Line::header(
                 talkbank_model::Location::Unlocated,

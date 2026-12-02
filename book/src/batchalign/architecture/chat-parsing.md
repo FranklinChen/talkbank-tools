@@ -26,7 +26,7 @@ Chatter parser → complete, command-bound admission → typed CHAT AST
   ├── split utterances          → from utseg results
   │
   ▼
-to_chat_string() / handle.serialize()
+construction validation → the valid file's WriteChat
   │
   ▼
 CHAT text (only after checked application and output admission)
@@ -41,12 +41,16 @@ serialization.
 
 ### Parsing
 
-Two parse modes:
+Chatter 0.35 offers BA3 two admissions and no lenient parse to edit from:
 
-- **`parse(text)`** -- strict mode. Rejects files with parse errors.
-- **`parse_lenient(text)`** -- recovery/inspection mode. Recovery does not
-  authorize inference or publication. Its historical `%mor`/`%gra` diagnostic
-  exemption is inappropriate for workflows that retain those tiers.
+- **Error-free admission** (`parse_strict`, `ErrorFreeChatFile::admit`):
+  refuses a file with any parse error.
+- **Replacing-tiers admission** (`admit_replacing_tiers`): for `morphotag`
+  and `align`, a malformed copy of the tier the command regenerates does not
+  refuse the file.
+
+A whole-file parse that recovered yields a read-only model, used only to
+report diagnostics; nothing BA3 edits or writes can come from it.
 
 The shared `utseg`/`translate` pipeline and the separate `coref` pipeline use Chatter's
 `parse_validated_with_parser`, obtaining an immutable `ValidChatFile` before
@@ -92,15 +96,19 @@ morphosyntax).
 The `WriteChat` trait renders CHAT text from the AST; serialization alone does
 not establish validity or transform completion. It handles formatting concerns:
 continuation lines, escaping, bullet timestamp encoding, tier
-alignment, and header ordering. Rust callers invoke `chat_file.to_chat_string()`;
-there is no PyO3 `handle.serialize()` surface today (the ParsedChat
+alignment, and header ordering. Chatter 0.35 implements the whole-file
+writer only for a valid file (`ValidChatFile` and the owners holding one); a
+diagnostic dump of a model that was not validated says so by name
+(`chat_file.unvalidated_text().into_unvalidated_string()`). There is no PyO3 `handle.serialize()` surface today (the ParsedChat
 binding was retired in the 2026-03-21 pyo3 slimdown).
 
 ### Validation
 
 Chatter's full model validator owns CHAT rules and alignment validation.
-`validate_to_level` and `validate_output` are narrower workflow checks; they do
-not cover the full suite of CHAT validity rules. The
+Chatter 0.35 removed the narrower workflow checks (`validate_to_level`,
+`validate_output`); every output passes construction validation, and BA3
+adds only the findings it alone holds (a terminator its input had and a
+command dropped, a changed timing projection). The
 [command contracts](command-contracts.md) specify retained-input admission,
 completion, output checks and failure categories without treating these levels
 as full-validity certificates. On the Python side, structured validation results reach callers as

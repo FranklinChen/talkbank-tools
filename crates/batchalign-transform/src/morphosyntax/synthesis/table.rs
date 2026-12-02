@@ -15,57 +15,59 @@
 
 use smallvec::SmallVec;
 use talkbank_model::model::FormType;
-use talkbank_model::model::dependent_tier::mor::{MorFeature, MorFeatureShapeError};
+use talkbank_model::model::dependent_tier::mor::{FlatFeature, FlatFeatureRefusal};
 
-/// One row of the table: scat code (POS prefix as a flat string, interned
-/// at use-site by [`super::synthesize`]) plus zero or more flat features.
+/// One row of the table: scat code (a POS literal Chatter admits when this
+/// crate compiles) plus zero or more flat features.
 pub struct SynthesisRule {
-    pub(crate) scat: &'static str,
-    pub(crate) features: SmallVec<[MorFeature; 1]>,
+    pub(crate) scat: talkbank_model::model::PosCategoryLiteral,
+    pub(crate) features: SmallVec<[FlatFeature; 1]>,
 }
 
 impl SynthesisRule {
-    fn bare(scat: &'static str) -> Self {
+    fn bare(scat: talkbank_model::model::PosCategoryLiteral) -> Self {
         Self {
             scat,
             features: SmallVec::new(),
         }
     }
 
-    fn with_feature(mut self, value: impl AsRef<str>) -> Result<Self, MorFeatureShapeError> {
-        self.features.push(MorFeature::flat(value)?);
+    fn with_feature(mut self, value: impl AsRef<str>) -> Result<Self, FlatFeatureRefusal> {
+        self.features.push(FlatFeature::new(value)?);
         Ok(self)
     }
 }
 
 /// Map a `FormType` to its synthesis rule. Exhaustive match, adding a
 /// `FormType` variant without updating this is a compile error.
-pub fn scat_synthesis(form_type: &FormType) -> Result<SynthesisRule, MorFeatureShapeError> {
+pub fn scat_synthesis(form_type: &FormType) -> Result<SynthesisRule, FlatFeatureRefusal> {
     Ok(match form_type {
-        FormType::B => SynthesisRule::bare("bab"),
-        FormType::C => SynthesisRule::bare("chi"),
-        FormType::D => SynthesisRule::bare("dia"),
-        FormType::F => SynthesisRule::bare("fam"),
-        FormType::I => SynthesisRule::bare("co"),
-        FormType::K => SynthesisRule::bare("n:let"),
-        FormType::L => SynthesisRule::bare("n:let"),
-        FormType::N => SynthesisRule::bare("neo"),
-        FormType::O => SynthesisRule::bare("on"),
-        FormType::P => SynthesisRule::bare("phon"),
-        FormType::Q => SynthesisRule::bare("meta"),
-        FormType::SAS => SynthesisRule::bare("sas"),
-        FormType::SI => SynthesisRule::bare("sing"),
-        FormType::SL => SynthesisRule::bare("sign"),
-        FormType::T => SynthesisRule::bare("test"),
-        FormType::U => SynthesisRule::bare("uni"),
-        FormType::WP => SynthesisRule::bare("wplay"),
-        FormType::X => SynthesisRule::bare("unk"),
+        FormType::B => SynthesisRule::bare(talkbank_model::pos_category!("bab")),
+        FormType::C => SynthesisRule::bare(talkbank_model::pos_category!("chi")),
+        FormType::D => SynthesisRule::bare(talkbank_model::pos_category!("dia")),
+        FormType::F => SynthesisRule::bare(talkbank_model::pos_category!("fam")),
+        FormType::I => SynthesisRule::bare(talkbank_model::pos_category!("co")),
+        FormType::K => SynthesisRule::bare(talkbank_model::pos_category!("n:let")),
+        FormType::L => SynthesisRule::bare(talkbank_model::pos_category!("n:let")),
+        FormType::N => SynthesisRule::bare(talkbank_model::pos_category!("neo")),
+        FormType::O => SynthesisRule::bare(talkbank_model::pos_category!("on")),
+        FormType::P => SynthesisRule::bare(talkbank_model::pos_category!("phon")),
+        FormType::Q => SynthesisRule::bare(talkbank_model::pos_category!("meta")),
+        FormType::SAS => SynthesisRule::bare(talkbank_model::pos_category!("sas")),
+        FormType::SI => SynthesisRule::bare(talkbank_model::pos_category!("sing")),
+        FormType::SL => SynthesisRule::bare(talkbank_model::pos_category!("sign")),
+        FormType::T => SynthesisRule::bare(talkbank_model::pos_category!("test")),
+        FormType::U => SynthesisRule::bare(talkbank_model::pos_category!("uni")),
+        FormType::WP => SynthesisRule::bare(talkbank_model::pos_category!("wplay")),
+        FormType::X => SynthesisRule::bare(talkbank_model::pos_category!("unk")),
 
         // Markers without an established scat assignment in the
         // CHAT-MOR convention; conservative defaults, easy to revise.
-        FormType::FP => SynthesisRule::bare("co"),
-        FormType::G => SynthesisRule::bare("unk"),
-        FormType::LS => SynthesisRule::bare("n:let").with_feature("Plur")?,
+        FormType::FP => SynthesisRule::bare(talkbank_model::pos_category!("co")),
+        FormType::G => SynthesisRule::bare(talkbank_model::pos_category!("unk")),
+        FormType::LS => {
+            SynthesisRule::bare(talkbank_model::pos_category!("n:let")).with_feature("Plur")?
+        }
 
         // A marker naming no declared form. This is INVALID CHAT, not an
         // extension point: chatter rejects it with E203 ("Undeclared form
@@ -80,8 +82,12 @@ pub fn scat_synthesis(form_type: &FormType) -> Result<SynthesisRule, MorFeatureS
         // for a form CHAT does not define would fabricate a value, and
         // dropping the code would destroy the evidence of what was wrong. The
         // real fix belongs upstream, in whatever produced the invalid marker.
-        FormType::Undeclared(code) => SynthesisRule::bare("unk").with_feature(code)?,
+        FormType::Undeclared(code) => {
+            SynthesisRule::bare(talkbank_model::pos_category!("unk")).with_feature(code)?
+        }
 
-        FormType::UserDefined(code) => SynthesisRule::bare("unk").with_feature(code)?,
+        FormType::UserDefined(code) => {
+            SynthesisRule::bare(talkbank_model::pos_category!("unk")).with_feature(code)?
+        }
     })
 }

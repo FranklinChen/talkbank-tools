@@ -34,7 +34,7 @@
 use std::collections::HashSet;
 
 use talkbank_model::alignment::helpers::{
-    TierDomain, annotations_have_alignment_ignore, counts_for_tier, is_tag_marker_separator,
+    TierDomain, TierWord, annotations_have_alignment_ignore, is_tag_marker_separator,
 };
 use talkbank_model::model::ContentAnnotation;
 use talkbank_model::model::content::BracketedItems;
@@ -119,7 +119,7 @@ impl RetokenizeContext<'_> {
 /// Whether `[e]`-annotated material is dropped from the `%mor` word list.
 ///
 /// THE gate, stated once, because stating it per-site is what broke.
-/// `should_retokenize` is `counts_for_tier`, whose contract is that it depends
+/// `should_retokenize` is `TierWord::admit` under `Mor`, whose contract is that it depends
 /// on the word and "nothing about the containers the word sits inside".
 /// chatter's extractor, which builds the very list `word_counter` indexes
 /// into, additionally drops alignment-ignored material under `Mor`: see
@@ -135,7 +135,7 @@ pub(super) fn excluded_from_mor(annotations: &[ContentAnnotation]) -> bool {
 }
 
 pub(super) fn should_retokenize(word: &Word) -> bool {
-    counts_for_tier(word, TierDomain::Mor)
+    TierWord::admit(word, TierDomain::Mor).is_some()
 }
 
 /// Rebuild content vector, replacing alignable words with retokenized versions.
@@ -239,7 +239,8 @@ pub(super) fn rebuild_content(
             | UtteranceContent::NonvocalBegin(_)
             | UtteranceContent::NonvocalEnd(_)
             | UtteranceContent::NonvocalSimple(_)
-            | UtteranceContent::OtherSpokenEvent(_) => new_content.push(item),
+            | UtteranceContent::OtherSpokenEvent(_)
+            | UtteranceContent::Unreadable(_) => new_content.push(item),
         }
     }
 }
@@ -409,7 +410,8 @@ fn rebuild_bracketed_content(
             | BracketedItem::NonvocalBegin(_)
             | BracketedItem::NonvocalEnd(_)
             | BracketedItem::NonvocalSimple(_)
-            | BracketedItem::OtherSpokenEvent(_) => new_items.push(item),
+            | BracketedItem::OtherSpokenEvent(_)
+            | BracketedItem::Unreadable(_) => new_items.push(item),
         }
     }
 }
@@ -499,7 +501,7 @@ mod tests {
     /// is what indexes back into it.
     ///
     /// This is the invariant this whole file rests on, and until now it was
-    /// asserted only in prose. `should_retokenize` is `counts_for_tier(word,
+    /// asserted only in prose. `should_retokenize` is `TierWord::admit(word,
     /// Mor)`, whose own contract is that it depends on the word and "nothing
     /// about the containers the word sits inside", while chatter's extractor
     /// additionally drops `[e]`-annotated material under `Mor`
@@ -523,7 +525,7 @@ mod tests {
         let expected = extracted.first().map_or(0, |u| u.words.len());
 
         let mut utterance = chat_file
-            .lines
+            .lines()
             .iter()
             .find_map(|line| match line {
                 talkbank_model::model::Line::Utterance(u) => Some(u.clone()),
@@ -545,7 +547,7 @@ mod tests {
             diagnostics: Vec::new(),
             emitted_tokens: std::collections::HashSet::new(),
         };
-        let old = utterance.main.content.content.take();
+        let old = utterance.edit_tiers().main.content.content.take();
         let mut new = Vec::with_capacity(old.len());
         rebuild_content(old, &mut ctx, &mut new);
 
@@ -579,7 +581,7 @@ mod tests {
         let mapping = crate::retokenize::build_word_token_mapping(&words, &tokens)
             .unwrap_or_else(|e| panic!("{tokens:?} must spell {body:?}: {e}"));
         let mut utterance = chat_file
-            .lines
+            .lines()
             .iter()
             .find_map(|line| match line {
                 talkbank_model::model::Line::Utterance(u) => Some(u.clone()),
@@ -598,7 +600,7 @@ mod tests {
             diagnostics: Vec::new(),
             emitted_tokens: std::collections::HashSet::new(),
         };
-        let old = utterance.main.content.content.take();
+        let old = utterance.edit_tiers().main.content.content.take();
         let mut new = Vec::with_capacity(old.len());
         rebuild_content(old, &mut ctx, &mut new);
         ctx.diagnostics

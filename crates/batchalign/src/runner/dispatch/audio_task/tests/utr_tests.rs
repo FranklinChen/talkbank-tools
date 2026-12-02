@@ -90,19 +90,22 @@ impl AudioFileTask for ReportedTask {
     }
 
     async fn finalize_success(&mut self, _: ()) -> Result<FileOutput, ServerError> {
-        let mut document =
-            batchalign_transform::parse::parse_lenient(&crate::chat_parser(), CHAT).0;
+        let mut document = talkbank_parser_tests::test_error::strict_parse(
+            crate::chat_parser().parse_chat_file(CHAT),
+        )
+        .expect("fixture parses without errors")
+        .into_document();
         let stamp = crate::provenance::align_provenance(
             &LanguageCode3::eng(),
-            &crate::engine_reports::FaCacheNamespace::for_test("test-fa"),
-            self.recovery.contribution(),
-            false,
-            false,
+            crate::provenance::AlignTiming::WithRecording {
+                engine: &crate::engine_reports::FaCacheNamespace::for_test("test-fa"),
+                utr: self.recovery.contribution(),
+                incremental: false,
+            },
             crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords,
-            crate::provenance::AlignTiming::Aligned,
         );
-        crate::provenance::inject_provenance(&mut document, &stamp)?;
-        let text = batchalign_transform::serialize::to_chat_string(&document);
+        crate::provenance::inject_provenance(&mut document, stamp.comment())?;
+        let text = document.unvalidated_text().into_unvalidated_string();
         Ok(FileOutput::Chat(ChatOutput {
             document: crate::pipeline::post_validate::PostValidated::for_test(
                 &text,

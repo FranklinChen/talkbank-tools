@@ -8,13 +8,17 @@ use talkbank_parser::TreeSitterParser;
 
 use crate::asr_postprocess;
 
-use super::{DescribedTiming, SynthesizedEnd, TranscriptDescription, UtteranceBody, WordDesc};
+use super::{
+    DescribedTiming, EmittedWordAncestry, SynthesizedEnd, TranscriptDescription, UtteranceBody,
+    WordDesc,
+};
 
 /// The built utterance lines, with every one whose terminator the
 /// description's producer synthesized.
 pub(super) struct BuiltUtterances {
     pub(super) lines: Vec<Line>,
     pub(super) synthesized_ends: Vec<SynthesizedEnd>,
+    pub(super) ancestry: EmittedWordAncestry,
 }
 
 pub(super) fn build_utterance_lines(
@@ -24,26 +28,54 @@ pub(super) fn build_utterance_lines(
     let primary_lang = desc.langs.primary();
     let mut lines = Vec::with_capacity(desc.utterances.len());
     let mut synthesized_ends = Vec::new();
+    let mut ancestry = EmittedWordAncestry::default();
 
     for utterance in &desc.utterances {
         // Every record the utterance carries (lost tokens, kept seam copies),
         // rendered once: it is written on the line, or in the line's place.
         let comments = utterance.comment_texts();
         let built: Vec<Line> = match &utterance.body {
-            UtteranceBody::Text { text, timing } => {
-                build_text_utterance(parser, &utterance.speaker, text, *timing, primary_lang)?
-                    .into_iter()
-                    .collect()
-            }
+            UtteranceBody::Text { text, timing } => build_text_utterance(
+                parser,
+                utterance.speaker.as_str(),
+                text,
+                *timing,
+                primary_lang,
+            )?
+            .into_iter()
+            .collect(),
             // Nothing survived to write a main tier from, and CHAT refuses an
             // empty one; what the utterance lost stands where it would have
             // been, as comments, so the reader finds the gap in order.
             UtteranceBody::Words { words, .. } if words.is_empty() && !comments.is_empty() => {
-                unwritten_utterance_comments(&utterance.speaker, &comments)?
+                unwritten_utterance_comments(utterance.speaker.as_str(), &comments)?
             }
             UtteranceBody::Words { words, end } => {
-                let built =
-                    build_word_utterance(&utterance.speaker, words, end, desc.write_wor, &comments);
+                // Admit every comment as a `%com` tier before building the
+                // line, so a refused one is this file's error, not a panic.
+                let com_tiers = comments
+                    .iter()
+                    .map(|comment| {
+                        ComTier::from_text(Location::Unlocated, comment.clone()).map_err(|reason| {
+                            BuildChatError::UnwritableComment {
+                                comment: comment.clone(),
+                                reason,
+                            }
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut sources = UtteranceWordRecorder {
+                    speaker: utterance.speaker.source(),
+                    output: &mut ancestry,
+                };
+                let built = build_word_utterance(
+                    utterance.speaker.as_str(),
+                    words,
+                    end,
+                    desc.write_wor,
+                    com_tiers,
+                    &mut sources,
+                );
                 match built {
                     Some(mut line) => {
                         apply_utterance_language_override(
@@ -56,7 +88,7 @@ pub(super) fn build_utterance_lines(
                             // what a reader of the CHAT file counts.
                             synthesized_ends.push(SynthesizedEnd {
                                 utterance: lines.len() + 1,
-                                speaker: utterance.speaker.clone(),
+                                speaker: utterance.speaker.as_str().to_owned(),
                             });
                         }
                         vec![line]
@@ -71,6 +103,7 @@ pub(super) fn build_utterance_lines(
     Ok(BuiltUtterances {
         lines,
         synthesized_ends,
+        ancestry,
     })
 }
 
@@ -83,10 +116,11 @@ fn apply_utterance_language_override(
         && utterance_lang != primary_lang
         && let Line::Utterance(utterance) = line
     {
-        utterance.main.content.language_code = Some(talkbank_model::model::LanguagePrecode::new(
-            Location::Unlocated,
-            utterance_lang.clone(),
-        ));
+        utterance.edit_tiers().main.content.language_code =
+            Some(talkbank_model::model::LanguagePrecode::new(
+                Location::Unlocated,
+                utterance_lang.clone(),
+            ));
     }
 }
 
@@ -161,7 +195,7 @@ fn build_text_utterance(
         }
     })?;
 
-    for parsed_line in parsed.lines.into_iter() {
+    for parsed_line in parsed.into_lines() {
         if let Line::Utterance(utterance) = parsed_line {
             return Ok(Some(Line::Utterance(utterance)));
         }
@@ -186,11 +220,37 @@ impl UtteranceSpan {
     }
 }
 
+/// One utterance's selected speaker follows its surviving words into the
+/// output ledger, even when a word has no prepared lexical contributor.
+struct UtteranceWordRecorder<'a> {
+    speaker: Option<asr_postprocess::SpeakerIndex>,
+    output: &'a mut EmittedWordAncestry,
+}
+
+impl UtteranceWordRecorder<'_> {
+    fn record(&mut self, word: &mut Word, desc: &WordDesc) {
+        if self.speaker.is_some() || !desc.ancestry.sources().is_empty() {
+            let output = &mut self.output.0;
+            word.word_id = Some(format!("ba3-transcribe:{}", output.len()).into());
+            output.push(super::EmittedWordSource {
+                tokens: desc.ancestry.clone(),
+                speaker: self.speaker,
+            });
+        }
+    }
+}
+
 /// A parsed word with its inline bullet timing, updating utterance-level
 /// timing bookkeeping.
-fn timed_word(word: &Word, timing: DescribedTiming, span: &mut UtteranceSpan) -> Word {
+fn timed_word(
+    word: &Word,
+    desc: &WordDesc,
+    span: &mut UtteranceSpan,
+    sources: &mut UtteranceWordRecorder<'_>,
+) -> Word {
     let mut word = word.clone();
-    if let Some(interval) = timing.positive() {
+    sources.record(&mut word, desc);
+    if let Some(interval) = desc.timing.positive() {
         word.inline_bullet = Some(interval.bullet());
         span.cover(interval);
     }
@@ -219,7 +279,8 @@ fn build_word_utterance(
     words: &[WordDesc],
     end: &asr_postprocess::UtteranceEnd,
     write_wor: bool,
-    comments: &[String],
+    comments: Vec<ComTier>,
+    sources: &mut UtteranceWordRecorder<'_>,
 ) -> Option<Line> {
     let mut content: Vec<UtteranceContent> = Vec::new();
     let mut span = UtteranceSpan::default();
@@ -240,13 +301,11 @@ fn build_word_utterance(
             asr_postprocess::ChatWordContent::Word(_)
                 if word.kind == asr_postprocess::WordKind::Retrace =>
             {
-                index = push_retrace_run(words, index, &mut content, &mut span);
+                index = push_retrace_run(words, index, &mut content, &mut span, sources);
             }
             asr_postprocess::ChatWordContent::Word(parsed) => {
                 content.push(UtteranceContent::Word(Box::new(timed_word(
-                    parsed,
-                    word.timing,
-                    &mut span,
+                    parsed, word, &mut span, sources,
                 ))));
                 index += 1;
             }
@@ -272,6 +331,7 @@ fn build_word_utterance(
     if write_wor && span.0.is_some() {
         let wor_tier = utterance.main.generate_wor_tier();
         utterance
+            .edit_tiers()
             .dependent_tiers
             .push(DependentTier::Wor(wor_tier).into());
     }
@@ -279,9 +339,10 @@ fn build_word_utterance(
     // seam whose copy it keeps), each rendered by the record itself, so the
     // file says what the log said and where.
     for comment in comments {
-        utterance.dependent_tiers.push(
-            DependentTier::Com(ComTier::from_text(Location::Unlocated, comment.clone())).into(),
-        );
+        utterance
+            .edit_tiers()
+            .dependent_tiers
+            .push(DependentTier::Com(comment).into());
     }
 
     Some(Line::utterance(utterance))
@@ -315,6 +376,7 @@ fn push_retrace_run(
     start_index: usize,
     content: &mut Vec<UtteranceContent>,
     span: &mut UtteranceSpan,
+    sources: &mut UtteranceWordRecorder<'_>,
 ) -> usize {
     let mut parsed: Vec<Word> = Vec::new();
     let mut end_index = start_index;
@@ -322,7 +384,7 @@ fn push_retrace_run(
         && retrace_word.kind == asr_postprocess::WordKind::Retrace
         && let asr_postprocess::ChatWordContent::Word(word) = retrace_word.text.content()
     {
-        parsed.push(timed_word(word, retrace_word.timing, span));
+        parsed.push(timed_word(word, retrace_word, span, sources));
         end_index += 1;
     }
 
@@ -349,7 +411,7 @@ fn push_retrace_content(parsed: Vec<Word>, content: &mut Vec<UtteranceContent>) 
                 Location::Unlocated,
                 Location::Unlocated,
                 bracketed,
-                RetraceKind::Partial,
+                RetraceKind::Repetition,
             );
             content.push(UtteranceContent::Retrace(Box::new(retrace)));
         }
@@ -365,7 +427,7 @@ fn push_retrace_content(parsed: Vec<Word>, content: &mut Vec<UtteranceContent>) 
         Location::Unlocated,
         Location::Unlocated,
         bracketed,
-        RetraceKind::Partial,
+        RetraceKind::Repetition,
     )
     .as_group();
     content.push(UtteranceContent::Retrace(Box::new(retrace)));

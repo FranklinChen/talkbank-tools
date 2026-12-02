@@ -572,9 +572,16 @@ impl UtrEvidenceRetentionFailure {
 /// An internal contradiction between the admitted source and working model.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AlignmentSourceBindingFailure {
+    /// Unparsed main-tier bullet syntax survived admission: Chatter's
+    /// admission refuses it, so this is a tool fault, never the input's.
+    #[error(transparent)]
+    UnparsedBullet(#[from] crate::chat_ops::fa::UnparsedBullet),
     /// UTR correspondence evidence belongs to another admitted source.
     #[error("utterance-timing evidence belongs to a different source document")]
     UtrEvidenceFromDifferentSource,
+    /// The saved submitted timing assessment belongs to another source.
+    #[error("submitted word-timing assessment belongs to a different source document")]
+    WorAssessmentFromDifferentSource,
     /// An admitted utterance is missing from the working document.
     #[error("working alignment document is missing source utterance {utterance}")]
     MissingWorkingUtterance {
@@ -774,7 +781,7 @@ pub enum ServerError {
     /// Producer-owned header text was blank. This is a server defect, not
     /// malformed user input and not a reason to repeat model inference.
     #[error("generated header was blank: {0}")]
-    GeneratedHeader(#[from] talkbank_model::model::BlankContent),
+    GeneratedHeader(#[from] talkbank_model::model::CommentTextError),
     /// A producer's `%xbatchalign` note named a line that is not an
     /// utterance. A server defect, like a blank generated header.
     #[error("generated note: {0}")]
@@ -1433,66 +1440,29 @@ impl From<crate::chat_ops::speaker_identity::SpeakerIdentityFailure> for ServerE
     }
 }
 
-/// Whose problem a refused CHAT admission is, decided once from the failure's
-/// own variant by an exhaustive match. The message, the HTTP status, the
-/// failure category and the CLI exit code all read this verdict; none
-/// re-derives it.
-///
-/// It replaces a boolean (`has_internal_failure`) that three consumers each
-/// consulted, which called `SourceUnavailable` the user's fault although
-/// Chatter documents it as asserting no invalidity, and a message ("CHAT
-/// replacement admission failed: E316 ...") that named an internal stage, read
-/// as BA3 breaking the file, and dropped the line numbers Chatter reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefusalFault {
-    /// The submitted transcript is not valid CHAT; its author must correct it.
-    InvalidInput,
-    /// A tool failure prevented any verdict on the transcript.
-    ToolFailure,
-}
+/// Whose problem a refused CHAT admission is, decided once per Chatter refusal
+/// type by `batchalign_transform::admission_fault` from Chatter's own verdict.
+/// The message, the HTTP status, the failure category and the CLI exit code
+/// all read it; none re-derives it.
+pub use batchalign_transform::admission_fault::{AdmissionFault, RefusalFault};
 
-/// A failure of one of Chatter's CHAT admissions: its verdict and the
-/// findings it retains.
-pub trait AdmissionFailure: std::fmt::Display {
-    /// Whose fault the refusal is.
-    fn fault(&self) -> RefusalFault;
+/// A failure of one of Chatter's CHAT admissions: its verdict (from
+/// [`AdmissionFault`]) and the findings it retains.
+pub trait AdmissionFailure: std::fmt::Display + AdmissionFault {
     /// The findings the failure retains, in the refused source's coordinates.
     fn findings(&self) -> &[talkbank_model::ParseError];
 }
 
 impl AdmissionFailure for batchalign_transform::ValidatedParseError {
-    fn fault(&self) -> RefusalFault {
-        match self {
-            Self::InternalFailure { .. } => RefusalFault::ToolFailure,
-            Self::Validation(failure) if failure.has_internal_failure() => {
-                RefusalFault::ToolFailure
-            }
-            Self::Validation(_) | Self::Parse(_) => RefusalFault::InvalidInput,
-        }
-    }
-
     fn findings(&self) -> &[talkbank_model::ParseError] {
         match self {
-            Self::InternalFailure { product, .. } | Self::Parse(product) => product.diagnostics(),
+            Self::Refused(refusal) => refusal.diagnostics(),
             Self::Validation(failure) => failure.diagnostics(),
         }
     }
 }
 
 impl AdmissionFailure for talkbank_parser::ReplacementFailure {
-    fn fault(&self) -> RefusalFault {
-        match self {
-            Self::Internal(_) => RefusalFault::ToolFailure,
-            // Chatter: "producer diagnostics, retained without asserting CHAT
-            // invalidity". Not the transcript's fault.
-            Self::SourceUnavailable { .. } => RefusalFault::ToolFailure,
-            Self::Validation(failure) if failure.has_internal_failure() => {
-                RefusalFault::ToolFailure
-            }
-            Self::RetainedParse { .. } | Self::Validation(_) => RefusalFault::InvalidInput,
-        }
-    }
-
     fn findings(&self) -> &[talkbank_model::ParseError] {
         self.diagnostics()
     }
@@ -1511,7 +1481,9 @@ impl AdmissionFailure for talkbank_parser::ReplacementFailure {
 /// [`SourceDiagnostic`]: talkbank_model::SourceDiagnostic
 #[derive(Debug)]
 pub struct SourceRefusal<E> {
-    error: E,
+    /// Boxed: Chatter's admission errors are large, and a refusal sits inside
+    /// error enums that every fallible call returns.
+    error: Box<E>,
     /// `error`'s findings, each projected onto the refused source.
     findings: Vec<talkbank_model::SourceDiagnostic>,
 }
@@ -1539,7 +1511,10 @@ impl<E: AdmissionFailure> SourceRefusal<E> {
                 ),
             }
         }
-        Self { error, findings }
+        Self {
+            error: Box::new(error),
+            findings,
+        }
     }
 
     /// Whose fault the refusal is.
@@ -1549,7 +1524,7 @@ impl<E: AdmissionFailure> SourceRefusal<E> {
 
     /// The refusal as Chatter returned it, for tests that inspect its findings.
     #[cfg(test)]
-    pub(crate) const fn error(&self) -> &E {
+    pub(crate) fn error(&self) -> &E {
         &self.error
     }
 }
@@ -1773,6 +1748,12 @@ mod tests {
     /// (`[ -eng]`) is refused at align's input admission, before any media or
     /// recognition, as the input's fault: the message says the transcript is
     /// not valid CHAT, names the line, and is not an internal-stage name.
+    ///
+    /// Guards: a malformed precode in align's input is refused before any media work as the input's fault, classified Validation, with a message naming line 7, E316 and the offending text, and never the replacement-admission stage.
+    /// Kind: contract
+    /// Not a type: the line number is computed from the refused source's bytes and Chatter's span at refusal time, and the operator-facing message is text; no signature states which line a finding lies on.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn an_invalid_input_transcript_is_refused_as_the_inputs_fault_with_its_line() {
         use crate::runner::util::classify_server_error;
@@ -1787,12 +1768,13 @@ mod tests {
         let message = error.to_string();
         // Chatter's finding carries a byte span; the refusal computed its line
         // from the source it refused.
+        // What matters is whose fault, which line and which text; Chatter's
+        // own wording of the finding is not this test's business.
         assert!(
-            message.starts_with(
-                "the input transcript is not valid CHAT: line 7: E316 Unparsable content on main tier: '[ -eng]'"
-            ),
+            message.starts_with("the input transcript is not valid CHAT: line 7: E316 "),
             "{message}"
         );
+        assert!(message.contains("'[ -eng]'"), "{message}");
         assert!(!message.contains("replacement admission"), "{message}");
     }
 
@@ -1800,6 +1782,11 @@ mod tests {
     /// with the line of that span in the refused source, the way an operator
     /// finds it in an editor; one whose span lies outside the source is not
     /// that source's, and keeps no line rather than a wrong one.
+    /// Guards: A refused transcript's message gives each finding located by byte span the line of that span in the refused source, and a finding whose span lies past the source gets no line rather than a wrong one.
+    /// Kind: transcript
+    /// Not a type: Chatter reports byte spans, and an operator reads lines; converting one to the other against the exact refused text, and omitting a line for an out-of-source span, is the wording this message owes its reader.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn a_refusal_names_each_findings_line_in_its_source() {
         let source = "@UTF8\n@Begin\n*MOT:\t[ -eng] yeah .\n";
@@ -1807,7 +1794,6 @@ mod tests {
         let finding = |span| {
             talkbank_model::ParseError::at_span(
                 talkbank_model::ErrorCode::UnparsableContent,
-                talkbank_model::Severity::Error,
                 span,
                 "Unparsable content on main tier: '[ -eng]'",
             )

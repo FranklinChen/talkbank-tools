@@ -64,21 +64,15 @@
 use std::sync::OnceLock;
 
 use crate::api::ReleasedCommand;
-use batchalign_transform::serialize::to_chat_string;
-use batchalign_transform::validate::{
-    OutputChecks, ValidationError, ValidityLevel, validate_output,
-};
 use talkbank_model::ChatFile;
 use talkbank_model::model::Line;
 use talkbank_model::model::TranscriptName;
-use talkbank_model::validation::{
-    AlignmentValidation, ValidChatFile, ValidationFailure, ValidationPolicy,
-};
+use talkbank_model::validation::{ValidChatFile, ValidationFailure};
 
 /// Production output retains Chatter's immutable construction admission.
 /// Test doubles are a separate, test-only state and cannot forge that proof.
 #[derive(Debug, Clone)]
-enum OutputDocument {
+pub(crate) enum OutputDocument {
     Checked(ValidChatFile),
     #[cfg(test)]
     Double(ChatFile),
@@ -93,12 +87,65 @@ impl OutputDocument {
         }
     }
 
+    /// The output's bytes: a checked document through the valid
+    /// transcript's own writer.
+    fn to_chat_text(&self) -> String {
+        use talkbank_model::WriteChat;
+        match self {
+            Self::Checked(file) => file.to_chat_string(),
+            #[cfg(test)]
+            Self::Double(file) => file.unvalidated_text().into_unvalidated_string(),
+        }
+    }
+
     fn into_unchecked(self) -> ChatFile {
         match self {
             Self::Checked(file) => file.into_unchecked(),
             #[cfg(test)]
             Self::Double(file) => file,
         }
+    }
+
+    /// The admitted file this document is, proof and all. A test double
+    /// carries no admission, so it has none to give.
+    fn into_valid(self) -> Result<ValidChatFile, UnadmittedDouble> {
+        match self {
+            Self::Checked(file) => Ok(file),
+            #[cfg(test)]
+            Self::Double(_) => Err(UnadmittedDouble),
+        }
+    }
+}
+
+/// Why an output document lends no admission: it is a test double, which
+/// carries none. Production builds no doubles, so outside tests this type
+/// has no value and every route that returns it is statically unreachable.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct UnadmittedDouble;
+
+/// Uninhabited outside tests: see the test build's definition.
+#[cfg(not(test))]
+#[derive(Debug)]
+pub(crate) enum UnadmittedDouble {}
+
+impl UnadmittedDouble {
+    /// The refusal of `command`'s stage, which needed an admission the
+    /// double does not carry.
+    #[cfg(test)]
+    pub(crate) fn refusal(self, command: ReleasedCommand) -> crate::error::ServerError {
+        crate::error::ServerError::OutputAdmission {
+            command,
+            details: crate::error::OutputAdmissionRefusal::unestablished(
+                "a test double carries no admission, so a stage that needs one cannot take it",
+            ),
+        }
+    }
+
+    /// Unreachable outside tests: there is no value to refuse with.
+    #[cfg(not(test))]
+    pub(crate) fn refusal(self, command: ReleasedCommand) -> crate::error::ServerError {
+        match (self, command) {}
     }
 }
 
@@ -124,6 +171,98 @@ pub struct PostValidated {
     command: ReleasedCommand,
     /// What makes this document admissible, and at what bar.
     proof: OutputProof,
+}
+
+/// The first write gate for applied forced alignment. The checked document
+/// owns the timing projection that completion and future gates will use.
+pub(crate) struct AppliedAlignOutput {
+    file: Box<OutputDocument>,
+    census: crate::fa::DurableFaTimingCensus,
+}
+
+impl AppliedAlignOutput {
+    pub(crate) fn gate(file: &ChatFile) -> Result<Self, PostValidationFailure> {
+        Self::gate_owned(file.clone())
+    }
+
+    fn gate_owned(file: ChatFile) -> Result<Self, PostValidationFailure> {
+        let file =
+            PostValidated::judge_document(file, &Judgement::Admitted, ReleasedCommand::Align)?;
+        let census = crate::fa::DurableFaTimingCensus::of(file.document());
+        Ok(Self {
+            file: Box::new(file),
+            census,
+        })
+    }
+
+    pub(crate) fn document(&self) -> &ChatFile {
+        self.file.document()
+    }
+
+    pub(crate) const fn timing_census(&self) -> &crate::fa::DurableFaTimingCensus {
+        &self.census
+    }
+
+    /// Consume the applied output and re-admit the stamped model with the
+    /// same timing census before any final bytes can be requested.
+    pub(crate) fn stamp(
+        self,
+        stamp: &crate::provenance::AlignStamp,
+    ) -> Result<StampedAlignOutput, crate::error::ServerError> {
+        let Self { file, census } = self;
+        let file = PostValidated::stamp_document(
+            *file,
+            stamp.comment(),
+            &Judgement::Aligned(census.clone()),
+            ReleasedCommand::Align,
+        )?;
+        Ok(StampedAlignOutput {
+            file: Box::new(file),
+            text: OnceLock::new(),
+            census,
+        })
+    }
+
+    pub(crate) fn into_writable(self) -> PostValidated {
+        PostValidated::gated(
+            self.file,
+            Judgement::Aligned(self.census),
+            ReleasedCommand::Align,
+        )
+    }
+}
+
+/// A finalized applied alignment with guaranteed timing evidence. Its lazily
+/// materialized bytes travel to both the evidence serializer and CHAT writer.
+pub(crate) struct StampedAlignOutput {
+    file: Box<OutputDocument>,
+    text: OnceLock<String>,
+    census: crate::fa::DurableFaTimingCensus,
+}
+
+impl StampedAlignOutput {
+    pub(crate) fn as_str(&self) -> &str {
+        self.text.get_or_init(|| self.file.to_chat_text())
+    }
+
+    pub(crate) const fn timing_census(&self) -> &crate::fa::DurableFaTimingCensus {
+        &self.census
+    }
+
+    pub(crate) fn document(&self) -> &ChatFile {
+        self.file.document()
+    }
+
+    pub(crate) fn into_writable(self) -> PostValidated {
+        PostValidated {
+            command: ReleasedCommand::Align,
+            proof: OutputProof::Gated {
+                judgement: Judgement::Aligned(self.census),
+                file: self.file,
+                text: self.text,
+            },
+        }
+    }
 }
 
 /// Evidence that authorizes this command's output.
@@ -213,9 +352,12 @@ impl DiagnosedOutput {
 
     /// The generated bytes, serialized at most once.
     pub(crate) fn as_str(&self) -> &str {
-        self.document
-            .text
-            .get_or_init(|| to_chat_string(&self.document.file))
+        self.document.text.get_or_init(|| {
+            self.document
+                .file
+                .unvalidated_text()
+                .into_unvalidated_string()
+        })
     }
 
     /// Take ownership of the generated bytes.
@@ -223,7 +365,7 @@ impl DiagnosedOutput {
         let DiagnosedDocument { file, text, .. } = *self.document;
         match text.into_inner() {
             Some(materialized) => materialized,
-            None => to_chat_string(&file),
+            None => file.unvalidated_text().into_unvalidated_string(),
         }
     }
 
@@ -253,6 +395,9 @@ impl DiagnosedOutput {
 pub struct LocalizedDiagnosis {
     diagnosed: DiagnosedOutput,
     held_out: HeldOutUtterances,
+    /// The document without the held-out utterances, as its judgement
+    /// admitted it: what lends the other utterances' error-free proofs.
+    remainder: OutputDocument,
 }
 
 /// The utterances a diagnosed document's findings are confined to, by
@@ -263,24 +408,13 @@ pub struct LocalizedDiagnosis {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldOutUtterances(Vec<usize>);
 
-/// Where applying a stage's results left the file's utterances, so a
-/// judgement of the result can find the utterances the stage was not given.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppliedLayout {
-    /// Every utterance is where it was: the stage edits utterances in place.
-    InPlace,
-    /// The stage split utterances; where each input utterance went, as the
-    /// split that performed it recorded.
-    Segmented(batchalign_transform::utseg::SegmentationLayout),
-}
-
 /// The held-out utterances at their positions in a stage's OUTPUT, which
 /// [`PostValidated::produced_outside`] judges.
 ///
 /// A different type from [`HeldOutUtterances`], which holds positions in the
 /// stage's INPUT: segmentation renumbers utterances, so the two are different
 /// index spaces, and only [`HeldOutUtterances::in_place`] and
-/// [`HeldOutUtterances::after`] cross from one to the other.
+/// [`LocalizedDiagnosis::split`] cross from one to the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldOutInOutput(Vec<usize>);
 
@@ -296,30 +430,6 @@ impl HeldOutUtterances {
     /// place (morphosyntax): the positions do not change.
     pub(crate) fn in_place(&self) -> HeldOutInOutput {
         HeldOutInOutput(self.0.clone())
-    }
-
-    /// The same utterances, at their positions in a stage's output.
-    ///
-    /// A held-out utterance is never collected for the stage, so it is never
-    /// given an assignment: it stays one utterance and only moves down past
-    /// the extra children of splits before it. `None` when the layout records
-    /// a split of one (or has no such utterance), which only a stage that
-    /// applied a result to an utterance it was not given can cause; its output
-    /// cannot then be judged against them. The layout records splits only;
-    /// that a held-out utterance is otherwise untouched rests on its never
-    /// being collected.
-    pub(crate) fn after(&self, layout: &AppliedLayout) -> Option<HeldOutInOutput> {
-        match layout {
-            AppliedLayout::InPlace => Some(self.in_place()),
-            // Ascending stays ascending: a whole utterance's output position
-            // grows with its input position.
-            AppliedLayout::Segmented(layout) => self
-                .0
-                .iter()
-                .map(|&ordinal| layout.whole_output_ordinal(ordinal))
-                .collect::<Option<Vec<usize>>>()
-                .map(HeldOutInOutput),
-        }
     }
 
     /// Whether the utterance at this ordinal is held out.
@@ -350,67 +460,64 @@ impl DiagnosedOutput {
     /// hold out or does not go away, and the output comes back unchanged. An
     /// utterance that fails only in isolation is held out too, which costs
     /// it only the stage, never its content.
-    pub(crate) fn localize(mut self) -> Result<LocalizedDiagnosis, Self> {
-        // The lines are moved out for the duration, so the document's other
-        // parts (headers' derived facts) are cloned without any line, and
-        // every judged document is built from exactly the lines it holds:
-        // nothing is cloned to be thrown away.
-        let lines = std::mem::replace(
-            &mut self.document.file.lines,
-            talkbank_model::model::ChatFileLines::new(Vec::new()),
-        );
-        let with_lines = |kept: Vec<Line>| {
-            let mut document = self.document.file.clone();
-            document.lines = talkbank_model::model::ChatFileLines::new(kept);
-            document
-        };
-        let is_utterance = |line: &Line| matches!(line, Line::Utterance(_));
-        let headers: Vec<&Line> = lines.iter().filter(|line| !is_utterance(line)).collect();
-        // Where the utterances sit among the headers: after every header
-        // that precedes the first utterance.
-        let position = lines.iter().take_while(|line| !is_utterance(line)).count();
-        let held_out: Vec<usize> = lines
+    pub(crate) fn localize(self) -> Result<LocalizedDiagnosis, Self> {
+        let file = &self.document.file;
+        // Each utterance is judged in a document of every header, where it
+        // stands, and that one utterance. The headers' line positions are
+        // recorded once, so each candidate costs its headers, not the file.
+        let lines = file.lines();
+        let headers: Vec<usize> = lines
             .iter()
-            .filter(|line| is_utterance(line))
             .enumerate()
-            .filter(|(_, utterance)| {
-                let mut alone: Vec<Line> = headers.iter().map(|line| (*line).clone()).collect();
-                alone.insert(position, (*utterance).clone());
+            .filter(|(_, line)| !matches!(line, Line::Utterance(_)))
+            .map(|(index, _)| index)
+            .collect();
+        let utterance_lines = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| matches!(line, Line::Utterance(_)))
+            .map(|(index, _)| index);
+        let alone = |utterance_line: usize| {
+            let before = headers.partition_point(|&header| header < utterance_line);
+            ChatFile::new(
+                headers[..before]
+                    .iter()
+                    .chain(std::iter::once(&utterance_line))
+                    .chain(&headers[before..])
+                    .map(|&index| lines[index].clone())
+                    .collect(),
+            )
+        };
+        let held_out: Vec<usize> = utterance_lines
+            .enumerate()
+            .filter(|&(_, line)| {
                 matches!(
-                    PostValidated::assess(with_lines(alone), &Judgement::Admitted, self.command),
+                    PostValidated::assess(alone(line), &Judgement::Admitted, self.command),
                     Assessment::Refused { .. }
                 )
             })
             .map(|(ordinal, _)| ordinal)
             .collect();
         // Ascending by construction: ordinals enumerated in order.
-        let localized = !held_out.is_empty() && {
-            let mut ordinal = 0;
-            let remainder: Vec<Line> = lines
-                .iter()
-                .filter(|line| match line {
-                    Line::Utterance(_) => {
-                        let keep = held_out.binary_search(&ordinal).is_err();
-                        ordinal += 1;
-                        keep
-                    }
-                    _ => true,
-                })
-                .cloned()
-                .collect();
-            matches!(
-                PostValidated::assess(with_lines(remainder), &Judgement::Admitted, self.command),
-                Assessment::Admitted(_)
-            )
+        let remainder = if held_out.is_empty() {
+            None
+        } else {
+            match PostValidated::assess(
+                without_utterances(file, |ordinal| held_out.binary_search(&ordinal).is_err()),
+                &Judgement::Admitted,
+                self.command,
+            ) {
+                Assessment::Admitted(remainder) => Some(remainder),
+                Assessment::Refused { .. } => None,
+            }
         };
-        self.document.file.lines = lines;
-        if localized {
-            Ok(LocalizedDiagnosis {
+        match remainder {
+            Some(remainder) => Ok(LocalizedDiagnosis {
                 diagnosed: self,
                 held_out: HeldOutUtterances(held_out),
-            })
-        } else {
-            Err(self)
+                remainder,
+            }),
+            None => Err(self),
         }
     }
 }
@@ -462,6 +569,82 @@ impl LocalizedDiagnosis {
         let DiagnosedDocument { file, .. } = *self.diagnosed.document;
         (file, self.held_out)
     }
+
+    /// Split every utterance `segmentations` names, which must all be
+    /// outside the held-out ones, and say where the held-out ones went.
+    ///
+    /// The splits read the admitted remainder's error-free utterances, each
+    /// paired with the ordinal it has in the diagnosed document, and replace
+    /// their sources in the diagnosed document's own lines, which are
+    /// consumed, so the held-out utterances keep their content and every
+    /// header stays where it stands. A held-out utterance is never collected
+    /// for the stage; a segmentation that names one is refused as an
+    /// utterance the split was not given. The edited model has no standing
+    /// until it is judged again ([`PostValidated::produced_outside`]).
+    pub(crate) fn split(
+        self,
+        segmentations: &std::collections::HashMap<
+            usize,
+            batchalign_types::segmentation::UtteranceSegmentation,
+        >,
+    ) -> Result<
+        (
+            ChatFile,
+            batchalign_transform::utseg::UtsegApplied,
+            HeldOutInOutput,
+        ),
+        crate::error::ServerError,
+    > {
+        use batchalign_transform::utseg::{PlannedSplits, SplitChildOrthography};
+        use talkbank_model::ErrorFreeDocument;
+        let command = self.diagnosed.command;
+        let remainder = self
+            .remainder
+            .into_valid()
+            .map_err(|double| double.refusal(command))?;
+        let held_out = self.held_out;
+        let DiagnosedDocument { mut file, .. } = *self.diagnosed.document;
+        // The remainder's k-th utterance is the diagnosed document's k-th
+        // utterance that is not held out.
+        let ordinals = (0..).filter(|&ordinal| !held_out.contains(ordinal));
+        let planned = PlannedSplits::plan(
+            SplitChildOrthography::for_file(remainder.document()),
+            ordinals.zip(remainder.error_free_ref().error_free_utterances()),
+            segmentations,
+        )?;
+        let (applied, children) = planned.into_parts();
+        // Ascending stays ascending: a whole utterance's output position
+        // grows with its input position.
+        let in_output = HeldOutInOutput(
+            held_out
+                .ordinals()
+                .map(|ordinal| children.whole_output_ordinal(ordinal))
+                .collect(),
+        );
+        file.edit_lines(|lines| children.splice(lines));
+        Ok((file, applied, in_output))
+    }
+}
+
+/// `file` without the utterances `keep` declines, by ordinal among its
+/// utterances, every other line kept where it stands: the one way a judged
+/// remainder is made.
+fn without_utterances(file: &ChatFile, keep: impl Fn(usize) -> bool) -> ChatFile {
+    let mut ordinal = 0usize;
+    ChatFile::new(
+        file.lines()
+            .iter()
+            .filter(|line| match line {
+                Line::Utterance(_) => {
+                    let kept = keep(ordinal);
+                    ordinal += 1;
+                    kept
+                }
+                Line::Header(_) | Line::Unreadable(_) | Line::Record(_) => true,
+            })
+            .cloned()
+            .collect(),
+    )
 }
 
 /// What a generating producer's judgement concluded: an admitted proof, or a
@@ -722,24 +905,16 @@ struct Findings {
 /// level and its message. The wire record is the one owner of the shape.
 pub type Finding = crate::api::OutputFindingRecord;
 
-/// A gate's coarse finding (a command's completion or preservation check),
-/// which names no code.
-fn gate_finding(error: ValidationError) -> Finding {
-    let ValidationError { message, level } = error;
+/// A BA3 gate's coarse finding (a command's completion or preservation
+/// check), which names no code: how far the output fell short, and why.
+/// Chatter's construction validation, which every judgement runs after
+/// these, reports everything about the model itself; these are the facts
+/// only BA3 holds.
+const fn gate_finding(level: crate::api::FindingLevel, message: String) -> Finding {
     Finding {
         code: None,
-        level: finding_level(level),
+        level,
         message,
-    }
-}
-
-/// The wire level of a validity level. Exhaustive, so a new level must say
-/// how it is reported.
-const fn finding_level(level: ValidityLevel) -> crate::api::FindingLevel {
-    match level {
-        ValidityLevel::Parseable => crate::api::FindingLevel::Parseable,
-        ValidityLevel::StructurallyComplete => crate::api::FindingLevel::StructurallyComplete,
-        ValidityLevel::MainTierValid => crate::api::FindingLevel::MainTierValid,
     }
 }
 
@@ -921,7 +1096,7 @@ impl UtteranceCensus {
     pub(crate) fn of(file: &ChatFile) -> Self {
         Self {
             utterances: file
-                .lines
+                .lines()
                 .iter()
                 .filter_map(|line| match line {
                     Line::Utterance(utt) => Some(CensusEntry {
@@ -946,11 +1121,11 @@ impl UtteranceCensus {
     /// REPORTED instead of two unrelated utterances being silently compared.
     /// An output with MORE utterances than its input has lost nothing by that
     /// alone, so only a shortfall is a finding.
-    fn losses_in(&self, output: &ChatFile, command: ReleasedCommand) -> Vec<ValidationError> {
+    fn losses_in(&self, output: &ChatFile, command: ReleasedCommand) -> Vec<Finding> {
         let mut errors = Vec::new();
         // Walked lazily rather than censused: a second census would allocate a
         // speaker `String` per utterance of a document this only ever reads.
-        let mut after = output.lines.iter().filter_map(|line| match line {
+        let mut after = output.lines().iter().filter_map(|line| match line {
             Line::Utterance(utt) => Some(utt),
             _ => None,
         });
@@ -966,40 +1141,39 @@ impl UtteranceCensus {
 
             let speaker = now.main.speaker.as_str();
             if before.speaker != speaker {
-                errors.push(ValidationError {
-                    message: format!(
+                errors.push(gate_finding(
+                    crate::api::FindingLevel::StructurallyComplete,
+                    format!(
                         "After {command}: an utterance by *{} is now by *{speaker}, so the \
                          output no longer lines up with the input",
                         before.speaker
                     ),
-                    level: ValidityLevel::StructurallyComplete,
-                });
+                ));
                 // These are not the same utterance, so anything further this
                 // pair could be asked is meaningless.
                 continue;
             }
             if before.has_terminator && now.main.content.terminator.is_none() {
-                // Word for word what `validate_output` says for the same
-                // event, because it IS the same event to an operator; what
-                // changed is only when it counts as one.
-                errors.push(ValidationError {
-                    message: format!(
+                // The event Chatter's terminator rule would report, named
+                // here because only this judgement knows the input had one.
+                errors.push(gate_finding(
+                    crate::api::FindingLevel::StructurallyComplete,
+                    format!(
                         "After {command}: utterance by *{} lost its terminator",
                         before.speaker
                     ),
-                    level: ValidityLevel::StructurallyComplete,
-                });
+                ));
             }
         }
 
         if kept < self.utterances.len() {
-            errors.push(ValidationError {
-                message: format!(
+            errors.push(gate_finding(
+                crate::api::FindingLevel::StructurallyComplete,
+                format!(
                     "After {command}: the output kept {kept} of the input's {} utterances",
                     self.utterances.len()
                 ),
-                level: ValidityLevel::StructurallyComplete,
-            });
+            ));
         }
 
         errors
@@ -1109,23 +1283,6 @@ pub struct PostValidationFailure {
 }
 
 impl PostValidationFailure {
-    /// `command`'s output refused by complete construction admission, after
-    /// the `prior` findings of any earlier check.
-    pub(crate) fn construction(
-        command: ReleasedCommand,
-        prior: Vec<Finding>,
-        failure: &ValidationFailure,
-    ) -> Self {
-        Self {
-            command,
-            findings: OutputFindings::of_construction_refusal(
-                JudgementBar::Construction,
-                prior,
-                failure,
-            ),
-        }
-    }
-
     /// Preserve producer-failure classification at the public server
     /// boundary, with the findings still typed so a reporter can bound them.
     pub(crate) fn into_server_error(self) -> crate::error::ServerError {
@@ -1165,24 +1322,21 @@ impl PostValidated {
     /// model and drops it straight afterwards should call `gate_owned`
     /// instead; the two transitions below do, and so used to pay a
     /// whole-document clone to hand back a model they had just been given.
-    pub(crate) fn gate(
-        file: &ChatFile,
-        command: ReleasedCommand,
-    ) -> Result<Self, PostValidationFailure> {
+    #[cfg(test)]
+    fn gate(file: &ChatFile, command: ReleasedCommand) -> Result<Self, PostValidationFailure> {
         Self::gate_owned(file.clone(), command)
     }
 
-    /// [`Self::gate`] for a caller that OWNS the model it is having judged.
-    ///
-    /// The evidence path proper. Nothing is serialized here: validation is
-    /// what a transition owes, and the bytes are derived from this model when
-    /// somebody actually asks for them. See [`OutputProof::Gated::text`].
+    /// Consume a finished model at the post-validation gate. Bytes are
+    /// derived from the admitted model only when a consumer requests them.
     pub(crate) fn gate_owned(
         file: ChatFile,
         command: ReleasedCommand,
     ) -> Result<Self, PostValidationFailure> {
-        let judgement = Judgement::applied(&file, command);
-        Self::judge(file, judgement, command)
+        if command == ReleasedCommand::Align {
+            return AppliedAlignOutput::gate_owned(file).map(AppliedAlignOutput::into_writable);
+        }
+        Self::judge(file, Judgement::Admitted, command)
     }
 
     /// Judge output our OWN producer generated, and keep it either way.
@@ -1251,16 +1405,7 @@ impl PostValidated {
             }
             Assessment::Refused { document, findings } => (document, findings),
         };
-        let mut remainder = document.clone();
-        let mut ordinal = 0;
-        remainder.lines.retain(|line| match line {
-            Line::Utterance(_) => {
-                let keep = !held_out.contains(ordinal);
-                ordinal += 1;
-                keep
-            }
-            _ => true,
-        });
+        let remainder = without_utterances(&document, |ordinal| !held_out.contains(ordinal));
         match Self::assess(remainder, &judgement, command) {
             Assessment::Admitted(_) => Ok(ProducedOutput::Diagnosed(DiagnosedOutput {
                 command,
@@ -1303,14 +1448,18 @@ impl PostValidated {
         command: ReleasedCommand,
     ) -> Result<Self, PostValidationFailure> {
         let file = Self::judge_document(file, &judgement, command)?;
-        Ok(Self {
+        Ok(Self::gated(Box::new(file), judgement, command))
+    }
+
+    fn gated(file: Box<OutputDocument>, judgement: Judgement, command: ReleasedCommand) -> Self {
+        Self {
             command,
             proof: OutputProof::Gated {
                 judgement,
-                file: Box::new(file),
+                file,
                 text: OnceLock::new(),
             },
-        })
+        }
     }
 
     fn judge_document(
@@ -1329,54 +1478,32 @@ impl PostValidated {
     /// Run one judgement and say what it concluded, keeping the model whichever
     /// way it went. The single judgement every transition runs.
     fn assess(file: ChatFile, judgement: &Judgement, command: ReleasedCommand) -> Assessment {
-        let gate_errors: Vec<ValidationError> = match &judgement {
-            Judgement::Admitted | Judgement::Aligned(_) => {
-                let mut errors = Vec::new();
-                // Additional command-specific completion checks.
-                let checks = match command {
-                    ReleasedCommand::Morphotag => OutputChecks::MorphologyCounts,
-                    ReleasedCommand::Align => OutputChecks::UtteranceTiming,
-                    ReleasedCommand::Transcribe
-                    | ReleasedCommand::TranscribeS
-                    | ReleasedCommand::Translate
-                    | ReleasedCommand::Coref
-                    | ReleasedCommand::Utseg
-                    | ReleasedCommand::Benchmark
-                    | ReleasedCommand::Opensmile
-                    | ReleasedCommand::Compare
-                    | ReleasedCommand::Avqi
-                    | ReleasedCommand::Diarize
-                    | ReleasedCommand::SpeakerIdentify
-                    | ReleasedCommand::Convert => OutputChecks::Terminators,
-                };
-                if let Err(output_errors) = validate_output(&file, checks) {
-                    errors.extend(output_errors);
+        // The terminator, `%mor` count and bullet-order checks that used to
+        // run here are construction validation's own rules (Chatter 0.35
+        // removed the partial output gate), and that validation runs below on
+        // every judgement.
+        let errors: Vec<Finding> = match judgement {
+            Judgement::Admitted | Judgement::Declined => Vec::new(),
+            Judgement::Aligned(census) => {
+                if census.is_preserved_in(&file) {
+                    Vec::new()
+                } else {
+                    vec![gate_finding(
+                        crate::api::FindingLevel::MainTierValid,
+                        "After align: a later transform changed the admitted lexical/timing projection; its completion account no longer applies".to_owned(),
+                    )]
                 }
-                if let Judgement::Aligned(census) = judgement
-                    && !census.is_preserved_in(&file)
-                {
-                    errors.push(ValidationError {
-                        message: "After align: a later transform changed the admitted lexical/timing projection; its completion account no longer applies".to_owned(),
-                        level: ValidityLevel::MainTierValid,
-                    });
-                }
-                errors
             }
             // Preservation adds constraints to complete construction below.
             Judgement::Preserved(input) => input.losses_in(&file, command),
-            Judgement::Declined => Vec::new(),
         };
-        let errors: Vec<Finding> = gate_errors.into_iter().map(gate_finding).collect();
 
         // This is the authoritative write admission. Completion and
         // preservation checks above may add constraints, never weaken it.
         // Construction admission validates the actual typed output, preserves
         // recorded recovery, and never reparses its serialized CHAT.
-        let checked = file.validate_construction_with_policy(
-            ValidationPolicy::new(
-                talkbank_model::RuleSelection::new(),
-                AlignmentValidation::IncludeTierAlignment,
-            ),
+        let checked = file.validate_construction(
+            talkbank_model::RuleSelection::new(),
             &talkbank_model::NullErrorSink,
             TranscriptName::Anonymous,
         );
@@ -1442,53 +1569,22 @@ impl PostValidated {
             // `file` because the serialization borrows what the next field
             // moves.
             proof: OutputProof::Declined {
-                text: to_chat_string(file.document()),
+                text: file.to_chat_text(),
                 file: Box::new(file),
             },
         })
     }
 
-    /// Stamp the run's provenance comment onto the MODEL and re-run the gate,
-    /// so the bytes returned are bytes a gate has judged.
-    ///
-    /// `align` used to build its proof, throw it away, serialize the model
-    /// again, inject the comment into that TEXT, and hand the writer a bare
-    /// `String` which the writer then re-gated at a level nobody had admitted
-    /// anything at. Two of those steps were a defect each: the written bytes
-    /// were not the proven bytes, and the second gate refused documents the
-    /// first had deliberately let through. The stamp is a transition on the
-    /// proof now, applied to the MODEL that proof carries and re-judged under
-    /// the SAME [`Judgement`] and for the SAME command it records, so it
-    /// cannot lower the bar it is judged against. Nothing is parsed: the
-    /// model judged is the model the proof carries, never the parser's
-    /// recovery of our own bytes.
-    ///
-    /// A refusal does not hand the pre-stamp proof back, and that is
-    /// deliberate rather than an oversight: a document
-    /// written without its `[fc-ba3 ...]` line is not a lesser version of the
-    /// same output, it is one the provenance gate can no longer recognise on
-    /// the next run, so there is no fallback for a caller to choose.
-    ///
-    /// A pass-through is returned untouched: the command applied nothing, so
-    /// there is no run for a provenance line to describe.
-    /// This is what makes `NoAlign`'s documented "strict pass-through, zero
-    /// modifications" literally true; it used to acquire a `@Comment` line.
-    pub(crate) fn with_provenance_injected(
-        self,
+    fn stamp_document(
+        file: OutputDocument,
         comment: &crate::provenance::ProvenanceComment,
-    ) -> Result<Self, crate::error::ServerError> {
-        let command = self.command;
-        let (judgement, file) = match self.proof {
-            OutputProof::Gated {
-                judgement, file, ..
-            } => (judgement, file),
-            proof @ (OutputProof::Declined { .. } | OutputProof::PassedThrough { .. }) => {
-                return Ok(Self { command, proof });
-            }
-        };
+        judgement: &Judgement,
+        command: ReleasedCommand,
+    ) -> Result<OutputDocument, crate::error::ServerError> {
         let mut file = file.into_unchecked();
         crate::provenance::inject_provenance(&mut file, comment)?;
-        Self::judge(file, judgement, command).map_err(PostValidationFailure::into_server_error)
+        Self::judge_document(file, judgement, command)
+            .map_err(PostValidationFailure::into_server_error)
     }
 
     /// The command whose output these bytes are.
@@ -1513,9 +1609,7 @@ impl PostValidated {
     /// whether it wants them BEFORE asking for them.
     pub(crate) fn as_str(&self) -> &str {
         match &self.proof {
-            OutputProof::Gated { file, text, .. } => {
-                text.get_or_init(|| to_chat_string(file.document()))
-            }
+            OutputProof::Gated { file, text, .. } => text.get_or_init(|| file.to_chat_text()),
             OutputProof::Declined { text, .. } => text,
             OutputProof::PassedThrough { source } => source.source(),
         }
@@ -1537,7 +1631,7 @@ impl PostValidated {
                 Some(materialized) => materialized,
                 // Nobody has asked for bytes yet, so this is the proof's one
                 // and only serialization.
-                None => to_chat_string(file.document()),
+                None => file.to_chat_text(),
             },
         }
     }
@@ -1548,20 +1642,30 @@ impl PostValidated {
     /// This is [`Self::into_text`]'s counterpart and the one a downstream
     /// ANALYSIS should reach for. compare is the caller: it morphotags the main
     /// transcript and then compares it, and comparing is done on a model. It
-    /// used to take the text and parse it again with [`parse_lenient`], so the
+    /// used to take the text and parse it again with a lenient parse, so the
     /// document it compared was the parser's recovery of our own bytes rather
     /// than the document morphotag produced and the gate judged, and a parse
     /// error on that path was a `warn!` rather than an answer.
     ///
     /// Every variant carries its admitted model, including unchanged source.
     /// Consuming the proof releases editing authority, not write authority.
-    ///
-    /// [`parse_lenient`]: batchalign_transform::parse::parse_lenient
     pub(crate) fn into_judged_document(self) -> ChatFile {
+        self.into_admitted_document().into_unchecked()
+    }
+
+    /// The admitted document, proof and all, for a stage that consumes it
+    /// (a split) or hands it on unchanged (a declined analysis), without a
+    /// copy or a second validation.
+    pub(crate) fn into_valid_file(self) -> Result<ValidChatFile, UnadmittedDouble> {
+        self.into_admitted_document().into_valid()
+    }
+
+    fn into_admitted_document(self) -> OutputDocument {
         match self.proof {
-            OutputProof::Gated { file, .. } => file.into_unchecked(),
-            OutputProof::Declined { file, .. } => file.into_unchecked(),
-            OutputProof::PassedThrough { source } => source.into_valid_file().into_unchecked(),
+            OutputProof::Gated { file, .. } | OutputProof::Declined { file, .. } => *file,
+            OutputProof::PassedThrough { source } => {
+                OutputDocument::Checked(source.into_valid_file())
+            }
         }
     }
 
@@ -1579,12 +1683,8 @@ impl PostValidated {
     /// implementation runs the gate, so the double is upstream of it and never
     /// builds a `ChatFile` to gate.
     ///
-    /// It carries a GATED proof, not an unchanged one, because that is what
-    /// the real gateway returns. This matters: `with_provenance_injected`
-    /// returns a pass-through untouched, so a double claiming "unchanged"
-    /// would make the write path skip the stamp in tests while running it in
-    /// production, which is the double modelling a different seam from the one
-    /// it stands in for.
+    /// The double carries the construction proof returned by the actual
+    /// gateway. Exact source preservation has its own producer.
     #[cfg(test)]
     pub(crate) fn for_test(text: impl Into<String>, command: ReleasedCommand) -> Self {
         let text = text.into();
@@ -1593,7 +1693,9 @@ impl PostValidated {
         // bans: that ban is about re-deriving a command's own output from its
         // own bytes, and this string is one a test wrote.
         let parser = crate::chat_parser();
-        let (file, _parse_errors) = batchalign_transform::parse::parse_lenient(&parser, &text);
+        let file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(&text))
+            .expect("fixture parses without errors")
+            .into_document();
         // The double's OWN bytes are pre-loaded into the materialization
         // cache, so READING this proof hands back exactly what the test wrote
         // rather than a round trip through the parser and the serializer. The
@@ -1606,13 +1708,8 @@ impl PostValidated {
         // transition above consumes the proof and rebuilds it around the model
         // it just judged, with a FRESH cache, so the bytes after a transition
         // are the serialization of this parse and not what was passed in. A
-        // double whose text does not round-trip must therefore be read, never
-        // transitioned; put a document through `with_provenance_injected` in
-        // a test and it will come back
-        // re-serialized. This comment said "reading this proof hands back
-        // exactly what the test wrote" with no such qualification until
-        // 2026-09-07, which reads as a promise about the value rather than
-        // about one method of it.
+        // double with noncanonical fixture bytes is for the final writer's
+        // read boundary. Stamp tests construct the actual admitted model.
         let materialized = OnceLock::new();
         // Infallible on a cell made one line above.
         let _ = materialized.set(text);
@@ -1630,7 +1727,7 @@ impl PostValidated {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use batchalign_transform::parse::{TreeSitterParser, parse_lenient};
+    use batchalign_transform::parse::TreeSitterParser;
     use talkbank_model::model::Line;
 
     /// A minimal fully valid CHAT file with a terminator.
@@ -1643,8 +1740,9 @@ mod tests {
 
     fn parse(text: &str) -> ChatFile {
         let parser = TreeSitterParser::new().expect("grammar loads");
-        let (file, _errors) = parse_lenient(&parser, text);
-        file
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
     /// Guards: The output proof stays within its native handle size budget.
@@ -1686,9 +1784,9 @@ mod tests {
         let admitted = PostValidated::gate(&file, ReleasedCommand::Utseg)
             .expect("the original document satisfies the strict gate");
         assert!(admitted.as_str().contains("*CHI:"));
-        for line in &mut file.lines {
+        for line in file.lines_mut() {
             if let Line::Utterance(utt) = line {
-                utt.main.content.terminator = None;
+                utt.edit_tiers().main.content.terminator = None;
             }
         }
         let failure = PostValidated::gate(&file, ReleasedCommand::Utseg)
@@ -1696,7 +1794,7 @@ mod tests {
         assert_eq!(failure.command, ReleasedCommand::Utseg);
         let rendered = failure.to_string();
         assert!(
-            rendered.contains("lost its terminator"),
+            rendered.contains("E305"),
             "the refusal must name what broke, got: {rendered}"
         );
     }
@@ -1844,9 +1942,9 @@ mod tests {
         use talkbank_model::model::{TierContentItems, UtteranceContent, Word};
 
         let mut file = parse(VALID);
-        for line in &mut file.lines {
+        for line in file.lines_mut() {
             if let Line::Utterance(utt) = line {
-                utt.main.content.content =
+                utt.edit_tiers().main.content.content =
                     TierContentItems::new(vec![UtteranceContent::Word(Box::new(Word::new(
                         talkbank_model::Location::Unlocated,
                         talkbank_model::WordText::new("F B I").expect("nonempty fixture word"),
@@ -1892,9 +1990,9 @@ mod tests {
         use talkbank_model::model::{TierContentItems, UtteranceContent, Word};
 
         let mut file = parse(VALID);
-        for line in &mut file.lines {
+        for line in file.lines_mut() {
             if let Line::Utterance(utt) = line {
-                utt.main.content.content = TierContentItems::new(vec![
+                utt.edit_tiers().main.content.content = TierContentItems::new(vec![
                     UtteranceContent::Word(Box::new(Word::new(
                         talkbank_model::Location::Unlocated,
                         talkbank_model::WordText::new("hello").expect("nonempty fixture word"),

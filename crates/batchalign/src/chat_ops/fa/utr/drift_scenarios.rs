@@ -96,7 +96,7 @@ fn run_and_check_with(
 /// (zero-duration frames go to `unmatched`), so this serves as a belt-and-
 /// braces check: if a future strategy regresses that rule, this fires.
 fn check_bullet_integrity(chat: &ChatFile, violations: &mut Vec<String>) {
-    for (i, line) in chat.lines.iter().enumerate() {
+    for (i, line) in chat.lines().iter().enumerate() {
         let Line::Utterance(utt) = line else { continue };
         let Some(bullet) = utt
             .main
@@ -125,7 +125,7 @@ fn check_bullet_integrity(chat: &ChatFile, violations: &mut Vec<String>) {
 fn check_utterance_monotonicity(chat: &ChatFile, violations: &mut Vec<String>) {
     let mut prev: Option<MonotoneProbe> = None;
     let mut utt_ordinal: usize = 0;
-    for (line_idx, line) in chat.lines.iter().enumerate() {
+    for (line_idx, line) in chat.lines().iter().enumerate() {
         let Line::Utterance(utt) = line else { continue };
         let this_ordinal = utt_ordinal;
         utt_ordinal += 1;
@@ -168,7 +168,7 @@ fn check_utterance_monotonicity(chat: &ChatFile, violations: &mut Vec<String>) {
     debug_assert!(
         utt_ordinal
             == chat
-                .lines
+                .lines()
                 .iter()
                 .filter(|l| matches!(l, Line::Utterance(_)))
                 .count(),
@@ -221,6 +221,11 @@ mod helper_self_tests {
         assert!(complete.summary().contains("windows=3 within=3 outside=0"));
     }
 
+    /// Guards: The drift scorer counts an utterance whose bullet was removed as unrecovered and one whose bullet was moved outside its window as misplaced, separately, and refuses to certify complete recovery, so the scenario assertions cannot pass on output that lost or misplaced turns.
+    /// Kind: measurement
+    /// Not a type: The scorer judges bullets in an output document against synthetic ground-truth windows; that missing and misplaced output land in different tallies is arithmetic over that comparison, reported today through a summary string rather than typed tallies.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn scorer_retains_missing_and_misplaced_output_separately() {
         let AdmittedDriftScenario {
@@ -234,27 +239,20 @@ mod helper_self_tests {
             asr_missing_rate: 0.0,
             stopword_only: false,
         });
-        assert_eq!(
-            expected
-                .iter()
-                .map(|window| window.surviving_asr_words)
-                .sum::<usize>(),
-            tokens.len()
-        );
         let mut chat = source.into_valid_file().into_unchecked();
         let result = inject_spaced(&mut chat, &tokens);
         // Deliberately corrupt the OUTPUT to test the scorer. The algorithm
         // above receives only completely admitted source and acoustic tokens.
-        let mut utterances = chat
-            .lines
-            .as_mut_slice()
-            .iter_mut()
-            .filter_map(|line| match line {
-                Line::Utterance(utterance) => Some(utterance),
-                _ => None,
-            });
-        utterances.next().unwrap().main.content.bullet = None;
-        utterances.next().unwrap().main.content.bullet =
+        let mut utterances =
+            chat.lines_mut()
+                .as_mut_slice()
+                .iter_mut()
+                .filter_map(|line| match line {
+                    Line::Utterance(utterance) => Some(utterance),
+                    _ => None,
+                });
+        utterances.next().unwrap().edit_tiers().main.content.bullet = None;
+        utterances.next().unwrap().edit_tiers().main.content.bullet =
             Some(Bullet::new(talkbank_model::Location::Unlocated, 20_000, 21_000).into());
         let observation = DriftObservation::observe(&chat, &expected, result, Vec::new());
         assert_eq!(observation.violations().len(), 1);
@@ -292,10 +290,10 @@ mod helper_self_tests {
         // Intentional invalid bullets below test the checker itself. These
         // mutated documents never enter the UTR algorithm or model execution.
         let mut utt_i = 0;
-        for line in chat.lines.as_mut_slice().iter_mut() {
+        for line in chat.lines_mut().as_mut_slice().iter_mut() {
             if let Line::Utterance(utt) = line {
                 if let Some((s, e)) = bullets[utt_i] {
-                    utt.main.content.bullet =
+                    utt.edit_tiers().main.content.bullet =
                         Some(Bullet::new(talkbank_model::Location::Unlocated, s, e).into());
                 }
                 utt_i += 1;

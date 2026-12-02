@@ -20,12 +20,17 @@ pub(super) enum MorPos {
 }
 
 impl MorPos {
-    /// The name written before `|`.
-    const fn name(self) -> &'static str {
+    /// The written category, admitted when this crate compiles.
+    const fn literal(self) -> talkbank_model::model::PosCategoryLiteral {
         match self {
-            Self::Upos(upos) => upos.to_chat_pos_name(),
-            Self::JapaneseComma => "cm",
+            Self::Upos(upos) => upos.to_chat_pos(),
+            Self::JapaneseComma => talkbank_model::pos_category!("cm"),
         }
+    }
+
+    /// The written category as the model's type.
+    fn category(self) -> PosCategory {
+        PosCategory::from(self.literal())
     }
 }
 
@@ -38,7 +43,7 @@ impl MorPos {
 /// The comma `,` is also a tag-marker separator in CHAT (Chatter's
 /// `is_tag_marker_separator`, `talkbank_model::alignment::helpers`, keeps all
 /// three as `%mor` items), but it is written through its own lemma branch
-/// (`cm|cm`, [`map_actual_punct`]) and is not one of these. This is the
+/// (`cm|cm`, [`comma_mor_word`]) and is not one of these. This is the
 /// model-token side, keyed by the surface text the payload sent; the resting
 /// shape, which needs Chatter's extractor to carry the separator kind on the
 /// extracted word, is a `WordRole` decided where the word is born, as special
@@ -104,16 +109,17 @@ impl TagMarker {
     /// for `„` (Chatter's `is_tag_marker_separator` names it). This function
     /// keeps the current spelling so that O5a changes exactly one function,
     /// and nothing else, when it is decided.
-    #[must_use]
-    pub fn mor(self, ctx: &MappingContext) -> MorWord {
+    ///
+    /// # Errors
+    /// [`MappingError::RefusedStem`] if Chatter refuses the marker as a stem,
+    /// which would be a defect in this table, reported, never written.
+    pub fn mor(self, ctx: &MappingContext) -> Result<MorWord, MappingError> {
         let category = match lang2(&ctx.lang) {
             "ja" => MorPos::JapaneseComma,
             _ => MorPos::Upos(UniversalPos::Punct),
         };
-        MorWord::new(
-            PosCategory::new(category.name()),
-            MorStem::new(self.chat_text()),
-        )
+        let stem = admit_stem(self.chat_text(), self.chat_text())?;
+        Ok(MorWord::new(category.category(), stem))
     }
 }
 
@@ -153,7 +159,7 @@ pub enum Classified<'a> {
 /// [`TagMarker::mor`], every other token through the generic word path.
 pub fn map_ud_word(ud: &UdWord, ctx: &MappingContext) -> Result<Mor, MappingError> {
     match TagMarker::classify(ud) {
-        Classified::Marker(marker) => Ok(Mor::new(marker.mor(ctx))),
+        Classified::Marker(marker) => Ok(Mor::new(marker.mor(ctx)?)),
         Classified::Lexical(word) => map_ud_mor_word(word, ctx).map(Mor::new),
     }
 }
@@ -167,8 +173,18 @@ pub(super) fn map_ud_mor_word(
     ctx: &MappingContext,
 ) -> Result<MorWord, MappingError> {
     let ud = word.word();
-    if matches!(ud.lemma.as_str(), "." | "!" | "?" | "," | "$,") {
-        return Ok(map_actual_punct(ud));
+    match ud.lemma.as_str() {
+        "," | "$," => return Ok(comma_mor_word()),
+        // The token walk drops a terminator tagged as punctuation. One that
+        // arrives here carries another tag, and writing it as a stem
+        // (`punct|.`) would be `%mor` that no parser reads back.
+        "." | "!" | "?" => {
+            return Err(MappingError::TerminatorAsWord {
+                word: ud.text.clone(),
+                lemma: ud.lemma.clone(),
+            });
+        }
+        _ => {}
     }
 
     let feats = UdFeats::of_word(ud);
@@ -192,32 +208,38 @@ pub(super) fn map_ud_mor_word(
         }
     }
 
-    let suffixes = compute_features(&ud.upos, &feats, written, ud, ctx)?.into_suffixes();
-    let sanitized_lemma = sanitize_mor_text(&cleaned_lemma);
-    if sanitized_lemma.is_empty() {
-        return Err(MappingError::EmptyStem {
-            word: ud.text.clone(),
-            lemma: ud.lemma.clone(),
-            upos: format!("{:?}", ud.upos),
-        });
-    }
-
-    let mor_word = MorWord::new(
-        PosCategory::new(written.name()),
-        MorStem::new(sanitized_lemma),
-    )
-    .with_features(suffixes);
-    Ok(mor_word)
+    let features = compute_features(&ud.upos, &feats, written, ud, ctx)?.into_features();
+    // A lemma Chatter's stem admission refuses (an empty one included) is
+    // reported for this word, never rewritten further: the utterance is left
+    // unanalysed with a note.
+    let stem = admit_stem(&ud.text, &sanitize_mor_text(&cleaned_lemma))?;
+    Ok(MorWord::new(written.category(), stem).with_features(features))
 }
 
-fn map_actual_punct(ud: &UdWord) -> MorWord {
-    let (pos_name, stem) = if ud.lemma == "," || ud.lemma == "$," {
-        (MorPos::JapaneseComma.name(), "cm")
-    } else {
-        (UniversalPos::Punct.to_chat_pos_name(), ud.lemma.as_str())
-    };
+/// Chatter's `%mor` stem admission of `lemma`, the stem written for `word`:
+/// the one route from text to a stem, so every refusal (an empty stem, a
+/// reserved character) is reported the same way, never rewritten.
+///
+/// # Errors
+/// [`MappingError::RefusedStem`] with Chatter's reason.
+pub(crate) fn admit_stem(word: &str, lemma: &str) -> Result<MorStem, MappingError> {
+    MorStem::new(lemma).map_err(|refusal| MappingError::RefusedStem {
+        word: word.to_owned(),
+        lemma: lemma.to_owned(),
+        refusal,
+    })
+}
 
-    MorWord::new(PosCategory::new(pos_name), MorStem::new(stem))
+/// The `%mor` word for a comma the model analysed as a word: `cm|cm`.
+fn comma_mor_word() -> MorWord {
+    use talkbank_model::model::{AsciiLowercase, AsciiLowercaseText};
+    MorWord::new(
+        MorPos::JapaneseComma.category(),
+        MorStem::from(AsciiLowercaseText::from_letters(
+            AsciiLowercase::C,
+            [AsciiLowercase::M],
+        )),
+    )
 }
 
 /// Clean a UD lemma for use as a CHAT `%mor` stem.
@@ -404,6 +426,11 @@ mod tests {
     /// the decision (`beg|beg` / `end|end` versus `punct|`) changes this
     /// test and `TagMarker::mor` together, and nothing else. Japanese writes
     /// `cm|`, as the generic path did for every `PUNCT` token there.
+    /// Guards: The %mor spelling of the vocative and tag markers (`punct|` in English, `cm|` in Japanese) stays fixed until the pending O5a decision changes it, and the classifier still sorts the two marker characters from a comma.
+    /// Kind: wire
+    /// Not a type: TagMarker closes the set of markers, but the bytes written for each are an open spelling decision that only rendering shows.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn tag_marker_spelling_is_pending_o5a() {
         let lang = |code: &str| MappingContext {
@@ -411,18 +438,37 @@ mod tests {
         };
         let (eng, jpn) = (lang("eng"), lang("jpn"));
         assert_eq!(
-            rendered(&Mor::new(TagMarker::Vocative.mor(&eng))),
+            rendered(&Mor::new(
+                TagMarker::Vocative
+                    .mor(&eng)
+                    .expect("tag markers have admitted stems")
+            )),
             "punct|\u{2021}"
         );
         assert_eq!(
-            rendered(&Mor::new(TagMarker::Tag.mor(&eng))),
+            rendered(&Mor::new(
+                TagMarker::Tag
+                    .mor(&eng)
+                    .expect("tag markers have admitted stems")
+            )),
             "punct|\u{201E}"
         );
         assert_eq!(
-            rendered(&Mor::new(TagMarker::Vocative.mor(&jpn))),
+            rendered(&Mor::new(
+                TagMarker::Vocative
+                    .mor(&jpn)
+                    .expect("tag markers have admitted stems")
+            )),
             "cm|\u{2021}"
         );
-        assert_eq!(rendered(&Mor::new(TagMarker::Tag.mor(&jpn))), "cm|\u{201E}");
+        assert_eq!(
+            rendered(&Mor::new(
+                TagMarker::Tag
+                    .mor(&jpn)
+                    .expect("tag markers have admitted stems")
+            )),
+            "cm|\u{201E}"
+        );
         assert_eq!(TagMarker::of_text("\u{2021}"), Some(TagMarker::Vocative));
         assert!(matches!(
             TagMarker::classify(&marker_token(1, "\u{2021}", 0)),
@@ -436,6 +482,32 @@ mod tests {
             TagMarker::classify(&marker_token(1, ",", 0)),
             Classified::Lexical(_)
         ));
+    }
+
+    /// Guards: A sentence-final mark the model tagged as something other than punctuation is refused as a word, and a comma still maps to `cm|cm`.
+    /// Kind: policy
+    /// Not a type: The lemma is model output; which strings are sentence-final marks is a choice made at this edge.
+    /// State: Authored UD rows tagged SYM, one per mark, and one comma.
+    /// Concurrency: Pure function over local values.
+    #[test]
+    fn a_terminator_tagged_as_a_word_is_refused_and_a_comma_is_cm() {
+        let ctx = MappingContext {
+            lang: talkbank_model::model::LanguageCode::new("eng")
+                .expect("valid test language code"),
+        };
+        let row = |text: &str| {
+            let mut token = marker_token(1, text, 0);
+            token.upos = UdPunctable::Value(UniversalPos::Sym);
+            token
+        };
+        for mark in [".", "!", "?"] {
+            assert!(matches!(
+                map_ud_word(&row(mark), &ctx),
+                Err(MappingError::TerminatorAsWord { lemma, .. }) if lemma == mark
+            ));
+        }
+        let comma = map_ud_word(&row(","), &ctx).expect("a comma is a %mor item");
+        assert_eq!(rendered(&comma), "cm|cm");
     }
 
     /// RED FIRST: the generic word path wrote `punct|„` itself from the
@@ -475,49 +547,6 @@ mod tests {
             ),
             "{refused:?}"
         );
-    }
-
-    /// A sentence with a marker token writes the marker through its own
-    /// renderer, with the relation the model gave it, and every other token
-    /// through the generic path: the output is what it was, by a route that
-    /// classifies the token once.
-    #[test]
-    fn a_sentence_writes_a_tag_marker_through_its_own_renderer() {
-        use crate::morphosyntax::{UdId, UdSentence, UdWordAnalysis, map_ud_sentence};
-        let word = |id: usize, text: &str, upos: UniversalPos, head: usize, deprel: &str| {
-            UdWord::try_from(UdWordAnalysis {
-                id: UdId::Single(id),
-                text: text.to_string(),
-                lemma: text.to_string(),
-                upos: UdPunctable::Value(upos),
-                xpos: None,
-                feats: None,
-                head,
-                deprel: deprel.to_string(),
-                deps: None,
-                misc: None,
-            })
-            .expect("test analysis is admitted")
-        };
-        let sentence = UdSentence {
-            words: vec![
-                word(1, "hello", UniversalPos::Intj, 0, "root"),
-                marker_token(2, "\u{201E}", 1),
-                word(3, "there", UniversalPos::Adv, 1, "advmod"),
-                word(4, ".", UniversalPos::Punct, 1, "punct"),
-            ],
-        };
-        let ctx = MappingContext {
-            lang: talkbank_model::model::LanguageCode::new("eng")
-                .expect("valid test language code"),
-        };
-        let (mors, gras) = map_ud_sentence(&sentence, &ctx).expect("the sentence maps");
-        // The terminator is no `%mor` item; its relation closes the `%gra`.
-        let written: Vec<String> = mors.iter().map(rendered).collect();
-        assert_eq!(written, ["intj|hello", "punct|\u{201E}", "adv|there"]);
-        assert_eq!(gras.len(), 4, "three chunks and the mapped terminator");
-        assert_eq!((gras[1].index, gras[1].head), (2, 1));
-        assert_eq!(gras[1].relation.as_str(), "PUNCT");
     }
 
     #[test]

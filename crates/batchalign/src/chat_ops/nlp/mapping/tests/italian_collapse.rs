@@ -64,6 +64,16 @@ fn test_italian_defect6_parla_collapses_to_verb_parlare() {
     );
 }
 
+/// Guards: when a collapsed Italian range (`parla` as `par` + `la`) has its
+///   external attachment on the second component, the collapsed word takes
+///   that attachment (here the utterance root), and a dependent of that
+///   component (`forte`) is renumbered onto the collapsed word.
+/// Kind: policy
+/// Not a type: which component of a collapsed range represents it is read
+///   from the model's heads at mapping time; the first-component default it
+///   replaced was equally well typed, so only the mapped `%gra` shows it.
+/// State: none; one hand-built UD sentence mapped in memory.
+/// Concurrency: none; a pure mapping call over local values.
 #[test]
 fn test_italian_collapse_keeps_a_non_first_representatives_attachment() {
     let sentence = UdSentence {
@@ -102,7 +112,11 @@ fn test_italian_collapse_keeps_a_non_first_representatives_attachment() {
     assert!(chat_strings(&mors)[0].starts_with("verb|parlare"));
     assert_eq!(
         gras.iter()
-            .map(|gra| (gra.index, gra.head, gra.relation.as_str()))
+            .map(|gra| (
+                gra.index().get(),
+                gra.head().as_raw(),
+                gra.relation().as_str()
+            ))
             .collect::<Vec<_>>(),
         [(1, 0, "ROOT"), (2, 1, "ADVMOD"), (3, 1, "PUNCT")],
     );

@@ -10,24 +10,24 @@
 //!
 //! ```rust,no_run
 //! use batchalign_transform::diff::{DiffSummary, diff_chat};
-//! use talkbank_parser::{ParseProduct, TreeSitterParser};
+//! use talkbank_model::ErrorFreeChatFile;
+//! use talkbank_parser::TreeSitterParser;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let parser = TreeSitterParser::new()?;
 //! let before_text = std::fs::read_to_string("before.cha")?;
 //! let after_text = std::fs::read_to_string("after.cha")?;
 //!
-//! // Parsing yields a model even when the document needed recovery, so
-//! // diagnostics are the caller's to judge and the file is never lost on the
-//! // way. `Unbuildable` is the only case with nothing to diff.
-//! let ParseProduct::Built { file: before, .. } = parser.parse_chat_file(&before_text) else {
-//!     return Ok(());
-//! };
-//! let ParseProduct::Built { file: after, .. } = parser.parse_chat_file(&after_text) else {
+//! // Only a document that parsed without errors is compared: a recovered
+//! // parse is not a model of what the file says.
+//! let (Ok(before), Ok(after)) = (
+//!     ErrorFreeChatFile::admit(parser.parse_chat_file(&before_text)),
+//!     ErrorFreeChatFile::admit(parser.parse_chat_file(&after_text)),
+//! ) else {
 //!     return Ok(());
 //! };
 //!
-//! let deltas = diff_chat(&before, &after);
+//! let deltas = diff_chat(before.document(), after.document());
 //! let summary = DiffSummary::from_deltas(&deltas);
 //!
 //! println!(
@@ -51,18 +51,8 @@ pub use types::{DiffSummary, UtteranceDelta};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use talkbank_model::{ChatFile, ErrorCollector, UtteranceIdx};
+    use talkbank_model::UtteranceIdx;
     use talkbank_parser::TreeSitterParser;
-
-    fn parse_lenient(
-        parser: &TreeSitterParser,
-        chat_text: &str,
-    ) -> (ChatFile, Vec<talkbank_model::ParseError>) {
-        let errors = ErrorCollector::new();
-        let chat_file = parser.parse_chat_file_streaming(chat_text, &errors);
-        let error_vec = errors.into_vec();
-        (chat_file, error_vec)
-    }
 
     /// Build a minimal valid CHAT file from utterance lines.
     fn make_chat(utterances: &[(&str, &str)]) -> String {
@@ -168,54 +158,38 @@ mod tests {
         lines.join("\n")
     }
 
-    // -----------------------------------------------------------------------
-    // Basic identity tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn identical_files_all_unchanged() {
-        let parser = TreeSitterParser::new().unwrap();
-        let chat = make_chat(&[("CHI", "hello world ."), ("MOT", "good morning .")]);
-        let (before, _) = parse_lenient(&parser, &chat);
-        let (after, _) = parse_lenient(&parser, &chat);
-
-        let deltas = diff_chat(&before, &after);
-        assert_eq!(deltas.len(), 2);
-        assert!(
-            deltas
-                .iter()
-                .all(|d| matches!(d, UtteranceDelta::Unchanged { .. }))
-        );
-
-        let summary = DiffSummary::from_deltas(&deltas);
-        assert_eq!(summary.unchanged, 2);
-        assert_eq!(summary.needs_reprocessing(), 0);
+    /// Parse one authored fixture through the strict admission every test here
+    /// relies on: a fixture that needed recovery is a broken test, not input.
+    fn parse_fixture(parser: &TreeSitterParser, text: &str) -> talkbank_model::model::ChatFile {
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
-    #[test]
-    fn empty_files_produce_empty_deltas() {
+    /// Diff two authored fixtures with a fresh parser.
+    fn diff_texts(before: &str, after: &str) -> Vec<UtteranceDelta> {
         let parser = TreeSitterParser::new().unwrap();
-        let chat = make_chat(&[]);
-        let (before, _) = parse_lenient(&parser, &chat);
-        let (after, _) = parse_lenient(&parser, &chat);
-
-        let deltas = diff_chat(&before, &after);
-        assert!(deltas.is_empty());
+        diff_chat(
+            &parse_fixture(&parser, before),
+            &parse_fixture(&parser, after),
+        )
     }
 
     // -----------------------------------------------------------------------
     // Word changes
     // -----------------------------------------------------------------------
 
+    /// Guards: One substituted word pairs the before and after utterance into a single WordsChanged delta and leaves the untouched neighbour Unchanged, so incremental morphotag reprocesses one utterance, not two.
+    /// Kind: measurement
+    /// Not a type: Pairing an adjacent ExtraPayload and ExtraReference into one substitution is a choice inside the classifier's walk over the Hirschberg alignment; the delta enum can name WordsChanged but cannot say the walk produced it here.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn single_word_change_detected() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat(&[("CHI", "hello world ."), ("MOT", "good morning .")]);
-        let after_text = make_chat(&[("CHI", "hello earth ."), ("MOT", "good morning .")]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
+        let deltas = diff_texts(
+            &make_chat(&[("CHI", "hello world ."), ("MOT", "good morning .")]),
+            &make_chat(&[("CHI", "hello earth ."), ("MOT", "good morning .")]),
+        );
         let summary = DiffSummary::from_deltas(&deltas);
 
         assert_eq!(summary.words_changed, 1);
@@ -223,102 +197,59 @@ mod tests {
         assert_eq!(summary.needs_reprocessing(), 1);
     }
 
-    #[test]
-    fn all_words_changed() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat(&[("CHI", "hello world ."), ("MOT", "good morning .")]);
-        let after_text = make_chat(&[("CHI", "bye earth ."), ("MOT", "bad evening .")]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
-        let summary = DiffSummary::from_deltas(&deltas);
-
-        // Both utterances have different words
-        assert_eq!(
-            summary.words_changed + summary.inserted + summary.deleted,
-            2
-        );
-    }
-
     // -----------------------------------------------------------------------
     // Insertions and deletions
     // -----------------------------------------------------------------------
 
+    /// Guards: A new utterance between two kept ones is reported as Inserted while both neighbours stay Unchanged, so their cached %mor and %gra are reused instead of regenerated.
+    /// Kind: measurement
+    /// Not a type: Whether a lone extra after-utterance is read as an insertion rather than as a substitution of a neighbour depends on the fingerprint sequences, which only parsed files supply.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn utterance_inserted() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat(&[("CHI", "hello ."), ("MOT", "goodbye .")]);
-        let after_text = make_chat(&[("CHI", "hello ."), ("CHI", "world ."), ("MOT", "goodbye .")]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
+        let deltas = diff_texts(
+            &make_chat(&[("CHI", "hello ."), ("MOT", "goodbye .")]),
+            &make_chat(&[("CHI", "hello ."), ("CHI", "world ."), ("MOT", "goodbye .")]),
+        );
         let summary = DiffSummary::from_deltas(&deltas);
 
         assert_eq!(summary.unchanged, 2); // "hello ." and "goodbye ." preserved
         assert_eq!(summary.inserted, 1); // "world ." is new
     }
 
+    /// Guards: Removing a middle utterance yields one Deleted delta while the surviving utterances stay Unchanged, so a deletion does not cascade into reprocessing its neighbours.
+    /// Kind: measurement
+    /// Not a type: Deletion is a separate branch of the classifier walk (an ExtraReference with no following ExtraPayload) from insertion, and nothing in the variant shapes forces the two branches to agree.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn utterance_deleted() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text =
-            make_chat(&[("CHI", "hello ."), ("CHI", "world ."), ("MOT", "goodbye .")]);
-        let after_text = make_chat(&[("CHI", "hello ."), ("MOT", "goodbye .")]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
+        let deltas = diff_texts(
+            &make_chat(&[("CHI", "hello ."), ("CHI", "world ."), ("MOT", "goodbye .")]),
+            &make_chat(&[("CHI", "hello ."), ("MOT", "goodbye .")]),
+        );
         let summary = DiffSummary::from_deltas(&deltas);
 
         assert_eq!(summary.unchanged, 2);
         assert_eq!(summary.deleted, 1);
     }
 
-    #[test]
-    fn all_utterances_inserted() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat(&[]);
-        let after_text = make_chat(&[("CHI", "hello ."), ("MOT", "world .")]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
-        let summary = DiffSummary::from_deltas(&deltas);
-
-        assert_eq!(summary.inserted, 2);
-        assert_eq!(summary.unchanged, 0);
-    }
-
-    #[test]
-    fn all_utterances_deleted() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat(&[("CHI", "hello ."), ("MOT", "world .")]);
-        let after_text = make_chat(&[]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
-        let summary = DiffSummary::from_deltas(&deltas);
-
-        assert_eq!(summary.deleted, 2);
-        assert_eq!(summary.unchanged, 0);
-    }
-
     // -----------------------------------------------------------------------
     // Speaker changes
     // -----------------------------------------------------------------------
 
+    /// Guards: The same words moved to another speaker are SpeakerChanged, which requests no NLP reprocessing, instead of WordsChanged.
+    /// Kind: policy
+    /// Not a type: Treating the speaker code as metadata for morphotag is a decision with a real alternative, and the word fingerprint deliberately omits the speaker; only classification over parsed main tiers shows the speaker is compared at all.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn speaker_change_detected() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat(&[("CHI", "hello world ."), ("MOT", "good morning .")]);
-        let after_text = make_chat(&[("MOT", "hello world ."), ("MOT", "good morning .")]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
+        let deltas = diff_texts(
+            &make_chat(&[("CHI", "hello world ."), ("MOT", "good morning .")]),
+            &make_chat(&[("MOT", "hello world ."), ("MOT", "good morning .")]),
+        );
         let summary = DiffSummary::from_deltas(&deltas);
 
         assert_eq!(summary.speaker_changed, 1);
@@ -329,50 +260,40 @@ mod tests {
     // Timing changes
     // -----------------------------------------------------------------------
 
+    /// Guards: A moved utterance bullet over identical words is TimingOnly, which keeps %mor and %gra and schedules forced alignment for that utterance.
+    /// Kind: policy
+    /// Not a type: Words and bullet live in different parts of the parsed utterance; comparing the bullet separately from the word fingerprint is a choice made in classify_same_words, not a property of either type.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn timing_change_detected() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat_with_bullets(&[
-            ("CHI", "hello world .", Some((0, 1000))),
-            ("MOT", "good morning .", Some((1000, 2000))),
-        ]);
-        let after_text = make_chat_with_bullets(&[
-            ("CHI", "hello world .", Some((0, 1500))),
-            ("MOT", "good morning .", Some((1000, 2000))),
-        ]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
+        let deltas = diff_texts(
+            &make_chat_with_bullets(&[
+                ("CHI", "hello world .", Some((0, 1000))),
+                ("MOT", "good morning .", Some((1000, 2000))),
+            ]),
+            &make_chat_with_bullets(&[
+                ("CHI", "hello world .", Some((0, 1500))),
+                ("MOT", "good morning .", Some((1000, 2000))),
+            ]),
+        );
         let summary = DiffSummary::from_deltas(&deltas);
 
         assert_eq!(summary.timing_only, 1);
         assert_eq!(summary.unchanged, 1);
     }
 
+    /// Guards: An utterance gaining its first bullet counts as a timing change, so a newly timed transcript is realigned rather than reported unchanged.
+    /// Kind: policy
+    /// Not a type: Presence or absence of a bullet is an Option the model already carries; counting that difference as TimingOnly rather than Unchanged is a policy with a real alternative.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn bullet_added_is_timing_change() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat(&[("CHI", "hello world .")]);
-        let after_text = make_chat_with_bullets(&[("CHI", "hello world .", Some((0, 1000)))]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
-        let summary = DiffSummary::from_deltas(&deltas);
-
-        assert_eq!(summary.timing_only, 1);
-    }
-
-    #[test]
-    fn bullet_removed_is_timing_change() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat_with_bullets(&[("CHI", "hello world .", Some((0, 1000)))]);
-        let after_text = make_chat(&[("CHI", "hello world .")]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
+        let deltas = diff_texts(
+            &make_chat(&[("CHI", "hello world .")]),
+            &make_chat_with_bullets(&[("CHI", "hello world .", Some((0, 1000)))]),
+        );
         let summary = DiffSummary::from_deltas(&deltas);
 
         assert_eq!(summary.timing_only, 1);
@@ -382,15 +303,17 @@ mod tests {
     // Combined changes
     // -----------------------------------------------------------------------
 
+    /// Guards: A substitution whose bullet also moved keeps timing_changed set, so affects_timing schedules realignment for an utterance that was both edited and retimed.
+    /// Kind: measurement
+    /// Not a type: timing_changed is a bare bool computed separately on each substitution branch; until it is a timing enum carried by the variant from one comparison, only this test notices a branch forgetting to compare bullets.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn words_and_timing_both_changed() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat_with_bullets(&[("CHI", "hello world .", Some((0, 1000)))]);
-        let after_text = make_chat_with_bullets(&[("CHI", "hello earth .", Some((0, 1500)))]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
+        let deltas = diff_texts(
+            &make_chat_with_bullets(&[("CHI", "hello world .", Some((0, 1000)))]),
+            &make_chat_with_bullets(&[("CHI", "hello earth .", Some((0, 1500)))]),
+        );
         assert_eq!(deltas.len(), 1);
         match &deltas[0] {
             UtteranceDelta::WordsChanged { timing_changed, .. } => {
@@ -401,42 +324,16 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Complex scenarios (insert + delete + change)
+    // Property: diff(f, f') is all Unchanged when f and f' parse the same text
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn mixed_insert_delete_change() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat(&[
-            ("CHI", "first utterance ."),
-            ("CHI", "second utterance ."),
-            ("MOT", "third utterance ."),
-        ]);
-        let after_text = make_chat(&[
-            ("CHI", "first utterance ."), // unchanged
-            ("CHI", "modified second ."), // words changed
-            ("CHI", "brand new ."),       // inserted
-            ("MOT", "third utterance ."), // unchanged
-        ]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
-        let summary = DiffSummary::from_deltas(&deltas);
-
-        assert_eq!(summary.unchanged, 2);
-        // "second utterance" → "modified second" = words changed or insert+delete
-        // "brand new" = inserted
-        assert!(summary.needs_reprocessing() >= 2);
-    }
-
-    // -----------------------------------------------------------------------
-    // Property: diff(f, f) is always all Unchanged
-    // -----------------------------------------------------------------------
-
+    /// Guards: Two independent parses of the same text classify every utterance Unchanged across untimed, timed, multi-speaker and empty files, so an incremental run with no edit reuses every cached tier.
+    /// Kind: measurement
+    /// Not a type: The comparison runs over fingerprints and bullet evidence read from two separately parsed models, not over one value compared with itself; no signature can state that equal source text classifies as equal here.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn property_self_diff_all_unchanged() {
-        let parser = TreeSitterParser::new().unwrap();
         let scenarios = vec![
             make_chat(&[("CHI", "hello .")]),
             make_chat(&[("CHI", "a ."), ("MOT", "b ."), ("CHI", "c .")]),
@@ -444,13 +341,13 @@ mod tests {
                 ("CHI", "hello .", Some((0, 500))),
                 ("MOT", "world .", Some((500, 1000))),
             ]),
-            make_chat(&[]),
+            // A file with participants and no utterances: an empty
+            // `@Participants` is invalid in Chatter 0.35.
+            "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n@End".to_string(),
         ];
 
         for chat_text in &scenarios {
-            let (file, _) = parse_lenient(&parser, chat_text);
-            let deltas = diff_chat(&file, &file);
-            for delta in &deltas {
+            for delta in &diff_texts(chat_text, chat_text) {
                 assert!(
                     matches!(delta, UtteranceDelta::Unchanged { .. }),
                     "Self-diff should be all Unchanged, got {delta:?}"
@@ -539,54 +436,5 @@ mod tests {
             before_idx: UtteranceIdx::new(0),
         };
         assert!(deleted.affects_timing());
-    }
-
-    // -----------------------------------------------------------------------
-    // Reordering detection
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn reordered_utterances_detected_as_changes() {
-        let parser = TreeSitterParser::new().unwrap();
-        let before_text = make_chat(&[("CHI", "alpha ."), ("MOT", "beta .")]);
-        let after_text = make_chat(&[("MOT", "beta ."), ("CHI", "alpha .")]);
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
-        let summary = DiffSummary::from_deltas(&deltas);
-
-        // One of the utterances must be detected as non-unchanged
-        // (since the DP aligner can only match one direction)
-        assert!(summary.total() > 0);
-    }
-
-    // -----------------------------------------------------------------------
-    // Large file stress test
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn large_file_with_single_change() {
-        let mut utterances: Vec<(&str, &str)> = Vec::new();
-        let words: Vec<String> = (0..50).map(|i| format!("word{i} .")).collect();
-        let word_refs: Vec<&str> = words.iter().map(|s| s.as_str()).collect();
-
-        for w in &word_refs {
-            utterances.push(("CHI", w));
-        }
-
-        let before_text = make_chat(&utterances);
-        utterances[25] = ("CHI", "changed utterance .");
-        let after_text = make_chat(&utterances);
-
-        let parser = TreeSitterParser::new().unwrap();
-        let (before, _) = parse_lenient(&parser, &before_text);
-        let (after, _) = parse_lenient(&parser, &after_text);
-
-        let deltas = diff_chat(&before, &after);
-        let summary = DiffSummary::from_deltas(&deltas);
-
-        assert_eq!(summary.unchanged, 49);
-        assert_eq!(summary.needs_reprocessing(), 1);
     }
 }

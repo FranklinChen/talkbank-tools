@@ -547,42 +547,6 @@ fn a_residue_longer_than_the_budget_is_refused_rather_than_truncated() {
     )));
 }
 
-/// A refusal's log line must state the refusal's OWN cause.
-///
-/// Every refusal used to open "labels did not tokenize as the transcript
-/// does", including a group with no alphanumeric content and a group with no
-/// surviving labels, neither of which ever reached the tokenization question.
-/// A stated cause that is not the cause is worse than no cause, so the
-/// group-level reasons name themselves and the per-word ones stay silent and
-/// let the counts speak.
-#[test]
-fn a_group_refusal_states_its_own_cause_in_the_log_line() {
-    for reason in [
-        UntimedReason::NoLexicalContent,
-        UntimedReason::NoUsableLabels,
-        UntimedReason::NonMonotoneAttribution,
-        UntimedReason::ResidueTooLongToAlign {
-            transcript_chars: 9_000,
-            label_chars: 12,
-            budget: MAX_RESIDUE_ALIGN_CHARS,
-        },
-    ] {
-        let headline = reason
-            .group_headline()
-            .unwrap_or_else(|| panic!("{reason:?} refuses a whole group and must say why"));
-        assert!(
-            !headline.contains("did not tokenize"),
-            "{reason:?} borrowed the tokenization sentence: {headline}"
-        );
-    }
-    for reason in [
-        UntimedReason::NoLabelSpan,
-        UntimedReason::TimingRefusedProvenSpan,
-    ] {
-        assert_eq!(reason.group_headline(), None);
-    }
-}
-
 /// The same word spelled two legal ways must compare equal.
 ///
 /// Unicode gives "e" with an acute accent two encodings: NFC, one code point

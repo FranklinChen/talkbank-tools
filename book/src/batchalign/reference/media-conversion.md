@@ -227,7 +227,7 @@ batchalign3 [--server http://<your-server>:8001] align input/ output/ --lang eng
   │  │      same-speaker overlap enforcement (E704)                      │
   │  │                                                                   │
   │  │  11. SERIALIZE                                                    │
-  │  │      validate → to_chat_string() → write output .cha             │
+  │  │      validate → valid file's WriteChat → write output .cha      │
   │  │                                                                   │
   │  └───────────────────────────────────────────────────────────────────┘
   │

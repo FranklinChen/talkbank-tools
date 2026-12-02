@@ -2227,11 +2227,14 @@ mod fa_language_support_tests {
         validate_fa_language_support(
             declared,
             FaParams {
-                gap_healing: crate::chat_ops::fa::WordGapHealing::Heal,
+                boundaries: crate::options::AlignBoundaryOptions {
+                    word_gaps: crate::chat_ops::fa::WordGapHealing::Heal,
+                    existing_wor_boundaries:
+                        crate::chat_ops::fa::ExistingWorBoundaryPolicy::Preserve,
+                    end_overlap_policy: crate::chat_ops::fa::EndOverlapPolicy::ClampAllAdjacent,
+                    main_bullets: crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords,
+                },
                 whisper_text: crate::chat_ops::fa::WhisperTextMode::SpaceJoined,
-                existing_wor_boundaries: crate::chat_ops::fa::ExistingWorBoundaryPolicy::Preserve,
-                end_overlap_policy: crate::chat_ops::fa::EndOverlapPolicy::ClampAllAdjacent,
-                main_bullets: crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords,
                 engine,
                 cache_policy: crate::types::params::CachePolicy::UseCache,
                 wor_tier: crate::types::params::WorTierPolicy::Include,

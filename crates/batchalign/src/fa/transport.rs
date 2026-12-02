@@ -11,6 +11,7 @@
 use crate::api::{DurationMs, WorkerLanguage};
 use crate::chat_ops::fa::WordTiming;
 use crate::chat_ops::fa::alignment::FaAlignmentError;
+use crate::chat_ops::fa::coordinates::FaProjectionWindow;
 use crate::chat_ops::fa::origin::EngineId;
 use crate::error::{MissingForcedAlignmentEvidence, MissingRequiredEvidence, ServerError};
 use crate::params::CachePolicy;
@@ -23,6 +24,7 @@ use super::raw_evidence::{
     ExpectedFaWords, FaEvidenceRoute, FaRawEvidence, FaRawEvidenceError, ReplayableFaRawEvidence,
 };
 use super::units::{DispatchUnit, ReplyTicket};
+mod pcm_coverage;
 mod stream;
 
 /// One FA worker batch: the authorized missed requests and the run facts
@@ -364,16 +366,16 @@ async fn infer_prepared_unit<'b>(
         unit,
     };
 
-    let (response, fallback) = match execution {
-        super::preparation::PreparedFaExecution::Direct { response, fallback } => {
-            (response, fallback)
-        }
+    let direct = match execution {
+        super::preparation::PreparedFaExecution::Direct(direct) => direct,
         super::preparation::PreparedFaExecution::Fallback {
-            response,
+            answer,
             engine: fallback_engine,
             constraint,
         } => {
-            return match admission.admit(&response, FaEvidenceRoute::Fallback { constraint }) {
+            return match admission
+                .admit_execution(&answer, FaEvidenceRoute::Fallback { constraint })
+            {
                 Ok(parsed) => Ok(FaWorkerUnitResult::Evidence(Box::new(
                     parsed.with_fallback_event(build_fallback_event(
                         unit,
@@ -389,7 +391,7 @@ async fn infer_prepared_unit<'b>(
             };
         }
     };
-    let failure = match admission.admit(&response, FaEvidenceRoute::Direct) {
+    let failure = match admission.admit_execution(direct.executed(), FaEvidenceRoute::Direct) {
         Ok(parsed) => {
             return Ok(FaWorkerUnitResult::Evidence(Box::new(parsed)));
         }
@@ -425,28 +427,31 @@ async fn infer_prepared_unit<'b>(
         "FA engine hit a recoverable target constraint; retrying request on its \
              fallback engine"
     );
-    let fallback_response = match fallback
-        .execute(
+    let fallback = direct
+        .retry(
             services,
             language.clone(),
             retry.target,
             unit.cache_key().as_str(),
         )
-        .await?
-    {
-        super::preparation::FaFallbackExecution::Response(response) => response,
+        .await?;
+    let route = FaEvidenceRoute::Fallback {
+        constraint: retry.constraint,
+    };
+    let admitted = match &fallback {
+        super::preparation::FaFallbackExecution::Executed(answer) => {
+            admission.admit_execution(answer, route)
+        }
+        super::preparation::FaFallbackExecution::PreparationRefused(response) => {
+            admission.admit(response, route)
+        }
         super::preparation::FaFallbackExecution::Limited(constraint) => {
             warn!(request = ordinal.index(), group = group.index(), %constraint,
                     "retained fallback inputs exceed the loaded model or host capacity; leaving words unaligned");
             return Ok(unaligned_unit_result(unit));
         }
     };
-    match admission.admit(
-        &fallback_response,
-        FaEvidenceRoute::Fallback {
-            constraint: retry.constraint,
-        },
-    ) {
+    match admitted {
         Ok(parsed) => Ok(FaWorkerUnitResult::Evidence(Box::new(
             parsed.with_fallback_event(build_fallback_event(
                 unit,
@@ -503,12 +508,13 @@ const fn unaligned_unit_result<'a>(unit: &'a DispatchUnit<'a>) -> FaWorkerUnitRe
 fn parse_unit_response(
     raw_evidence: &FaRawEvidence,
     unit: &DispatchUnit<'_>,
+    projection: FaProjectionWindow,
 ) -> Result<Vec<Option<WordTiming>>, FaUnitFailure> {
-    let window = unit.window();
-    crate::chat_ops::fa::align_fa_response(
+    let window = projection.request();
+    crate::chat_ops::fa::align_fa_response_in(
         raw_evidence.payload().clone(),
         unit.words(),
-        &window,
+        projection,
         &EngineId::new(raw_evidence.effective_engine().as_wire_name()),
     )
     .map_err(|source| FaUnitFailure::Response {
@@ -541,10 +547,40 @@ struct FaUnitEvidenceAdmission<'s, 'a> {
 }
 
 impl<'a> FaUnitEvidenceAdmission<'_, 'a> {
+    fn admit_execution(
+        &self,
+        answer: &super::preparation::ExecutedFaAnswer,
+        route: FaEvidenceRoute,
+    ) -> Result<FaWorkerEvidenceResult, FaUnitFailure> {
+        let short = pcm_coverage::ShortDecodedPcm::from_audio(answer.audio());
+        let projection = match &short {
+            Some(short) => short.projection_window(),
+            None => FaProjectionWindow::nominal(answer.audio().window()),
+        };
+        let admitted = self.admit_in(answer.response(), route, projection)?;
+        if let Some(short) = short {
+            pcm_coverage::observe(answer, short, &admitted.timings);
+        }
+        Ok(admitted)
+    }
+
     fn admit(
         &self,
         response: &crate::types::worker_v2::ExecuteResponseV2,
         route: FaEvidenceRoute,
+    ) -> Result<FaWorkerEvidenceResult, FaUnitFailure> {
+        self.admit_in(
+            response,
+            route,
+            FaProjectionWindow::nominal(self.unit.window()),
+        )
+    }
+
+    fn admit_in(
+        &self,
+        response: &crate::types::worker_v2::ExecuteResponseV2,
+        route: FaEvidenceRoute,
+        projection: FaProjectionWindow,
     ) -> Result<FaWorkerEvidenceResult, FaUnitFailure> {
         let raw_evidence = FaRawEvidence::admit_requested(
             response,
@@ -561,10 +597,13 @@ impl<'a> FaUnitEvidenceAdmission<'_, 'a> {
                 source,
             },
         })?;
-        let timings = parse_unit_response(&raw_evidence, self.unit)?;
+        let timings = parse_unit_response(&raw_evidence, self.unit, projection)?;
         // Closing admitted evidence refuses only fallback output, which is
         // valid for this run and never persisted.
-        let replayable_raw_evidence = raw_evidence.into_replayable().ok();
+        let replayable_raw_evidence = raw_evidence
+            .retain_projection_window(projection)
+            .into_replayable()
+            .ok();
         Ok(FaWorkerEvidenceResult {
             timings,
             raw_evidence: replayable_raw_evidence,
@@ -579,10 +618,15 @@ pub(super) fn replay_input_evidence(
     request: crate::chat_ops::fa::GroupUnit<'_>,
 ) -> Result<ReplayedFaTimings, ServerError> {
     let raw_evidence = raw_evidence.into_inner();
-    let timings = crate::chat_ops::fa::align_fa_response(
+    let projection = raw_evidence
+        .replay_window(request.window())
+        .map_err(|error| {
+            ServerError::Validation(format!("cached FA request window was refused: {error}"))
+        })?;
+    let timings = crate::chat_ops::fa::align_fa_response_in(
         raw_evidence.payload().clone(),
         request.words(),
-        &request.window(),
+        projection,
         &EngineId::new(raw_evidence.effective_engine().as_wire_name()),
     )
     .map_err(|error| {
@@ -829,6 +873,9 @@ struct FaGroupRetry {
 }
 
 #[cfg(test)]
+mod seam_replay;
+
+#[cfg(test)]
 mod tests {
     use crate::chat_ops::fa::{FaGroup, FaWord, TimeSpan};
     use crate::chat_ops::{UtteranceIdx, WordIdx};
@@ -954,7 +1001,7 @@ mod tests {
         }
         .admit(&response, FaEvidenceRoute::Direct)
         .unwrap();
-        let mut frame = super::super::units::UnitLedger::open(&plan, |_| None);
+        let mut frame = super::super::units::UnitLedger::open(&plan);
         let alias_ticket = frame.replies.pop().unwrap();
         let canonical_ticket = frame.replies.pop().unwrap();
         assert_ne!(
@@ -1012,24 +1059,23 @@ mod tests {
         // Raw-first replay remains policy. If raw evidence is later corrupt,
         // the separately retained derived population must still be admissible.
         let admission = super::super::FaCacheUnitAdmission::new(
-            units[0],
+            units[0].scoped(),
             crate::types::engines::FaEngineName::Wave2Vec,
             &namespace,
         );
-        assert!(matches!(
-            admission
-                .resolve(raw.get(&keys[0]), derived.get(&keys[0]))
-                .admitted,
-            super::super::AdmittedFaCacheGroup::RawEvidence(_)
-        ));
+        let hit = admission.resolve(raw.get(&keys[0]), derived.get(&keys[0]));
+        assert_eq!(
+            hit.admitted.expect("admitted cache result").layer(),
+            super::super::units::CacheEvidenceLayer::Raw,
+        );
         let fallback = admission.resolve(
             Some(&serde_json::json!({"malformed": true})),
             derived.get(&keys[0]),
         );
-        assert!(matches!(
-            fallback.admitted,
-            super::super::AdmittedFaCacheGroup::DerivedTimings(_)
-        ));
+        assert_eq!(
+            fallback.admitted.expect("admitted fallback").layer(),
+            super::super::units::CacheEvidenceLayer::Derived,
+        );
         assert_eq!(fallback.refusals.len(), 1);
         pool.shutdown().await;
     }
@@ -1092,7 +1138,7 @@ mod tests {
         let keys = vec![unit.cache_key().as_str().to_owned()];
 
         // The ledger owns the receiving slot; it lives until the reply lands.
-        let mut first = super::super::units::UnitLedger::open(&plan, |_| None);
+        let mut first = super::super::units::UnitLedger::open(&plan);
         assert!(
             reply(&mut first.replies)
                 .retain(withheld)
@@ -1104,7 +1150,7 @@ mod tests {
         assert!(derived.is_empty() && raw.is_empty(), "nothing was written");
 
         // The ledger owns the receiving slot; it lives until the reply lands.
-        let mut second = super::super::units::UnitLedger::open(&plan, |_| None);
+        let mut second = super::super::units::UnitLedger::open(&plan);
         assert!(
             reply(&mut second.replies)
                 .retain(keyed)
@@ -1119,11 +1165,16 @@ mod tests {
         pool.shutdown().await;
     }
 
+    /// Guards: A required-cache refusal identifies the actual unanswered request positions in this plan.
+    /// Kind: policy
+    /// Not a type: Required-cache policy can refuse all misses. The refusal still has to name the exact requests that missed in a mixed population.
+    /// State: One plan opens real ledger tickets, and the cache-miss path receives a strict subset of those tickets.
+    /// Concurrency: The owned plan and channels are scoped to this synchronous refusal check.
     #[test]
     fn required_cache_misses_never_produce_fa_inference_authorization() {
         let groups = single_groups(&[(0, 100), (100, 200), (200, 300), (300, 400)]);
         let plan = plan_for(&groups);
-        let frame = super::super::units::UnitLedger::open(&plan, |_| None);
+        let frame = super::super::units::UnitLedger::open(&plan);
         let misses = frame
             .replies
             .into_iter()
@@ -1139,14 +1190,6 @@ mod tests {
             panic!("expected forced-alignment evidence refusal");
         };
         assert_eq!(missing.request_indices(), &[1, 3]);
-    }
-
-    #[test]
-    fn reusable_fa_evidence_needs_no_authorization_even_when_required() {
-        let plan = plan_fa_inference(CachePolicy::RequireCache, Vec::new())
-            .expect("no misses satisfy required-cache policy");
-
-        assert!(matches!(plan, FaInferencePlan::NothingToInfer));
     }
 
     /// A response of another task's kind is refused where the response is

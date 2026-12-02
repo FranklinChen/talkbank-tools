@@ -73,8 +73,9 @@ For every CHAT utterance the pipeline visits:
 > Mor-alignable words on the main tier.**
 
 "Mor-alignable" is defined by
-[`counts_for_tier(word, TierDomain::Mor)`](https://github.com/FranklinChen/talkbank-tools)
-in `talkbank-model`. It is the authoritative CHAT policy: regular words
+`TierWord::admit(word, TierDomain::Mor)` in `talkbank-model` (Chatter
+0.35; it replaced `counts_for_tier` and also returns the admitted
+spelling). It is the authoritative CHAT policy: regular words
 count, replacement words count, tag-marker separators (comma `,`,
 tag `„`, vocative `‡`) count; fillers (`&-hmm`), nonwords (`&~uh`),
 phonological fragments (`&+le`), untranscribed material (`xxx`, `yyy`,
@@ -98,7 +99,7 @@ post-hoc alignment.
 flowchart TD
     U["Utterance U<br/>(main tier)"] --> E
     E["Stage 1: Extract<br/>collect_utterance_content(Mor)<br/>(../chatter/crates/talkbank-transform/src/extract.rs)"] --> Nlabel
-    Nlabel{{"N Mor-alignable words<br/>(counts_for_tier rule)"}}
+    Nlabel{{"N Mor-alignable words<br/>(TierWord::admit rule)"}}
 
     Nlabel -->|"N == 0"| NA["MorOutcome::NotApplicable<br/>no %mor produced (correct)"]
     Nlabel -->|"N > 0"| D
@@ -247,7 +248,7 @@ no producer sets does not exist:
   a built-in Stanza realignment + typed outcomes.
 - It does **not** change the CHAT Mor-alignable policy. If a future
   CHAT-manual-approved decision includes fillers in `%mor`, that is a
-  change to `counts_for_tier` in `talkbank-model`, propagated through
+  change to `TierWord::admit` in `talkbank-model`, propagated through
   `mor_alignable_word_count()` to every caller. Pipeline-internal
   heuristics are banned.
 - It does **not** reduce observability on the happy path. `Aligned`
@@ -262,4 +263,4 @@ no producer sets does not exist:
 - `batchalign/inference/morphosyntax.py`: realignment stage
 - `batchalign/tests/inference/test_morphosyntax_realignment_contract.py`: Stage 2 tests
 - Chatter `talkbank-transform/src/extract.rs`: Stage 1 test (reference-corpus parity)
-- `talkbank-tools/../chatter/crates/talkbank-model/src/alignment/helpers/rules.rs`: `counts_for_tier`
+- `talkbank-tools/../chatter/crates/talkbank-model/src/alignment/helpers/rules.rs`: `TierWord::admit`

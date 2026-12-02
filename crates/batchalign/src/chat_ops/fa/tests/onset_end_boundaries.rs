@@ -6,6 +6,11 @@ use crate::chat_ops::fa::origin::{EngineId, Origin};
 use talkbank_model::Location;
 use talkbank_model::model::Bullet;
 
+/// Guards: FA keeps its 500 ms fallback over a provisional UTR end and records the review on the correct source line.
+/// Kind: transcript
+/// Not a type: The target binds an editable utterance to a line coordinate. The UTR and FA policies still decide which interval survives and which evidence is emitted.
+/// State: Authored overlapping CHAT, recognizer tokens and FA measurements exercise real admission and projection without a worker.
+/// Concurrency: Owned CHAT and synthetic answers, with no shared effects.
 #[test]
 fn local_overlap_hint_remains_provisional_through_final_word_injection() {
     use crate::chat_ops::fa::utr::{TwoPassConfig, TwoPassOverlapUtr, UtrStrategy};
@@ -124,16 +129,35 @@ fn local_overlap_hint_remains_provisional_through_final_word_injection() {
             .end_ms,
         2760
     );
-    assert!(
-        records.iter().any(|record| record.needs_review
-            && record.strategy
+    let provenance = records
+        .iter()
+        .find(|record| {
+            record.strategy
                 == batchalign_transform::decisions::DecisionStrategy::Fa(
-                    batchalign_transform::decisions::FaStrategy::TimingProvenance
-                )),
-        "onset-derived duration remains reported for review"
-    );
+                    batchalign_transform::decisions::FaStrategy::TimingProvenance,
+                )
+        })
+        .expect("onset-derived duration remains reported for review");
+    assert!(provenance.needs_review);
+    let Line::Utterance(recorded) = &chat.lines().as_slice()[provenance.line_idx.raw()] else {
+        panic!("review record must address a source utterance line");
+    };
+    assert!(std::ptr::eq(&**recorded, utterance));
 }
 
+/// Guards: for a word whose aligner end was assumed from its onset, the
+///   written `%wor` end and the timing-provenance review record follow the
+///   utterance bullet: no bullet and either UTR hint keep the assumed end and
+///   ask for review, a retained transcript bullet supplies the end and needs
+///   none, and a measured end or `PreserveMeasured` healing behaves as its row
+///   states.
+/// Kind: policy
+/// Not a type: `Origin` and `WordEndPolicy` already separate assumed from
+///   measured ends; which bullet kinds may override an assumed end, and when
+///   that is flagged for review, is the decision this six-row table records.
+/// State: none; the shared one-word proof transcript parsed fresh per row,
+///   with one synthetic timing and no worker or media.
+/// Concurrency: none; each row owns its parsed document and evidence list.
 #[test]
 fn onset_end_boundary_controls_preserve_fallback_and_review_evidence() {
     struct Control {
@@ -200,7 +224,11 @@ fn onset_end_boundary_controls_preserve_fallback_and_review_evidence() {
     ];
     for control in controls {
         let mut chat = parse_chat(&proof_chat("hello ."));
-        get_test_utterance(&mut chat, 0).main.content.bullet = control.bullet.map(Into::into);
+        get_test_utterance(&mut chat, 0)
+            .edit_tiers()
+            .main
+            .content
+            .bullet = control.bullet.map(Into::into);
         let groups = vec![FaGroup::test_fixture(
             TimeSpan::new(0, 8500),
             vec![FaWord {

@@ -71,7 +71,7 @@ impl GoldPos {
     /// Decide, once, what part-of-speech evidence this document carries.
     pub(in crate::compare) fn of(chat_file: &ChatFile) -> Self {
         let mut labels: Vec<Vec<Option<String>>> = Vec::new();
-        for line in &chat_file.lines {
+        for line in chat_file.lines() {
             if let Line::Utterance(utt) = line {
                 labels.push(
                     utt.mor_tier()

@@ -285,7 +285,10 @@ pub(super) fn retokenize(
             continue;
         };
         if !word_part.is_empty() {
-            buf.push(AsrWord::new(word_part, word.start_ms, word.end_ms));
+            buf.push(AsrWord {
+                ancestry: word.ancestry,
+                ..AsrWord::new(word_part, word.start_ms, word.end_ms)
+            });
         }
         if !buf.is_empty() {
             utterances.push(Utterance {

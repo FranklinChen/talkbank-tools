@@ -8,38 +8,31 @@ use talkbank_model::UtteranceIdx;
 use talkbank_model::model::{Line, UtteranceContent, WriteChat};
 use talkbank_parser::TreeSitterParser;
 
+/// A compound filler is sent to the FA engine as its parts, in place and in
+/// order, while a plain filler and ordinary words go as they are.
+///
+/// Guards: `&-you_know` reaches forced alignment as `you` then `know`, never
+///   the single token `you_know` that an acoustic model cannot match, and the
+///   words around it keep their positions.
+/// Kind: policy
+/// Not a type: the underscore split is a rule over the text of a filler word
+///   (`model_word_parts`); extraction and injection already share that one
+///   helper, so what remains is the rule's output on real CHAT.
+/// State: none
+/// Concurrency: none
 #[test]
 fn compound_filler_extracted_as_separate_words_for_fa() {
-    let input = include_str!("../../../../../../test-fixtures/fa_compound_filler.cha");
-    let chat = parse_chat(input);
-
-    let utt = chat
-        .lines
-        .iter()
-        .find_map(|l| match l {
-            Line::Utterance(u) => Some(u),
-            _ => None,
-        })
-        .expect("fixture should have one utterance");
-
-    let mut words = Vec::new();
-    extraction::collect_fa_words(&utt.main.content.content, &mut words);
-
-    // &-you_know should produce TWO words for FA: "you" and "know"
-    // (not one compound "you_know" that Whisper can't match)
-    assert!(
-        words.contains(&"you".to_string()) && words.contains(&"know".to_string()),
-        "compound filler &-you_know should be split into 'you' and 'know' for FA, got: {words:?}"
-    );
-
-    // &-um (if present) should remain as single "um"
-    // Regular words should be unchanged
-    assert!(
-        words.contains(&"I".to_string()),
-        "regular word 'I' missing: {words:?}"
+    assert_eq!(
+        collect_proof_fa_words("&-you_know I see &-um a boy ."),
+        ["you", "know", "I", "see", "um", "a", "boy"]
     );
 }
 
+/// Guards: The projected compound word reports its original measured envelope and the duration-weighted contribution of each model score.
+/// Kind: policy
+/// Not a type: The numeric score and envelope depend on both actual model intervals and scores.
+/// State: Two unequal-length scored token answers reach the projection for one parsed CHAT filler.
+/// Concurrency: Uses no external state.
 #[test]
 fn compound_filler_merges_part_scores_by_aligned_duration() {
     let low = ModelAlignmentScore::try_from_f64(0.4).unwrap();
@@ -50,12 +43,14 @@ fn compound_filler_merges_part_scores_by_aligned_duration() {
     ];
     let mut chat = parse_chat(&proof_chat("&-you_know ."));
     let utterance = get_test_utterance(&mut chat, 0);
-    let mut offset = 0;
+    use crate::chat_ops::fa::injection::{TimingCursor, project_timing_for_word};
+    let mut cursor = TimingCursor::new(timings);
+    let mut projected = None;
+    extraction::walk_wor_units(&utterance.main.content.content, &mut |word| {
+        projected = project_timing_for_word(word, &mut cursor);
+    });
+    let merged = projected.expect("merged timing");
 
-    let injected = inject_timings_for_utterance(utterance, &timings, &mut offset);
-    let merged = injected.as_slice()[0].as_ref().expect("merged timing");
-
-    assert_eq!(offset, 2);
     assert_eq!(merged.start_ms, 100);
     assert_eq!(merged.end_ms, 500);
     assert_eq!(
@@ -84,38 +79,11 @@ fn test_fa_extraction_replaced_word_uses_original() {
     );
 }
 
-#[test]
-fn test_fa_injection_replaced_word_uses_original_and_cursor_stays_in_sync() {
-    // "foo [: bar baz] qux .", injection must advance cursor by exactly 2 total:
-    //   slot 0 → timing for foo (original replaced word)
-    //   slot 1 → timing for qux (plain word after the replacement)
-    let timings = vec![
-        WordTiming::fixture(100, 500),  // slot 0: foo
-        WordTiming::fixture(600, 1000), // slot 1: qux
-    ];
-
-    let mut chat = parse_chat(&proof_chat("foo [: bar baz] qux ."));
-    let utt = get_test_utterance(&mut chat, 0);
-    let mut offset = 0;
-    inject_timings_for_utterance(utt, &timings, &mut offset);
-
-    // Cursor must advance by exactly 2 (one for the original replaced word,
-    // one for qux). The old bug advanced by 3 (two for bar+baz, one for qux),
-    // leaving qux to take timing slot 2 which is out-of-bounds → None.
-    assert_eq!(
-        offset, 2,
-        "cursor must advance by 2 (1 for original + 1 for qux), not 3 (2 for replacements + 1 for qux)"
-    );
-
-    // Generate %wor and check that qux carries timing slot 1 (600_1000).
-    add_wor_tier(get_test_utterance(&mut chat, 0));
-    let output = chat.to_chat_string();
-    assert!(
-        output.contains("qux \u{15}600_1000\u{15}"),
-        "qux should have timing 600_1000 (slot 1); old bug put it at slot 2 → untimed:\n{output}"
-    );
-}
-
+/// Guards: Projecting a replacement consumes only the spoken original, leaving the next utterance's exact intervals aligned to their words.
+/// Kind: transcript
+/// Not a type: Authored CHAT replacements can contain several lexical words, which must never shift intervals in the written neighbouring utterance.
+/// State: Parses a two-utterance transcript and writes the second word tier after projecting one real group cursor.
+/// Concurrency: Owns the source and all timings within the test.
 #[test]
 fn test_fa_injection_cursor_stays_in_sync_across_utterance_boundary_with_replaced_word() {
     // FA group: [utt0: "a [: x y] .", utt1: "hello world ."]
@@ -134,27 +102,24 @@ fn test_fa_injection_cursor_stays_in_sync_across_utterance_boundary_with_replace
     let chat_text = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\ta [: x y] .\n*CHI:\thello world .\n@End\n".to_string();
     let mut chat = parse_chat(&chat_text);
 
-    let mut offset = 0;
-    {
-        let utt0 = get_test_utterance(&mut chat, 0);
-        inject_timings_for_utterance(utt0, &timings, &mut offset);
+    use crate::chat_ops::fa::injection::TimingCursor;
+    use crate::chat_ops::fa::postprocess::ProjectedUtterance;
+    let mut cursor = TimingCursor::new(timings);
+    for index in 0..2 {
+        ProjectedUtterance::from_model(
+            get_test_utterance(&mut chat, index),
+            &mut cursor,
+            main_bullets::GivenMutability::ReadOnly,
+        )
+        .finish(
+            WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
+            ExistingWorBoundaryPolicy::Preserve,
+        );
     }
-    // After utt0: cursor should be at 1 (one original word consumed)
-    assert_eq!(
-        offset, 1,
-        "cursor after utt0 must be 1 (only 'a' consumed), not 2 (old: bar+baz)"
-    );
-
-    {
-        let utt1 = get_test_utterance(&mut chat, 1);
-        inject_timings_for_utterance(utt1, &timings, &mut offset);
-    }
-    // After utt1: cursor at 3 (hello + world)
-    assert_eq!(offset, 3, "cursor after utt1 must be 3");
 
     // Generate %wor for utt1 and verify hello/world timings are correct
     add_wor_tier(get_test_utterance(&mut chat, 1));
-    let output = chat.to_chat_string();
+    let output = chat.unvalidated_text().into_unvalidated_string();
     assert!(
         output.contains("hello \u{15}300_500\u{15}"),
         "hello should have timing 300_500 (slot 1):\n{output}"
@@ -162,41 +127,5 @@ fn test_fa_injection_cursor_stays_in_sync_across_utterance_boundary_with_replace
     assert!(
         output.contains("world \u{15}600_900\u{15}"),
         "world should have timing 600_900 (slot 2):\n{output}"
-    );
-}
-
-#[test]
-fn test_collect_existing_fa_word_timings_replaced_word_returns_one_entry_for_original() {
-    // "foo [: bar baz] qux ." has 2 FA words (foo and qux) after my fix.
-    // After injection: foo gets timing 100_500, qux gets timing 600_1000.
-    // collect_existing_fa_word_timings must return exactly 2 entries
-    // not 3 (bar:None, baz:None, qux:Some) as the old code did.
-    let timings = vec![
-        WordTiming::fixture(100, 500),  // foo
-        WordTiming::fixture(600, 1000), // qux
-    ];
-
-    let mut chat = parse_chat(&proof_chat("foo [: bar baz] qux ."));
-    let utt = get_test_utterance(&mut chat, 0);
-    let mut offset = 0;
-    inject_timings_for_utterance(utt, &timings, &mut offset);
-
-    let utt = get_utterance(&chat, 0);
-    let existing_timings = collect_existing_fa_word_timings(utt);
-
-    assert_eq!(
-        existing_timings.len(),
-        2,
-        "must return 2 entries (foo, qux), old code returned 3 (bar:None, baz:None, qux:Some) causing collect_preserved_group_timings to return None on every run: {existing_timings:?}"
-    );
-    assert_eq!(
-        existing_timings[0],
-        WordTiming::fixture(100, 500),
-        "foo should carry its injected timing"
-    );
-    assert_eq!(
-        existing_timings[1],
-        WordTiming::fixture(600, 1000),
-        "qux should carry its injected timing"
     );
 }

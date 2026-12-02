@@ -47,7 +47,7 @@ flowchart LR
     subgraph Utseg
         UP["collect_utseg_payloads<br/>(talkbank-transform/utseg.rs)"] --> UD["TalkBank boundary model<br/>or opt-in Stanza fallback"]
         UD --> UA["Admit source, cardinality,<br/>policy, and assignments"]
-        UA --> UI["apply_utseg_results<br/>(talkbank-transform/utseg.rs)"]
+        UA --> UI["apply_utseg_results<br/>(batchalign-transform/utseg.rs)<br/>consumes the admitted document,<br/>splits its error-free utterances"]
         UA --> UE["Optional atomic evidence sink<br/>(transcribe pre/post CHAT)"]
     end
     subgraph Coref
@@ -542,7 +542,7 @@ Tests that pin the architecture:
 Deep-dive pages:
 
 - [`Morphotag Reconciliation Invariants`](morphotag-invariants.md)
- , the 1-to-1 invariant in full: what `counts_for_tier` defines as
+ , the 1-to-1 invariant in full: what `TierWord::admit` defines as
   alignable, and why the three stages produce it by construction.
 
 ## How to investigate a morphotag misalignment decision

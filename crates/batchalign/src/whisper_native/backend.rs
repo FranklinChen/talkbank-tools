@@ -16,6 +16,7 @@ use super::cache::PathKeyedCache;
 use super::config::WhisperNativeConfig;
 use super::error::WhisperNativeError;
 use super::language::{iso2_to_lang, lang_to_iso2};
+use crate::transcribe::donor::{AudioEvidencePolicy, PreparedPcmEvidence};
 
 /// One whisper.cpp segment timestamp (centiseconds) as a proven position.
 fn segment_seconds(centiseconds: i64) -> Result<AudioPositionSeconds, WhisperNativeError> {
@@ -67,7 +68,8 @@ pub(super) fn transcribe_impl(
     audio_path: &Path,
     lang: Option<LanguageCode3>,
     cfg: &WhisperNativeConfig,
-) -> Result<WhisperChunkResultV2, WhisperNativeError> {
+    policy: AudioEvidencePolicy,
+) -> Result<(WhisperChunkResultV2, Option<PreparedPcmEvidence>), WhisperNativeError> {
     tracing::info!(
         model = %cfg.model_path.display(),
         audio = %audio_path.display(),
@@ -112,6 +114,13 @@ pub(super) fn transcribe_impl(
     }
     params.set_translate(cfg.translate);
 
+    let audio = match policy {
+        AudioEvidencePolicy::Skip => None,
+        AudioEvidencePolicy::Retain => Some(PreparedPcmEvidence::from_native_mono(
+            &pcm,
+            TARGET_SAMPLE_RATE,
+        )),
+    };
     state.full(params, &pcm)?;
 
     let n_segments = state.full_n_segments();
@@ -161,18 +170,21 @@ pub(super) fn transcribe_impl(
         "whisper-native: done"
     );
 
-    Ok(WhisperChunkResultV2 {
-        lang,
-        text,
-        chunks: chunks.into(),
-        // Built from the file this run actually loaded, not from a constant:
-        // the path may be the auto-fetched default or one the host named, and
-        // the result must say which weights produced it either way.
-        model: crate::model_manifest::native_whisper_identity(&cfg.model_path, cfg.source)
-            .map_err(|error| WhisperNativeError::ModelIdentity {
-                reason: error.to_string(),
-            })?,
-    })
+    Ok((
+        WhisperChunkResultV2 {
+            lang,
+            text,
+            chunks: chunks.into(),
+            // Built from the file this run actually loaded, not from a constant:
+            // the path may be the auto-fetched default or one the host named, and
+            // the result must say which weights produced it either way.
+            model: crate::model_manifest::native_whisper_identity(&cfg.model_path, cfg.source)
+                .map_err(|error| WhisperNativeError::ModelIdentity {
+                    reason: error.to_string(),
+                })?,
+        },
+        audio,
+    ))
 }
 
 #[cfg(test)]

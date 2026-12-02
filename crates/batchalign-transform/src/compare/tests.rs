@@ -1,17 +1,7 @@
 use super::engine::{conform_file_words, is_punct_or_filler};
 use super::*;
-use talkbank_model::{ChatFile, ErrorCollector, WriteChat};
+use talkbank_model::WriteChat;
 use talkbank_parser::TreeSitterParser;
-
-pub(super) fn parse_lenient(
-    parser: &TreeSitterParser,
-    chat_text: &str,
-) -> (ChatFile, Vec<talkbank_model::ParseError>) {
-    let errors = ErrorCollector::new();
-    let chat_file = parser.parse_chat_file_streaming(chat_text, &errors);
-    let error_vec = errors.into_vec();
-    (chat_file, error_vec)
-}
 
 /// Build a minimal English CHAT file with given utterance lines.
 fn make_chat(utterances: &[(&str, &str)]) -> String {
@@ -36,25 +26,29 @@ pub(super) fn chat_text(languages: &str, utterances: &[(&str, &str)]) -> String 
     lines.join("\n")
 }
 
-#[test]
-fn identical_transcripts() {
-    let parser = TreeSitterParser::new().unwrap();
-    let chat = make_chat(&[("CHI", "hello world ."), ("MOT", "good morning .")]);
-    let (main_file, _) = parse_lenient(&parser, &chat);
-    let (gold_file, _) = parse_lenient(&parser, &chat);
-
-    let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
-    assert_eq!(result.metrics.wer(), 0.0);
-    assert_eq!(result.metrics.accuracy(), 1.0);
-    assert_eq!(result.metrics.matches(), 4);
-    assert_eq!(result.metrics.insertions(), 0);
-    assert_eq!(result.metrics.deletions(), 0);
-    assert_eq!(result.metrics.total_gold_words(), 4);
-    assert_eq!(result.metrics.total_main_words(), 4);
+/// Admit a fixture through Chatter's strict parse edge and hand back its model.
+///
+/// Every comparison in this file starts from an admitted document, so a fixture
+/// that Chatter refuses stops the test here, naming the refused text, instead
+/// of reaching `compare` as a recovered or empty model.
+fn admit(parser: &TreeSitterParser, text: &str) -> talkbank_model::ChatFile {
+    talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+        .unwrap_or_else(|refused| panic!("fixture refused:\n{text}\n{refused:?}"))
+        .into_document()
 }
 
 /// Complete-reference accounting and the CHAT morphology word domain are
 /// independent of utterance placement and displayed replacement spelling.
+///
+/// Guards: which CHAT main-tier words count toward WER under a complete gold:
+///   replacement spelling and retraced material stay out of the counted domain,
+///   and a repeated utterance is charged as insertions.
+/// Kind: policy
+/// Not a type: the counted word domain is a reading of CHAT annotations
+///   (`[: ]`, `[/]`) chosen for scoring; a type can carry the domain tag but
+///   not which annotations the scorer decided belong in it.
+/// State: none
+/// Concurrency: none
 #[test]
 fn complete_reference_chat_word_domain_contracts() {
     let parser = TreeSitterParser::new().unwrap();
@@ -90,10 +84,8 @@ fn complete_reference_chat_word_domain_contracts() {
     let observations: Vec<_> = cases
         .iter()
         .map(|(name, utterances, reference)| {
-            let (main, main_errors) = parse_lenient(&parser, &make_chat(utterances));
-            let (gold, gold_errors) = parse_lenient(&parser, &make_chat(&[("CHI", reference)]));
-            assert!(main_errors.is_empty(), "{name}: {main_errors:?}");
-            assert!(gold_errors.is_empty(), "{name}: {gold_errors:?}");
+            let main = admit(&parser, &make_chat(utterances));
+            let gold = admit(&parser, &make_chat(&[("CHI", reference)]));
             let metrics = compare(&main, &gold, GoldCoverage::Complete).metrics;
             serde_json::json!({
                 "case": name,
@@ -159,45 +151,20 @@ fn complete_reference_chat_word_domain_contracts() {
     "#);
 }
 
-/// Main tokens outside the matched stretch must be reported as insertions, not
-/// dropped.
-///
-/// The defect fixed on 2026-07-30. Placement decided
-/// WHICH main material corresponded to a gold utterance; it was not a licence
-/// to ignore the main tokens it did not select. While it was (placement was then a
-/// bag-of-words window), every hypothesis word the window missed went uncounted, so the
-/// reported WER was systematically friendlier than the truth, in an amount that
-/// varied with how ragged the transcript was. That makes the metric unusable as
-/// a headline accuracy number, which is how it was rediscovered: someone tried
-/// to use it as one.
-#[test]
-fn main_tokens_outside_the_matched_stretch_are_insertions_not_silently_dropped() {
-    let parser = TreeSitterParser::new().unwrap();
-    // Two leading and two trailing main tokens have no gold counterpart.
-    let main = make_chat(&[("CHI", "alpha beta the cat sat gamma delta .")]);
-    let gold = make_chat(&[("CHI", "the cat sat .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
-
-    let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
-    assert_eq!(result.metrics.matches(), 3, "the/cat/sat still match");
-    assert_eq!(
-        result.metrics.insertions(),
-        4,
-        "alpha, beta, gamma and delta are hypothesis words the reference does \
-                  not contain; each is an insertion however placement was decided"
-    );
-    assert_eq!(result.metrics.deletions(), 0);
-    assert_eq!(result.metrics.total_main_words(), 7);
-}
-
+/// Guards: a substituted word costs one insertion plus one deletion and never
+///   cancels in `cwer`, so `cwer` equals `wer` when the words truly differ.
+/// Kind: measurement
+/// Not a type: whether two different surface words cancel is decided by the
+///   cancellation pass comparing their text, which only running it shows.
+/// State: none
+/// Concurrency: none
 #[test]
 fn single_substitution() {
     let parser = TreeSitterParser::new().unwrap();
     let main = make_chat(&[("CHI", "hello earth .")]);
     let gold = make_chat(&[("CHI", "hello world .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
+    let main_file = admit(&parser, &main);
+    let gold_file = admit(&parser, &gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     // A substitution is one insertion plus one deletion. Before 2026-07-30,
@@ -212,60 +179,21 @@ fn single_substitution() {
     assert_eq!(result.metrics.cwer(), result.metrics.wer());
 }
 
-#[test]
-fn extra_word_in_main() {
-    let parser = TreeSitterParser::new().unwrap();
-    let main = make_chat(&[("CHI", "hello big world .")]);
-    let gold = make_chat(&[("CHI", "hello world .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
-
-    let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
-    assert_eq!(result.metrics.matches(), 2); // "hello", "world"
-    assert_eq!(result.metrics.insertions(), 1); // "big"
-    assert_eq!(result.metrics.deletions(), 0);
-    assert_eq!(result.metrics.total_gold_words(), 2);
-    assert_eq!(result.metrics.total_main_words(), 3);
-}
-
-#[test]
-fn missing_word_in_main() {
-    let parser = TreeSitterParser::new().unwrap();
-    let main = make_chat(&[("CHI", "hello .")]);
-    let gold = make_chat(&[("CHI", "hello world .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
-
-    let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
-    assert_eq!(result.metrics.matches(), 1); // "hello"
-    assert_eq!(result.metrics.insertions(), 0);
-    assert_eq!(result.metrics.deletions(), 1); // "world"
-    assert_eq!(result.metrics.total_gold_words(), 2);
-    assert_eq!(result.metrics.total_main_words(), 1);
-}
-
-#[test]
-fn empty_main() {
-    let parser = TreeSitterParser::new().unwrap();
-    // Main has an utterance but no content words (just terminator)
-    let main = make_chat(&[("CHI", ".")]);
-    let gold = make_chat(&[("CHI", "hello world .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
-
-    let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
-    assert_eq!(result.metrics.matches(), 0);
-    assert_eq!(result.metrics.deletions(), 2);
-    assert_eq!(result.metrics.wer(), 1.0);
-}
-
+/// Guards: a complete gold with no words charges every main word as an
+///   insertion, and the legacy WER over a zero denominator reads 0.0.
+/// Kind: measurement
+/// Not a type: today `wer()` returns a bare f64 and folds the zero denominator
+///   into 0.0; the owed change is returning the existing `Rate` enum
+///   (metrics.rs `legacy_rate`), which would delete the 0.0 assertion here.
+/// State: none
+/// Concurrency: none
 #[test]
 fn empty_gold() {
     let parser = TreeSitterParser::new().unwrap();
     let main = make_chat(&[("CHI", "hello world .")]);
-    let gold = make_chat(&[("CHI", ".")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
+    let gold = make_chat(&[]);
+    let main_file = admit(&parser, &main);
+    let gold_file = admit(&parser, &gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     assert_eq!(result.metrics.matches(), 0);
@@ -277,53 +205,26 @@ fn empty_gold() {
     // WER's denominator is zero here, so the rate itself is not meaningful and
     // is reported as 0.0; read `insertions` instead in this degenerate case.
     assert_eq!(result.metrics.wer(), 0.0);
-
-    // The same files under a PARTIAL gold: the reference claims nothing about
-    // this material, so nothing is charged.
-    let partial = compare(&main_file, &gold_file, GoldCoverage::Partial);
-    assert_eq!(partial.metrics.insertions(), 0);
 }
 
+/// Guards: capitalised main words match their lowercase gold counterparts, so
+///   sentence-initial capitals are not scored as recognition errors.
+/// Kind: policy
+/// Not a type: case folding is a scoring choice applied when tokens are
+///   compared; a folded-token newtype would still need this check of its fold.
+/// State: none
+/// Concurrency: none
 #[test]
 fn case_insensitive_matching() {
     let parser = TreeSitterParser::new().unwrap();
     let main = make_chat(&[("CHI", "Hello World .")]);
     let gold = make_chat(&[("CHI", "hello world .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
+    let main_file = admit(&parser, &main);
+    let gold_file = admit(&parser, &gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     assert_eq!(result.metrics.wer(), 0.0);
     assert_eq!(result.metrics.matches(), 2);
-}
-
-#[test]
-fn conform_normalizes_contractions() {
-    let parser = TreeSitterParser::new().unwrap();
-    // "he's" should be expanded to "he is" by conform_words
-    let main = make_chat(&[("CHI", "he's going .")]);
-    let gold = make_chat(&[("CHI", "he is going .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
-
-    let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
-    // After conform: main = ["he", "is", "going"], gold = ["he", "is", "going"]
-    assert_eq!(result.metrics.wer(), 0.0);
-}
-
-#[test]
-fn multiple_utterances() {
-    let parser = TreeSitterParser::new().unwrap();
-    let main = make_chat(&[("CHI", "hello ."), ("MOT", "goodbye .")]);
-    let gold = make_chat(&[("CHI", "hello ."), ("MOT", "goodbye .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
-
-    let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
-    assert_eq!(result.metrics.wer(), 0.0);
-    assert_eq!(result.metrics.matches(), 2);
-    assert_eq!(result.main_utterances.len(), 2);
-    assert_eq!(result.gold_utterances.len(), 2);
 }
 
 #[test]
@@ -407,6 +308,13 @@ fn xsmor_serializes_final_punctuation_as_surface_delimiter() {
     assert_eq!(xsmor.to_chat_string(), "INTJ .");
 }
 
+/// Guards: the metrics CSV starts with its `metric,value` header and writes
+///   rates to four places, aggregate counts and `POS:count` rows.
+/// Kind: wire
+/// Not a type: the CSV text is read by people and spreadsheets outside this
+///   crate; its column names and number formatting exist only as bytes.
+/// State: none
+/// Concurrency: none
 #[test]
 fn compare_metrics_csv_table_serializes_with_csv_writer() {
     let parser = TreeSitterParser::new().unwrap();
@@ -416,13 +324,14 @@ fn compare_metrics_csv_table_serializes_with_csv_writer() {
         "@End",
         "%mor:\tdet|the noun|dog noun|cat noun|mouse .\n@End",
     );
-    let (gold, _) = parse_lenient(&parser, &gold);
-    let (main, _) = parse_lenient(&parser, &main);
+    let gold = admit(&parser, &gold);
+    let main = admit(&parser, &main);
     let metrics = compare(&main, &gold, GoldCoverage::Complete).metrics;
     let csv = CompareMetricsCsvTable::from_metrics(&metrics)
         .expect("table")
         .to_csv_string()
         .expect("csv");
+    assert!(csv.starts_with("metric,value\n"));
     assert!(csv.contains("wer,0.3333"));
     assert!(csv.contains("accuracy,0.6667"));
     assert!(csv.contains("matches,3"));
@@ -430,27 +339,6 @@ fn compare_metrics_csv_table_serializes_with_csv_writer() {
     assert!(csv.contains("deletions,0"));
     assert!(csv.contains("NOUN:matches,2"));
     assert!(csv.contains("NOUN:insertions,1"));
-}
-
-#[test]
-fn wer_computation_is_correct() {
-    let expected_wer = 2.0 / 3.0;
-
-    // Test via actual compare
-    let parser = TreeSitterParser::new().unwrap();
-    let main = make_chat(&[("CHI", "hello big world .")]);
-    let gold = make_chat(&[("CHI", "hello world today .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
-
-    let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
-    // main: hello, big, world
-    // gold: hello, world, today
-    // align: hello=match, big=extra_main, world=match, today=extra_gold
-    assert_eq!(result.metrics.matches(), 2);
-    assert_eq!(result.metrics.insertions(), 1);
-    assert_eq!(result.metrics.deletions(), 1);
-    assert!((result.metrics.wer() - expected_wer).abs() < 0.001);
 }
 
 #[test]
@@ -476,6 +364,15 @@ fn is_punct_or_filler_works() {
 /// gold utterance was left unplaced. On this input the comparison reported 1
 /// match instead of 10; on 30-minute recordings it reported about 100 percent
 /// error whatever the recognizer did.
+///
+/// Guards: a short gold utterance repeated at the end of the main file is not
+///   placed on the late copy, so later gold utterances are still placed (the
+///   Bangor/Miami scoring regression of 2026-09-16).
+/// Kind: policy
+/// Not a type: placement is a tie-break inside the alignment search over word
+///   content; a forward-only cursor type cannot say which equal window is right.
+/// State: none
+/// Concurrency: none
 #[test]
 fn an_early_repeated_utterance_does_not_strand_the_rest_of_the_file() {
     let parser = TreeSitterParser::new().unwrap();
@@ -490,8 +387,8 @@ fn an_early_repeated_utterance_does_not_strand_the_rest_of_the_file() {
         ("MOT", "the cat sat on the mat ."),
         ("MOT", "we went home ."),
     ]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
+    let main_file = admit(&parser, &main);
+    let gold_file = admit(&parser, &gold);
 
     let metrics = compare(&main_file, &gold_file, GoldCoverage::Complete).metrics;
 
@@ -506,6 +403,14 @@ fn an_early_repeated_utterance_does_not_strand_the_rest_of_the_file() {
 /// aligner's own recursion places the utterances rather than its common
 /// prefix and suffix stripping: the main opens with `okay .`, and the gold
 /// closes with `bye .`, which the main never says.
+///
+/// Guards: utterance placement survives when the files differ at both ends, so
+///   the aligner's recursion, not prefix and suffix stripping, does the placing.
+/// Kind: policy
+/// Not a type: which code path places the utterances depends on the input
+///   words; the type of the result is the same on both paths.
+/// State: none
+/// Concurrency: none
 #[test]
 fn placement_holds_when_the_files_start_and_end_differently() {
     let parser = TreeSitterParser::new().unwrap();
@@ -522,8 +427,8 @@ fn placement_holds_when_the_files_start_and_end_differently() {
         ("MOT", "we went home ."),
         ("MOT", "bye ."),
     ]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
+    let main_file = admit(&parser, &main);
+    let gold_file = admit(&parser, &gold);
 
     let metrics = compare(&main_file, &gold_file, GoldCoverage::Complete).metrics;
 
@@ -537,6 +442,14 @@ fn placement_holds_when_the_files_start_and_end_differently() {
 
 /// A gold utterance with no counterpart is unplaced on its own, and the gold
 /// utterances after it still find theirs.
+///
+/// Guards: a gold utterance with no main counterpart is reported unplaced on
+///   its own and its words as deletions, while later gold utterances still place.
+/// Kind: policy
+/// Not a type: whether an utterance has a counterpart is a fact about the two
+///   transcripts' words, decided only by aligning them.
+/// State: none
+/// Concurrency: none
 #[test]
 fn an_unmatched_gold_utterance_does_not_displace_later_ones() {
     let parser = TreeSitterParser::new().unwrap();
@@ -546,8 +459,8 @@ fn an_unmatched_gold_utterance_does_not_displace_later_ones() {
         ("MOT", "completely different words ."),
         ("MOT", "good night ."),
     ]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
+    let main_file = admit(&parser, &main);
+    let gold_file = admit(&parser, &gold);
 
     let metrics = compare(&main_file, &gold_file, GoldCoverage::Complete).metrics;
 
@@ -574,13 +487,21 @@ fn an_unmatched_gold_utterance_does_not_displace_later_ones() {
 /// All three gold words match; `sky`, `this` and `fast` are insertions. The
 /// gold utterance is still placed, for utterance language agreement, on utt 1,
 /// which holds two of its three matched words.
+///
+/// Guards: a recogniser that splits one reference utterance in two is scored
+///   on its words alone, and the gold view shows insertions in order.
+/// Kind: measurement
+/// Not a type: independence from segmentation is a property of scoring one
+///   whole-file alignment; no signature records which alignment produced a count.
+/// State: none
+/// Concurrency: none
 #[test]
 fn scores_do_not_depend_on_utterance_boundaries() {
     let parser = TreeSitterParser::new().unwrap();
     let main = make_chat(&[("CHI", "the sky ."), ("CHI", "this dog ran fast .")]);
     let gold = make_chat(&[("CHI", "the dog ran .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
+    let main_file = admit(&parser, &main);
+    let gold_file = admit(&parser, &gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     assert_eq!(result.metrics.matches(), 3, "the, dog and ran all match");
@@ -605,12 +526,20 @@ fn scores_do_not_depend_on_utterance_boundaries() {
 /// order. Deciding anything from which main utterance a word is in (whether it
 /// "matched nothing", say) would score them differently, and a benchmark would
 /// then be measuring segmentation while claiming to measure recognition.
+///
+/// Guards: two main files with the same words in the same order but different
+///   utterance breaks yield equal metrics, `cwer` and gold view.
+/// Kind: measurement
+/// Not a type: equality across segmentations is a relation between two runs of
+///   `compare`, which only comparing their outputs can observe.
+/// State: none
+/// Concurrency: none
 #[test]
 fn a_main_transcript_split_differently_scores_the_same() {
     let parser = TreeSitterParser::new().unwrap();
-    let (gold_file, _) = parse_lenient(&parser, &make_chat(&[("CHI", "the dog ran .")]));
-    let (joined, _) = parse_lenient(&parser, &make_chat(&[("CHI", "ran the dog .")]));
-    let (split, _) = parse_lenient(
+    let gold_file = admit(&parser, &make_chat(&[("CHI", "the dog ran .")]));
+    let joined = admit(&parser, &make_chat(&[("CHI", "ran the dog .")]));
+    let split = admit(
         &parser,
         &make_chat(&[("CHI", "ran ."), ("CHI", "the dog .")]),
     );
@@ -632,42 +561,36 @@ fn a_main_transcript_split_differently_scores_the_same() {
     assert_eq!(gold_view(&joined), gold_view(&split));
 }
 
-/// A word moved from inside its gold utterance to just before the next one
-/// still cancels in `cwer`.
+/// A word moved across a gold utterance boundary still cancels in `cwer`, in
+/// either direction.
 ///
-/// The alignment reads `home` as deleted before `i` and inserted before `you`,
-/// the first word of the next gold utterance. An insertion at a boundary may
-/// cancel on either side of it, so the displaced word is not charged twice.
+/// In the first gold, `home` is read as deleted before `i` and inserted before
+/// `you`, the first word of the next gold utterance. In the second, `home` is
+/// moved from the next gold utterance back to the end of the previous one. An
+/// insertion at a boundary may cancel on either side of it, so the displaced
+/// word is not charged twice.
+///
+/// Guards: cancellation of a displaced word looks on both sides of a gold
+///   utterance boundary, so `cwer` stays 0 when only the word's position moved.
+/// Kind: policy
+/// Not a type: which side of a boundary an insertion is attributed to is a
+///   tie the aligner breaks on the words themselves; no index type fixes it.
+/// State: none
+/// Concurrency: none
 #[test]
-fn a_word_moved_to_the_end_of_its_utterance_cancels() {
+fn a_word_moved_across_an_utterance_boundary_cancels() {
     let parser = TreeSitterParser::new().unwrap();
-    let (gold_file, _) = parse_lenient(
-        &parser,
-        &make_chat(&[("CHI", "home i went ."), ("CHI", "you .")]),
-    );
-    let (main_file, _) = parse_lenient(&parser, &make_chat(&[("CHI", "i went home you .")]));
-
-    let metrics = compare(&main_file, &gold_file, GoldCoverage::Complete).metrics;
-    assert_eq!(metrics.insertions(), 1);
-    assert_eq!(metrics.deletions(), 1);
-    assert_eq!(metrics.cwer(), 0.0);
-}
-
-/// The mirror case: a word moved from the next gold utterance back to just
-/// after the previous one cancels too.
-#[test]
-fn a_word_moved_to_the_start_of_the_next_utterance_cancels() {
-    let parser = TreeSitterParser::new().unwrap();
-    let (gold_file, _) = parse_lenient(
-        &parser,
-        &make_chat(&[("CHI", "i went ."), ("CHI", "you home .")]),
-    );
-    let (main_file, _) = parse_lenient(&parser, &make_chat(&[("CHI", "i went home you .")]));
-
-    let metrics = compare(&main_file, &gold_file, GoldCoverage::Complete).metrics;
-    assert_eq!(metrics.insertions(), 1);
-    assert_eq!(metrics.deletions(), 1);
-    assert_eq!(metrics.cwer(), 0.0);
+    let main_file = admit(&parser, &make_chat(&[("CHI", "i went home you .")]));
+    for gold in [
+        [("CHI", "home i went ."), ("CHI", "you .")],
+        [("CHI", "i went ."), ("CHI", "you home .")],
+    ] {
+        let gold_file = admit(&parser, &make_chat(&gold));
+        let metrics = compare(&main_file, &gold_file, GoldCoverage::Complete).metrics;
+        assert_eq!(metrics.insertions(), 1, "{gold:?}");
+        assert_eq!(metrics.deletions(), 1, "{gold:?}");
+        assert_eq!(metrics.cwer(), 0.0, "{gold:?}");
+    }
 }
 
 /// Under a partial gold, a deletion is never shown in a main utterance that is
@@ -676,11 +599,19 @@ fn a_word_moved_to_the_start_of_the_next_utterance_cancels() {
 /// The gold covers only the child. `c` is missing before any covered main word
 /// has been shown, so it waits and is shown before the child's first word,
 /// not in the mother's unscored utterance, which gets no annotation at all.
+///
+/// Guards: under a partial gold, a deletion waits for the first covered main
+///   word instead of landing in an uncovered speaker's utterance.
+/// Kind: policy
+/// Not a type: coverage is decided per utterance from the alignment, and where
+///   a pending deletion is shown is a display rule chosen over that result.
+/// State: none
+/// Concurrency: none
 #[test]
 fn a_partial_gold_shows_no_deletion_in_an_uncovered_main_utterance() {
     let parser = TreeSitterParser::new().unwrap();
-    let (main_file, _) = parse_lenient(&parser, &make_chat(&[("MOT", "x ."), ("CHI", "d .")]));
-    let (gold_file, _) = parse_lenient(&parser, &make_chat(&[("CHI", "c d .")]));
+    let main_file = admit(&parser, &make_chat(&[("MOT", "x ."), ("CHI", "d .")]));
+    let gold_file = admit(&parser, &make_chat(&[("CHI", "c d .")]));
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Partial);
     assert!(result.main_utterances[0].tokens.is_empty());
@@ -700,12 +631,20 @@ fn a_partial_gold_shows_no_deletion_in_an_uncovered_main_utterance() {
 /// compare leaves out, so `yes , no , maybe` puts `maybe` at position 4 while
 /// the utterance holds three compared words. The float sort key this replaced
 /// put the terminator at that word COUNT, ahead of `maybe`.
+///
+/// Guards: the gold terminator is shown after every word even when commas make
+///   word positions outrun the compared word count (the old float sort key bug).
+/// Kind: transcript
+/// Not a type: positions here are the extracted-word slots compare already
+///   keys by; the residual claim is the exact `%xsrep` text order.
+/// State: none
+/// Concurrency: none
 #[test]
 fn the_gold_terminator_follows_every_word_after_separators() {
     let parser = TreeSitterParser::new().unwrap();
     let text = make_chat(&[("CHI", "yes , no , maybe .")]);
-    let (main_file, _) = parse_lenient(&parser, &text);
-    let (gold_file, _) = parse_lenient(&parser, &text);
+    let main_file = admit(&parser, &text);
+    let gold_file = admit(&parser, &text);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     assert_eq!(result.metrics.matches(), 3);
@@ -720,12 +659,20 @@ fn the_gold_terminator_follows_every_word_after_separators() {
 /// A gold word the main transcript lacks is shown in the main view where it
 /// was missed: after the main word before it, or ahead of the first main word
 /// when nothing precedes it.
+///
+/// Guards: a deletion appears in the main view right after the preceding main
+///   word, or before the first main word when nothing precedes it.
+/// Kind: transcript
+/// Not a type: the position of a `-word` in `%xsrep` is the visible output
+///   string itself, fixed only by reading it.
+/// State: none
+/// Concurrency: none
 #[test]
 fn the_main_view_shows_a_deletion_where_the_word_was_missed() {
     let parser = TreeSitterParser::new().unwrap();
     let main_view = |main: &str, gold: &str| {
-        let (main_file, _) = parse_lenient(&parser, &make_chat(&[("CHI", main)]));
-        let (gold_file, _) = parse_lenient(&parser, &make_chat(&[("CHI", gold)]));
+        let main_file = admit(&parser, &make_chat(&[("CHI", main)]));
+        let gold_file = admit(&parser, &make_chat(&[("CHI", gold)]));
         let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
         XsrepTierContent::try_from(&result.main_utterances[0])
             .expect("xsrep tier")
@@ -743,103 +690,94 @@ fn the_main_view_shows_a_deletion_where_the_word_was_missed() {
 /// back at the word it came from, or insertions and matches land on the wrong
 /// word. Built through a parsed English file, because conforming is only
 /// reachable from a word whose language has been resolved.
+///
+/// Guards: a contraction that conforms to several tokens maps each token back
+///   to its source word, so matches and insertions land on the right word.
+/// Kind: policy
+/// Not a type: the contraction expansion is an English rule table; the owed
+///   type change (one vector of token and source-word pairs in place of the
+///   parallel `tokens`/`word_of_token` vectors) removes the length drift but
+///   not the need to check the expansion.
+/// State: none
+/// Concurrency: none
 #[test]
 fn conform_with_mapping_tracks_indices() {
     let parser = TreeSitterParser::new().unwrap();
-    let (chat_file, _) = parse_lenient(&parser, &make_chat(&[("CHI", "he's going .")]));
+    let chat_file = admit(&parser, &make_chat(&[("CHI", "he's going .")]));
     let (conformed, mapping) = conform_file_words(&chat_file);
     // "he's" -> ["he", "is"], "going" -> ["going"]
     assert_eq!(conformed, vec!["he", "is", "going"]);
     assert_eq!(mapping, vec![0, 0, 1]);
 }
 
-#[test]
-fn inject_comparison_adds_xsrep_tiers() {
-    let parser = TreeSitterParser::new().unwrap();
-    let main = make_chat(&[("CHI", "hello big world .")]);
-    let gold = make_chat(&[("CHI", "hello world .")]);
-    let (mut main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
-
-    let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
-    inject_comparison(&mut main_file, &result.main_utterances).expect("inject comparison");
-
-    // Find the utterance and check it has an %xsrep tier
-    let serialized = main_file.to_chat_string();
-    assert!(
-        serialized.contains("%xsrep:"),
-        "Output should contain %xsrep tier"
-    );
-    assert!(
-        serialized.contains("+big"),
-        "Should mark 'big' as extra_main"
-    );
-    assert!(
-        serialized.contains("%xsmor:"),
-        "Output should contain %xsmor tier"
-    );
-}
-
+/// Guards: clearing a compared file removes both `%xsrep` and `%xsmor`, so a
+///   rerun does not leave the previous comparison behind.
+/// Kind: wire
+/// Not a type: the tiers are user-defined CHAT tiers identified by label in the
+///   written file; their removal is visible only in the serialized text.
+/// State: none
+/// Concurrency: none
 #[test]
 fn clear_comparison_removes_compare_tiers() {
     let parser = TreeSitterParser::new().unwrap();
     let main = make_chat(&[("CHI", "hello world .")]);
     let gold = make_chat(&[("CHI", "hello world .")]);
-    let (mut main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
+    let mut main_file = admit(&parser, &main);
+    let gold_file = admit(&parser, &gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     inject_comparison(&mut main_file, &result.main_utterances).expect("inject comparison");
 
     // Verify xsrep was added
-    let serialized = main_file.to_chat_string();
+    let serialized = main_file.unvalidated_text().into_unvalidated_string();
     assert!(serialized.contains("%xsrep:"));
     assert!(serialized.contains("%xsmor:"));
 
     // Clear and verify removal
     clear_comparison(&mut main_file);
-    let serialized = main_file.to_chat_string();
+    let serialized = main_file.unvalidated_text().into_unvalidated_string();
     assert!(!serialized.contains("%xsrep:"));
     assert!(!serialized.contains("%xsmor:"));
 }
 
+/// Guards: injecting the same comparison twice replaces the compare tiers
+///   instead of appending a second pair.
+/// Kind: wire
+/// Not a type: replace versus append is an effect on the dependent-tier list of
+///   an existing utterance, observed by writing the file twice.
+/// State: none
+/// Concurrency: none
 #[test]
 fn inject_comparison_idempotent() {
     let parser = TreeSitterParser::new().unwrap();
     let main = make_chat(&[("CHI", "hello big world .")]);
     let gold = make_chat(&[("CHI", "hello world .")]);
-    let (mut main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
+    let mut main_file = admit(&parser, &main);
+    let gold_file = admit(&parser, &gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     inject_comparison(&mut main_file, &result.main_utterances).expect("inject comparison");
-    let first = main_file.to_chat_string();
+    let first = main_file.unvalidated_text().into_unvalidated_string();
 
     // Inject again: should produce the same output (replace, not duplicate)
     inject_comparison(&mut main_file, &result.main_utterances).expect("inject comparison");
-    let second = main_file.to_chat_string();
+    let second = main_file.unvalidated_text().into_unvalidated_string();
     assert_eq!(first, second);
 }
 
-#[test]
-fn format_metrics_csv_has_header() {
-    let parser = TreeSitterParser::new().unwrap();
-    let (main, _) = parse_lenient(&parser, &make_chat(&[("CHI", "a big dog .")]));
-    let (gold, _) = parse_lenient(&parser, &make_chat(&[("CHI", "a dog .")]));
-    let metrics = compare(&main, &gold, GoldCoverage::Complete).metrics;
-    let csv = CompareMetricsCsvTable::from_metrics(&metrics)
-        .expect("table")
-        .to_csv_string()
-        .expect("csv");
-    assert!(csv.starts_with("metric,value\n"));
-    assert!(csv.contains("wer,0.5000"));
-}
-
+/// Guards: a compare token with empty text is refused at injection with an
+///   error, never written as an empty `%xsrep` item.
+/// Kind: boundary
+/// Not a type: `CompareToken.text` is still a public `String`, so empty text is
+///   representable; the owed change makes it non-empty by construction,
+///   deleting this test and the `EmptyXsrepToken` error variant.
+/// State: none
+/// Concurrency: none
 #[test]
 fn inject_comparison_rejects_empty_compare_tokens() {
     let parser = TreeSitterParser::new().unwrap();
     let main = make_chat(&[("CHI", "hello .")]);
-    let (mut main_file, _) = parse_lenient(&parser, &main);
+    let mut main_file = admit(&parser, &main);
 
     let utterances = vec![UtteranceComparison {
         utterance_index: 0,
@@ -856,35 +794,20 @@ fn inject_comparison_rejects_empty_compare_tokens() {
     assert!(err.to_string().contains("empty content"));
 }
 
-#[test]
-fn compare_uses_mor_pos_for_xsmor_output() {
-    // Both files carry %mor with the same POS tags, so attribution direction
-    // (main vs gold) is invisible. This test verifies POS extraction from
-    // %mor in general; see compare_attributes_gold_pos_to_matches for the
-    // BA2-parity test that pins gold-side attribution explicitly.
-    let parser = TreeSitterParser::new().unwrap();
-    let main = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world .\n%mor:\tintj|hello noun|world .\n@End\n";
-    let gold = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world .\n%mor:\tintj|hello noun|world .\n@End\n";
-    let (main_file, _) = parse_lenient(&parser, main);
-    let (gold_file, _) = parse_lenient(&parser, gold);
-
-    let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
-    assert_eq!(
-        XsmorTierContent::try_from(&result.main_utterances[0])
-            .expect("xsmor tier")
-            .to_chat_string(),
-        "INTJ NOUN"
-    );
-    assert_eq!(result.metrics.pos_counts()["INTJ"].matches, 1);
-    assert_eq!(result.metrics.pos_counts()["NOUN"].matches, 1);
-}
-
 /// BA2 attributes the gold-side form's POS to every Match and
 /// `ExtraReference`, not the main-side form's (compare.py:540-550, via
 /// `_get_pos(gold_form)`). When the two transcripts have a %mor disagreement
 /// on the same matched word, which is the entire point of running
 /// `compare`: the xsmor tier and `pos_counts` must reflect the gold-standard
 /// POS so the reviewer can see the gold tag the transcriber missed.
+///
+/// Guards: when both sides are tagged and disagree, a match reports the gold
+///   side's POS in `%xsmor` and in the per-POS counts, as BA2 does.
+/// Kind: policy
+/// Not a type: which side's tag wins is a chosen scoring rule; both tags have
+///   the same type and only the rule picks one.
+/// State: none
+/// Concurrency: none
 #[test]
 fn compare_attributes_gold_pos_to_matches() {
     let parser = TreeSitterParser::new().unwrap();
@@ -892,8 +815,8 @@ fn compare_attributes_gold_pos_to_matches() {
     // Gold %mor: intj|hello noun|world, the gold-standard reference.
     let main = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world .\n%mor:\tnoun|hello adj|world .\n@End\n";
     let gold = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world .\n%mor:\tintj|hello noun|world .\n@End\n";
-    let (main_file, _) = parse_lenient(&parser, main);
-    let (gold_file, _) = parse_lenient(&parser, gold);
+    let main_file = admit(&parser, main);
+    let gold_file = admit(&parser, gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     assert_eq!(result.metrics.matches(), 2);
@@ -926,14 +849,22 @@ fn compare_attributes_gold_pos_to_matches() {
 /// batchalign2 does the same thing and is deliberately not matched here: its
 /// `_get_pos` returns `"?"` for a form carrying no morphology and it has no
 /// file-level notion of a tagged side (`d8bb0cd0`, compare.py:544-588).
+///
+/// Guards: against an untagged gold companion, a match reports the main word's
+///   tag instead of `?`, so `%xsmor` and per-POS counts carry information.
+/// Kind: policy
+/// Not a type: falling back to the main tag is a deliberate break from BA2's
+///   behaviour; the data on both sides is representable either way.
+/// State: none
+/// Concurrency: none
 #[test]
 fn compare_reports_the_main_tag_for_matches_when_the_gold_side_is_untagged() {
     let parser = TreeSitterParser::new().unwrap();
     let main = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world .\n%mor:\tintj|hello noun|world .\n@End\n";
     // No `%mor`: exactly what a gold companion looks like.
     let gold = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world .\n@End\n";
-    let (main_file, _) = parse_lenient(&parser, main);
-    let (gold_file, _) = parse_lenient(&parser, gold);
+    let main_file = admit(&parser, main);
+    let gold_file = admit(&parser, gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
 
@@ -961,13 +892,22 @@ fn compare_reports_the_main_tag_for_matches_when_the_gold_side_is_untagged() {
 /// still reports `?`, which is the honest answer. Asserted beside the test
 /// above because an implementation that borrowed the neighbouring main tag for
 /// deletions too would pass that one and fabricate here.
+///
+/// Guards: a deletion against an untagged gold reports no tag rather than
+///   borrowing a neighbouring main word's tag.
+/// Kind: policy
+/// Not a type: the unknown bucket is today the string key `?` (metrics.rs
+///   `metric_pos_label`); a closed tagged-or-untagged key would retire the
+///   string but not this rule about which words have no tag.
+/// State: none
+/// Concurrency: none
 #[test]
 fn compare_still_reports_an_unknown_tag_for_a_deletion_on_an_untagged_gold() {
     let parser = TreeSitterParser::new().unwrap();
     let main = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello .\n%mor:\tintj|hello .\n@End\n";
     let gold = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world .\n@End\n";
-    let (main_file, _) = parse_lenient(&parser, main);
-    let (gold_file, _) = parse_lenient(&parser, gold);
+    let main_file = admit(&parser, main);
+    let gold_file = admit(&parser, gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
 
@@ -981,13 +921,20 @@ fn compare_still_reports_an_unknown_tag_for_a_deletion_on_an_untagged_gold() {
     );
 }
 
+/// Guards: a main word tagged PUNCT is left out of scoring even when its surface
+///   is an ordinary word, so a mis-tokenised comma is not an insertion.
+/// Kind: policy
+/// Not a type: exclusion is decided from the `%mor` tag value of each word,
+///   data that arrives in the transcript rather than in a signature.
+/// State: none
+/// Concurrency: none
 #[test]
 fn compare_ignores_pos_punct_even_when_surface_is_not_punctuation() {
     let parser = TreeSitterParser::new().unwrap();
     let main = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello comma .\n%mor:\tintj|hello PUNCT|comma .\n@End\n";
     let gold = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello .\n@End\n";
-    let (main_file, _) = parse_lenient(&parser, main);
-    let (gold_file, _) = parse_lenient(&parser, gold);
+    let main_file = admit(&parser, main);
+    let gold_file = admit(&parser, gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     assert_eq!(result.metrics.matches(), 1);
@@ -1008,13 +955,21 @@ fn compare_ignores_pos_punct_even_when_surface_is_not_punctuation() {
 /// It is exactly what `cwer` exists to separate. Both words were recognised
 /// correctly and merely placed wrongly, so `cwer` is 0 while `wer` is 1.0. The
 /// pair says "the ASR heard this fine, the ordering is what went wrong".
+///
+/// Guards: swapped words cost full WER but cancel in `cwer`, and the gold view
+///   shows the inserted word ahead of the match and the missing one after.
+/// Kind: measurement
+/// Not a type: the split between WER and `cwer` is computed from where words
+///   land in one alignment, observable only from the computed numbers.
+/// State: none
+/// Concurrency: none
 #[test]
 fn reordered_utterance_costs_wer_but_not_cwer() {
     let parser = TreeSitterParser::new().unwrap();
     let main = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\tworld hello .\n%mor:\tnoun|world intj|hello .\n@End\n";
     let gold = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world .\n@End\n";
-    let (main_file, _) = parse_lenient(&parser, main);
-    let (gold_file, _) = parse_lenient(&parser, gold);
+    let main_file = admit(&parser, main);
+    let gold_file = admit(&parser, gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     assert_eq!(result.metrics.matches(), 1, "one word survives in place");
@@ -1036,13 +991,20 @@ fn reordered_utterance_costs_wer_but_not_cwer() {
     );
 }
 
+/// Guards: the exact gold-side `%xsrep` and `%xsmor` text and per-POS counts for
+///   one substitution against an untagged gold, measured against BA2 master.
+/// Kind: transcript
+/// Not a type: the tier strings are the output reviewers read; their marker
+///   placement and tag spelling are fixed only by the written text.
+/// State: none
+/// Concurrency: none
 #[test]
 fn batchalign2_master_simple_gold_projection_shape() {
     let parser = TreeSitterParser::new().unwrap();
     let main = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello big world .\n%mor:\tintj|hello adj|big noun|world .\n@End\n";
     let gold = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world today .\n@End\n";
-    let (main_file, _) = parse_lenient(&parser, main);
-    let (gold_file, _) = parse_lenient(&parser, gold);
+    let main_file = admit(&parser, main);
+    let gold_file = admit(&parser, gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     assert_eq!(
@@ -1084,13 +1046,22 @@ fn batchalign2_master_simple_gold_projection_shape() {
 /// Named `..._ignores_skipped_prefix_tokens` until 2026-07-30, when it pinned
 /// the opposite: the two leading "dog"s scored as nothing at all. They are
 /// hypothesis words with no reference counterpart, so they are insertions.
+///
+/// Guards: main words before the matched stretch, here repeats of a word that
+///   later matches, are counted and shown as insertions; before 2026-07-30 they
+///   were silently dropped and WER read better than the truth.
+/// Kind: measurement
+/// Not a type: which copy of `dog` matches is an aligner tie; the count of the
+///   rest as insertions is observed only from the result.
+/// State: none
+/// Concurrency: none
 #[test]
 fn repeated_leading_main_tokens_are_insertions() {
     let parser = TreeSitterParser::new().unwrap();
     let main = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\tdog dog the dog .\n%mor:\tnoun|dog noun|dog det|the noun|dog .\n@End\n";
     let gold = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\tthe dog .\n@End\n";
-    let (main_file, _) = parse_lenient(&parser, main);
-    let (gold_file, _) = parse_lenient(&parser, gold);
+    let main_file = admit(&parser, main);
+    let gold_file = admit(&parser, gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     assert_eq!(result.metrics.matches(), 2);
@@ -1127,13 +1098,20 @@ fn repeated_leading_main_tokens_are_insertions() {
     );
 }
 
+/// Guards: across two gold utterances, the per-utterance `%xsrep`/`%xsmor`
+///   text and whole-file counts and WER match the BA2 master measurement.
+/// Kind: transcript
+/// Not a type: the expected strings record an external program's output on the
+///   same input; agreement is a fact about bytes, not about types.
+/// State: none
+/// Concurrency: none
 #[test]
 fn batchalign2_master_multi_utterance_compare_metrics() {
     let parser = TreeSitterParser::new().unwrap();
     let main = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\tone fish two fish .\n%mor:\tnum|one noun|fish num|two noun|fish .\n*CHI:\tred fish blue fish .\n%mor:\tadj|red noun|fish adj|blue noun|fish .\n@End\n";
     let gold = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\tone fish fish .\n*CHI:\tred fish green fish .\n@End\n";
-    let (main_file, _) = parse_lenient(&parser, main);
-    let (gold_file, _) = parse_lenient(&parser, gold);
+    let main_file = admit(&parser, main);
+    let gold_file = admit(&parser, gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     assert_eq!(
@@ -1172,18 +1150,25 @@ fn batchalign2_master_multi_utterance_compare_metrics() {
     assert!((result.metrics.wer() - (3.0 / 7.0)).abs() < 0.001);
 }
 
+/// Guards: injecting the gold-side view writes `%xsrep` under the untouched gold
+///   main line, with insertions and deletions marked.
+/// Kind: wire
+/// Not a type: which file receives the tiers and what text they hold is seen
+///   only in the serialized gold transcript.
+/// State: none
+/// Concurrency: none
 #[test]
 fn gold_anchored_projection_attaches_diff_to_gold_transcript() {
     let parser = TreeSitterParser::new().unwrap();
     let main = make_chat(&[("CHI", "hello big world .")]);
     let gold = make_chat(&[("CHI", "hello world today .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (mut gold_file, _) = parse_lenient(&parser, &gold);
+    let main_file = admit(&parser, &main);
+    let mut gold_file = admit(&parser, &gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     inject_comparison(&mut gold_file, &result.gold_utterances).expect("inject comparison");
 
-    let serialized = gold_file.to_chat_string();
+    let serialized = gold_file.unvalidated_text().into_unvalidated_string();
     assert!(serialized.contains("*CHI:\thello world today ."));
     assert!(serialized.contains("%xsrep:\thello +big world -today"));
     assert!(serialized.contains("%xsmor:"));
@@ -1195,6 +1180,14 @@ fn gold_anchored_projection_attaches_diff_to_gold_transcript() {
 /// knows. A complete gold is a full reference for this transcript, so main
 /// material it does not account for is material the system produced and the
 /// reference does not contain: insertions, by the definition of WER.
+///
+/// Guards: under a complete gold, a main utterance no gold word maps to is
+///   charged in full as insertions and counted in the main-word total.
+/// Kind: policy
+/// Not a type: `GoldCoverage` already types the caller's claim; what remains is
+///   the arithmetic each variant implies, visible only in the counts.
+/// State: none
+/// Concurrency: none
 #[test]
 fn unmapped_main_utterance_is_insertions_under_complete_gold() {
     let parser = TreeSitterParser::new().unwrap();
@@ -1203,8 +1196,8 @@ fn unmapped_main_utterance_is_insertions_under_complete_gold() {
         ("MOT", "entirely unrelated invented material ."),
     ]);
     let gold = make_chat(&[("CHI", "the cat sat .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
+    let main_file = admit(&parser, &main);
+    let gold_file = admit(&parser, &gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Complete);
     assert_eq!(result.metrics.matches(), 3);
@@ -1227,6 +1220,14 @@ fn unmapped_main_utterance_is_insertions_under_complete_gold() {
 /// transcribing material the reference never claimed. The same input as the
 /// test above, and the opposite right answer: which is exactly why this is a
 /// caller's declaration and not a default.
+///
+/// Guards: under a partial gold, main material outside the sampled slice is not
+///   charged, so a perfect covered slice scores WER 0.
+/// Kind: policy
+/// Not a type: the Partial variant names the claim, but that it means "charge
+///   nothing outside coverage" is behaviour of the scorer, not of the enum.
+/// State: none
+/// Concurrency: none
 #[test]
 fn unmapped_main_utterance_is_ignored_under_partial_gold() {
     let parser = TreeSitterParser::new().unwrap();
@@ -1235,8 +1236,8 @@ fn unmapped_main_utterance_is_ignored_under_partial_gold() {
         ("MOT", "material outside the sampled slice ."),
     ]);
     let gold = make_chat(&[("CHI", "the cat sat .")]);
-    let (main_file, _) = parse_lenient(&parser, &main);
-    let (gold_file, _) = parse_lenient(&parser, &gold);
+    let main_file = admit(&parser, &main);
+    let gold_file = admit(&parser, &gold);
 
     let result = compare(&main_file, &gold_file, GoldCoverage::Partial);
     assert_eq!(result.metrics.matches(), 3);

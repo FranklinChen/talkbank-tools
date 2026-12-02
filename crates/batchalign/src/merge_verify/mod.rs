@@ -34,11 +34,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use talkbank_model::model::{
-    BulletContentSegment, ComTier, DependentTier, DependentTierEntry, Line, TranscriptName,
+    BulletContentSegment, BulletContentText, ComTier, DependentTier, DependentTierEntry,
+    InvalidBulletText, Line, TranscriptName,
 };
-use talkbank_model::validation::{
-    AlignmentValidation, ValidChatFile, ValidationFailure, ValidationPolicy,
-};
+use talkbank_model::validation::{ValidChatFile, ValidationFailure};
 use talkbank_model::{NullErrorSink, RuleSelection, WriteChat};
 use unicode_normalization::UnicodeNormalization;
 
@@ -288,6 +287,16 @@ pub enum MergeVerifyError {
         #[source]
         source: ValidationFailure,
     },
+    /// A note this pass writes could not be admitted as `%com` text (it
+    /// would hold a line break or a media delimiter).
+    #[error("note for session '{session}' cannot be written as %com text: {source}")]
+    NoteText {
+        /// Session whose note was refused.
+        session: String,
+        /// The model's refusal of the text.
+        #[source]
+        source: InvalidBulletText,
+    },
     /// A session name is not a single safe filename stem.
     #[error("unsafe session filename stem: {session:?}")]
     UnsafeSession {
@@ -484,7 +493,7 @@ impl PreparedSession {
             .into_valid_file();
         let utterance_count = source
             .document()
-            .lines
+            .lines()
             .iter()
             .filter(|line| matches!(line, Line::Utterance(_)))
             .count();
@@ -512,16 +521,14 @@ impl PreparedSession {
             source,
             verdicts,
         } = self;
-        let policy = ValidationPolicy::new(
-            RuleSelection::new(),
-            AlignmentValidation::IncludeTierAlignment,
-        );
         let mut file = source.into_unchecked();
         let mut queue = Vec::new();
         // This traversal exposes only dependent tiers to the edit operation.
         // Main tiers, headers, and other dependent tiers retain their structure.
-        for (ordinal, utterance) in (&mut file.lines)
-            .into_iter()
+        for (ordinal, utterance) in file
+            .lines_mut()
+            .as_mut_slice()
+            .iter_mut()
             .filter_map(|line| match line {
                 Line::Utterance(u) => Some(u),
                 _ => None,
@@ -536,14 +543,20 @@ impl PreparedSession {
             match outcome {
                 TierOutcome::AutoTrust => {
                     summary.auto_trusted += 1;
-                    for entry in &mut utterance.dependent_tiers {
+                    for entry in &mut utterance.edit_tiers().dependent_tiers {
                         if let DependentTier::Com(com) = &mut entry.tier {
                             for segment in &mut com.content.segments {
                                 if let BulletContentSegment::Text(text) = segment
                                     && let Some(replacement) =
-                                        rewrite_flag_text(&text.text, flag_prefix, verdict)
+                                        rewrite_flag_text(text.as_str(), flag_prefix, verdict)
                                 {
-                                    text.text = replacement.into();
+                                    *text =
+                                        BulletContentText::new(replacement).map_err(|source| {
+                                            MergeVerifyError::NoteText {
+                                                session: session.0.clone(),
+                                                source,
+                                            }
+                                        })?;
                                 }
                             }
                         }
@@ -556,14 +569,18 @@ impl PreparedSession {
                 TierOutcome::Hold => summary.held += 1,
                 TierOutcome::Demote => {
                     summary.demoted += 1;
+                    let note = ComTier::from_text(
+                        talkbank_model::Location::Unlocated,
+                        demotion_note(verdict),
+                    )
+                    .map_err(|source| MergeVerifyError::NoteText {
+                        session: session.0.clone(),
+                        source,
+                    })?;
                     utterance
+                        .edit_tiers()
                         .dependent_tiers
-                        .push(DependentTierEntry::new(DependentTier::Com(
-                            ComTier::from_text(
-                                talkbank_model::Location::Unlocated,
-                                demotion_note(verdict),
-                            ),
-                        )));
+                        .push(DependentTierEntry::new(DependentTier::Com(note)));
                     queue.push(queue_entry(&session.0, verdict, outcome));
                 }
                 TierOutcome::Untouched => {}
@@ -579,8 +596,8 @@ impl PreparedSession {
         }
         let path = session.path(Path::new(""));
         let output = file
-            .validate_construction_with_policy(
-                policy,
+            .validate_construction(
+                RuleSelection::new(),
                 &NullErrorSink,
                 TranscriptName::for_path(&path),
             )
@@ -705,6 +722,7 @@ impl MergeVerifyError {
             Self::Io { .. }
             | Self::OutputAdmission { .. }
             | Self::MainTierChanged { .. }
+            | Self::NoteText { .. }
             | Self::QueueSerialize { .. } => RefusalFault::ToolFailure,
             Self::VerdictsParse { .. }
             | Self::MissingSession { .. }

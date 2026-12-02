@@ -14,7 +14,6 @@ use crate::types::params::CachePolicy;
 use crate::types::worker_v2::FaTextModeV2;
 use clap::Parser;
 use talkbank_model::UtteranceIdx;
-use talkbank_model::model::WriteChat;
 use talkbank_parser::TreeSitterParser;
 use talkbank_parser_tests::test_error::ParseProductTestExt;
 
@@ -37,7 +36,7 @@ fn submitted(flags: &[&str]) -> AlignOptions {
 /// Kind: contract
 /// Not a type: The selected family cannot establish the measured-end versus healing policy on actual authored CHAT words and the resulting serialized timing bullets.
 /// State: Authored CHAT bytes exercise real parsing, timing projection and serialization entirely in memory. No model or filesystem is used.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// Concurrency: Each control owns the parsed CHAT, synthetic answer and serialized output.
 #[test]
 fn measured_end_policy_reaches_final_wor_without_changing_model_inputs() {
     let controls: &[(&[&str], u64, WhisperTextMode)] = &[
@@ -75,7 +74,8 @@ fn measured_end_policy_reaches_final_wor_without_changing_model_inputs() {
              @ID:\teng|test|SPK|||||Speaker|||\n@Media:\tsample, audio\n\
              *SPK:\thello world . \u{15}0_2000\u{15}\n@End\n",
             )
-            .expect_built();
+            .expect_error_free()
+            .into_document();
         let groups = [FaGroup::test_fixture(
             TimeSpan::new(0, 2000),
             words
@@ -94,7 +94,7 @@ fn measured_end_policy_reaches_final_wor_without_changing_model_inputs() {
             WordTiming::fixture(600, 900),
         ]];
         let authority =
-            MainBulletAuthority::bind(params.main_bullets, &chat).expect("main bullets");
+            MainBulletAuthority::bind(params.boundaries.main_bullets, &chat).expect("main bullets");
         let _finalized = apply_fa_results_with_projection_policy(
             &mut chat,
             &groups,
@@ -105,7 +105,7 @@ fn measured_end_policy_reaches_final_wor_without_changing_model_inputs() {
         .expect("projection")
         .then_finalize(&mut chat, BulletRepairPolicy::Disabled)
         .expect("valid final output");
-        let output = chat.to_chat_string();
+        let output = chat.unvalidated_text().into_unvalidated_string();
         assert!(
             output.contains(&format!("hello \u{15}100_{expected_end}\u{15}")),
             "{flags:?}: {output}"
@@ -163,28 +163,22 @@ fn whisper_shaping_and_legacy_cache_keys_are_independent_of_gap_healing() {
     }
 }
 /// Guards: Omitted JSON policy preserves measured ends and unknown CLI or JSON policy values refuse admission.
-/// Kind: contract
-/// Not a type: An admitted family cannot establish decoding defaults or rejection of the actual absent and unknown policy bytes at the CLI and JSON edges.
-/// State: Real CLI and JSON decoding, worker-request construction and cache-key calculation run in memory. No model, database or filesystem effect is used.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// Kind: wire
+/// Not a type: The decoder must interpret absent or unknown policy fields in actual JSON and CLI bytes.
+/// State: An authored command object omits or corrupts the word-gap field. The CLI refusal exercises its actual argument parser.
+/// Concurrency: Mutations are confined to one owned JSON object and local argument arrays.
 #[test]
 fn omitted_wire_policy_preserves_measured_ends_and_unknown_policy_is_refused() {
-    let default = extract_fa_dispatch_params(&submitted(&[]), CachePolicy::UseCache).fa_params;
     let mut value = serde_json::to_value(CommandOptions::Align(submitted(&[]))).expect("wire");
     value.as_object_mut().expect("object").remove("word_gaps");
-    for pauses in [false, true] {
-        value["pauses"] = serde_json::json!(pauses);
-        let options: CommandOptions = serde_json::from_value(value.clone()).expect("old request");
-        let CommandOptions::Align(options) = options else {
-            panic!("align wire selected another command")
-        };
-        let actual = extract_fa_dispatch_params(&options, CachePolicy::UseCache);
-        assert_eq!(
-            actual.fa_params.gap_healing,
-            WordGapHealing::PreserveMeasured
-        );
-        assert_eq!(actual.fa_params.gap_healing, default.gap_healing);
-    }
+    let options: CommandOptions = serde_json::from_value(value.clone()).expect("old request");
+    let CommandOptions::Align(options) = options else {
+        panic!("align wire selected another command")
+    };
+    assert_eq!(
+        options.boundaries.word_gaps,
+        WordGapHealing::PreserveMeasured
+    );
     value["word_gaps"] = serde_json::json!("guess");
     assert!(serde_json::from_value::<CommandOptions>(value).is_err());
     assert!(

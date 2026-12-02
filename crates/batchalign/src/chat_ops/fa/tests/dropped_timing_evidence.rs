@@ -21,6 +21,41 @@ use crate::runner::debug_dumper::{DebugDumper, FaEvidenceDumpOutcome};
 use crate::types::results::FaResult;
 use crate::types::traces::FaTimelineTrace;
 
+/// Guards: Withdrawing an utterance removes inline timing inside a quotation and carries the same removed interval in its evidence.
+/// Kind: transcript
+/// Not a type: The quotation is a real CHAT container and its nested word timing has to disappear from the serialized utterance.
+/// State: Parses authored CHAT, projects actual model-free intervals, then strips them through the production removal boundary.
+/// Concurrency: Owns its parsed model and timing inputs.
+#[test]
+fn withdrawing_a_quoted_word_removes_the_timing_it_reports() {
+    let mut chat = parse_chat(&proof_chat("“alpha” beta . \u{15}100_800\u{15}"));
+    let utterance = get_test_utterance(&mut chat, 0);
+    project_fixture_timings(
+        utterance,
+        &[WordTiming::fixture(100, 300), WordTiming::fixture(400, 700)],
+        WordEndPolicy::measured(WordGapHealing::PreserveMeasured),
+        ExistingWorBoundaryPolicy::Preserve,
+    );
+    let stripped = orchestrate::strip_utterance_timing(utterance);
+    assert_eq!(
+        stripped.words_dropped,
+        [
+            DroppedWordTiming {
+                word_index: 0,
+                tier: WordTier::MainTier,
+                measured: TimeSpan::new(100, 300)
+            },
+            DroppedWordTiming {
+                word_index: 1,
+                tier: WordTier::MainTier,
+                measured: TimeSpan::new(400, 700)
+            },
+        ]
+    );
+    assert_eq!(orchestrate::furthest_word_timing_end(utterance), None);
+    assert!(!utterance.to_chat_string().contains('\u{15}'));
+}
+
 /// Run the no-injection projection over `input` and lower the result through
 /// the SAME production path a real align run uses: the finalize typestate
 /// that owns monotonicity, the written-decisions proof, the `FaResult` that
@@ -47,14 +82,17 @@ fn timeline_trace_for(input: &str) -> FaTimelineTrace {
             finalized,
         },
     );
-    FaResult::without_groups(
-        crate::chat_ops::ChatFile::new(Vec::new()),
+    FaResult::from_execution(
+        crate::fixture_edit(&chat),
         WordGapHealing::PreserveMeasured,
         "test_engine",
-        &crate::engine_reports::FaCacheNamespace::for_test("test-build"),
-        crate::types::results::RecordingRead::Read,
+        crate::types::results::FaExecutionEvidence::recording_without_groups(
+            &crate::engine_reports::FaCacheNamespace::for_test("test-build"),
+            crate::fa::FaUtrEvidence::not_run(),
+        ),
     )
     .with_written_decisions(written)
+    .evidence
     .into_timeline_trace()
 }
 
@@ -77,6 +115,11 @@ fn dumped_evidence_json(trace: &FaTimelineTrace) -> serde_json::Value {
 /// artifact as a record a reviewer can read on its own: whose word it was,
 /// which utterance and tier and position, what was measured, and what bound
 /// the measurement exceeded.
+/// Guards: Persisted JSON names the dropped `%wor` interval, its owner and the limit that removed it.
+/// Kind: wire
+/// Not a type: The typed removal can still lose fields during trace lowering or JSON serialization.
+/// State: Authored CHAT reaches finalization and the JSON writer in an isolated temporary directory.
+/// Concurrency: The transcript and destination are owned by this test.
 #[test]
 fn a_dropped_word_reaches_the_artifact_with_its_measured_span() {
     let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Child\n@ID:\teng|x|CHI|||||Child|||\n*CHI:\thello world third . \u{15}1000_5000\u{15}\n%wor:\thello \u{15}1000_3000\u{15} world \u{15}3000_5000\u{15} third \u{15}4200_4800\u{15} .\n*CHI:\tnext . \u{15}4000_6000\u{15}\n%wor:\tnext \u{15}4000_6000\u{15} .\n@End\n";
@@ -107,6 +150,11 @@ fn a_dropped_word_reaches_the_artifact_with_its_measured_span() {
 /// key and an empty one read identically to a consumer that does not know
 /// the schema version it is looking at, and "no drops" is a fact worth
 /// stating rather than one to be inferred from silence.
+/// Guards: The real artifact writes an explicit empty drop array for a run without drops.
+/// Kind: wire
+/// Not a type: A typed empty vector may serialize as an omitted field, which changes what readers observe.
+/// State: Authored CHAT produces no drops and the test reads the JSON written on disk.
+/// Concurrency: The transcript and temporary directory are owned by this test.
 #[test]
 fn a_run_that_drops_nothing_still_writes_an_empty_section() {
     let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Child\n@ID:\teng|x|CHI|||||Child|||\n*CHI:\thello . \u{15}1000_5000\u{15}\n%wor:\thello \u{15}1000_1500\u{15} .\n*CHI:\tnext . \u{15}2000_6000\u{15}\n%wor:\tnext \u{15}2000_6000\u{15} .\n@End\n";

@@ -36,10 +36,12 @@
 
 mod cache_storage;
 mod completion;
-pub(crate) use completion::DurableFaTimingCensus;
+pub(crate) use completion::{DurableFaTimingCensus, FinalUntimedSlots};
 mod input;
-pub(crate) use input::RetainedUtrPass;
+pub(crate) use input::{FaUtrEvidence, RetainedUtrPass};
 mod preparation;
+mod publication;
+pub(crate) use publication::{AdmittedFaResult, AlignedOutput, RetainedFaOutput};
 mod raw_evidence;
 mod supplied_retry;
 mod transport;
@@ -47,20 +49,18 @@ mod units;
 
 #[cfg(test)]
 mod partial_partition_tests;
-use input::FaAdmission;
-pub(crate) use input::{
-    ActiveAlignment, AlignRoute, CompleteWor, NoRecordingRoute, OutstandingTiming,
-    RealignmentRequest, ReconciledOutput, read_fa_source_named,
-};
 #[cfg(test)]
-pub(crate) use input::{FaWorkingDocument, read_fa_source};
+pub(crate) use input::read_fa_source;
+pub(crate) use input::{
+    AlignRoute, OutstandingTiming, ReadyAlignment, RealignmentRequest, read_fa_source_named,
+};
+use input::{CompleteWor, FaAdmission, NoRecordingRoute};
 
 use crate::cache::tasks::{FORCED_ALIGNMENT, FORCED_ALIGNMENT_RAW_EVIDENCE};
 use crate::chat_ops::CacheKey;
 use crate::chat_ops::fa::{
     BulletRepairPolicy, WordTiming, expand_bullets_for_edge_fillers, finalize_without_injection,
-    find_reusable_utterance_indices, projection_without_injection_with_touched,
-    refresh_reusable_alignment, refresh_reusable_utterances, rescue_narrow_bullets,
+    projection_without_injection_with_touched, rescue_narrow_bullets,
     strip_wor_from_monotonicity_stripped_utterances,
 };
 use crate::engine_reports::FaCacheNamespace;
@@ -73,8 +73,9 @@ use tracing::info;
 use crate::chat_ops::fa::Grouping;
 use crate::error::ServerError;
 use crate::runner::util::ProgressSender;
-use crate::types::results::{FaOutput, FaResult, RecordingRead};
-use units::{DispatchUnit, FaDispatchInputs, resolve_group_timings};
+use crate::types::results::{FaExecutionEvidence, FaRecordingEvidence, FaResult, FaRunEvidence};
+pub(crate) use units::ResolvedGroup;
+use units::{FaDispatchInputs, resolve_group_timings};
 
 /// What forced alignment runs with: the shared pool and cache, plus the
 /// namespace every FA cache row and FA evidence envelope is written and
@@ -96,6 +97,7 @@ pub(crate) struct FaServices<'a> {
     pub(crate) gpu: &'a crate::worker::pool::GpuModelPlan,
     /// Opt-in diagnostic directory; only Whisper requests use it.
     pub(crate) attention_capture_dir: Option<&'a std::path::Path>,
+    pub(crate) boundary_evidence: crate::chat_ops::fa::BoundaryEvidencePolicy,
     /// The cache as this file's recording may use it. FA rows are read and
     /// written only through it (`cache_storage`), and the UTR ASR lookup
     /// opens it, so an unidentified recording touches no identity-keyed row. Content-keyed caches (Rev.AI evidence) still use
@@ -117,6 +119,7 @@ impl<'a> FaServices<'a> {
             cache_namespace,
             gpu,
             attention_capture_dir: None,
+            boundary_evidence: crate::chat_ops::fa::BoundaryEvidencePolicy::Retain,
             recording_cache: RecordingCache::for_recording(
                 pipeline.cache,
                 &crate::chat_ops::fa::RecordingIdentity::stable_for_tests(),
@@ -175,42 +178,19 @@ impl FaAdmission {
         source: batchalign_transform::AdmittedSourceChat<'_>,
         gap_healing: crate::chat_ops::fa::WordGapHealing,
         engine: &str,
-        cache_namespace: &FaCacheNamespace,
     ) -> AdmittedFaResult {
-        let chat_file = source.document().clone();
-        let document = PostValidated::pass_through(source, crate::api::ReleasedCommand::Align);
-        AdmittedFaResult {
-            // Written out rather than hidden behind a `FaResult::pass_through`
-            // constructor: that constructor was the hole this type exists to
-            // close, and there is nothing left for it to be reused by.
-            evidence: AdmittedFaEvidence::Preserved {
-                result: FaResult {
-                    output: FaOutput::PassThrough(chat_file),
-                    group_evidence: Vec::new(),
-                    engine: engine.to_owned(),
-                    cache_namespace: cache_namespace.clone(),
-                    decisions: Vec::new(),
-                    timing_decisions: Vec::new(),
-                    gap_healing,
-                    fallback_events: Vec::new(),
-                    supplied_retries: None,
-                    recovery: Vec::new(),
-                    // A pass-through reads nothing, and times nothing either,
-                    // so the account this feeds never sees a removal.
-                    recording: RecordingRead::NotRead,
-                },
-                document,
-            },
-        }
+        AdmittedFaResult::preserve(
+            source,
+            FaRunEvidence::from_execution(gap_healing, engine, FaExecutionEvidence::TranscriptOnly),
+        )
     }
 
     /// Gate a finished FA result and hand back the value the caller returns.
     ///
     /// Timing completeness is a fact about the result, never a reason to
     /// discard it: a result whose words are not all timed is admitted as
-    /// [`AdmittedFaEvidence::Partial`], written with the timing it has, and
-    /// reported through [`AdmittedFaResult::shortfalls`] so the file is
-    /// diagnosed rather than clean. Only an output that fails CHAT admission,
+    /// a partial result, written with the timing it has and diagnosed with
+    /// the account of every missing word. Only an output that fails CHAT admission,
     /// a changed lexical structure, or an unfulfilled source timing obligation
     /// refuses the file.
     ///
@@ -235,25 +215,19 @@ impl FaAdmission {
     /// the declaration this source was admitted with, and nowhere else.
     pub(super) fn finish(
         self,
-        draft: FaResult<crate::chat_ops::ChatFile>,
+        draft: FaResult<talkbank_model::ChatFileEdit>,
     ) -> Result<AdmittedFaResult, ServerError> {
         let result = self.reconcile_output(draft)?;
         self.require_output_timing(result.output.as_chat_file())?;
         let result = completion::WritableFaResult::gate(result)?;
-        let evidence = match self.complete_result(result)? {
-            completion::FaCompletion::Complete(complete) => AdmittedFaEvidence::Complete(complete),
-            completion::FaCompletion::Partial(partial) => {
-                // The complete account, once; the record keeps a bounded copy.
-                tracing::warn!(account = %partial.account(), "forced alignment left words untimed; writing the partial result");
-                AdmittedFaEvidence::Partial(partial)
-            }
-        };
-        if let Some(exclusions) = evidence.exclusions() {
-            // The complete account, once; the record keeps a bounded copy.
+        let completion = self.complete_result(result)?;
+        if let completion::FaCompletion::Partial(partial) = &completion {
+            tracing::warn!(account = %partial.account(), "forced alignment left words untimed; writing the partial result");
+        }
+        if let Some(exclusions) = completion.exclusions() {
             tracing::info!(%exclusions, "forced alignment left utterances out by design");
         }
-        self.discharge();
-        Ok(AdmittedFaResult { evidence })
+        Ok(AdmittedFaResult::applied(completion, self.discharge()))
     }
 }
 
@@ -274,13 +248,13 @@ fn explain_gate_refusal(
     let mut without = output.clone();
     let mut utterances = Vec::new();
     let mut ordinal = 0;
-    for line in &mut without.lines {
+    for line in without.lines_mut() {
         if let talkbank_model::model::Line::Utterance(utterance) = line {
             ordinal += 1;
             match crate::chat_ops::fa::RecordingPresence::of(utterance) {
                 crate::chat_ops::fa::RecordingPresence::InRecording => {}
                 crate::chat_ops::fa::RecordingPresence::NotInRecording(_) => {
-                    if utterance.main.content.bullet.take().is_some() {
+                    if utterance.edit_tiers().main.content.bullet.take().is_some() {
                         utterances.push(ordinal);
                     }
                 }
@@ -295,132 +269,8 @@ fn explain_gate_refusal(
     ServerError::KeptOffRecordBulletConflict { utterances }
 }
 
-/// A finished FA run whose CHAT bytes are already proven writable.
-///
-/// The phase type that closes the loop the admission opens: an `FaResult` is a
-/// document plus its evidence, and this is that pair AFTER
-/// [`FaAdmission::finish`] gated it or [`FaAdmission::pass_through`] declared
-/// it untouched. Its fields are private to this module, so the only values of
-/// this type in the program are the ones those two functions returned.
-pub(crate) struct AdmittedFaResult {
-    /// The run's evidence, for the dashboard timeline.
-    evidence: AdmittedFaEvidence,
-}
-
-/// An admitted alignment's output, with everything the writer must report
-/// beside it. The two reports are separate channels: a shortfall diagnoses
-/// the file, an exclusion is information and does not.
-pub(crate) struct AlignedOutput {
-    /// The proven bytes.
-    pub(crate) document: PostValidated,
-    /// Requested work the document does not carry: words owed timing that
-    /// have none, bounded.
-    pub(crate) shortfalls: Vec<crate::pipeline::post_validate::Shortfall>,
-    /// Utterances left out of alignment on purpose, bounded.
-    pub(crate) exclusions: Vec<crate::pipeline::post_validate::Exclusion>,
-}
-
-/// Declined alignment retains source evidence; actual timing work must retain
-/// its producer-issued completion payload, not a caller-selected success flag.
-enum AdmittedFaEvidence {
-    Preserved {
-        result: FaResult,
-        document: PostValidated,
-    },
-    Complete(completion::CompleteFaResult),
-    /// Written with the timing it has; the account is the file's shortfall.
-    Partial(completion::PartialFaResult),
-}
-
-impl AdmittedFaEvidence {
-    fn into_output(self) -> completion::FinalFaOutput {
-        let shortfalls = self.shortfalls();
-        let exclusions = self.exclusion_records();
-        match self {
-            Self::Preserved { result, document } => completion::FinalFaOutput {
-                output: AlignedOutput {
-                    document,
-                    shortfalls,
-                    exclusions,
-                },
-                evidence: result,
-            },
-            Self::Complete(complete) => complete.into_result().into_output(shortfalls, exclusions),
-            Self::Partial(partial) => partial.into_result().into_output(shortfalls, exclusions),
-        }
-    }
-}
-
-impl AdmittedFaEvidence {
-    /// Requested work the written document does not carry: the untimed
-    /// words of a partial result, bounded.
-    fn shortfalls(&self) -> Vec<crate::pipeline::post_validate::Shortfall> {
-        match self {
-            Self::Preserved { .. } | Self::Complete(_) => Vec::new(),
-            Self::Partial(partial) => vec![partial.account().record()],
-        }
-    }
-
-    /// The utterances alignment left out on purpose. A preserved source was
-    /// not aligned, so it left nothing out; a measured result carries the
-    /// account its admission made.
-    const fn exclusions(&self) -> Option<&completion::ExclusionAccount> {
-        match self {
-            Self::Preserved { .. } => None,
-            Self::Complete(complete) => complete.exclusions(),
-            Self::Partial(partial) => partial.exclusions(),
-        }
-    }
-
-    /// The bounded records of [`Self::exclusions`].
-    fn exclusion_records(&self) -> Vec<crate::pipeline::post_validate::Exclusion> {
-        self.exclusions()
-            .map(completion::ExclusionAccount::record)
-            .into_iter()
-            .collect()
-    }
-}
-
-impl AdmittedFaResult {
-    /// Take the proven bytes with their reports, discarding the evidence
-    /// timeline. The reports leave WITH the bytes, so a partial result
-    /// cannot reach the writer without saying what it lacks, nor an
-    /// exclusion without being listed.
-    pub(crate) fn into_document(self) -> AlignedOutput {
-        self.evidence.into_output().output
-    }
-
-    /// Split the proven bytes and their reports from the evidence timeline.
-    ///
-    /// Both leave together because a caller that wants the timeline still
-    /// has to write the document, and handing out the timeline alone would
-    /// leave the bytes with no route to disk.
-    #[cfg(test)]
-    pub(crate) fn into_document_and_timeline(
-        self,
-    ) -> (AlignedOutput, crate::types::traces::FaTimelineTrace) {
-        let (output, timeline, _) = self.into_document_timeline_and_recovery();
-        (output, timeline)
-    }
-
-    pub(crate) fn into_document_timeline_and_recovery(
-        self,
-    ) -> (
-        AlignedOutput,
-        crate::types::traces::FaTimelineTrace,
-        Vec<std::sync::Arc<RetainedUtrPass>>,
-    ) {
-        let mut finalized = self.evidence.into_output();
-        let recovery = std::mem::take(&mut finalized.evidence.recovery);
-        (
-            finalized.output,
-            finalized.evidence.into_timeline_trace(),
-            recovery,
-        )
-    }
-}
-
 const FA_DERIVED_EVIDENCE_SCHEMA_VERSION: u8 = 2;
+const FA_DERIVED_EVIDENCE_WITH_DECODE_LIMIT: u8 = 3;
 
 /// Persisted local timing projection with the request facts needed for replay.
 ///
@@ -463,8 +313,8 @@ enum FaDerivedEvidenceError {
 }
 
 /// Cached timings whose envelope names the current request: engine, worker
-/// version, cache key and word count. The timings themselves are proven
-/// against the request when its holder binds it (`units/resolution.rs`).
+/// version, cache key and word count. Geometry admission still has to bind
+/// these timings before they can stand in for preparation.
 #[derive(Debug)]
 struct AdmittedCachedFaTimings(Vec<Option<WordTiming>>);
 
@@ -481,7 +331,11 @@ impl AdmittedCachedFaTimings {
             });
         }
         Ok(serde_json::to_value(VersionedCachedFaTimings {
-            schema_version: FA_DERIVED_EVIDENCE_SCHEMA_VERSION,
+            schema_version: if raw.has_decoded_terminal_limit() {
+                FA_DERIVED_EVIDENCE_WITH_DECODE_LIMIT
+            } else {
+                FA_DERIVED_EVIDENCE_SCHEMA_VERSION
+            },
             requested_engine: raw.requested_engine(),
             request_engine_version: raw.request_engine_version().name().clone(),
             expected_words,
@@ -501,9 +355,16 @@ impl AdmittedCachedFaTimings {
         // Schema 1's onset-only terminal assumption could escape its request.
         // Direct interval evidence is unchanged. Raw model evidence keeps its
         // identity and is always replayed through the current parser first.
-        let compatible_interval_v1 = cached.schema_version == 1
-            && cached.requested_engine == crate::types::engines::FaEngineName::Wave2Vec;
-        if cached.schema_version != FA_DERIVED_EVIDENCE_SCHEMA_VERSION && !compatible_interval_v1 {
+        let supported = match cached.schema_version {
+            1 => cached.requested_engine == crate::types::engines::FaEngineName::Wave2Vec,
+            FA_DERIVED_EVIDENCE_SCHEMA_VERSION => true,
+            FA_DERIVED_EVIDENCE_WITH_DECODE_LIMIT => {
+                cached.requested_engine.timing_resolution()
+                    == crate::types::engines::FaTimingResolution::TokenOnsets
+            }
+            _ => false,
+        };
+        if !supported {
             return Err(FaDerivedEvidenceError::SchemaVersion(cached.schema_version));
         }
         if cached.requested_engine != requested_engine {
@@ -527,8 +388,7 @@ impl AdmittedCachedFaTimings {
                 current: expected_words,
             });
         }
-        // That the timings answer for exactly the request's words, each
-        // inside its window, is proven once, when the answer is bound to it.
+        // The subsequent cache admission binds these values to the request.
         Ok(Self(cached.timings))
     }
 
@@ -567,23 +427,9 @@ struct RefusedFaCacheLayer {
     error: String,
 }
 
-/// The admitted cache state for one current FA request.
-///
-/// Raw worker evidence is intentionally tried first. Replaying it through the
-/// current Rust projection is what lets alignment-algorithm experiments reuse
-/// model inference. The derived timing layer remains a compatibility and
-/// resilience fallback when raw evidence is absent or corrupt.
-#[derive(Debug)]
-enum AdmittedFaCacheGroup {
-    RawEvidence(transport::ReplayedFaTimings),
-    DerivedTimings(AdmittedCachedFaTimings),
-    Miss,
-}
-
 /// Result of checking both cache layers for one current FA request.
-#[derive(Debug)]
 struct FaCacheResolution {
-    admitted: AdmittedFaCacheGroup,
+    admitted: Option<units::AdmittedCacheAnswer>,
     refusals: Vec<RefusedFaCacheLayer>,
 }
 
@@ -593,41 +439,21 @@ struct FaCacheResolution {
 /// The unit carries its own key, words and window, so raw and derived
 /// candidates are admitted against one request.
 struct FaCacheUnitAdmission<'a> {
-    request: crate::chat_ops::fa::GroupUnit<'a>,
-    key: crate::chat_ops::CacheKey,
+    request: units::ScopedFaRequest<'a>,
     engine: crate::types::engines::FaEngineName,
     cache_namespace: &'a FaCacheNamespace,
 }
 
 impl<'a> FaCacheUnitAdmission<'a> {
     fn new(
-        unit: &'a DispatchUnit<'a>,
+        request: units::ScopedFaRequest<'a>,
         engine: crate::types::engines::FaEngineName,
         cache_namespace: &'a FaCacheNamespace,
     ) -> Self {
         Self {
-            request: unit.input(),
-            key: unit.cache_key().clone(),
+            request,
             engine,
             cache_namespace,
-        }
-    }
-
-    fn proposed(
-        request: crate::chat_ops::fa::GroupUnit<'a>,
-        context: preparation::FaPreparationContext<'a>,
-    ) -> Self {
-        let words: Vec<_> = request
-            .words()
-            .iter()
-            .map(|word| word.text.clone())
-            .collect();
-        let key = units::RequestKeying::of(&context).key(&words, request.window());
-        Self {
-            request,
-            key,
-            engine: context.params.engine,
-            cache_namespace: context.services.cache_namespace,
         }
     }
 
@@ -636,52 +462,73 @@ impl<'a> FaCacheUnitAdmission<'a> {
         raw_value: Option<&serde_json::Value>,
         derived_value: Option<&serde_json::Value>,
     ) -> FaCacheResolution {
-        let mut refusals = Vec::new();
+        use units::{AdmittedCacheAnswer, CacheEvidenceLayer};
 
+        let key = self.request.scope().key();
+        let mut refusals = Vec::new();
         if let Some(value) = raw_value {
-            match replay_cached_raw_evidence(
+            let raw = replay_cached_raw_evidence(
                 value.clone(),
                 self.engine,
                 self.cache_namespace,
-                self.request,
-                &self.key,
-            ) {
-                Ok(evidence) => {
+                self.request.input(),
+                key,
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|evidence| {
+                AdmittedCacheAnswer::bind(
+                    &self.request,
+                    evidence.into_timings(),
+                    CacheEvidenceLayer::Raw,
+                )
+                .map_err(|error| error.to_string())
+            });
+            match raw {
+                Ok(admitted) => {
                     return FaCacheResolution {
-                        admitted: AdmittedFaCacheGroup::RawEvidence(evidence),
+                        admitted: Some(admitted),
                         refusals,
                     };
                 }
                 Err(error) => refusals.push(RefusedFaCacheLayer {
                     layer: FORCED_ALIGNMENT_RAW_EVIDENCE.name().as_str(),
-                    error: error.to_string(),
+                    error,
                 }),
             }
         }
 
         if let Some(value) = derived_value {
-            match AdmittedCachedFaTimings::decode(
+            let derived = AdmittedCachedFaTimings::decode(
                 value.clone(),
                 self.engine,
                 self.cache_namespace,
-                self.request.words().len(),
-                &self.key,
-            ) {
-                Ok(timings) => {
+                self.request.input().words().len(),
+                key,
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|timings| {
+                AdmittedCacheAnswer::bind(
+                    &self.request,
+                    timings.into_timings(),
+                    CacheEvidenceLayer::Derived,
+                )
+                .map_err(|error| error.to_string())
+            });
+            match derived {
+                Ok(admitted) => {
                     return FaCacheResolution {
-                        admitted: AdmittedFaCacheGroup::DerivedTimings(timings),
+                        admitted: Some(admitted),
                         refusals,
                     };
                 }
                 Err(error) => refusals.push(RefusedFaCacheLayer {
                     layer: FORCED_ALIGNMENT.name().as_str(),
-                    error: error.to_string(),
+                    error,
                 }),
             }
         }
-
         FaCacheResolution {
-            admitted: AdmittedFaCacheGroup::Miss,
+            admitted: None,
             refusals,
         }
     }
@@ -723,7 +570,8 @@ pub(crate) struct ActiveFaInput<'a> {
     /// word was heard ending. Borrowed: every attempt at the file reads the
     /// same anchors.
     anchors: &'a crate::chat_ops::fa::AnchorIndex,
-    recovery: &'a [std::sync::Arc<input::RetainedUtrPass>],
+    recovery: input::AttemptUtrEvidence<'a>,
+    submitted_wor: input::AttemptSubmittedWor<'a>,
 }
 
 /// Lower a kept-bullet failure to the error that fails this file.
@@ -737,7 +585,23 @@ pub(super) fn kept_bullets_failed(error: crate::chat_ops::fa::KeptBulletError) -
             crate::error::AlignmentSourceBindingFailure::MissingWorkingUtterance { utterance }
                 .into()
         }
+        crate::chat_ops::fa::KeptBulletError::Unparsed(unparsed) => {
+            crate::error::AlignmentSourceBindingFailure::from(unparsed).into()
+        }
         error => ServerError::Validation(error.to_string()),
+    }
+}
+
+/// A source bullet refused at binding. A backward bullet is the input's
+/// fault; unparsed bullet syntax after admission is the tool's.
+pub(super) fn given_bullets_failed(error: crate::chat_ops::fa::GivenBulletError) -> ServerError {
+    match error {
+        crate::chat_ops::fa::GivenBulletError::Backward { .. } => {
+            ServerError::Validation(error.to_string())
+        }
+        crate::chat_ops::fa::GivenBulletError::Unparsed(unparsed) => {
+            crate::error::AlignmentSourceBindingFailure::from(unparsed).into()
+        }
     }
 }
 
@@ -754,8 +618,8 @@ pub(crate) type FaExecution<'run> =
 /// incremental path, which held the model all along and serialized it so that
 /// this function could parse it back.
 ///
-/// Returns a structured [`FaResult`] containing a reconciled CHAT output
-/// state, group info, timing data, and validation results. The runner owns the
+/// Returns an admitted CHAT output with group evidence, timings and findings.
+/// The runner owns the
 /// sole serialization boundary and decides which evidence to persist.
 ///
 /// Algorithm outline:
@@ -778,7 +642,10 @@ pub(crate) fn run_fa_from_ast<'run>(
     progress: Option<&'run ProgressSender>,
 ) -> FaExecution<'run> {
     Box::pin(async move {
-        let prepared = prepare_fa_grouping(active, fa_params)?;
+        let mut prepared = prepare_fa_grouping(active, fa_params)?;
+        prepared.projection = prepared
+            .projection
+            .with_boundary_evidence(services.boundary_evidence);
         let recording = audio.recording()?;
         let grouped = prepared.aggregate(&recording)?;
         run_grouped_fa_candidates(grouped, audio, worker_lang, services, progress).await
@@ -793,11 +660,10 @@ struct FaGroupingInput<'a> {
     admission: FaAdmission,
     projection: crate::chat_ops::fa::FaProjection,
     anchors: &'a crate::chat_ops::fa::AnchorIndex,
-    recovery: &'a [std::sync::Arc<input::RetainedUtrPass>],
+    recovery: input::AttemptUtrEvidence<'a>,
     params: &'a FaParams,
     wor_tier: crate::params::WorTierPolicy,
-    reusable_indices: std::collections::HashSet<usize>,
-    partially_reused_touched: Vec<crate::chat_ops::UtteranceIdx>,
+    preserved_wor: reuse::PreservedWorTimings,
     rescue_decisions: Vec<batchalign_transform::decisions::DecisionRecord>,
 }
 
@@ -908,6 +774,8 @@ impl<'a> CacheReplayGrouping<'a> {
                         )
                     }
                 })?,
+                std::convert::identity,
+                crate::chat_ops::fa::resource_partition::PartitionOutcome::requests,
             );
         }
         // A declared control may refuse pieces for host memory; a file it
@@ -939,6 +807,7 @@ fn prepare_fa_grouping<'a>(
         main_bullets,
         anchors,
         recovery,
+        submitted_wor,
     } = active;
     // 1a′. Suppress %wor for Conversation Analysis transcripts.
     // CA transcripts (@Options: CA) use prosodic notation (⌈⌉⌊⌋, arrows,
@@ -964,34 +833,23 @@ fn prepare_fa_grouping<'a>(
     // 1f. Per-utterance partial reuse: when some (but not all) utterances have
     // clean %wor, refresh those and track them so their FA groups can be skipped.
     // `partially_reused_touched` is folded into the write phase around
-    // `apply_fa_results_with_projection_policy` below via `also_touched`, so
+    // injection below via `also_touched`, so
     // their `%wor` is (re)written from the SAME post-monotonicity state as
     // everything that run injected fresh (2026-09-01 review, item 2).
     //
-    // A re-alignment request (`--override-media-cache`, read from the same
-    // cache policy the route decision reads) reuses nothing: every utterance is
-    // grouped and sent, so the file's `%wor` is recomputed from the recording
-    // rather than refreshed from itself. Without this, a complete file routed
-    // here by the request would have every group answered from its own `%wor`
-    // and no request made, the refresh in all but name.
-    let mut partially_reused_touched: Vec<crate::chat_ops::UtteranceIdx> = Vec::new();
-    let reusable_indices = match RealignmentRequest::from(fa_params.cache_policy) {
-        RealignmentRequest::NotRequested => find_reusable_utterance_indices(&chat_file),
-        RealignmentRequest::Requested => std::collections::HashSet::new(),
-    };
-    if !reusable_indices.is_empty() {
+    // The route owns the forced realignment decision and any submitted
+    // timings it has already checked. UTR did not rewrite this source.
+    let preserved_wor = submitted_wor.refresh(
+        &mut chat_file,
+        #[cfg(test)]
+        fa_params.cache_policy,
+    )?;
+    let refreshed_utterances = preserved_wor.touched().len();
+    if refreshed_utterances != 0 {
         info!(
-            reusable = reusable_indices.len(),
-            "FA partial reuse: refreshing utterances with clean %wor"
+            refreshed_utterances,
+            "FA partial reuse: refreshed admitted %wor timings"
         );
-        // This is a pre-grouping reconstruction, so it MUST preserve the
-        // inherited main bullets. Rebuilding here changes group windows and
-        // therefore raw-evidence cache keys. The explicit projection policy is
-        // applied later, after evidence collection, to every group. Mechanical
-        // refresh only: `%wor` is not written here; `partially_reused_touched`
-        // is folded into the write phase around `apply_fa_results_with_projection_policy`
-        // below via `FaApplied::also_touched`.
-        partially_reused_touched = refresh_reusable_utterances(&mut chat_file, &reusable_indices);
     }
 
     // 2a. Rescue catastrophically narrow utterance bullets before grouping.
@@ -1030,13 +888,31 @@ fn prepare_fa_grouping<'a>(
         recovery,
         params: fa_params,
         wor_tier,
-        reusable_indices,
-        partially_reused_touched,
+        preserved_wor,
         rescue_decisions,
     })
 }
 
+/// Run the grouped candidates. The work's future holds every stage's state,
+/// so it is boxed here once and callers' own futures stay small.
 async fn run_grouped_fa_candidates(
+    grouped: GroupedFaCandidates<'_>,
+    audio: &AudioContext<'_>,
+    worker_lang: &crate::api::LanguageCode3,
+    services: FaServices<'_>,
+    progress: Option<&ProgressSender>,
+) -> Result<AdmittedFaResult, ServerError> {
+    Box::pin(run_grouped_fa_candidates_unboxed(
+        grouped,
+        audio,
+        worker_lang,
+        services,
+        progress,
+    ))
+    .await
+}
+
+async fn run_grouped_fa_candidates_unboxed(
     grouped: GroupedFaCandidates<'_>,
     audio: &AudioContext<'_>,
     worker_lang: &crate::api::LanguageCode3,
@@ -1056,8 +932,7 @@ async fn run_grouped_fa_candidates(
         recovery,
         params: fa_params,
         wor_tier,
-        reusable_indices,
-        partially_reused_touched,
+        preserved_wor,
         rescue_decisions,
     } = input;
     let mut chat_file = chat_file.into_document();
@@ -1068,6 +943,7 @@ async fn run_grouped_fa_candidates(
         windows_clamped,
     } = grouping;
 
+    let partially_reused_touched: Vec<_> = preserved_wor.touched().collect();
     if groups.is_empty() {
         // `partially_reused_touched` may be non-empty here too (1f refreshed
         // some utterances, but grouping still found nothing left to send to
@@ -1106,14 +982,15 @@ async fn run_grouped_fa_candidates(
             ),
         );
         return admission.finish(
-            FaResult::without_groups(
+            FaResult::from_execution(
                 chat_file,
-                fa_params.gap_healing,
+                fa_params.boundaries.word_gaps,
                 fa_params.engine.as_wire_name(),
-                services.cache_namespace,
-                RecordingRead::Read,
+                FaExecutionEvidence::recording_without_groups(
+                    services.cache_namespace,
+                    recovery.retain(),
+                ),
             )
-            .with_recovery(recovery)
             .with_written_decisions(written),
         );
     }
@@ -1141,8 +1018,7 @@ async fn run_grouped_fa_candidates(
     let population = preparation::prepare_population(
         groups,
         sources,
-        &chat_file,
-        &reusable_indices,
+        preserved_wor,
         anchors,
         preparation::FaPreparationContext {
             audio,
@@ -1155,9 +1031,6 @@ async fn run_grouped_fa_candidates(
     .await?;
     let resolved = resolve_group_timings(FaDispatchInputs {
         population,
-        chat_file: &chat_file,
-        reusable_utterances: &reusable_indices,
-        recovery,
         progress,
         context: "forced alignment",
     })
@@ -1167,7 +1040,6 @@ async fn run_grouped_fa_candidates(
         evidence: group_evidence,
         mut fallback_events,
         retry,
-        recovery,
     } = resolved.inject(&mut chat_file, projection, write_wor)?;
     let fa_applied = applied
         // Utterances 1f refreshed from reusable `%wor` before grouping: their
@@ -1206,60 +1078,51 @@ async fn run_grouped_fa_candidates(
             finalized,
         },
     );
-    let (decision_records, timing_effects) = written_decisions.into_evidence();
-    let timing_decisions = timing_effects.into_iter().map(Into::into).collect();
 
     // 10. Every processed return requires complete typed construction
     // admission; `finish` also takes the draft through the media/timing
     // transition its source was admitted for.
-    admission.finish(FaResult {
-        output: chat_file,
-        group_evidence,
-        engine: fa_params.engine.as_wire_name().to_owned(),
-        cache_namespace: services.cache_namespace.clone(),
-        decisions: decision_records,
-        timing_decisions,
-        gap_healing: fa_params.gap_healing,
-        fallback_events,
-        supplied_retries: Some(supplied_retries),
-        recovery,
-        recording: RecordingRead::Read,
-    })
+    admission.finish(
+        FaResult::from_execution(
+            chat_file,
+            fa_params.boundaries.word_gaps,
+            fa_params.engine.as_wire_name(),
+            FaExecutionEvidence::WithRecording(FaRecordingEvidence {
+                cache_namespace: services.cache_namespace.clone(),
+                group_evidence,
+                fallback_events,
+                supplied_retries: Some(supplied_retries),
+                recovery: recovery.retain(),
+            }),
+        )
+        .with_written_decisions(written_decisions),
+    )
 }
 
 mod incremental;
+mod reuse;
 pub(crate) use incremental::{RetainedFaPrior, process_fa_incremental};
+pub(crate) use reuse::ReusedFaGroup;
 
 impl NoRecordingRoute {
     /// Finish the file on this route: a declared no-op is returned exactly as
     /// it was admitted, byte for byte; a complete-`%wor` file is refreshed
     /// from its own timing ([`refresh_from_complete_wor`]). No recording is
-    /// read and no worker request is made on either. The namespace names the
-    /// FA engine the file's worker reported, which the result's cache rows
-    /// (none here) and its `fa=` stamp are written under.
+    /// read and no worker is probed or requested on either.
     pub(crate) fn run(
-        &self,
+        self,
         fa_params: &FaParams,
-        cache_namespace: &FaCacheNamespace,
+        boundary_evidence: crate::chat_ops::fa::BoundaryEvidencePolicy,
     ) -> Result<AdmittedFaResult, ServerError> {
         match self {
             Self::PassThrough(source) => Ok(FaAdmission::pass_through(
-                source.clone(),
-                fa_params.gap_healing,
+                source,
+                fa_params.boundaries.word_gaps,
                 fa_params.engine.as_wire_name(),
-                cache_namespace,
             )),
             Self::RefreshOnly(complete) => {
-                refresh_from_complete_wor(complete, cache_namespace, fa_params)
+                refresh_from_complete_wor(complete, fa_params, boundary_evidence)
             }
-        }
-    }
-
-    /// Where this route's timing came from, as its stamp says it.
-    pub(crate) const fn timing(&self) -> crate::provenance::AlignTiming {
-        match self {
-            Self::PassThrough(_) => crate::provenance::AlignTiming::Preserved,
-            Self::RefreshOnly(_) => crate::provenance::AlignTiming::RefreshedFromWor,
         }
     }
 }
@@ -1282,20 +1145,21 @@ impl NoRecordingRoute {
 /// indefinitely. Step 1 strips the backward main-tier bullets; step 2 removes
 /// `%wor` from the stripped utterances. Those utterances leave this run
 /// untimed, and because the run read no audio, the completion account names
-/// them as needing a run with the recording (`RecordingRead::NotRead`).
-pub(crate) fn refresh_from_complete_wor(
-    complete: &CompleteWor,
-    cache_namespace: &FaCacheNamespace,
+/// them as needing a run with the recording (the transcript-only execution route).
+fn refresh_from_complete_wor(
+    complete: CompleteWor,
     fa_params: &FaParams,
+    boundary_evidence: crate::chat_ops::fa::BoundaryEvidencePolicy,
 ) -> Result<AdmittedFaResult, ServerError> {
-    let ActiveFaInput {
-        chat_file,
+    let input::CompleteWorAttempt {
+        refreshed:
+            crate::chat_ops::fa::RefreshedWorDocument {
+                file: mut chat_file,
+                touched,
+            },
         admission,
         main_bullets,
-        anchors: _,
-        recovery: _,
-    } = complete.input();
-    let mut chat_file = chat_file.into_document();
+    } = complete.refresh(fa_params.boundaries.existing_wor_boundaries);
     info!("FA refresh route: reusing existing %wor timing, no recording read");
     let write_wor = if is_ca(&chat_file) {
         info!("@Options: CA detected: suppressing %wor generation");
@@ -1304,12 +1168,12 @@ pub(crate) fn refresh_from_complete_wor(
         fa_params.wor_tier.should_write()
     };
     let projection =
-        crate::chat_ops::fa::FaProjection::new(fa_params.projection_policy(), main_bullets);
+        crate::chat_ops::fa::FaProjection::new(fa_params.projection_policy(), main_bullets)
+            .with_boundary_evidence(boundary_evidence);
     // Mechanical refresh only (no `%wor` write): the touched utterances are
     // folded into the SAME `FaApplied` write phase that runs monotonicity
     // below, so `%wor` (when requested) is always written after same-speaker
     // overlaps are resolved, never before (2026-09-01 review, item 2).
-    let touched = refresh_reusable_alignment(&mut chat_file, fa_params.existing_wor_boundaries);
     let finalized = projection_without_injection_with_touched(projection, write_wor, touched)
         .then_finalize(
             &mut chat_file,
@@ -1325,12 +1189,11 @@ pub(crate) fn refresh_from_complete_wor(
         crate::chat_ops::fa::FaDecisions::without_injection(Vec::new(), Vec::new(), finalized),
     );
     admission.finish(
-        FaResult::without_groups(
+        FaResult::from_execution(
             chat_file,
-            fa_params.gap_healing,
+            fa_params.boundaries.word_gaps,
             fa_params.engine.as_wire_name(),
-            cache_namespace,
-            RecordingRead::NotRead,
+            FaExecutionEvidence::TranscriptOnly,
         )
         .with_written_decisions(written),
     )
@@ -1340,7 +1203,6 @@ pub(crate) fn refresh_from_complete_wor(
 mod tests {
     use super::*;
     use crate::chat_ops::fa::WordGapHealing;
-    use batchalign_transform::validate::ValidityLevel;
     use talkbank_model::model::Line;
 
     /// An L2-valid file: participants, languages, terminator, main-tier
@@ -1352,11 +1214,12 @@ mod tests {
 *CHI:\thello world . \u{15}0_500\u{15}\n\
 @End\n";
 
-    fn parse_aligned(text: &str) -> crate::chat_ops::ChatFile {
-        let parser = crate::chat_parser();
-        let (file, errors) = batchalign_transform::parse::parse_lenient(&parser, text);
-        assert!(errors.is_empty(), "fixture must parse cleanly: {errors:?}");
-        file
+    /// An aligned fixture as the working edit align carries, opened from
+    /// Chatter's error-free admission of the fixture text.
+    fn parse_aligned(text: &str) -> talkbank_model::ChatFileEdit {
+        talkbank_parser_tests::test_error::strict_parse(crate::chat_parser().parse_chat_file(text))
+            .expect("fixture must parse cleanly")
+            .into_editable()
     }
 
     fn source_admission() -> FaAdmission {
@@ -1369,65 +1232,21 @@ mod tests {
 
     /// A fast-path-shaped result: no groups, built exactly as the `%wor`-reuse
     /// rerun route builds one.
-    fn fast_path_result(file: crate::chat_ops::ChatFile) -> FaResult<crate::chat_ops::ChatFile> {
-        FaResult::without_groups(
+    fn fast_path_result(
+        file: talkbank_model::ChatFileEdit,
+    ) -> FaResult<talkbank_model::ChatFileEdit> {
+        FaResult::from_execution(
             file,
             WordGapHealing::PreserveMeasured,
             "test_engine",
-            &FaCacheNamespace::for_test("test-build"),
-            RecordingRead::NotRead,
+            FaExecutionEvidence::TranscriptOnly,
         )
-    }
-
-    /// RED FIRST (2026-09-07 review, item 1): a document `align` declares it
-    /// will not touch must be written back BYTE-IDENTICAL.
-    ///
-    /// Complete source admission retains original bytes alongside its parsed
-    /// document. Serializing the model instead would lose the trailing spaces
-    /// on the comment, despite the command promising unchanged output.
-    ///
-    /// The `assert_ne!` is the precondition and it is what makes this test
-    /// worth having: without a construct the round trip actually changes, the
-    /// assertion below would hold under both behaviours.
-    /// Guards: Declared pass-through emits exactly the submitted CHAT text.
-    /// Kind: transcript
-    /// Not a type: The parser can produce the same document while serialization rewrites observable source bytes.
-    /// State: A valid intentionally noncanonical CHAT source and real pass-through output.
-    /// Concurrency: The original source stays immutable.
-    #[test]
-    fn a_declared_pass_through_carries_the_input_bytes_not_a_reserialization() {
-        const DUMMY: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
-@Participants:\tCHI Child\n@Options:\tNoAlign\n\
-@ID:\teng|test|CHI|||||Child|||\n@Comment:\tkept   \n\
-*CHI:\thello .\n@End\n";
-        let read = read_fa_source(DUMMY).expect("the NoAlign source is valid");
-        assert_ne!(
-            batchalign_transform::serialize::to_chat_string(read.document()),
-            DUMMY,
-            "precondition: re-serializing this model is NOT the identity, so a \
-             proof built from the model cannot be the input's bytes"
-        );
-
-        let admitted = FaAdmission::pass_through(
-            read.unchanged()
-                .expect("NoAlign carries source admission")
-                .clone(),
-            WordGapHealing::PreserveMeasured,
-            "test_engine",
-            &FaCacheNamespace::for_test("test-build"),
-        );
-
-        assert_eq!(
-            admitted.into_document().document.as_str(),
-            DUMMY,
-            "a document align declines to touch must be written back unchanged"
-        );
     }
 
     /// RED FIRST (review item 1): the `%wor`-reuse and no-groups fast paths
     /// used to return `Ok(FaResult ...)` without running the gate at all, and
     /// the `%wor`-reuse path is the ordinary rerun route. A finalized model
-    /// that fails `validate_output("align")` must be REFUSED, not returned.
+    /// that fails construction validation must be REFUSED, not returned.
     /// Guards: Fast-path output refuses invalid CHAT despite a valid starting source.
     /// Kind: transcript
     /// Not a type: Mutated output bytes can still fail parser and semantic admission after timing processing.
@@ -1438,9 +1257,9 @@ mod tests {
         let admission = source_admission();
 
         let mut degraded = parse_aligned(ALIGNED);
-        for line in &mut degraded.lines {
+        for line in degraded.lines_mut() {
             if let Line::Utterance(utt) = line {
-                utt.main.content.terminator = None;
+                utt.edit_tiers().main.content.terminator = None;
             }
         }
 
@@ -1448,14 +1267,15 @@ mod tests {
             panic!("a fast-path output that lost a terminator must be refused");
         };
         let rendered = failure.to_string();
+        // Chatter's own terminator rule names it (BA3's removed partial
+        // gate used to say "lost its terminator").
         assert!(
-            rendered.contains("lost its terminator"),
+            rendered.contains("E305"),
             "the refusal must name what broke, got: {rendered}"
         );
     }
 
-    /// Complete construction refuses an empty main tier even when the legacy
-    /// structural-only workflow check would accept it.
+    /// Complete construction refuses an empty main tier.
     /// Guards: Output degraded from L2 to L1 is refused by post-validation.
     /// Kind: transcript
     /// Not a type: A structurally valid model can lose required utterance content during processing.
@@ -1466,24 +1286,14 @@ mod tests {
         let admission = source_admission();
 
         let mut degraded = parse_aligned(ALIGNED);
-        for line in &mut degraded.lines {
+        for line in degraded.lines_mut() {
             if let Line::Utterance(utt) = line {
                 // Empty main tier: still L1 (speaker declared, terminator
                 // present), no longer L2.
-                utt.main.content.content = talkbank_model::model::TierContentItems::new(Vec::new());
+                utt.edit_tiers().main.content.content =
+                    talkbank_model::model::TierContentItems::new(Vec::new());
             }
         }
-        assert!(
-            batchalign_transform::validate::validate_to_level(
-                &degraded,
-                &talkbank_model::CompletedDiagnostics::admit(Vec::new())
-                    .expect("an empty diagnostic batch completes"),
-                ValidityLevel::StructurallyComplete
-            )
-            .is_ok(),
-            "precondition: the degraded output still satisfies L1, so only a \
-             complete construction must not rely on this partial check"
-        );
 
         let Err(failure) = admission.finish(fast_path_result(degraded)) else {
             panic!("output degraded below its admission level must be refused");
@@ -1524,14 +1334,15 @@ mod tests {
     /// (reused from its `%wor`, so no worker is needed), the untimed one stays
     /// in the transcript without bullets, and the shortfall names it with the
     /// window grouping refused. The writer's report is diagnosed, not clean.
-    /// Guards: Partly alignable CHAT is written with an exact account of untimed utterances.
+    /// Guards: Partly alignable CHAT carries the reused source intervals and the exact account of untimed utterances into final output.
     /// Kind: transcript
-    /// Not a type: A valid partial result may silently omit the missing-timing explanation on output.
+    /// Not a type: Group ownership preserves the timing slots. The actual trace must identify their transcript origin, and the writer must report the separate untimed utterance.
     /// State: One actual partly timed source and its structured completion report.
     /// Concurrency: The admitted model and output are private.
     #[tokio::test]
     async fn a_partly_alignable_file_is_written_with_its_untimed_account() {
         use crate::pipeline::post_validate::{OutputReport, ProducedOutput};
+        use crate::types::traces::{FaEvidenceSourceTrace, FaGroupSpanTrace, OriginTrace};
 
         const PARTLY: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
 @Participants:\tCHI Target_Child\n\
@@ -1545,11 +1356,34 @@ mod tests {
             .await
             .expect("a partly alignable file is written, not refused");
 
+        let (written, timeline) = admitted.into_document_and_timeline();
+        assert!(matches!(
+            timeline.groups.as_slice(),
+            [group] if matches!(group.span, FaGroupSpanTrace::Single { source: FaEvidenceSourceTrace::WorReuse, .. })
+        ));
+        let [group] = timeline.pre_injection_timings.as_slice() else {
+            panic!("one reused group has source intervals");
+        };
+        let [Some(hello), Some(world)] = group.as_slice() else {
+            panic!("both reused words have intervals");
+        };
+        for (word, expected) in [(hello, (0, 200)), (world, (200, 500))] {
+            assert_eq!((word.start_ms, word.end_ms), expected);
+            assert!(matches!(
+                word.start_origin,
+                Some(OriginTrace::TranscriptBullet)
+            ));
+            assert!(matches!(
+                word.end_origin,
+                Some(OriginTrace::TranscriptBullet)
+            ));
+        }
+
         let crate::fa::AlignedOutput {
             document,
             shortfalls,
             exclusions,
-        } = admitted.into_document();
+        } = written;
         assert!(exclusions.is_empty(), "no utterance is left out on purpose");
         insta::assert_json_snapshot!(shortfalls, @r#"
         [
@@ -1589,11 +1423,13 @@ mod tests {
     /// utterance is the start-regression strip and nothing else.
     fn refresh_params() -> FaParams {
         FaParams {
-            gap_healing: WordGapHealing::Heal,
+            boundaries: crate::options::AlignBoundaryOptions {
+                word_gaps: WordGapHealing::Heal,
+                existing_wor_boundaries: crate::chat_ops::fa::ExistingWorBoundaryPolicy::Preserve,
+                end_overlap_policy: crate::chat_ops::fa::EndOverlapPolicy::ClampAllAdjacent,
+                main_bullets: crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords,
+            },
             whisper_text: crate::chat_ops::fa::WhisperTextMode::SpaceJoined,
-            existing_wor_boundaries: crate::chat_ops::fa::ExistingWorBoundaryPolicy::Preserve,
-            end_overlap_policy: crate::chat_ops::fa::EndOverlapPolicy::ClampAllAdjacent,
-            main_bullets: crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords,
             engine: crate::types::engines::FaEngineName::Wave2Vec,
             cache_policy: crate::types::params::CachePolicy::UseCache,
             wor_tier: crate::types::params::WorTierPolicy::Include,
@@ -1621,10 +1457,9 @@ mod tests {
     }
 
     /// A file whose every alignable word carries reusable `%wor` is refreshed
-    /// with no recording anywhere (the refresh takes none, by signature: a
-    /// namespace and the parameters), its timing stands, and its stamp says
+    /// with only the admitted CHAT and its parameters, its timing stands, and its stamp says
     /// where the timing came from.
-    /// Guards: Complete word timing refreshes without opening a recording and names that provenance.
+    /// Guards: Complete word timing refreshes without a recording, preserving the exact slots around a compound filler and naming the provenance.
     /// Kind: transcript
     /// Not a type: Real source timing tiers can permit refresh even when audio is unavailable.
     /// State: Complete word-level CHAT and the actual refresh output and stamp.
@@ -1635,37 +1470,57 @@ mod tests {
 @Participants:\tCHI Target_Child\n\
 @ID:\teng|test|CHI|||||Target_Child|||\n\
 @Media:\tsample, audio\n\
-*CHI:\thello world . \u{15}0_500\u{15}\n\
-%wor:\thello \u{15}0_250\u{15} world \u{15}250_500\u{15} .\n\
+*CHI:\thello &-uh_huh world . \u{15}0_600\u{15}\n\
+%wor:\thello \u{15}0_150\u{15} &-uh_huh \u{15}200_350\u{15} world \u{15}400_550\u{15} .\n\
 @End\n";
-        let namespace = FaCacheNamespace::for_test("test-fa-wave-v1");
         let params = refresh_params();
         let complete = complete_wor(COMPLETE, &params);
 
-        let AlignedOutput {
-            document,
-            shortfalls,
-            exclusions: _,
-        } = refresh_from_complete_wor(&complete, &namespace, &params)
-            .expect("a complete %wor file is refreshed")
-            .into_document();
+        let refreshed = refresh_from_complete_wor(
+            complete,
+            &params,
+            crate::chat_ops::fa::BoundaryEvidencePolicy::Retain,
+        )
+        .expect("a complete %wor file is refreshed");
+        let retained = refreshed
+            .stamp(&crate::api::LanguageCode3::eng())
+            .expect("the stamp keeps the document admitted")
+            .retain_evidence();
+        let (
+            AlignedOutput {
+                document,
+                shortfalls,
+                ..
+            },
+            _,
+            _,
+        ) = retained.into_parts();
         assert!(shortfalls.is_empty(), "{shortfalls:?}");
-        let stamped = document
-            .with_provenance_injected(&crate::provenance::align_provenance(
-                &crate::api::LanguageCode3::eng(),
-                &namespace,
-                &crate::provenance::UtrContribution::NotRun,
-                false,
-                false,
-                params.main_bullets,
-                crate::provenance::AlignTiming::RefreshedFromWor,
-            ))
-            .expect("the stamp keeps the document admitted");
-        let text = stamped.as_str();
+        let text = document.as_str();
         assert!(text.contains("timing=refreshed_from_wor"), "{text}");
-        assert!(
-            text.contains("%wor:\thello \u{15}0_250\u{15} world \u{15}250_500\u{15} ."),
-            "{text}"
+        let written = talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+            crate::chat_parser().parse_chat_file(text),
+        )
+        .into_document();
+        let tier = written
+            .utterances()
+            .next()
+            .and_then(|utterance| utterance.wor_tier())
+            .expect("written word tier");
+        let intervals: Vec<_> = tier
+            .words()
+            .map(|word| {
+                let timing = &word
+                    .inline_bullet
+                    .as_ref()
+                    .expect("each written word is timed")
+                    .timing;
+                (word.cleaned_text(), timing.start_ms, timing.end_ms)
+            })
+            .collect();
+        assert_eq!(
+            intervals,
+            [("hello", 0, 150), ("uh_huh", 200, 350), ("world", 400, 550)],
         );
     }
 
@@ -1676,10 +1531,10 @@ mod tests {
     /// the run read no audio, the completion account names those words as
     /// needing a run with the recording, not as a measurement that came out
     /// empty. The file is written, diagnosed.
-    /// Guards: Backward stripped utterances on refresh are named as needing recording evidence.
+    /// Guards: Backward timings stripped on refresh reach the diagnostic and trace, while the other utterance keeps its exact intervals in CHAT.
     /// Kind: transcript
     /// Not a type: Chronological repair can leave real speech untimed even after complete source word bullets existed.
-    /// State: Owned CHAT with a backward bullet and the resulting shortfall records.
+    /// State: Authored CHAT with a backward word interval passes through the production refresh, final writer projection and evidence assembly.
     /// Concurrency: One immutable source and its produced result.
     #[test]
     fn a_backward_utterance_stripped_on_the_refresh_route_is_named_as_needing_the_recording() {
@@ -1692,17 +1547,21 @@ mod tests {
 *CHI:\tagain . \u{15}1500_2000\u{15}\n\
 %wor:\tagain \u{15}0_500\u{15} .\n\
 @End\n";
-        let namespace = FaCacheNamespace::for_test("test-fa-wave-v1");
         let params = refresh_params();
         let complete = complete_wor(BACKWARD, &params);
 
+        let (output, timeline) = refresh_from_complete_wor(
+            complete,
+            &params,
+            crate::chat_ops::fa::BoundaryEvidencePolicy::Retain,
+        )
+        .expect("the file is written with the stripped utterance named")
+        .into_document_and_timeline();
         let AlignedOutput {
             document,
             shortfalls,
-            exclusions: _,
-        } = refresh_from_complete_wor(&complete, &namespace, &params)
-            .expect("the file is written with the stripped utterance named")
-            .into_document();
+            ..
+        } = output;
         let [
             crate::api::OutputShortfallRecord::TimingIncomplete {
                 untimed_utterances: 1,
@@ -1745,6 +1604,27 @@ mod tests {
             1,
             "its %wor is removed: {text}"
         );
+        assert!(
+            text.contains("*CHI:\thello world . \u{15}1000_1500\u{15}"),
+            "{text}"
+        );
+        assert!(
+            text.contains("%wor:\thello \u{15}1000_1250\u{15} world \u{15}1250_1500\u{15} ."),
+            "{text}"
+        );
+        assert!(
+            timeline.timing_decisions.iter().any(|effect| matches!(
+                effect,
+                crate::types::traces::FaTimingDecisionTrace::StartRegressionStripped {
+                    utterance_idx: 1,
+                    start_ms: 0,
+                    previous_start_ms: 1000,
+                    ..
+                }
+            )),
+            "{:?}",
+            timeline.timing_decisions
+        );
     }
 
     /// Run the real FA entry point on `source` against a real 300 s
@@ -1771,19 +1651,21 @@ mod tests {
         let cache = UtteranceCache::sqlite(Some(dir.path().join("cache")))
             .await
             .expect("cache");
-        let namespace = FaCacheNamespace::for_test("test-fa-wave-v1");
         let gpu = crate::worker::pool::GpuModelPlan::alignment(
             crate::types::engines::FaEngineName::Wave2Vec,
             None,
         );
+        let namespace = FaCacheNamespace::for_test("test-fa-wave-v1");
         let services =
             FaServices::for_tests(PipelineServices::new(&pool, &cache), &namespace, &gpu);
         let params = FaParams {
-            gap_healing: WordGapHealing::Heal,
+            boundaries: crate::options::AlignBoundaryOptions {
+                word_gaps: WordGapHealing::Heal,
+                existing_wor_boundaries: crate::chat_ops::fa::ExistingWorBoundaryPolicy::Preserve,
+                end_overlap_policy: crate::chat_ops::fa::EndOverlapPolicy::ClampAllAdjacent,
+                main_bullets: crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords,
+            },
             whisper_text: crate::chat_ops::fa::WhisperTextMode::SpaceJoined,
-            existing_wor_boundaries: crate::chat_ops::fa::ExistingWorBoundaryPolicy::Preserve,
-            end_overlap_policy: crate::chat_ops::fa::EndOverlapPolicy::ClampAllAdjacent,
-            main_bullets: crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords,
             engine: crate::types::engines::FaEngineName::Wave2Vec,
             cache_policy: crate::types::params::CachePolicy::UseCache,
             wor_tier: crate::types::params::WorTierPolicy::Include,
@@ -2096,55 +1978,6 @@ mod tests {
         assert!(matches!(error, FaDerivedEvidenceError::InvalidJson(_)));
     }
 
-    /// Guards: An exact versioned timing envelope is admitted with its original word slots.
-    /// Kind: wire
-    /// Not a type: Stored JSON still has to prove the expected version and population on read.
-    /// State: A real-shaped canonical derived cache envelope and its admitted vector.
-    /// Concurrency: No persistent database is needed.
-    #[test]
-    fn cached_group_timing_admission_accepts_an_exact_versioned_envelope() {
-        use crate::api::NonNegativeSeconds;
-        use crate::types::engines::FaEngineName;
-        use crate::types::worker_v2::{
-            ExecuteResponseV2, IndexedWordTimingResultV2, TaskResultV2, WorkerRequestIdV2,
-        };
-
-        let key = CacheKey::from_content("derived-exact");
-        let engine_version = FaCacheNamespace::for_test("test-fa-wave-v1");
-        let response = ExecuteResponseV2::success(
-            WorkerRequestIdV2::from("derived-exact"),
-            TaskResultV2::IndexedWordTimingResult(IndexedWordTimingResultV2 {
-                indexed_timings: vec![None, None],
-            }),
-            NonNegativeSeconds::try_from(0.01).expect("fixture elapsed"),
-        );
-        let raw = raw_evidence::FaRawEvidence::admit_requested(
-            &response,
-            FaEngineName::Wave2Vec,
-            &engine_version,
-            raw_evidence::ExpectedFaWords::new(2),
-            &key,
-            raw_evidence::FaEvidenceRoute::Direct,
-        )
-        .expect("fixture raw evidence")
-        .into_replayable()
-        .expect("direct evidence is replayable");
-        let value = AdmittedCachedFaTimings::encode_from_raw(vec![None, None], &raw)
-            .expect("encode derived evidence");
-
-        let timings = AdmittedCachedFaTimings::decode(
-            value,
-            FaEngineName::Wave2Vec,
-            &engine_version,
-            2,
-            &key,
-        )
-        .expect("an exact cache vector should be admitted")
-        .into_timings();
-
-        assert_eq!(timings, vec![None, None]);
-    }
-
     /// Guards: Interval and onset cache evidence use distinct schema admission rules.
     /// Kind: wire
     /// Not a type: Stored schemas can name a different timing semantics from the request they are read for.
@@ -2161,6 +1994,7 @@ mod tests {
             (2, FaEngineName::Wave2Vec, true),
             (2, FaEngineName::Whisper, true),
             (3, FaEngineName::Wave2Vec, false),
+            (3, FaEngineName::Whisper, true),
         ] {
             let value = serde_json::to_value(VersionedCachedFaTimings {
                 schema_version: schema,
@@ -2300,75 +2134,6 @@ mod tests {
                     assert_eq!(timings.expect("current timings").into_timings(), vec![None]);
                 }
             }
-        }
-    }
-
-    /// Guards: Raw model evidence wins over otherwise admissible derived timing.
-    /// Kind: contract
-    /// Not a type: Two simultaneously present cache records leave a real selection policy at the read edge.
-    /// State: Private cache with raw and derived values paired to one request and engine.
-    /// Concurrency: The test owns the retained rows and reads them after persistence.
-    #[test]
-    fn raw_evidence_is_replayed_before_a_derived_timing_hit() {
-        use crate::api::NonNegativeSeconds;
-        use crate::chat_ops::fa::{FaGroup, FaWord, TimeSpan};
-        use crate::chat_ops::{UtteranceIdx, WordIdx};
-        use crate::types::engines::FaEngineName;
-        use crate::types::worker_v2::{
-            ExecuteResponseV2, IndexedWordTimingResultV2, TaskResultV2, WorkerRequestIdV2,
-        };
-
-        let groups = vec![FaGroup::test_fixture(
-            TimeSpan::new(100, 900),
-            vec![FaWord {
-                utterance_index: UtteranceIdx::new(0),
-                utterance_word_index: WordIdx::new(0),
-                text: "hello".to_owned(),
-            }],
-            vec![UtteranceIdx::new(0)],
-        )];
-        let plan = units::test_support::plan_for(&groups);
-        let unit = plan.units().next().expect("one request");
-        let key = unit.cache_key().clone();
-        let response = ExecuteResponseV2::success(
-            WorkerRequestIdV2::from("raw-first"),
-            TaskResultV2::IndexedWordTimingResult(IndexedWordTimingResultV2 {
-                indexed_timings: vec![None],
-            }),
-            NonNegativeSeconds::try_from(0.01).expect("fixture elapsed"),
-        );
-        let raw = raw_evidence::FaRawEvidence::admit_requested(
-            &response,
-            FaEngineName::Wave2Vec,
-            &FaCacheNamespace::for_test("test-fa-wave-v1"),
-            raw_evidence::ExpectedFaWords::new(1),
-            &key,
-            raw_evidence::FaEvidenceRoute::Direct,
-        )
-        .expect("fixture evidence is valid")
-        .into_replayable()
-        .expect("direct evidence is replayable");
-        let raw_json = serde_json::to_value(raw).expect("serialize raw evidence");
-        let derived_timing = WordTiming::new(
-            110,
-            180,
-            crate::chat_ops::fa::origin::Origin::TranscriptBullet,
-            crate::chat_ops::fa::origin::Origin::TranscriptBullet,
-        )
-        .expect("positive derived timing");
-        let derived_json =
-            serde_json::to_value(vec![Some(derived_timing)]).expect("serialize derived timing");
-
-        let namespace = FaCacheNamespace::for_test("test-fa-wave-v1");
-        let resolution = FaCacheUnitAdmission::new(unit, FaEngineName::Wave2Vec, &namespace)
-            .resolve(Some(&raw_json), Some(&derived_json));
-
-        assert!(resolution.refusals.is_empty());
-        match resolution.admitted {
-            AdmittedFaCacheGroup::RawEvidence(evidence) => {
-                assert_eq!(evidence.into_timings(), vec![None]);
-            }
-            other => panic!("raw evidence must win over derived timings, got {other:?}"),
         }
     }
 }

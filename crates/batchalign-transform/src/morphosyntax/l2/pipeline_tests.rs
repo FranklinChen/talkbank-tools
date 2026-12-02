@@ -22,7 +22,6 @@
 
 use talkbank_model::WriteChat;
 use talkbank_model::model::{LanguageCode, Line};
-use talkbank_parser_tests::test_error::ParseProductTestExt;
 
 use super::{merge_planned_secondary_span, plan_dispatch_spans, splice_l2_into_chat};
 use crate::morphosyntax::{
@@ -125,7 +124,10 @@ fn run_l2_in(
          @End\n"
     );
     let parser = talkbank_parser::TreeSitterParser::new().expect("parser");
-    let mut chat = parser.parse_chat_file(&chat_text).expect_built();
+    let mut chat =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(&chat_text))
+            .expect("fixture parses without errors")
+            .into_document();
 
     let payloads = collect_payloads(
         &chat,
@@ -173,7 +175,7 @@ fn run_l2_in(
     assert_eq!(outcome.spans().len(), secondaries.len());
 
     let utterance = chat
-        .lines
+        .lines()
         .iter()
         .find_map(|line| match line {
             Line::Utterance(utterance) => Some(utterance),

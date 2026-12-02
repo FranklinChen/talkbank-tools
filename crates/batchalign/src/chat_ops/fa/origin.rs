@@ -82,7 +82,7 @@ impl fmt::Display for EngineId {
 
 /// What a clamped value was cut down to fit.
 ///
-/// The three bounds this pipeline clamps against are different claims about
+/// The bounds this pipeline clamps against are different claims about
 /// the world, and collapsing them loses exactly the fact a reader needs. A
 /// word cut to the RECORDING means the transcript described more speech than
 /// the audio holds, which is a data problem. A word cut to its own UTTERANCE
@@ -94,8 +94,10 @@ impl fmt::Display for EngineId {
 pub enum ClampBound {
     /// The end of the audio file.
     RecordingEnd,
-    /// The end of the acoustic context actually supplied to the model.
+    /// The nominal end of the acoustic request.
     RequestEnd,
+    /// The shorter decoded PCM extent, rounded up for whole-ms timing.
+    DecodedPcmEnd,
     /// The beginning of the acoustic context actually supplied to the model.
     RequestStart,
     /// The enclosing utterance's bullet.
@@ -104,11 +106,18 @@ pub enum ClampBound {
     NextOnset,
 }
 
+pub(super) enum DecodedClampEvidence {
+    Absent,
+    End(super::coordinates::DecodedTerminalEnd),
+    Invalid,
+}
+
 impl fmt::Display for ClampBound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RecordingEnd => f.write_str("the end of the recording"),
             Self::RequestEnd => f.write_str("the end of the acoustic request"),
+            Self::DecodedPcmEnd => f.write_str("the end of the decoded audio"),
             Self::RequestStart => f.write_str("the start of the acoustic request"),
             Self::UtteranceBullet => f.write_str("the utterance bullet"),
             Self::NextOnset => f.write_str("the next word's onset"),
@@ -414,6 +423,30 @@ impl Origin {
     /// This origin and every origin it was derived from, outermost first.
     fn chain(&self) -> impl Iterator<Item = &Origin> {
         std::iter::successors(Some(self), |origin| origin.was())
+    }
+
+    /// A retained decoded clamp supplies the bound even after another
+    /// adjustment wraps it. An untrusted impossible subtraction is distinct
+    /// from the absence of a clamp.
+    pub(super) fn decoded_pcm_end(&self) -> DecodedClampEvidence {
+        self.chain()
+            .find_map(|origin| match origin {
+                Self::ClampedTo {
+                    bound: ClampBound::DecodedPcmEnd,
+                    original,
+                    overshoot,
+                    ..
+                } => Some(
+                    match super::coordinates::DecodedTerminalEnd::from_stored_clamp(
+                        *original, *overshoot,
+                    ) {
+                        Some(end) => DecodedClampEvidence::End(end),
+                        None => DecodedClampEvidence::Invalid,
+                    },
+                ),
+                _ => None,
+            })
+            .unwrap_or(DecodedClampEvidence::Absent)
     }
 
     /// The original observation underneath any adjustments, when there was one.

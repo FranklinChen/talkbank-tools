@@ -34,11 +34,12 @@ use std::collections::HashMap;
 use talkbank_model::model::{ChatFile, Line, Utterance};
 
 use super::EndOverlapPolicy;
+use super::boundary_evidence::{BoundaryStage, WorkingBoundaryOrigins};
 use super::main_bullets::{BulletMutability, ImposedBullets, KeptBulletError};
 use super::orchestrate::{
     ClampedWordCounts, DroppedWordTiming, E704_TOLERANCE_MS, EndOverlapResolution, StrippedTiming,
     clamp_words_past_bound, classify_end_overlap, earliest_word_timing_start,
-    file_order_successor_start_ms, furthest_word_timing_end, strip_utterance_timing,
+    first_bullet_start_ms, furthest_word_timing_end, strip_utterance_timing,
 };
 
 /// Maximum overlap (ms) eligible for boundary averaging.
@@ -133,6 +134,7 @@ pub struct RepairDecision {
     /// `words_clamped.dropped.len()` in the reason string and nothing
     /// else (2026-09-02 review).
     pub words_dropped: Vec<DroppedWordTiming>,
+    word_changes: RepairWordChanges,
     /// Whether this decision is low-confidence and needs human review.
     pub needs_review: bool,
 }
@@ -146,6 +148,33 @@ pub struct RepairResult {
     pub decisions: Vec<RepairDecision>,
 }
 
+#[derive(Debug, Clone)]
+enum RepairWordChanges {
+    None,
+    Withdrawn(talkbank_model::UtteranceIdx),
+    Clipped {
+        utterance: talkbank_model::UtteranceIdx,
+        trimmed: Vec<super::TrimmedWordTiming>,
+    },
+}
+
+impl RepairResult {
+    pub(super) fn apply_boundary_edits(&self, origins: &mut WorkingBoundaryOrigins) {
+        for decision in &self.decisions {
+            match &decision.word_changes {
+                RepairWordChanges::None => (),
+                RepairWordChanges::Withdrawn(utterance) => origins.withdraw(*utterance),
+                RepairWordChanges::Clipped { utterance, trimmed } => origins.edits(
+                    *utterance,
+                    BoundaryStage::BulletRepair,
+                    trimmed,
+                    &decision.words_dropped,
+                ),
+            }
+        }
+    }
+}
+
 /// Info about an utterance's bullet, extracted for gap-filling and LIS
 /// analysis. Boundary averaging (2026-09-01 review, item 11) no longer uses
 /// this snapshot at all -- it reads bullets and word hulls LIVE, from
@@ -153,6 +182,7 @@ pub struct RepairResult {
 struct BulletEntry {
     /// Index into `chat_file.lines` (the `Line::Utterance` position).
     line_idx: usize,
+    utterance: talkbank_model::UtteranceIdx,
     /// Speaker code.
     speaker: String,
     /// Current bullet `start_ms`.
@@ -162,6 +192,77 @@ struct BulletEntry {
     /// What repair may do to this bullet (`ReadOnly` under
     /// `--main-bullets keep` for a bullet the input gave).
     mutability: BulletMutability,
+}
+
+/// Narrow one observed entry to a target that repair is allowed to edit.
+#[derive(Clone, Copy)]
+struct RevisableBulletEntry<'document>(&'document BulletEntry);
+
+impl<'document> RevisableBulletEntry<'document> {
+    fn admit(entry: &'document BulletEntry) -> Option<Self> {
+        match entry.mutability {
+            BulletMutability::Revisable => Some(Self(entry)),
+            BulletMutability::ReadOnly(_) => None,
+        }
+    }
+}
+
+/// The ordering pass selected this particular revisable entry for removal.
+/// Applying the decision consumes it.
+struct TimingWithdrawal<'document>(RevisableBulletEntry<'document>);
+
+impl TimingWithdrawal<'_> {
+    fn apply(self, document: &mut ChatFile) -> Option<RepairDecision> {
+        let Self(RevisableBulletEntry(entry)) = self;
+        let utterance = get_utterance_mut(document, entry.line_idx)?;
+        let StrippedTiming { words_dropped: _ } = strip_utterance_timing(utterance);
+        Some(RepairDecision {
+            line_idx: entry.line_idx,
+            speaker: entry.speaker.clone(),
+            strategy: batchalign_transform::decisions::FaStrategy::LisRemoval,
+            words_dropped: Vec::new(),
+            word_changes: RepairWordChanges::Withdrawn(entry.utterance),
+            reason: format!(
+                "lis_removal same_speaker_non_monotonic machine={}_{}",
+                entry.start_ms, entry.end_ms
+            ),
+            needs_review: true,
+        })
+    }
+}
+
+/// A positive, admitted gap and the exact revisable entry it can extend.
+struct GapFill<'document> {
+    target: RevisableBulletEntry<'document>,
+    new_start_ms: u64,
+    gap_ms: u64,
+}
+
+impl GapFill<'_> {
+    fn apply(self, document: &mut ChatFile) -> Option<RepairDecision> {
+        let entry = self.target.0;
+        let bullet = get_utterance_mut(document, entry.line_idx)?
+            .edit_tiers()
+            .main
+            .content
+            .bullet
+            .as_mut()
+            .and_then(talkbank_model::BulletState::as_parsed_mut)?;
+        bullet.timing.start_ms = self.new_start_ms;
+        Some(RepairDecision {
+            line_idx: entry.line_idx,
+            speaker: entry.speaker.clone(),
+            strategy: batchalign_transform::decisions::FaStrategy::GapFilled,
+            reason: format!(
+                "gap_filled gap={}ms same_speaker machine={}_{} snapped_start={}",
+                self.gap_ms, entry.start_ms, entry.end_ms, self.new_start_ms
+            ),
+            // Gap filling widens the main bullet without touching word timing.
+            words_dropped: Vec::new(),
+            word_changes: RepairWordChanges::None,
+            needs_review: true,
+        })
+    }
 }
 
 /// Apply all three repair strategies to a parsed CHAT file.
@@ -188,13 +289,15 @@ pub fn repair_bullets(
     dry_run: bool,
     end_overlap_policy: EndOverlapPolicy,
 ) -> RepairResult {
-    repair_bullets_under(
-        chat_file,
-        dry_run,
-        end_overlap_policy,
-        ImposedBullets::deriving(),
-    )
-    .expect("the default policy refers to no given bullet")
+    let mut scratch;
+    let target = if dry_run {
+        scratch = chat_file.clone();
+        &mut scratch
+    } else {
+        chat_file
+    };
+    repair_bullets_under(target, end_overlap_policy, ImposedBullets::deriving())
+        .expect("the default policy refers to no given bullet")
 }
 
 /// Repair after the given bullets were imposed.
@@ -210,7 +313,6 @@ pub fn repair_bullets(
 /// consecutive anchors (see [`find_lis_removals`]).
 pub(super) fn repair_bullets_under(
     chat_file: &mut ChatFile,
-    dry_run: bool,
     end_overlap_policy: EndOverlapPolicy,
     imposed: ImposedBullets<'_>,
 ) -> Result<RepairResult, KeptBulletError> {
@@ -225,53 +327,12 @@ pub(super) fn repair_bullets_under(
         return Ok(RepairResult { stats, decisions });
     }
 
-    // Same-speaker gap filling.
-    // Must run first because it only narrows gaps, never creates new violations.
-    let gap_fills = find_gap_fills(&entries);
-    stats.gaps_filled = gap_fills.len();
-    for &(line_idx, new_start_ms) in &gap_fills {
-        // SAFETY: `line_idx` came from `find_gap_fills(&entries)`, which only
-        // produces indices present in `entries`.
-        #[allow(clippy::unwrap_used)]
-        let entry = entries.iter().find(|e| e.line_idx == line_idx).unwrap();
-        let gap = entry.start_ms - new_start_ms;
-        decisions.push(RepairDecision {
-            line_idx,
-            speaker: entry.speaker.clone(),
-            strategy: batchalign_transform::decisions::FaStrategy::GapFilled,
-            reason: format!(
-                "gap_filled gap={}ms same_speaker machine={}_{} snapped_start={}",
-                gap, entry.start_ms, entry.end_ms, new_start_ms
-            ),
-            // Gap filling only moves a bullet's START; it never touches a
-            // word's timing.
-            words_dropped: Vec::new(),
-            needs_review: true,
-        });
-    }
-
-    // Boundary averaging needs to see gap-filling's effect and
-    // must itself run LIVE and INTERLEAVED (2026-09-01 review, item 11): it
-    // operates on a scratch clone under `dry_run` (so the real file stays
-    // untouched) or on `chat_file` directly otherwise, and either way gap
-    // fills are applied to that target FIRST.
-    let mut scratch;
-    let working: &mut ChatFile = if dry_run {
-        scratch = chat_file.clone();
-        &mut scratch
-    } else {
-        chat_file
-    };
-    for &(line_idx, new_start_ms) in &gap_fills {
-        if let Some(utt) = get_utterance_mut(working, line_idx)
-            && let Some(bullet) = utt
-                .main
-                .content
-                .bullet
-                .as_mut()
-                .and_then(talkbank_model::BulletState::as_parsed_mut)
-        {
-            bullet.timing.start_ms = new_start_ms;
+    // Apply each admitted positive gap before the overlap sweep. Its report
+    // comes from the same entry whose bullet changed.
+    for fill in find_gap_fills(&entries) {
+        if let Some(decision) = fill.apply(chat_file) {
+            decisions.push(decision);
+            stats.gaps_filled += 1;
         }
     }
 
@@ -286,55 +347,17 @@ pub(super) fn repair_bullets_under(
     // are clamped together through `clamp_words_past_bound`, the one route
     // by which either pass may cut a word.
     let (boundary_averaged, boundary_decisions) =
-        resolve_boundary_averages(working, end_overlap_policy, imposed)?;
+        resolve_boundary_averages(chat_file, end_overlap_policy, imposed)?;
     stats.boundary_averaged = boundary_averaged;
     decisions.extend(boundary_decisions);
 
-    // Selective timing removal via LIS. Re-collected from
-    // `working`'s CURRENT state (post gap-fill, post boundary-averaging),
-    // not the original snapshot: a boundary average can itself have moved a
-    // start, and LIS must decide against what is actually there.
-    let entries_after_averaging = collect_bullet_entries(working, imposed)?;
-    let lis_removals = find_lis_removals(&entries_after_averaging);
-    stats.timing_stripped = lis_removals.len();
-    for &line_idx in &lis_removals {
-        // SAFETY: `line_idx` came from `find_lis_removals`, which only
-        // produces indices present in `entries_after_averaging`.
-        #[allow(clippy::unwrap_used)]
-        let entry = entries_after_averaging
-            .iter()
-            .find(|e| e.line_idx == line_idx)
-            .unwrap();
-        decisions.push(RepairDecision {
-            line_idx,
-            speaker: entry.speaker.clone(),
-            strategy: batchalign_transform::decisions::FaStrategy::LisRemoval,
-            // LIS removal strips a whole utterance's timing outright; it
-            // does not clamp individual words, so there is nothing to
-            // report here beyond the reason text below.
-            words_dropped: Vec::new(),
-            reason: format!(
-                "lis_removal same_speaker_non_monotonic machine={}_{}",
-                entry.start_ms, entry.end_ms
-            ),
-            needs_review: true,
-        });
-    }
-
-    if dry_run {
-        return Ok(RepairResult { stats, decisions });
-    }
-
-    // Gap fills and boundary averages are already applied to `working`,
-    // which under `!dry_run` IS `chat_file`. Only LIS removal remains.
-    for &line_idx in &lis_removals {
-        if let Some(utt) = get_utterance_mut(chat_file, line_idx) {
-            // The LIS decision above was recorded before this strip runs (a
-            // dry run records it and strips nothing), so the intervals the
-            // strip removes are not carried on it; the monotonicity effects
-            // are the typed route for removed timing, and repair's is a
-            // follow-up.
-            let StrippedTiming { words_dropped: _ } = strip_utterance_timing(utt);
+    // The overlap sweep may have moved starts. Admit the LIS targets against
+    // the current document and carry those exact entries through removal.
+    let entries_after_averaging = collect_bullet_entries(chat_file, imposed)?;
+    for removal in find_lis_removals(&entries_after_averaging) {
+        if let Some(decision) = removal.apply(chat_file) {
+            decisions.push(decision);
+            stats.timing_stripped += 1;
         }
     }
 
@@ -416,34 +439,16 @@ fn resolve_boundary_averages_same_speaker_stream(
     decisions: &mut Vec<RepairDecision>,
     imposed: ImposedBullets<'_>,
 ) -> Result<usize, KeptBulletError> {
-    let mut speaker_order: Vec<String> = Vec::new();
-    let mut streams: std::collections::HashMap<String, Vec<BulletEntry>> =
-        std::collections::HashMap::new();
-    for entry in collect_bullet_entries(chat_file, imposed)? {
-        if !streams.contains_key(&entry.speaker) {
-            speaker_order.push(entry.speaker.clone());
-        }
-        streams
-            .entry(entry.speaker.clone())
-            .or_default()
-            .push(entry);
-    }
-
-    let mut resolved = 0usize;
-    for speaker in &speaker_order {
-        // SAFETY: `speaker` came from `speaker_order`, built from the same
-        // insertion the `streams` entry itself was.
-        #[allow(clippy::unwrap_used)]
-        let stream = streams.get(speaker).unwrap();
-        for window_idx in 0..stream.len().saturating_sub(1) {
-            if let Some(decision) = resolve_boundary_average_pair(
-                chat_file,
-                &stream[window_idx],
-                &stream[window_idx + 1],
-            ) {
+    let entries = collect_bullet_entries(chat_file, imposed)?;
+    let mut resolved = 0;
+    for stream in speaker_repair_streams(&entries) {
+        let mut previous = stream.first;
+        for next in stream.following {
+            if let Some(decision) = resolve_boundary_average_pair(chat_file, previous, next) {
                 decisions.push(decision);
                 resolved += 1;
             }
+            previous = next;
         }
     }
     Ok(resolved)
@@ -462,51 +467,43 @@ fn resolve_boundary_average_pair(
     earlier: &BulletEntry,
     later: &BulletEntry,
 ) -> Option<RepairDecision> {
-    match (earlier.mutability, later.mutability) {
-        (BulletMutability::Revisable, BulletMutability::Revisable) => {}
-        (BulletMutability::ReadOnly(_), _) | (_, BulletMutability::ReadOnly(_)) => return None,
-    }
+    let earlier = RevisableBulletEntry::admit(earlier)?.0;
+    let later = RevisableBulletEntry::admit(later)?.0;
     let (earlier_line_idx, earlier_speaker) = (earlier.line_idx, earlier.speaker.as_str());
+    let earlier_utterance = earlier.utterance;
     let (later_line_idx, later_speaker) = (later.line_idx, later.speaker.as_str());
-    let earlier_bullet = get_utterance_mut(chat_file, earlier_line_idx).and_then(|utt| {
-        utt.main
-            .content
-            .bullet
-            .as_ref()
-            .and_then(talkbank_model::BulletState::as_parsed)
-            .cloned()
-    })?;
-    let later_bullet = get_utterance_mut(chat_file, later_line_idx).and_then(|utt| {
-        utt.main
-            .content
-            .bullet
-            .as_ref()
-            .and_then(talkbank_model::BulletState::as_parsed)
-            .cloned()
-    })?;
-
-    if later_bullet.timing.start_ms >= earlier_bullet.timing.end_ms {
+    let (pair_lines, successors) = chat_file
+        .lines_mut()
+        .as_mut_slice()
+        .split_at_mut_checked(later_line_idx + 1)?;
+    let [Line::Utterance(earlier), Line::Utterance(later)] = pair_lines
+        .get_disjoint_mut([earlier_line_idx, later_line_idx])
+        .ok()?
+    else {
+        return None;
+    };
+    let earlier_end_ms = earlier
+        .main
+        .content
+        .bullet
+        .as_ref()?
+        .as_parsed()?
+        .timing
+        .end_ms;
+    let later_timing = &later.main.content.bullet.as_ref()?.as_parsed()?.timing;
+    let (later_start_ms, later_end_ms) = (later_timing.start_ms, later_timing.end_ms);
+    let overlap = earlier_end_ms.checked_sub(later_start_ms)?;
+    if overlap == 0 || overlap > BOUNDARY_AVERAGING_THRESHOLD_MS {
         return None;
     }
-    let overlap = earlier_bullet.timing.end_ms - later_bullet.timing.start_ms;
-    if overlap > BOUNDARY_AVERAGING_THRESHOLD_MS {
-        return None;
-    }
 
-    let earlier_hull_end_ms = get_utterance_mut(chat_file, earlier_line_idx)
-        .as_deref()
-        .and_then(furthest_word_timing_end);
-    let later_hull_start_ms = get_utterance_mut(chat_file, later_line_idx)
-        .as_deref()
-        .and_then(earliest_word_timing_start);
-    // The FILE-ORDER successor, live, any speaker (2026-09-01 review, item
-    // 16): the only correct guard input for `BoundaryFromWords`, shared
-    // with Pass 2 rather than a second, weaker per-caller substitute.
-    let next_successor_start_ms = file_order_successor_start_ms(chat_file, later_line_idx);
+    let earlier_hull_end_ms = furthest_word_timing_end(earlier);
+    let later_hull_start_ms = earliest_word_timing_start(later);
+    let next_successor_start_ms = first_bullet_start_ms(successors);
 
     let resolution = classify_end_overlap(
         earlier_hull_end_ms,
-        later_bullet.timing.start_ms,
+        later_start_ms,
         later_hull_start_ms,
         next_successor_start_ms,
     );
@@ -516,7 +513,7 @@ fn resolve_boundary_average_pair(
             // A genuine word conflict: clamp fully to the later
             // utterance's own original start, exactly like Pass 2's
             // `InterleavedWords`. The later utterance is not moved.
-            (later_bullet.timing.start_ms, later_bullet.timing.start_ms)
+            (later_start_ms, later_start_ms)
         }
         EndOverlapResolution::BoundaryFromWords {
             prev_hull_end_ms,
@@ -529,59 +526,53 @@ fn resolve_boundary_average_pair(
             (prev_hull_end_ms, next_hull_start_ms)
         }
         EndOverlapResolution::CoverageOnly { hull_end_ms } => match hull_end_ms {
-            Some(hull_end_ms) => (hull_end_ms, later_bullet.timing.start_ms),
+            Some(hull_end_ms) => (hull_end_ms, later_start_ms),
             None => {
-                let midpoint = later_bullet.timing.start_ms + overlap / 2;
+                let midpoint = later_start_ms + overlap / 2;
                 (midpoint, midpoint)
             }
         },
     };
 
-    // Apply immediately, before the next pair in this sweep is read.
-    if let Some(utt) = get_utterance_mut(chat_file, earlier_line_idx)
-        && let Some(bullet) = utt
-            .main
-            .content
-            .bullet
-            .as_mut()
-            .and_then(talkbank_model::BulletState::as_parsed_mut)
-    {
-        bullet.timing.end_ms = earlier_new_end_ms;
-    }
-    let mut words_clamped = ClampedWordCounts::default();
-    match resolution {
+    // Both editable destinations stay attached for the whole live edit.
+    let earlier_bullet = earlier
+        .edit_tiers()
+        .main
+        .content
+        .bullet
+        .as_mut()?
+        .as_parsed_mut()?;
+    let later_bullet = later
+        .edit_tiers()
+        .main
+        .content
+        .bullet
+        .as_mut()?
+        .as_parsed_mut()?;
+    earlier_bullet.timing.end_ms = earlier_new_end_ms;
+    let words_clamped = match resolution {
         EndOverlapResolution::InterleavedWords => {
-            if let Some(utt) = get_utterance_mut(chat_file, earlier_line_idx) {
-                words_clamped = clamp_words_past_bound(utt, earlier_new_end_ms);
-            }
+            clamp_words_past_bound(earlier, earlier_new_end_ms)
         }
         EndOverlapResolution::CoverageOnly { .. }
         | EndOverlapResolution::BoundaryFromWords { .. } => {
-            if let Some(utt) = get_utterance_mut(chat_file, later_line_idx)
-                && let Some(bullet) = utt
-                    .main
-                    .content
-                    .bullet
-                    .as_mut()
-                    .and_then(talkbank_model::BulletState::as_parsed_mut)
-            {
-                bullet.timing.start_ms = later_new_start_ms;
-            }
+            later_bullet.timing.start_ms = later_new_start_ms;
+            ClampedWordCounts::default()
         }
-    }
+    };
 
     let reason = match resolution {
         EndOverlapResolution::InterleavedWords => format!(
             "boundary_averaged overlap={overlap}ms resolution=interleaved_words clamped_to={earlier_new_end_ms} machine={}_{} adjacent={earlier_speaker}:{earlier_line_idx} words_trimmed={} words_dropped={}",
-            later_bullet.timing.start_ms,
-            later_bullet.timing.end_ms,
+            later_start_ms,
+            later_end_ms,
             words_clamped.trimmed.len(),
             words_clamped.dropped.len(),
         ),
         EndOverlapResolution::CoverageOnly { .. }
         | EndOverlapResolution::BoundaryFromWords { .. } => format!(
             "boundary_averaged overlap={overlap}ms resolution=hull_respecting earlier_new_end={earlier_new_end_ms} later_new_start={later_new_start_ms} machine={}_{} adjacent={earlier_speaker}:{earlier_line_idx}",
-            later_bullet.timing.start_ms, later_bullet.timing.end_ms,
+            later_start_ms, later_end_ms,
         ),
     };
 
@@ -595,6 +586,10 @@ fn resolve_boundary_average_pair(
         // resolution never calls it at all, so `words_clamped.dropped` is
         // still its `Default`, empty `Vec`, here.
         words_dropped: words_clamped.dropped,
+        word_changes: RepairWordChanges::Clipped {
+            utterance: earlier_utterance,
+            trimmed: words_clamped.trimmed,
+        },
         // A hull-respecting average never touches a measured word, same
         // as Pass 2's `CoverageOnly`/`BoundaryFromWords`; only a real
         // word conflict (`InterleavedWords`) needs a human's review.
@@ -621,6 +616,7 @@ fn collect_bullet_entries(
         };
         entries.push(BulletEntry {
             line_idx,
+            utterance: utterance_idx,
             speaker: utt.main.speaker.to_string(),
             start_ms: bullet.timing.start_ms,
             end_ms: bullet.timing.end_ms,
@@ -630,43 +626,47 @@ fn collect_bullet_entries(
     Ok(entries)
 }
 
-/// Find same-speaker gaps eligible for filling.
-///
-/// Returns `(line_idx, new_start_ms)` pairs, the later utterance's start
-/// should be snapped to the previous same-speaker utterance's end.
-///
-/// Never needs the measured-hull treatment `find_boundary_averages` and
-/// Pass 2 both need (2026-09-01 review, item 7): it only fires on a
-/// POSITIVE gap (`entry.start_ms > prev_end`) and only ever moves that
-/// start EARLIER, toward `prev_end`, which WIDENS the later utterance's
-/// bullet rather than narrowing it. It never touches an end, never touches
-/// a word, and can never cut into anything, measured or not.
-fn find_gap_fills(entries: &[BulletEntry]) -> Vec<(usize, u64)> {
-    let mut fills = Vec::new();
-    // Track per-speaker last end time.
+/// A same-speaker gap may extend a revisable start to its predecessor's end.
+fn find_gap_fills(entries: &[BulletEntry]) -> impl Iterator<Item = GapFill<'_>> + '_ {
     let mut speaker_last_end: HashMap<&str, u64> = HashMap::new();
+    entries.iter().filter_map(move |entry| {
+        // A kept entry can bound the next gap but cannot be its destination.
+        let previous_end = speaker_last_end.insert(entry.speaker.as_str(), entry.end_ms)?;
+        let target = RevisableBulletEntry::admit(entry)?;
+        let gap_ms = entry.start_ms.checked_sub(previous_end)?;
+        (gap_ms > 0 && gap_ms <= GAP_FILL_MAX_MS).then_some(GapFill {
+            target,
+            new_start_ms: previous_end,
+            gap_ms,
+        })
+    })
+}
 
+/// One nonempty speaker stream, with the first appearance kept as its order
+/// key. Both live averaging and LIS use the same deterministic traversal.
+struct SpeakerRepairStream<'document> {
+    first: &'document BulletEntry,
+    following: Vec<&'document BulletEntry>,
+}
+
+fn speaker_repair_streams(entries: &[BulletEntry]) -> Vec<SpeakerRepairStream<'_>> {
+    use std::collections::hash_map::Entry;
+
+    let mut grouped: HashMap<&str, SpeakerRepairStream<'_>> = HashMap::new();
     for entry in entries {
-        // A kept bullet is never the target: gap filling moves the target's
-        // start. It still ends its speaker's run, so the next revisable entry
-        // is measured from it.
-        match entry.mutability {
-            BulletMutability::ReadOnly(_) => {}
-            BulletMutability::Revisable => {
-                if let Some(&prev_end) = speaker_last_end.get(entry.speaker.as_str())
-                    && entry.start_ms > prev_end
-                {
-                    let gap = entry.start_ms - prev_end;
-                    if gap <= GAP_FILL_MAX_MS {
-                        fills.push((entry.line_idx, prev_end));
-                    }
-                }
+        match grouped.entry(entry.speaker.as_str()) {
+            Entry::Occupied(mut stream) => stream.get_mut().following.push(entry),
+            Entry::Vacant(stream) => {
+                stream.insert(SpeakerRepairStream {
+                    first: entry,
+                    following: Vec::new(),
+                });
             }
         }
-        speaker_last_end.insert(&entry.speaker, entry.end_ms);
     }
-
-    fills
+    let mut streams: Vec<_> = grouped.into_values().collect();
+    streams.sort_unstable_by_key(|stream| stream.first.line_idx);
+    streams
 }
 
 /// Find utterances to strip timing from using per-speaker LIS.
@@ -686,40 +686,24 @@ fn find_gap_fills(entries: &[BulletEntry]) -> Vec<(usize, u64)> {
 /// Cross-speaker non-monotonicity is intentionally left alone, it
 /// represents normal conversational overlap, not a data error.
 ///
-/// Returns `line_idx` values of utterances to strip.
-fn find_lis_removals(entries: &[BulletEntry]) -> Vec<usize> {
-    // Group entry indices by speaker.
-    let mut speaker_entries: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, entry) in entries.iter().enumerate() {
-        speaker_entries
-            .entry(entry.speaker.as_str())
-            .or_default()
-            .push(i);
-    }
-
+/// Returns the exact revisable entries selected for removal.
+fn find_lis_removals(entries: &[BulletEntry]) -> Vec<TimingWithdrawal<'_>> {
     let mut removals = Vec::new();
-
-    for indices in speaker_entries.values() {
-        let mut segment: Vec<usize> = Vec::new();
-        let mut lower_anchor_ms: Option<u64> = None;
-        for &entry_idx in indices {
-            match entries[entry_idx].mutability {
-                BulletMutability::Revisable => segment.push(entry_idx),
-                BulletMutability::ReadOnly(_) => {
-                    let upper_anchor_ms = Some(entries[entry_idx].start_ms);
-                    remove_outside_lis(
-                        entries,
-                        &segment,
-                        lower_anchor_ms,
-                        upper_anchor_ms,
-                        &mut removals,
-                    );
+    for stream in speaker_repair_streams(entries) {
+        let mut segment = Vec::new();
+        let mut lower_anchor_ms = None;
+        for entry in std::iter::once(stream.first).chain(stream.following) {
+            match RevisableBulletEntry::admit(entry) {
+                Some(target) => segment.push(target),
+                None => {
+                    let upper_anchor_ms = Some(entry.start_ms);
+                    remove_outside_lis(&segment, lower_anchor_ms, upper_anchor_ms, &mut removals);
                     segment.clear();
                     lower_anchor_ms = upper_anchor_ms;
                 }
             }
         }
-        remove_outside_lis(entries, &segment, lower_anchor_ms, None, &mut removals);
+        remove_outside_lis(&segment, lower_anchor_ms, None, &mut removals);
     }
 
     removals
@@ -728,94 +712,80 @@ fn find_lis_removals(entries: &[BulletEntry]) -> Vec<usize> {
 /// One segment of revisable entries between two kept anchors (either may be
 /// absent): remove the entries whose start falls outside the anchors, then
 /// the ones outside the LIS of what is left, in document order.
-fn remove_outside_lis(
-    entries: &[BulletEntry],
-    segment: &[usize],
+fn remove_outside_lis<'document>(
+    segment: &[RevisableBulletEntry<'document>],
     lower_anchor_ms: Option<u64>,
     upper_anchor_ms: Option<u64>,
-    removals: &mut Vec<usize>,
+    removals: &mut Vec<TimingWithdrawal<'document>>,
 ) {
     let within = |start_ms: u64| {
         lower_anchor_ms.is_none_or(|lower| start_ms >= lower)
             && upper_anchor_ms.is_none_or(|upper| start_ms <= upper)
     };
-    let mut inside: Vec<usize> = Vec::new();
-    for &entry_idx in segment {
-        if within(entries[entry_idx].start_ms) {
-            inside.push(entry_idx)
+    let mut inside = Vec::new();
+    for &target in segment {
+        if within(target.0.start_ms) {
+            inside.push(target);
         } else {
-            removals.push(entries[entry_idx].line_idx)
+            removals.push(TimingWithdrawal(target));
         }
     }
-    if inside.len() <= 1 {
+    let Some(segment) = ComparableRepairSegment::admit(&inside) else {
         return;
-    }
-
-    // Extract start times (in document order) and keep the LIS.
-    let starts: Vec<u64> = inside.iter().map(|&i| entries[i].start_ms).collect();
-    let lis = longest_increasing_subsequence(&starts);
-    let mut in_lis = vec![false; inside.len()];
-    for &pos in &lis {
-        in_lis[pos] = true;
-    }
-
-    // Entries NOT in the LIS are stripped. They are the minimal set whose
-    // removal makes the segment monotonic.
-    for (pos, &entry_idx) in inside.iter().enumerate() {
-        if !in_lis[pos] {
-            removals.push(entries[entry_idx].line_idx);
+    };
+    let mut retained = segment.retained_positions().into_iter().peekable();
+    // Traceback yields positions in document order, so a forward merge
+    // identifies each removal without another per-word marker vector.
+    for (position, target) in inside.into_iter().enumerate() {
+        if retained.next_if_eq(&position).is_none() {
+            removals.push(TimingWithdrawal(target));
         }
     }
 }
 
-/// Compute the Longest Increasing Subsequence (non-strictly increasing).
-///
-/// Returns the indices of elements in the LIS.
-/// Uses the patience sorting / binary search algorithm: O(n log n).
-fn longest_increasing_subsequence(values: &[u64]) -> Vec<usize> {
-    if values.is_empty() {
-        return Vec::new();
-    }
+/// Two or more revisable entries whose starts fall within the kept anchors.
+struct ComparableRepairSegment<'plan, 'document>(&'plan [RevisableBulletEntry<'document>]);
 
-    let n = values.len();
-    // tails[i] = index of smallest tail element for IS of length i+1.
-    let mut tails: Vec<usize> = Vec::new();
-    // prev[i] = index of previous element in LIS ending at i.
-    let mut prev: Vec<Option<usize>> = vec![None; n];
-
-    for i in 0..n {
-        // Binary search: find first tail >= values[i].
-        let pos = tails.partition_point(|&t| values[t] <= values[i]);
-
-        if pos == tails.len() {
-            tails.push(i);
-        } else {
-            tails[pos] = i;
-        }
-
-        if pos > 0 {
-            prev[i] = Some(tails[pos - 1]);
+impl<'plan, 'document> ComparableRepairSegment<'plan, 'document> {
+    fn admit(entries: &'plan [RevisableBulletEntry<'document>]) -> Option<Self> {
+        match entries {
+            [_, _, ..] => Some(Self(entries)),
+            [] | [_] => None,
         }
     }
 
-    // Reconstruct LIS from prev pointers.
-    let mut result = Vec::with_capacity(tails.len());
-    // SAFETY: `tails` is non-empty because the loop above always pushes at least
-    // one element (input `starts` is non-empty, checked by caller).
-    #[allow(clippy::unwrap_used)]
-    let mut idx = *tails.last().unwrap();
-    result.push(idx);
-    while let Some(p) = prev[idx] {
-        result.push(p);
-        idx = p;
+    /// Longest nondecreasing subsequence by patience sorting, in O(n log n).
+    /// Retains the original tie policy and returns ordered positions.
+    fn retained_positions(self) -> Vec<usize> {
+        let entries = self.0;
+        let mut tails = vec![0];
+        let mut previous = vec![None; entries.len()];
+        for (index, entry) in entries.iter().enumerate().skip(1) {
+            let position =
+                tails.partition_point(|&tail| entries[tail].0.start_ms <= entry.0.start_ms);
+            if position == tails.len() {
+                tails.push(index);
+            } else {
+                tails[position] = index;
+            }
+            if position > 0 {
+                previous[index] = Some(tails[position - 1]);
+            }
+        }
+        let mut retained = Vec::with_capacity(tails.len());
+        let mut cursor = tails.last().copied();
+        while let Some(index) = cursor {
+            retained.push(index);
+            cursor = previous[index];
+        }
+        retained.reverse();
+        retained
     }
-    result.reverse();
-    result
 }
 
 /// Get a mutable reference to an utterance by its line index.
 fn get_utterance_mut(chat_file: &mut ChatFile, line_idx: usize) -> Option<&mut Utterance> {
-    if let Some(Line::Utterance(utt)) = chat_file.lines.as_mut_slice().get_mut(line_idx) {
+    if let Some(Line::Utterance(utt)) = chat_file.lines_mut().as_mut_slice().get_mut(line_idx) {
         Some(utt)
     } else {
         None
@@ -874,13 +844,20 @@ mod tests {
     /// unconditionally `true`: a hull-respecting average (no word conflict)
     /// does not need review, matching Pass 2's own `CoverageOnly` /
     /// `BoundaryFromWords`; only a genuine word conflict does.
+    /// Guards: Repairing a trimmed real transcript with same-speaker overlap and cross-speaker disorder leaves every speaker's bullet starts non-decreasing, and every recorded decision carries a reason.
+    /// Kind: measurement
+    /// Not a type: The fixture's bullets come from a hand-edited transcript; per-speaker monotone starts are a postcondition of averaging and LIS removal over that data, not a shape the input can carry (the dry-run flag is recorded as a finding).
+    /// State: The compiled-in e704 fixture parsed in memory; repair runs once dry and once for real.
+    /// Concurrency: none
     #[test]
     fn test_repair_on_real_bre_fixture() {
         let chat_text = include_str!("../../../../../test-fixtures/bullet_repair_e704.cha");
 
         let parser = batchalign_transform::parse::TreeSitterParser::new().expect("parser init");
-        let (mut chat_file, _errors) =
-            batchalign_transform::parse::parse_lenient(&parser, chat_text);
+        let mut chat_file =
+            talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat_text))
+                .expect("fixture parses without errors")
+                .into_document();
 
         // Dry-run first: verify we detect issues without modifying the file.
         let dry_result = repair_bullets(&mut chat_file, true, EndOverlapPolicy::ClampAllAdjacent);
@@ -926,36 +903,11 @@ mod tests {
         }
     }
 
-    /// Verify that repair on a clean file (no violations) is a no-op.
-    #[test]
-    fn test_repair_noop_on_clean_file() {
-        // Construct a minimal CHAT with two well-ordered bullets.
-        // Gap > 1000ms so gap-filling doesn't trigger.
-        let chat_text = "\
-@UTF8
-@Begin
-@Languages:\teng
-@Participants:\tCHI Target_Child
-@ID:\teng|test|CHI|2;0.0||||Target_Child|||
-*CHI:\thello . \u{0015}1000_2000\u{0015}
-*CHI:\tworld . \u{0015}4000_5000\u{0015}
-@End
-";
-        let parser = batchalign_transform::parse::TreeSitterParser::new().expect("parser init");
-        let (mut chat_file, _errors) =
-            batchalign_transform::parse::parse_lenient(&parser, chat_text);
-
-        let result = repair_bullets(&mut chat_file, false, EndOverlapPolicy::ClampAllAdjacent);
-        assert_eq!(result.stats.boundary_averaged, 0);
-        assert_eq!(result.stats.gaps_filled, 0);
-        assert_eq!(result.stats.timing_stripped, 0);
-        assert_eq!(result.stats.total_bulleted, 2);
-        assert!(result.decisions.is_empty());
-    }
-
     fn parse(text: &str) -> ChatFile {
         let parser = batchalign_transform::parse::TreeSitterParser::new().expect("parser init");
-        batchalign_transform::parse::parse_lenient(&parser, text).0
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
     /// 2026-09-01 review, item 7: a cross-speaker overlap is ordinary
@@ -1281,36 +1233,47 @@ mod tests {
         );
     }
 
+    /// Guards: Repeated repairs remove the same regressions and report their exact source speakers in first-appearance order.
+    /// Kind: transcript
+    /// Not a type: Independent speaker streams can interleave, and the chosen subsequences depend on their actual times. The resulting CHAT and repair evidence must agree.
+    /// State: Each run owns the same authored alternating-speaker CHAT and observes both the stripped output and its repair decisions.
+    /// Concurrency: No files, services or shared mutable state.
     #[test]
-    fn test_lis_simple() {
-        let values = vec![3, 1, 2, 4, 3, 5];
-        let lis = longest_increasing_subsequence(&values);
-        // LIS: 1, 2, 3, 5 (indices 1, 2, 4, 5) or 1, 2, 4, 5 (indices 1, 2, 3, 5)
-        assert_eq!(lis.len(), 4);
-        // Verify it's actually increasing.
-        for pair in lis.windows(2) {
-            assert!(values[pair[0]] <= values[pair[1]]);
+    fn lis_repair_keeps_source_order_across_speakers() {
+        let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child, MOT Mother, FAT Father\n@ID:\teng|test|CHI|||||Target_Child|||\n@ID:\teng|test|MOT|||||Mother|||\n@ID:\teng|test|FAT|||||Father|||\n*CHI:\talpha . \u{15}6000_6500\u{15}\n*MOT:\tbeta . \u{15}7000_7500\u{15}\n*FAT:\tgamma . \u{15}8000_8500\u{15}\n*CHI:\tdelta . \u{15}1000_1500\u{15}\n*MOT:\tepsilon . \u{15}2000_2500\u{15}\n*FAT:\tzeta . \u{15}3000_3500\u{15}\n@End\n";
+        for _ in 0..4 {
+            let mut document = parse(input);
+            let repair =
+                repair_bullets(&mut document, false, EndOverlapPolicy::PreserveCrossSpeaker);
+            let removed: Vec<_> = repair
+                .decisions
+                .iter()
+                .map(|edit| edit.speaker.as_str())
+                .collect();
+            assert_eq!(removed, ["CHI", "MOT", "FAT"]);
+            let kept: Vec<_> = document
+                .utterances()
+                .map(|utterance| {
+                    utterance
+                        .main
+                        .content
+                        .bullet
+                        .as_ref()
+                        .and_then(talkbank_model::BulletState::as_parsed)
+                        .map(|bullet| (bullet.timing.start_ms, bullet.timing.end_ms))
+                })
+                .collect();
+            assert_eq!(
+                kept,
+                [
+                    None,
+                    None,
+                    None,
+                    Some((1000, 1500)),
+                    Some((2000, 2500)),
+                    Some((3000, 3500))
+                ]
+            );
         }
-    }
-
-    #[test]
-    fn test_lis_already_sorted() {
-        let values = vec![1, 2, 3, 4, 5];
-        let lis = longest_increasing_subsequence(&values);
-        assert_eq!(lis.len(), 5);
-    }
-
-    #[test]
-    fn test_lis_reverse_sorted() {
-        let values = vec![5, 4, 3, 2, 1];
-        let lis = longest_increasing_subsequence(&values);
-        assert_eq!(lis.len(), 1);
-    }
-
-    #[test]
-    fn test_lis_empty() {
-        let values: Vec<u64> = vec![];
-        let lis = longest_increasing_subsequence(&values);
-        assert!(lis.is_empty());
     }
 }

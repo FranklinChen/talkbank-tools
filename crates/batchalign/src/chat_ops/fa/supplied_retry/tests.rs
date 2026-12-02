@@ -19,11 +19,18 @@ fn timing(start: u64, end: u64) -> Option<WordTiming> {
     )
 }
 
+/// Guards: When the primary alignment timed `yes` inside its supplied bullet and placed `okay` outside it, the retry requests the whole utterance window, fills only `okay` from its answer, and leaves the primary `yes` timing in place.
+/// Kind: policy
+/// Not a type: The session typestate fixes the order (impose, retry, finalize), but which words a retry answer may fill and that a primary in-window timing outranks the retry's is a precedence rule over timing values.
+/// State: none
+/// Concurrency: none
 #[test]
 fn exact_source_retry_recovers_missing_word_without_overwriting_primary() {
     let mut chat = TreeSitterParser::new().unwrap().parse_chat_file(
         "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n@ID:\teng|test|SPK|||||Speaker|||\n@Media:\tsample, audio\n*SPK:\tyes okay . \u{15}100_200\u{15}\n@End\n"
-    ).expect_built();
+    )
+        .expect_error_free()
+        .into_document();
     let authority = MainBulletAuthority::bind(MainBulletPolicy::KeepGiven, &chat).unwrap();
     let recording = Recording::of_duration(Ms(400)).unwrap();
     let sources = authority.supplied_retry_sources(&chat, &recording).unwrap();
@@ -113,7 +120,9 @@ fn projected(
 ) -> (ChatFile, FaApplied, SuppliedRetrySources) {
     let mut chat = TreeSitterParser::new().unwrap().parse_chat_file(&format!(
         "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n@ID:\teng|test|SPK|||||Speaker|||\n@Media:\tsample, audio\n*SPK:\t{main} . \u{15}100_200\u{15}\n@End\n"
-    )).expect_built();
+    ))
+        .expect_error_free()
+        .into_document();
     let authority = MainBulletAuthority::bind(MainBulletPolicy::KeepGiven, &chat).unwrap();
     let sources = authority
         .supplied_retry_sources(&chat, &Recording::of_duration(Ms(400)).unwrap())
@@ -158,11 +167,18 @@ fn spans(chat: &ChatFile) -> Vec<Option<TimeSpan>> {
     spans
 }
 
+/// Guards: A retry source computed from a different two-utterance transcript names utterance 1, which the working one-utterance transcript lacks, and the session refuses it as RetrySourceMissing before any retry runs.
+/// Kind: boundary
+/// Not a type: Retry sources carry plain utterance indices and are not tied to the document they were computed from; a source set branded with its document would make this refusal and its error variant unnecessary, and that type is recorded as owed.
+/// State: none
+/// Concurrency: none
 #[test]
 fn retry_session_refuses_a_source_missing_from_the_working_document() {
     let other = TreeSitterParser::new().unwrap().parse_chat_file(
         "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n@ID:\teng|test|SPK|||||Speaker|||\n@Media:\tsample, audio\n*SPK:\tyes . \u{15}100_200\u{15}\n*SPK:\tno . \u{15}200_300\u{15}\n@End\n"
-    ).expect_built();
+    )
+        .expect_error_free()
+        .into_document();
     let sources = MainBulletAuthority::bind(MainBulletPolicy::KeepGiven, &other)
         .unwrap()
         .supplied_retry_sources(&other, &Recording::of_duration(Ms(400)).unwrap())
@@ -184,11 +200,18 @@ fn retry_session_refuses_a_source_missing_from_the_working_document() {
     ));
 }
 
+/// Guards: After the first of two retries completes, the working transcript still shows only the primary timing for that utterance; both answers are written together once the last retry resolves, and the finalized bullets are monotone.
+/// Kind: measurement
+/// Not a type: The pending and complete steps are typed, but when held answers reach the transcript is an ordering of effects on one mutable document that the step types do not expose.
+/// State: none
+/// Concurrency: none
 #[test]
 fn all_retry_answers_are_retained_before_any_retry_is_applied() {
     let mut chat = TreeSitterParser::new().unwrap().parse_chat_file(
         "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n@ID:\teng|test|SPK|||||Speaker|||\n@Media:\tsample, audio\n*SPK:\tyes okay . \u{15}100_200\u{15}\n*SPK:\twell done . \u{15}200_300\u{15}\n@End\n"
-    ).expect_built();
+    )
+        .expect_error_free()
+        .into_document();
     let authority = MainBulletAuthority::bind(MainBulletPolicy::KeepGiven, &chat).unwrap();
     let recording = Recording::of_duration(Ms(400)).unwrap();
     let sources = authority.supplied_retry_sources(&chat, &recording).unwrap();

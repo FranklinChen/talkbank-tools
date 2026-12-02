@@ -88,7 +88,22 @@ struct NamedStructInfo {
 /// Dropped on 2026-11-12: `JobFilesystemConfig`, under the threshold once a
 /// job's inputs moved into its lifecycle (`JobLifecycle`), where an active
 /// job holds admitted inputs and a finished one holds them as stored.
+///
+/// Dropped on 2026-12-01: `FaGroupingInput`, `FaResult` and `FaParams`, all
+/// under the threshold once submitted word timing, reuse and the durable
+/// writer became their own consuming states.
 const WIDE_STRUCT_ALLOWANCES: &[WideStructAllowance] = &[
+    WideStructAllowance {
+        path: "crates/batchalign/src/fa/raw_evidence.rs",
+        struct_name: "FaRawEvidence",
+        max_fields: 10,
+        max_bool_fields: 0,
+        disposition: WideStructDisposition::RefactorTarget,
+        reason: "persisted raw worker reply with the request facts that admit it; the decoded \
+                 terminal offset is the tenth field. The requested engine, effective engine and \
+                 fallback reason are one fact (primary, or fallback with its constraint) held as \
+                 three fields; fold them into one route value when the cache schema next changes",
+    },
     WideStructAllowance {
         path: "crates/batchalign/src/host_memory.rs",
         struct_name: "HostMemorySnapshot",
@@ -103,28 +118,6 @@ const WIDE_STRUCT_ALLOWANCES: &[WideStructAllowance] = &[
                  from the coordinator rather than this projection",
     },
     WideStructAllowance {
-        path: "crates/batchalign/src/fa/mod.rs",
-        struct_name: "FaGroupingInput",
-        max_fields: 10,
-        max_bool_fields: 0,
-        disposition: WideStructDisposition::RefactorTarget,
-        reason: "private consuming source-preparation phase; retained recovery observations \
-                 add one immutable source-bound evidence channel, not a policy flag; bind the \
-                 document, admission, anchors and recovery slice into one admitted source owner \
-                 before changing this phase again",
-    },
-    WideStructAllowance {
-        path: "crates/batchalign/src/types/results.rs",
-        struct_name: "FaResult",
-        max_fields: 11,
-        max_bool_fields: 0,
-        disposition: WideStructDisposition::RealAggregate,
-        reason: "one typed CHAT output with independent grouping, policy, decision, fallback \
-                 and recovery evidence; the output parameter records draft/reconciled state, \
-                 retained UTR passes share immutable observations through Arc, and supplied \
-                 retries retain actual terminal observations rather than another execution plan",
-    },
-    WideStructAllowance {
         path: "crates/batchalign/src/cli/eval_cmd/utr_alignment.rs",
         struct_name: "UtrAlignmentReport",
         max_fields: 10,
@@ -134,17 +127,6 @@ const WIDE_STRUCT_ALLOWANCES: &[WideStructAllowance] = &[
                  and prepared tokens; fingerprints, source-name provenance and match policies \
                  describe distinct evidence, while SerializedUtrAlignmentReport owns the \
                  transition to complete bytes before any publication",
-    },
-    WideStructAllowance {
-        path: "crates/batchalign/src/types/params.rs",
-        struct_name: "FaParams",
-        max_fields: 10,
-        max_bool_fields: 1,
-        disposition: WideStructDisposition::RealAggregate,
-        reason: "one run's independent FA policies; Whisper text shaping must remain \
-                 independent of output gap healing, while word-end policy and window size \
-                 are derived from the engine rather than stored as disagreeing fields; \
-                 AdmittedFaParams separately binds these parameters to checked languages",
     },
     WideStructAllowance {
         path: "crates/batchalign/src/revai/evidence_cache/inspection.rs",

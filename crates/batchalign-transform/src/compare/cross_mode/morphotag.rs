@@ -321,14 +321,8 @@ fn morph_tokens(
                 let mut dependencies = BTreeMap::new();
                 if let Some(gra) = utterance.gra_tier() {
                     for relation in gra.relations() {
-                        let index = relation
-                            .index_as_semantic()
-                            .map_err(|_| {
-                                binding_failure(side, "invalid admitted dependency index")
-                            })?
-                            .to_chunk_index()
-                            .as_usize();
-                        let head = match relation.head_ref() {
+                        let index = relation.index().to_chunk_index().as_usize();
+                        let head = match relation.head() {
                             GraHeadRef::Root => HeadIdentity::Root,
                             GraHeadRef::Word(index) => addresses
                                 .get(index.to_chunk_index().as_usize())
@@ -342,7 +336,7 @@ fn morph_tokens(
                                 index,
                                 Dependency {
                                     head,
-                                    relation: relation.relation.as_str().to_string(),
+                                    relation: relation.relation().as_str().to_string(),
                                 },
                             )
                             .is_some()
@@ -377,7 +371,11 @@ fn morph_tokens(
                         let analysis = ChunkAnalysis {
                             lemma: word.lemma.as_str().to_string(),
                             pos: word.pos.as_str().to_string(),
-                            features: word.features.iter().map(ToString::to_string).collect(),
+                            features: word
+                                .features
+                                .iter()
+                                .map(|feature| feature.to_string())
+                                .collect(),
                         };
                         match &mut items[*item] {
                             TokenAnnotation::MorphologyOnly(chunks) => chunks.push(analysis),

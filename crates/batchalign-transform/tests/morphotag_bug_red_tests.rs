@@ -32,8 +32,11 @@
 //! `inject_results`. Both are larger work items deferred to the
 //! architectural review's bug-ledger phase.
 //!
-//! BUG-011 (mor/gra count mismatch) is the same architectural class
-//! and faces the same reproducer issue, see the test stub below.
+//! BUG-011 (mor/gra count mismatch) is the same architectural class.
+//! Its two ignored fixtures only counted chunks in output that was
+//! already wrong; they were removed. Injection now refuses a `%gra`
+//! that is not one relation per `%mor` chunk plus the terminator, as
+//! `MisalignmentClass::MorGraCountMismatch`, instead of writing it.
 
 // Integration tests are exempt from the crate's deny-level panic lints,
 // matching the src/lib.rs `#![cfg_attr(test, allow(...))]` pattern.
@@ -50,7 +53,6 @@ use batchalign_transform::morphosyntax::{
     MappingContext, MultilingualPolicy, UdId, UdPunctable, UdSentence, UdWord, UdWordAnalysis,
     UniversalPos, collect_payloads, declared_languages, map_ud_sentence,
 };
-use talkbank_model::ParseValidateOptions;
 use talkbank_model::model::LanguageCode;
 use talkbank_parser::TreeSitterParser;
 use talkbank_parser_tests::test_error::ParseProductTestExt;
@@ -72,7 +74,7 @@ fn parse_strict_file(
         ))
         .into());
     }
-    Ok(product.expect_built())
+    Ok(product.expect_error_free().into_document())
 }
 
 /// Helper: parse a one-utterance CHAT fragment using the canonical
@@ -233,218 +235,6 @@ fn bug_009_level_pitch_separator_in_long_utterance_with_bullet_must_not_leak() -
         );
     }
     Ok(())
-}
-
-// =====================================================================
-// BUG-011: `%mor`/`%gra` count alignment broken: the morphotag
-//            pipeline emits two independent counts.
-//
-// Evidence: 6 of the 4,592 files pushed during the 2026-05-01 morphotag
-// rerun produce E720 ("Mor-Gra count mismatch") under
-// `chatter validate <corpus-root>`. Triggering inputs involve complex
-// code-switching and untranscribed contexts. See
-// `spec/errors/E720_auto.md` for the validator's contract.
-//
-// Contract under test: for any input that parses + injects without a
-// hard error, the resulting `%mor` chunk count MUST equal the
-// resulting `%gra` relation count, per the alignment rule
-// `%gra` aligns 1-to-1 with `%mor` chunks (not items, clitics in
-// `%mor` produce additional chunks).
-//
-// Root-cause class: same as BUG-009, independent string-hacking paths
-// for `%mor` and `%gra` assembly instead of a single typed pipeline
-// where chunk-count is an invariant of the type system.
-//
-// Test status: this contract would ideally be exercised end-to-end
-// through a real Stanza inference run, which is not available in the
-// `talkbank-transform` test harness (Stanza lives in the batchalign
-// crates and the worker process). A reproducer fixture from one of
-// the 6 affected files needs to be extracted into the test harness
-// before this test can be written without invoking the network/
-// Python pipeline.
-//
-// Rather than write a hollow assertion that can't fail today, the
-// test below is `#[ignore]`'d with an explanatory message. The
-// ignore-with-message pattern is the project's standard for
-// "not_implemented spec" gates (see `talkbank-tools/AGENTS.md` §
-// "Known Testing Gaps").
-// =====================================================================
-
-/// RED reproducer (level 1, broadest): morphotag pipeline must keep
-/// `%mor` chunk count == `%gra` relation count.
-///
-/// Empirical fixture: the pre-patch state of utterance line 543 in
-/// `aphasia-data/Spanish/NonProtocol/PerLA/Fluent/104-JCM1.cha`,
-/// reproduced verbatim by re-running the live morphotag pipeline on
-/// the file as it stood at commit `e17dc07`. The pipeline output is
-/// byte-identical across runs (deterministic under the current
-/// architecture).
-///
-/// What's wrong in the pipeline output (verbatim):
-///
-/// ```text
-/// *PAR: la meua dona↑@s (...) éramos xxx [=! looks at MUJ] .
-/// %mor: det|el-Fem-Def-Art-Sing det|meu-Fem-Def-Art noun|do-Fin-Imp-S~intj|na noun|éram .
-/// %gra: 1|3|DET 2|3|DET 3|0|ROOT 4|3|PUNCT 5|3|PUNCT
-/// ```
-///
-/// `%mor` has 6 alignable chunks (the MWT host
-/// `noun|do-Fin-Imp-S~intj|na` produces 2 chunks):
-///
-/// 1. `det|el-Fem-Def-Art-Sing`
-/// 2. `det|meu-Fem-Def-Art`
-/// 3. `noun|do-Fin-Imp-S` (MWT chunk 1)
-/// 4. `intj|na` (MWT chunk 2)
-/// 5. `noun|éram`
-/// 6. `.` (terminator)
-///
-/// `%gra` has 5 relations, the terminator's PUNCT relation was dropped
-/// and a spurious second PUNCT was attached to `noun|éram` instead.
-///
-/// The corpus maintainer subsequently patched the data (commit
-/// `9169e51`) to remove `↑` from the main tier and delete the `%gra`
-/// line, hiding the symptom. That data edit violates the workspace
-/// "Always Fix Root Causes, Never Symptoms" rule and is preserved here
-/// as the source of the evidence; the upstream commit is already
-/// published on `origin/main` for aphasia-data and cannot be cleanly
-/// undone.
-///
-/// Today's behavior: `align_mor_to_gra` returns a `GraAlignment` with
-/// E720 (`MorGraCountMismatch`). After the pipeline fix, regenerated
-/// `%mor` and `%gra` will align 1:1 and this test passes.
-#[test]
-#[ignore = "historical bad-output fixture only; current executable contract lives in inject::tests::inject_morphosyntax_gra_count_mismatch_returns_err, which rejects misaligned %mor/%gra instead of silently emitting them"]
-fn bug_dona_at_s_mwt_terminator_gra_alignment_must_hold() -> TestResult {
-    // Verbatim pre-patch pipeline output. The headers are minimized
-    // around the affected utterance so the test fixture is self-
-    // contained; the utterance itself is byte-faithful to commit
-    // `e17dc07` line 543 (and to a 2026-05-01 fresh morphotag run on
-    // the same input).
-    let chat = "@UTF8\n\
-                @Begin\n\
-                @Languages:\tcat, spa\n\
-                @Participants:\tPAR JCM Participant\n\
-                @ID:\tspa|PerLA|PAR|71;00.00|male|FluentAphasia||Participant|Secundary||\n\
-                *PAR:\tla meua dona\u{2191}@s (...) éramos xxx [=! looks at MUJ] .\n\
-                %mor:\tdet|el-Fem-Def-Art-Sing det|meu-Fem-Def-Art noun|do-Fin-Imp-S~intj|na noun|éram .\n\
-                %gra:\t1|3|DET 2|3|DET 3|0|ROOT 4|3|PUNCT 5|3|PUNCT\n\
-                @End\n";
-
-    let parser = TreeSitterParser::new()?;
-    let chat_file = parse_strict_file(&parser, chat)?;
-
-    let mut checked_utterances = 0;
-    for utt in chat_file.utterances() {
-        let Some(mor) = utt.mor_tier() else { continue };
-        let Some(gra) = utt.gra_tier() else { continue };
-        checked_utterances += 1;
-
-        let mor_chunk_count = mor.count_chunks();
-        let gra_relation_count = gra.len();
-
-        assert_eq!(
-            mor_chunk_count, gra_relation_count,
-            "BUG dona@s+MWT: morphotag pipeline produced %mor with \
-             {mor_chunk_count} chunks but %gra with {gra_relation_count} \
-             relations. The two counts must be equal, every %mor chunk \
-             (including MWT children and terminator) needs a paired \
-             %gra entry. Fixture from \
-             aphasia-data/Spanish/NonProtocol/PerLA/Fluent/104-JCM1.cha:543 \
-             at commit e17dc07 (pre-patch); reproduced verbatim by \
-             a fresh morphotag run on 2026-05-01."
-        );
-    }
-
-    assert!(
-        checked_utterances >= 1,
-        "fixture must contain at least one utterance with both %mor and \
-         %gra tiers; the test setup is broken if this fires"
-    );
-    Ok(())
-}
-
-/// RED reproducer (level 2, narrower): the morphotag pipeline drops
-/// the terminator's `%gra` entry specifically.
-///
-/// Same fixture as the level-1 test, but a more precise assertion:
-/// the LAST `%mor` chunk in the dona↑@s utterance is the terminator
-/// `.`. The pipeline produces a `%gra` tier with one fewer entry than
-/// `%mor` chunks; this test pins WHICH chunk is missing, the
-/// terminator.
-///
-/// Captured output:
-///
-/// ```text
-/// %mor: det|el-... det|meu-... noun|do-Fin-Imp-S~intj|na noun|éram .
-///         (chunks 1, 2, 3+4 MWT, 5, 6=terminator)
-/// %gra: 1|3|DET 2|3|DET 3|0|ROOT 4|3|PUNCT 5|3|PUNCT
-///         (entries for indices 1-5; chunk 6 has no entry)
-/// ```
-///
-/// Hypothesis under test (level-2 narrowing): `build_gra_and_validate`
-/// completes with consistent (`mors_len` + 1, `gras_len` + 1) under
-/// `AppendTrailingPunct`, but the terminator chunk reaches the
-/// `MorTier` via a different path that doesn't append a matching
-/// `%gra` entry. The post-Stanza injection layer or the tier-
-/// serialization step emits the terminator into `%mor` without a
-/// paired `%gra` write.
-///
-/// Today: the assertion `gra entry exists at terminator's chunk index`
-/// fails because the terminator's chunk index is 6 but `%gra` only has
-/// 5 entries. After the bug is fixed, the pipeline emits a 6th
-/// `%gra` entry (some `N|root|PUNCT` form) and this passes.
-#[test]
-#[ignore = "historical bad-output fixture only; current executable contract lives in inject::tests::inject_morphosyntax_gra_count_mismatch_returns_err, which rejects misaligned %mor/%gra instead of silently emitting them"]
-fn bug_dona_at_s_terminator_chunk_must_have_gra_entry() -> TestResult {
-    let chat = "@UTF8\n\
-                @Begin\n\
-                @Languages:\tcat, spa\n\
-                @Participants:\tPAR JCM Participant\n\
-                @ID:\tspa|PerLA|PAR|71;00.00|male|FluentAphasia||Participant|Secundary||\n\
-                *PAR:\tla meua dona\u{2191}@s (...) éramos xxx [=! looks at MUJ] .\n\
-                %mor:\tdet|el-Fem-Def-Art-Sing det|meu-Fem-Def-Art noun|do-Fin-Imp-S~intj|na noun|éram .\n\
-                %gra:\t1|3|DET 2|3|DET 3|0|ROOT 4|3|PUNCT 5|3|PUNCT\n\
-                @End\n";
-
-    let parser = TreeSitterParser::new()?;
-    let chat_file = parse_strict_file(&parser, chat)?;
-
-    for utt in chat_file.utterances() {
-        let Some(mor) = utt.mor_tier() else { continue };
-        let Some(gra) = utt.gra_tier() else { continue };
-
-        let chunk_count = mor.count_chunks();
-        let terminator_chunk_index = chunk_count; // 1-based; last chunk is the terminator slot
-        let max_gra_index = gra.relations().iter().map(|r| r.index).max().unwrap_or(0);
-
-        assert!(
-            max_gra_index >= terminator_chunk_index,
-            "BUG dona@s+MWT (level 2): terminator chunk at index \
-             {terminator_chunk_index} has no %gra entry. \
-             Highest %gra index present: {max_gra_index}. The \
-             terminator is in %mor (chunk count = {chunk_count}) but \
-             the pipeline never emitted its paired %gra relation. \
-             Hypothesis: the MorTier serializer appends the terminator \
-             chunk after build_gra_and_validate runs, with no matching \
-             gra append at the same seam."
-        );
-    }
-    Ok(())
-}
-
-/// Forward-regression placeholder kept for the original BUG-011 entry
-/// point (the 2026-05-01 session-handoff bug ledger). Once the level-1
-/// and level-2 tests above go GREEN, broader BUG-011 instances from
-/// the other 5 affected files in the rerun should be added as further
-/// fixtures.
-#[test]
-#[ignore = "BUG-011 broader gate, landed dona↑@s+MWT instance as \
-            bug_dona_at_s_mwt_terminator_gra_alignment_must_hold + \
-            bug_dona_at_s_terminator_chunk_must_have_gra_entry; the \
-            other 5 affected files from the 2026-05-01 rerun still need \
-            fixtures extracted before this becomes a hard gate."]
-fn bug_011_mor_gra_chunk_counts_must_match() {
-    let _ = ParseValidateOptions::default();
 }
 
 // =====================================================================
@@ -703,17 +493,21 @@ fn a_code_switch_span_reaches_the_stanza_payload_as_its_own_language() -> TestRe
 
 /// A missing or extra utterance response is a broken worker batch, not a
 /// per-token linguistic disagreement. Reject it before touching CHAT.
+/// Guards: A worker batch answering one payload with zero or two utterance responses is refused as a whole and the transcript text is left byte-for-byte as it was.
+/// Kind: boundary
+/// Not a type: The response count comes from the worker process over the wire, so a mismatch is outside bytes that must be refused at decode; pairing payloads with responses into one admitted batch type would move this check, not remove it.
+/// State: none
+/// Concurrency: none
 #[test]
 fn injection_rejects_response_cardinality_without_mutating_chat() -> TestResult {
     use batchalign_transform::morphosyntax::{
         MwtDict, TokenizationMode, UdResponse, inject_results,
     };
-    use batchalign_transform::serialize::to_chat_string;
     let parser = TreeSitterParser::new()?;
     let language = LanguageCode::new("eng")?;
     for count in [0, 2] {
         let mut chat = parse_one_utterance("hello .")?;
-        let before = to_chat_string(&chat);
+        let before = chat.unvalidated_text().into_unvalidated_string();
         let languages =
             declared_languages(&chat, &language).expect("admitted fixture language context");
         let items = collect_payloads(
@@ -742,7 +536,11 @@ fn injection_rejects_response_cardinality_without_mutating_chat() -> TestResult 
             outcome.is_err(),
             "one payload and {count} responses must not succeed"
         );
-        assert_eq!(to_chat_string(&chat), before, "rejected batch mutated CHAT");
+        assert_eq!(
+            chat.unvalidated_text().into_unvalidated_string(),
+            before,
+            "rejected batch mutated CHAT"
+        );
     }
     Ok(())
 }
@@ -750,6 +548,11 @@ fn injection_rejects_response_cardinality_without_mutating_chat() -> TestResult 
 /// Payloads injected into a file other than the one they were collected from
 /// name stale positions; injection must return an error rather than panic,
 /// even when Stanza returns no sentences.
+/// Guards: Payloads collected from a transcript whose utterance was later removed are refused with an error instead of a panic, and the transcript is not changed.
+/// Kind: boundary
+/// Not a type: Collected payloads name positions as plain indices into a document that remains freely mutable; the type that would remove this test (a payload batch that borrows or is stamped with the document it came from) is recorded as owed, and until it lands the refusal is the only guard.
+/// State: none
+/// Concurrency: none
 #[test]
 fn injection_rejects_stale_position_without_panicking() -> TestResult {
     use batchalign_transform::morphosyntax::{
@@ -769,9 +572,9 @@ fn injection_rejects_stale_position_without_panicking() -> TestResult {
     .batch_items;
     // The file changes after collection: its one utterance is gone, so the
     // collected position names a header or the end.
-    chat.lines
+    chat.lines_mut()
         .retain(|line| !matches!(line, talkbank_model::Line::Utterance(_)));
-    let before = batchalign_transform::serialize::to_chat_string(&chat);
+    let before = chat.unvalidated_text().into_unvalidated_string();
     let result = inject_results(
         &parser,
         &mut chat,
@@ -784,9 +587,6 @@ fn injection_rejects_stale_position_without_panicking() -> TestResult {
         &MwtDict::default(),
     );
     assert!(result.is_err());
-    assert_eq!(
-        batchalign_transform::serialize::to_chat_string(&chat),
-        before
-    );
+    assert_eq!(chat.unvalidated_text().into_unvalidated_string(), before);
     Ok(())
 }

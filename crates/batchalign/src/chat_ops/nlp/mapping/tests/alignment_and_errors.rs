@@ -1,4 +1,4 @@
-//! MWT GRA alignment cases (per-component, dont contraction) and structural-error paths (apostrophe fallback, empty stem, unmapped head, no-root parse).
+//! MWT GRA alignment cases (dont contraction) and structural-error paths (apostrophe fallback, empty stem, unmapped head, no-root parse).
 
 #![allow(unused_imports, dead_code)]
 
@@ -10,94 +10,6 @@ use crate::chat_ops::nlp::{UdId, UdPunctable, UdSentence, UdWord, UniversalPos};
 use crate::chat_ops::nlp::{clean_lemma, map_ud_word};
 use talkbank_model::model::GrammaticalRelation;
 use talkbank_model::model::dependent_tier::mor::Mor;
-
-#[test]
-fn test_mwt_gra_per_component_alignment() {
-    let sentence = UdSentence {
-        words: vec![
-            // Range entry for the MWT "it's"
-            UdWord::try_from(UdWordAnalysis {
-                id: UdId::Range(1, 2),
-                text: "it's".into(),
-                lemma: "it's".into(),
-                upos: UdPunctable::Punct("X".into()),
-                xpos: None,
-                feats: None,
-                head: 0,
-                deprel: "dep".into(),
-                deps: None,
-                misc: None,
-            })
-            .expect("test analysis carries no padding feature"),
-            // Component 1: "it"
-            UdWord::try_from(UdWordAnalysis {
-                id: UdId::Single(1),
-                text: "it".into(),
-                lemma: "it".into(),
-                upos: UdPunctable::Value(UniversalPos::Pron),
-                xpos: Some("PRP".into()),
-                feats: Some("Case=Nom|Gender=Neut|Number=Sing|Person=3|PronType=Prs".into()),
-                head: 3,
-                deprel: "nsubj".into(),
-                deps: None,
-                misc: None,
-            })
-            .expect("test analysis carries no padding feature"),
-            // Component 2: "'s"
-            UdWord::try_from(UdWordAnalysis {
-                id: UdId::Single(2),
-                text: "'s".into(),
-                lemma: "be".into(),
-                upos: UdPunctable::Value(UniversalPos::Aux),
-                xpos: Some("VBZ".into()),
-                feats: Some("Mood=Ind|Number=Sing|Person=3|Tense=Pres|VerbForm=Fin".into()),
-                head: 0,
-                deprel: "root".into(),
-                deps: None,
-                misc: None,
-            })
-            .expect("test analysis carries no padding feature"),
-            // Regular word: "just"
-            UdWord::try_from(UdWordAnalysis {
-                id: UdId::Single(3),
-                text: "just".into(),
-                lemma: "just".into(),
-                upos: UdPunctable::Value(UniversalPos::Adv),
-                xpos: Some("RB".into()),
-                feats: None,
-                head: 2,
-                deprel: "advmod".into(),
-                deps: None,
-                misc: None,
-            })
-            .expect("test analysis carries no padding feature"),
-        ],
-    };
-
-    let ctx = MappingContext {
-        lang: talkbank_model::model::LanguageCode::new("eng").expect("valid test language code"),
-    };
-    let (mors, gras) = map_ud_sentence(&sentence, &ctx).unwrap();
-
-    // MOR: clitic group (it~be) + just = 2 items, 3 chunks
-    assert_eq!(mors.len(), 2, "Expected 2 MOR items (clitic group + adv)");
-    let total_chunks: usize = mors.iter().map(|m| m.count_chunks()).sum();
-    assert_eq!(total_chunks, 3, "Expected 3 MOR chunks (it + 's + just)");
-
-    // GRA: 3 chunks + 1 terminator = 4 relations
-    assert_eq!(
-        gras.len(),
-        4,
-        "Expected 4 GRA entries (3 chunks + terminator PUNCT), got {gras:?}"
-    );
-
-    // Verify per-component indexing: chunk 1 = it, chunk 2 = 's, chunk 3 = just, chunk 4 = terminator
-    assert_eq!(gras[0].index, 1);
-    assert_eq!(gras[1].index, 2);
-    assert_eq!(gras[2].index, 3);
-    assert_eq!(gras[3].index, 4);
-    assert_eq!(gras[3].relation.as_str(), "PUNCT");
-}
 
 #[test]
 fn test_mwt_gra_dont_contraction() {
@@ -230,36 +142,6 @@ fn test_map_ud_word_apostrophe_no_empty_stem() {
     assert!(!out.ends_with('|'), "Empty stem produces E342: got {out:?}");
     // Should produce "punct|'": apostrophe preserved as stem
     assert_eq!(out, "punct|'", "Expected punct|' not punct|");
-}
-
-#[test]
-fn test_map_ud_word_rejects_empty_stem() {
-    // If clean_lemma and sanitize_mor_text both produce an empty string,
-    // map_ud_word must return Err(EmptyStem), not silently pass.
-    let ctx = MappingContext {
-        lang: talkbank_model::model::LanguageCode::new("en").expect("valid test language code"),
-    };
-    // Craft a UD word whose lemma sanitizes to empty (all reserved chars).
-    let ud = UdWord::try_from(UdWordAnalysis {
-        id: UdId::Single(1),
-        text: "|||".to_string(),
-        lemma: "|||".to_string(), // clean_lemma preserves; sanitize strips '|' → "___" → non-empty
-        upos: UdPunctable::Value(UniversalPos::Noun),
-        xpos: None,
-        feats: None,
-        head: 0,
-        deprel: "root".to_string(),
-        deps: None,
-        misc: None,
-    })
-    .expect("test analysis carries no padding feature");
-    // sanitize_mor_text replaces reserved chars, so this won't actually be empty.
-    // Verify it succeeds (non-empty stem after sanitization).
-    let result = map_ud_word(&ud, &ctx);
-    assert!(
-        result.is_ok(),
-        "Reserved chars should be sanitized, not empty: {result:?}"
-    );
 }
 
 #[test]

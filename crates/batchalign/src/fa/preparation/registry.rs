@@ -3,7 +3,7 @@
 //! A published reference is reusable evidence, never an execution permit.
 //! The registry alone owns materialized inputs, then consumes them at freeze.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 
 use super::{FaResourceConstraintV2, RequestScope, ResourceProbeOutcome};
@@ -20,19 +20,13 @@ impl PreparationWorkPermit {
     }
 }
 
-/// Read-only identity of one completed preparation; copying this reference
-/// never copies its artifacts or grants another materialization capability.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct PreparedInputRef(uuid::Uuid);
+/// Issued only after this scope has a reusable preparation outcome.
+/// Actual dispatch authority comes from the ledger's primary scopes.
+pub(super) struct PreparationAdmitted(());
 
 enum PreparationRecord<P> {
-    Claimed {
-        attempt: uuid::Uuid,
-    },
-    Ready {
-        reference: PreparedInputRef,
-        prepared: P,
-    },
+    Claimed { attempt: uuid::Uuid },
+    Ready(P),
     Refused(FaResourceConstraintV2),
 }
 
@@ -59,12 +53,12 @@ impl<P> PreparationRegistry<P> {
         &mut self,
         scope: RequestScope,
         work: impl FnOnce(PreparationWorkPermit) -> F,
-    ) -> Result<ResourceProbeOutcome<PreparedInputRef>, PreparationRegistryError<E>> {
+    ) -> Result<ResourceProbeOutcome<PreparationAdmitted>, PreparationRegistryError<E>> {
         use std::collections::hash_map::Entry;
         match self.entries.entry(scope) {
             Entry::Occupied(entry) => match entry.get() {
-                PreparationRecord::Ready { reference, .. } => {
-                    Ok(ResourceProbeOutcome::Prepared(*reference))
+                PreparationRecord::Ready(_) => {
+                    Ok(ResourceProbeOutcome::Prepared(PreparationAdmitted(())))
                 }
                 PreparationRecord::Refused(cause) => {
                     Ok(ResourceProbeOutcome::Limited(cause.clone()))
@@ -83,12 +77,8 @@ impl<P> PreparationRegistry<P> {
                     .map_err(PreparationRegistryError::Operation)?;
                 match outcome {
                     ResourceProbeOutcome::Prepared(prepared) => {
-                        let reference = PreparedInputRef(attempt);
-                        *slot = PreparationRecord::Ready {
-                            reference,
-                            prepared,
-                        };
-                        Ok(ResourceProbeOutcome::Prepared(reference))
+                        *slot = PreparationRecord::Ready(prepared);
+                        Ok(ResourceProbeOutcome::Prepared(PreparationAdmitted(())))
                     }
                     ResourceProbeOutcome::Limited(cause) => {
                         *slot = PreparationRecord::Refused(cause.clone());
@@ -102,44 +92,50 @@ impl<P> PreparationRegistry<P> {
     #[cfg(test)]
     pub(super) fn freeze(
         self,
-        selected: SelectedPreparations,
-    ) -> Result<HashMap<RequestScope, P>, UnknownPreparedSelection> {
-        self.freeze_retaining(selected, HashMap::<_, ()>::new())
-            .map(|(inputs, _)| inputs)
+        is_primary: impl Fn(&RequestScope) -> bool,
+    ) -> HashMap<RequestScope, P> {
+        self.freeze_retaining(HashMap::<_, ()>::new(), is_primary).0
     }
 
-    /// Transfer selected owners to primary execution and retain only explicitly
-    /// admitted source scopes for the optional terminal retry. A selected owner
-    /// becomes settled evidence, never a second materialization capability.
+    #[cfg(test)]
+    pub(super) fn ready_values(&self) -> impl Iterator<Item = &P> {
+        self.entries.values().filter_map(|entry| match entry {
+            PreparationRecord::Ready(prepared) => Some(prepared),
+            PreparationRecord::Claimed { .. } | PreparationRecord::Refused(_) => None,
+        })
+    }
+
+    /// Transfer request owners to primary execution and retain only explicitly
+    /// admitted source scopes for the optional terminal retry. The ledger's
+    /// actual request scopes determine which owners are used. Other
+    /// completed preparations can still serve their own optional retry.
     pub(super) fn freeze_retaining<S>(
         self,
-        mut selected: SelectedPreparations,
         sources: HashMap<RequestScope, S>,
-    ) -> Result<FrozenPreparations<S, P>, UnknownPreparedSelection> {
+        is_primary: impl Fn(&RequestScope) -> bool,
+    ) -> FrozenPreparations<S, P> {
         let mut inputs = HashMap::new();
         let mut residual: HashMap<_, _> = sources
             .into_iter()
             .map(|(scope, source)| {
-                (
-                    scope,
-                    ScopedPreparation {
-                        source,
-                        state: ResidualRecord::Unexamined,
-                    },
-                )
+                let state = if is_primary(&scope) {
+                    ResidualRecord::Settled
+                } else {
+                    ResidualRecord::Unexamined
+                };
+                (scope, ScopedPreparation { source, state })
             })
             .collect();
         for (scope, state) in self.entries {
-            let retained = residual.get_mut(&scope);
+            let primary = is_primary(&scope);
+            let retained = if primary {
+                None
+            } else {
+                residual.get_mut(&scope)
+            };
             match state {
-                PreparationRecord::Ready {
-                    reference,
-                    prepared,
-                } => {
-                    if selected.references.remove(&reference) {
-                        if let Some(retained) = retained {
-                            retained.state = ResidualRecord::Settled;
-                        }
+                PreparationRecord::Ready(prepared) => {
+                    if primary {
                         inputs.insert(scope, prepared);
                     } else if let Some(retained) = retained {
                         retained.state = ResidualRecord::Ready(prepared);
@@ -157,11 +153,7 @@ impl<P> PreparationRegistry<P> {
                 }
             }
         }
-        if selected.references.is_empty() {
-            Ok((inputs, ResidualPreparations { entries: residual }))
-        } else {
-            Err(UnknownPreparedSelection)
-        }
+        (inputs, ResidualPreparations { entries: residual })
     }
 }
 
@@ -210,31 +202,7 @@ impl<S, P> ResidualPreparations<S, P> {
                 (source, capability)
             })
     }
-
-    pub(in crate::fa) fn settle(&mut self, scope: RequestScope) {
-        if let Some(retained) = self.entries.get_mut(&scope) {
-            retained.state = ResidualRecord::Settled;
-        }
-    }
 }
-
-pub(super) struct SelectedPreparations {
-    references: HashSet<PreparedInputRef>,
-}
-
-impl SelectedPreparations {
-    pub(super) fn new() -> Self {
-        Self {
-            references: HashSet::new(),
-        }
-    }
-    pub(super) fn select(&mut self, reference: PreparedInputRef) {
-        self.references.insert(reference);
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct UnknownPreparedSelection;
 
 #[cfg(test)]
 mod tests;

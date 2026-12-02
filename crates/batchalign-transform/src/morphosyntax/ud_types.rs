@@ -59,23 +59,32 @@ impl UniversalPos {
     /// The lowercase CHAT POS category name for this UPOS.
     #[must_use]
     pub const fn to_chat_pos_name(self) -> &'static str {
+        self.to_chat_pos().as_str()
+    }
+
+    /// The CHAT `%mor` part of speech for this category, admitted when this
+    /// crate compiles: each literal goes through Chatter's own check, so a
+    /// written category can never be refused at run time.
+    #[must_use]
+    pub const fn to_chat_pos(self) -> talkbank_model::model::PosCategoryLiteral {
+        use talkbank_model::pos_category;
         match self {
-            Self::Adj => "adj",
-            Self::Adp => "adp",
-            Self::Adv => "adv",
-            Self::Aux => "aux",
-            Self::Cconj => "cconj",
-            Self::Det => "det",
-            Self::Intj => "intj",
-            Self::Noun => "noun",
-            Self::Num => "num",
-            Self::Part => "part",
-            Self::Pron => "pron",
-            Self::Propn => "propn",
-            Self::Punct => "punct",
-            Self::Sconj => "sconj",
-            Self::Sym | Self::X => "x",
-            Self::Verb => "verb",
+            Self::Adj => pos_category!("adj"),
+            Self::Adp => pos_category!("adp"),
+            Self::Adv => pos_category!("adv"),
+            Self::Aux => pos_category!("aux"),
+            Self::Cconj => pos_category!("cconj"),
+            Self::Det => pos_category!("det"),
+            Self::Intj => pos_category!("intj"),
+            Self::Noun => pos_category!("noun"),
+            Self::Num => pos_category!("num"),
+            Self::Part => pos_category!("part"),
+            Self::Pron => pos_category!("pron"),
+            Self::Propn => pos_category!("propn"),
+            Self::Punct => pos_category!("punct"),
+            Self::Sconj => pos_category!("sconj"),
+            Self::Sym | Self::X => pos_category!("x"),
+            Self::Verb => pos_category!("verb"),
         }
     }
 

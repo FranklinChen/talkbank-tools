@@ -2,7 +2,7 @@
 
 use crate::chat_ops::nlp::{FaIndexedTiming, FaRawResponse, FaRawToken};
 
-use super::coordinates::{Clamped, FaWindow, Ms, OutsideWindow, WindowMs};
+use super::coordinates::{Clamped, FaProjectionWindow, FaWindow, Ms, OutsideWindow, WindowMs};
 use super::origin::{CharEdits, EngineId};
 use super::timing::{SpanRejections, WordSpan};
 use super::{FaWord, ModelAlignmentScore, WordTiming};
@@ -108,12 +108,27 @@ pub fn align_fa_response(
     window: &FaWindow,
     engine: &EngineId,
 ) -> Result<Vec<Option<WordTiming>>, FaAlignmentError> {
+    align_fa_response_in(
+        raw_resp,
+        original_words,
+        FaProjectionWindow::nominal(*window),
+        engine,
+    )
+}
+
+pub(crate) fn align_fa_response_in(
+    raw_resp: FaRawResponse,
+    original_words: &[FaWord],
+    window: FaProjectionWindow,
+    engine: &EngineId,
+) -> Result<Vec<Option<WordTiming>>, FaAlignmentError> {
     match raw_resp {
         FaRawResponse::IndexedWordLevel { indexed_timings } => {
             let paired = IndexedWordTimings::pair(original_words, &indexed_timings)?;
             let reported = paired.word_count();
-            let (outcomes, discarded) = apply_indexed_timings(paired, window, engine);
-            discarded.warn_if_any(&outcomes, reported, engine, window);
+            let nominal = window.request();
+            let (outcomes, discarded) = apply_indexed_timings(paired, &nominal, engine);
+            discarded.warn_if_any(&outcomes, reported, engine, &nominal);
             Ok(token_map::lower_outcomes(outcomes))
         }
         FaRawResponse::TokenLevel { tokens } => {
@@ -230,31 +245,12 @@ pub(super) fn apply_indexed_timings(
                 // their failures identically: an unusable timing is worse than
                 // none, because it reads as a real measurement downstream.
                 (Ok(start), Ok(end)) => match WordSpan::measured(start, end) {
-                    Ok(span) => {
-                        // The span's ends already carry their provenance; the
-                        // timing takes the END's, because that is the one a later
-                        // pass may replace and the one a consumer asks about.
-                        match WordTiming::new(
-                            span.start().at().get(),
-                            span.end().at().get(),
-                            span.start().origin().clone(),
-                            span.end().origin().clone(),
-                        )
-                        .map(|timing| match model_score {
-                            Some(score) => timing.with_model_score(score),
-                            None => timing,
-                        }) {
-                            Some(timing) => WordTimingOutcome::Timed {
-                                timing,
-                                // The engine reported this word's own extent, so
-                                // nothing was reconciled and nothing was guessed.
-                                edits: CharEdits::ZERO,
-                            },
-                            None => WordTimingOutcome::Untimed {
-                                reason: UntimedReason::TimingRefusedProvenSpan,
-                            },
-                        }
-                    }
+                    Ok(span) => WordTimingOutcome::Timed {
+                        timing: span
+                            .into_timing(std::convert::identity)
+                            .with_model_score_option(model_score),
+                        edits: CharEdits::ZERO,
+                    },
                     Err(fault) => WordTimingOutcome::Untimed {
                         reason: UntimedReason::SpanRefused(fault),
                     },
@@ -281,15 +277,6 @@ struct UntimedWords {
     rejected: SpanRejections,
     /// Words the host returned no timing for at all.
     no_timing_from_host: usize,
-    /// Words whose span was PROVEN positive and whose timing was refused
-    /// anyway.
-    ///
-    /// Its own field because BOTH response shapes produce it: the token path
-    /// at `token_map::time_word`, and the indexed path above. It is not an
-    /// attribution fact, so the ignored arm below has no business holding it,
-    /// and on the indexed path there is no second log line to pick it up: a
-    /// word refused this way was reported by nothing at all.
-    timing_refused_proven_span: usize,
 }
 
 /// Sort one group's untimed words into the warn line's fields.
@@ -308,7 +295,6 @@ fn untimed_words(outcomes: &[WordTimingOutcome]) -> UntimedWords {
             UntimedReason::NoTimingFromHost => tally.no_timing_from_host += 1,
             UntimedReason::SpanRefused(fault) => tally.rejected.record_span_fault(fault.clone()),
             UntimedReason::ReportedOutsideWindow(fault) => tally.rejected.record_outside(*fault),
-            UntimedReason::TimingRefusedProvenSpan => tally.timing_refused_proven_span += 1,
             // Reasons only the TOKEN path produces, and only about
             // ATTRIBUTION rather than about a timing: no lexical content to
             // match, no label to attribute, a residue refused as a whole. This
@@ -419,9 +405,7 @@ impl FaGroupWarning {
 
     /// Timings that existed and could not be used, at either level.
     const fn unusable(&self) -> usize {
-        self.untimed.rejected.total()
-            + self.labels_rejected.total()
-            + self.untimed.timing_refused_proven_span
+        self.untimed.rejected.total() + self.labels_rejected.total()
     }
 
     /// How many facts in this group are worth an operator's attention.
@@ -571,7 +555,6 @@ impl DiscardedTimings {
             assumed_then_clamped = warning.assumed_then_clamped,
             invalid_model_score = warning.invalid_model_score,
             untimed_by_host = warning.untimed.no_timing_from_host,
-            timing_refused_proven_span = warning.untimed.timing_refused_proven_span,
             window_len_ms = window.len().0,
             total,
             %engine,
@@ -600,11 +583,11 @@ impl DiscardedTimings {
 fn align_token_timings(
     original: &[FaWord],
     tokens: &[FaRawToken],
-    window: &FaWindow,
+    window: FaProjectionWindow,
     engine: &EngineId,
 ) -> Vec<Option<WordTiming>> {
-    let mapping = token_map::map_labels_to_words(original, tokens, window, engine);
-    mapping.report(window, engine);
+    let mapping = token_map::map_labels_in(original, tokens, window, engine);
+    mapping.report(&window.request(), engine);
     mapping.into_timings()
 }
 
@@ -655,30 +638,6 @@ mod warn_line_tests {
             bad_score.tally(&[]).subject(),
             FaWarnSubject::AdjustmentsOnly,
             "a removed model score is not a missing timing"
-        );
-    }
-
-    /// A refused proven span is REPORTED, on the path that has no second line.
-    ///
-    /// `TimingRefusedProvenSpan` is produced by both response shapes, and the
-    /// tally ignored it as a token-path attribution fact. On the indexed path
-    /// there is no `LabelMapping::report` to pick it up, so such a word
-    /// appeared in no field and in no log line at all: the group could be
-    /// entirely silent while a word lost its timing.
-    #[test]
-    fn a_refused_proven_span_is_counted_and_leads_the_line() {
-        let outcomes = vec![WordTimingOutcome::Untimed {
-            reason: UntimedReason::TimingRefusedProvenSpan,
-        }];
-        let discarded = DiscardedTimings::default();
-        assert_eq!(
-            discarded.tally(&outcomes).notable(),
-            1,
-            "a word refused this way is worth an operator's attention"
-        );
-        assert_eq!(
-            discarded.tally(&outcomes).subject(),
-            FaWarnSubject::UnusableTimings
         );
     }
 

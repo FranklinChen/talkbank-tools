@@ -131,15 +131,16 @@ dependent tiers have no replacement exemption: they may be copied into output.
 
 #### Morphosyntax (`process_morphosyntax_incremental`)
 
-```text
-1. Admit complete prior and command-planned working input
-2. diff_chat(before, after) → deltas
-3. For Unchanged/SpeakerChanged/TimingOnly:
-     bind a complete prior %mor/%gra pair to compatible morphology inputs,
-     then copy the pair; otherwise leave analysis owed
-4. Collect all remaining analyzable utterances:
-     changed/inserted content and unchanged content lacking complete analysis
-5. Infer, inject, and admit complete checked output before serialization
+```mermaid
+flowchart TD
+    Inputs["Admitted prior and working CHAT"] --> Diff["Find candidate correspondences"]
+    Diff --> Prepare["Walk the working document and prepare each candidate or owed input once"]
+    Prepare --> Reuse["Install compatible prior MOR and GRA"]
+    Prepare --> Pending["Carry remaining work with its exact document"]
+    Reuse --> Pending
+    Reuse -->|No inference owed| Finish["Finalize provenance and validate output"]
+    Pending --> Inference["Run Stanza and bind responses to collected document"]
+    Inference --> Finish
 ```
 
 Only utterances with outstanding analysis are sent to the Stanza worker.
@@ -151,8 +152,32 @@ texts and roles (including special forms and resolved own/span code-switches),
 and transcriber POS hints and isolation evidence used by grammatical rewrites.
 Changing a language declaration, precode, form marker, question terminator or meaningful
 pause can therefore require inference without changing the cleaned words.
-The transfer permission borrows the exact destination and is consumed when
-installing the pair; it cannot be redirected after compatibility admission.
+The selector compares against the same destination it edits. A prepared input
+that cannot reuse a prior pair moves directly into the worker batch, without
+extracting words and resolving language roles again. Any pending plan owns the
+exact document behind its collected line addresses. It exposes only shared
+views for inference and consumes its responses to inject into that document.
+Only then can the orchestrator edit stamps, which can shift line addresses.
+Late diagnostic notes use utterance ordinals. Installed prior tiers carry an
+owned proof of use borrowing the same admitted source. A comparison with no
+installed pair produces no such proof.
+
+```mermaid
+flowchart TD
+    Finished["Primary and secondary analysis complete"] --> Prior{"Prior tiers contributed?"}
+    Prior -->|No| Fresh["Write current run attribution"]
+    Prior -->|Yes| Observe["Observe prior stamps once"]
+    Observe -->|Readable attribution and new analysis| Combined["Write one combined stamp"]
+    Observe -->|Readable attribution and reuse only| Preserve["Retain original stamps"]
+    Observe -->|Incomplete attribution| Evidence["Retain original stamps and report shortfall"]
+```
+
+An incomplete observation retains the first attribution error and still
+records a later readable incomplete marker. A reuse-only run with that
+marker already present does not add a second one. A combined stamp can be
+written directly, since the producer has already read the prior names and
+repair counts.
+
 Speaker-only and timing-only changes retain their compatible fast paths.
 Text NLP is not cached; complete admitted prior tiers provide the incremental
 fast path. A partial prior pair is not copied, since an isolated `%mor` would
@@ -168,8 +193,9 @@ which groups need worker or cache work:
 1. Admit complete prior and adaptive word-timing working input before UTR
 2. diff_chat(before, after) → deltas
 3. For Unchanged / SpeakerChanged / TimingOnly utterances:
-     copy %wor from before → after
-     refresh main-tier word timing and utterance bullet from %wor
+     admit prior %wor against the destination before copying it
+     if the prior is absent or rejected, try the submitted %wor
+     refresh timing from the admitted tier and record actual prior adoption
 4. Group utterances in the refreshed "after" file
 5. For each group:
      if every utterance in the group was refreshed successfully:
@@ -187,8 +213,9 @@ This gives `align --before` three tiers of reuse:
 
 A single changed utterance still causes its containing FA group to be
 re-aligned when that group cannot be reconstructed from preserved timing. But
-stable groups no longer have to go back through audio alignment just because
-the file contains edits elsewhere.
+fully reusable groups can skip acoustic alignment. The debug sidecar's
+`prior_wor_adoptions` lists the prior and submitted utterance coordinates
+for each successful copy before final timing repair.
 
 ### Layer 3: Dispatch Integration (`runner/dispatch/`)
 
@@ -203,6 +230,12 @@ never read the prior: since 2026-11-03 a `--before` beside a file whose
 `%wor` is already complete refreshes that file from its own `%wor` rather
 than aligning it against the prior, and its stamp carries no `incremental`
 (the stamp says `incremental` only on a run that aligned against a prior).
+
+The recording route can keep a partial assessment of the submitted `%wor`.
+UTR adds anchors without editing those tiers. A comparison that falls back to
+the full path resumes this assessment, while the prior-adoption path consumes
+the pristine attempt before writing any prior tiers.
+See [Submitted word timing across audio attempts](../developer/commands/align.md#submitted-word-timing-across-audio-attempts).
 
 ```text
 source parse → source-bound working disposition → AlignRoute::decide

@@ -264,27 +264,15 @@ impl ParsedFile {
         policy: crate::options::CaMorphotagPolicy,
         registry: &StanzaRegistryLookup,
     ) -> Result<Self, ServerError> {
-        let mut chat = output.into_judged_document();
-        if declines_ca(&chat, policy) {
-            let chat = chat
-                .validate_construction_with_policy(
-                    talkbank_model::validation::ValidationPolicy::new(
-                        talkbank_model::RuleSelection::new(),
-                        talkbank_model::validation::AlignmentValidation::IncludeTierAlignment,
-                    ),
-                    &talkbank_model::NullErrorSink,
-                    TranscriptName::Anonymous,
-                )
-                .map_err(|failure| {
-                    crate::pipeline::post_validate::PostValidationFailure::construction(
-                        crate::api::ReleasedCommand::Morphotag,
-                        Vec::new(),
-                        &failure,
-                    )
-                    .into_server_error()
-                })?;
-            return Ok(Self::PassThrough(chat));
+        // Decided before the proof is released, so a declined document is
+        // handed on with the admission it already has, never validated again.
+        if declines_ca(output.document(), policy) {
+            let admitted = output
+                .into_valid_file()
+                .map_err(|double| double.refusal(crate::api::ReleasedCommand::Morphotag))?;
+            return Ok(Self::PassThrough(admitted));
         }
+        let mut chat = output.into_judged_document();
         batchalign_transform::morphosyntax::clear_morphosyntax(&mut chat);
         Self::analyze(chat, registry)
     }
@@ -315,7 +303,7 @@ impl ParsedFile {
         }
         let (mut chat, held_out) = localized.into_model();
         let utterances = chat
-            .lines
+            .lines()
             .iter()
             .filter(|line| matches!(line, talkbank_model::model::Line::Utterance(_)))
             .count();
@@ -336,10 +324,10 @@ impl ParsedFile {
 /// Whether morphosyntax declines this document: it declares `@Options: CA`
 /// and the policy honors that.
 fn declines_ca(chat: &ChatFile, policy: crate::options::CaMorphotagPolicy) -> bool {
-    let ca = chat.lines.iter().any(|line| {
+    let ca = chat.lines().iter().any(|line| {
         matches!(line,
-            talkbank_model::model::Line::Header { header, .. }
-                if matches!(header.as_ref(), Header::Options { options }
+            talkbank_model::model::Line::Header(header_line)
+                if matches!(header_line.header(), Header::Options { options }
                     if options.iter().any(|flag| matches!(flag, ChatOptionFlag::Ca)))
         )
     });

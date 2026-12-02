@@ -26,7 +26,9 @@ use population::{GroupPopulation, RecordedUtterance};
 /// A working document and the source evidence captured from that same document.
 #[derive(Clone)]
 pub struct SourceBoundDocument {
-    file: ChatFile,
+    /// The working edit: align changes its own copy of an admitted source,
+    /// and the edit is what the media/timing transition completes.
+    file: talkbank_model::ChatFileEdit,
     source: SourceCensus,
     identity: SourceIdentity,
 }
@@ -71,13 +73,17 @@ impl SourceBoundUtrInput<'_> {
 }
 
 impl SourceBoundDocument {
-    pub(crate) fn capture(file: ChatFile) -> Self {
+    pub(crate) fn capture(file: talkbank_model::ChatFileEdit) -> Self {
         let source = SourceCensus::capture(&file);
         Self {
             file,
             source,
             identity: SourceIdentity::new(),
         }
+    }
+
+    pub(super) const fn identity(&self) -> &SourceIdentity {
+        &self.identity
     }
 
     pub(crate) fn utr_input(&self) -> SourceBoundUtrInput<'_> {
@@ -103,7 +109,7 @@ impl SourceBoundDocument {
         ))
     }
 
-    pub(crate) fn into_document(self) -> ChatFile {
+    pub(crate) fn into_document(self) -> talkbank_model::ChatFileEdit {
         self.file
     }
 }
@@ -139,7 +145,7 @@ struct SourceRecord {
 impl SourceCensus {
     pub(crate) fn capture(chat: &ChatFile) -> Self {
         let utterances = chat
-            .lines
+            .lines()
             .iter()
             .filter_map(|line| match line {
                 Line::Utterance(utterance) => Some(utterance),
@@ -177,7 +183,7 @@ impl SourceCensus {
         &'a self,
         chat: &ChatFile,
     ) -> Result<BoundSources<'a>, AlignmentSourceBindingFailure> {
-        let mut current = chat.lines.iter().filter_map(|line| match line {
+        let mut current = chat.lines().iter().filter_map(|line| match line {
             Line::Utterance(utterance) => Some(utterance),
             _ => None,
         });
@@ -512,17 +518,6 @@ impl FaGroup {
         }
     }
 
-    /// Whether every utterance of the group may take its timing from its
-    /// existing `%wor` tier: the one rule both FA paths reuse a group by.
-    #[must_use]
-    pub fn is_reusable_from(&self, reusable_utterances: &std::collections::HashSet<usize>) -> bool {
-        let utterances = self.utterance_indices();
-        !utterances.is_empty()
-            && utterances
-                .iter()
-                .all(|utterance| reusable_utterances.contains(&utterance.raw()))
-    }
-
     /// Start of the group's whole audio span (ms).
     #[must_use]
     pub fn audio_start_ms(&self) -> u64 {
@@ -712,14 +707,15 @@ fn group_with_policy(
     let mut decisions = Vec::new();
     let mut pending: Option<Pending> = None;
     let mut extracted = Vec::new();
-    let utterances = chat_file
-        .lines
-        .iter()
-        .enumerate()
-        .filter_map(|(line_idx, line)| match line {
-            Line::Utterance(utterance) => Some((line_idx, utterance)),
-            _ => None,
-        });
+    let utterances =
+        chat_file
+            .lines()
+            .iter()
+            .enumerate()
+            .filter_map(|(line_idx, line)| match line {
+                Line::Utterance(utterance) => Some((line_idx, utterance)),
+                _ => None,
+            });
     let originals: Box<dyn Iterator<Item = SourceObservation<'_>> + '_> = match source {
         Some(bound) => Box::new(bound.0.iter().map(SourceObservation::Recorded)),
         None => Box::new(std::iter::repeat_with(|| SourceObservation::NotRecorded)),
@@ -1311,7 +1307,7 @@ impl PendingGroup {
 #[must_use]
 pub fn count_utterance_timing(chat_file: &ChatFile) -> (usize, usize) {
     let (mut timed, mut untimed) = (0, 0);
-    for line in &chat_file.lines {
+    for line in chat_file.lines() {
         if let Line::Utterance(utt) = line {
             match RecordingPresence::of(utt) {
                 RecordingPresence::NotInRecording(_) => {}

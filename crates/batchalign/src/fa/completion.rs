@@ -25,15 +25,15 @@
 
 use crate::api::OffRecordPostcode;
 use crate::chat_ops::fa::RecordingPresence;
-use crate::chat_ops::fa::{collect_existing_fa_word_timings, split_compound_filler};
+use crate::chat_ops::fa::{has_existing_fa_word_timing, model_word_parts};
 use crate::error::{AlignmentCompletionFailure, ServerError};
-use crate::pipeline::post_validate::PostValidated;
-use crate::types::results::FaResult;
+use crate::pipeline::post_validate::AppliedAlignOutput;
+use crate::types::results::{FaResult, FaRunEvidence};
 use crate::types::traces::{FaTimingDecisionTrace, RefusedWindowTrace, WordTimingRemovalTrace};
 use batchalign_transform::decisions::{DecisionStrategy, FaStrategy, LineIdx};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use talkbank_model::alignment::helpers::{TierDomain, WordItem, counts_for_tier, walk_words};
+use talkbank_model::alignment::WorSlotMembershipPolicy;
 use talkbank_model::model::{Line, Utterance};
 use talkbank_model::{UtteranceIdx, WordIdx};
 
@@ -115,41 +115,64 @@ pub(super) enum FaCompletion {
     Partial(PartialFaResult),
 }
 
+impl FaCompletion {
+    pub(super) const fn exclusions(&self) -> Option<&ExclusionAccount> {
+        match self {
+            Self::Complete(complete) => complete.exclusions.as_ref(),
+            Self::Partial(partial) => partial.exclusions.as_ref(),
+        }
+    }
+
+    pub(super) fn into_output(self) -> FinalFaOutput<AppliedAlignOutput> {
+        let exclusions = self
+            .exclusions()
+            .map(ExclusionAccount::record)
+            .into_iter()
+            .collect();
+        match self {
+            Self::Complete(complete) => complete.result.into_output(Vec::new(), exclusions),
+            Self::Partial(partial) => partial
+                .result
+                .into_output(vec![partial.account.record()], exclusions),
+        }
+    }
+}
+
 /// The construction-admitted output and the run that produced it, inseparable
 /// until completion has been measured against its writable timing surface.
 /// Only `gate` can construct this phase; a raw in-memory result is not enough.
 pub(super) struct WritableFaResult {
-    result: FaResult,
-    document: PostValidated,
+    evidence: FaRunEvidence,
+    document: AppliedAlignOutput,
 }
 
-pub(super) struct FinalFaOutput {
-    pub(super) output: super::AlignedOutput,
-    pub(super) evidence: FaResult,
+pub(super) struct FinalFaOutput<D> {
+    pub(super) output: super::AlignedOutput<D>,
+    pub(super) evidence: FaRunEvidence,
 }
 
 impl WritableFaResult {
-    pub(super) fn gate(result: FaResult) -> Result<Self, ServerError> {
-        let document = PostValidated::gate(
-            result.output.as_chat_file(),
-            crate::api::ReleasedCommand::Align,
-        )
-        .map_err(|failure| super::explain_gate_refusal(result.output.as_chat_file(), failure))?;
-        Ok(Self { result, document })
+    pub(super) fn gate(
+        FaResult { output, evidence }: FaResult<super::input::ReconciledOutput>,
+    ) -> Result<Self, ServerError> {
+        let output = output.as_chat_file();
+        let document = AppliedAlignOutput::gate(output)
+            .map_err(|failure| super::explain_gate_refusal(output, failure))?;
+        Ok(Self { evidence, document })
     }
 
     pub(super) fn into_output(
         self,
         shortfalls: Vec<crate::pipeline::post_validate::Shortfall>,
         exclusions: Vec<crate::pipeline::post_validate::Exclusion>,
-    ) -> FinalFaOutput {
+    ) -> FinalFaOutput<AppliedAlignOutput> {
         FinalFaOutput {
             output: super::AlignedOutput {
                 document: self.document,
                 shortfalls,
                 exclusions,
             },
-            evidence: self.result,
+            evidence: self.evidence,
         }
     }
 }
@@ -285,11 +308,8 @@ pub enum UntimedCause {
     NotPlaced,
     /// No supplied timing or source-bound UTR search evidence; no request.
     LocalizationUnavailable,
-    /// The run measured these words' intervals and then removed them while
-    /// enforcing timing order. Carried from the finalizer's own effect
-    /// records (`FaResult::timing_decisions`), each made at the moment it
-    /// removed the timing, so the account cannot describe such a word as
-    /// unanswered: a removal is known before any request count is consulted.
+    /// The run removed existing word timing during finalization. This comes
+    /// from the effect that removed it, before any request count is consulted.
     /// Never empty. Carries whether the run opened the recording: on one that
     /// did not (`RecordingRead::NotRead`, bullets refreshed from a complete
     /// `%wor`), nothing could have measured the words again, so the account
@@ -555,68 +575,29 @@ impl PartialFaResult {
     pub(super) const fn account(&self) -> &UntimedAccount {
         &self.account
     }
+}
 
-    /// The utterances left out on purpose, checked untimed by the same
-    /// admission that measured the result.
-    pub(super) const fn exclusions(&self) -> Option<&ExclusionAccount> {
-        self.exclusions.as_ref()
-    }
+/// The final missing slots at a source-checked utterance. Only completion
+/// can issue this view, so an edit cannot be matched to another utterance's
+/// missing positions.
+pub(crate) struct FinalUntimedSlots<'a> {
+    index: UtteranceIdx,
+    utterance: &'a Utterance,
+    missing: &'a [WordIdx],
+}
 
-    pub(super) fn into_result(self) -> WritableFaResult {
-        self.result
+impl<'a> FinalUntimedSlots<'a> {
+    pub(crate) fn into_parts(self) -> (UtteranceIdx, &'a Utterance, &'a [WordIdx]) {
+        (self.index, self.utterance, self.missing)
     }
 }
 
-enum WordTimingCoverage {
-    Positive,
-    Missing,
-}
-
-/// `%wor` explicitly writes each word's bullet. Main-tier `Word.inline_bullet`
-/// is working state, not emitted by the Word writer. Do not certify that state
-/// as durable word timing when the chosen projection has no `%wor` tier.
-fn word_coverage(utterance: &Utterance) -> Vec<WordTimingCoverage> {
-    match utterance.wor_tier() {
-        Some(tier) => tier
-            .words()
-            .filter(|word| counts_for_tier(word, TierDomain::Wor))
-            .map(|word| match &word.inline_bullet {
-                Some(bullet) if bullet.timing.start_ms < bullet.timing.end_ms => {
-                    WordTimingCoverage::Positive
-                }
-                _ => WordTimingCoverage::Missing,
-            })
-            .collect(),
-        None => lexical_shape(utterance)
-            .into_iter()
-            .map(|_| WordTimingCoverage::Missing)
-            .collect(),
-    }
-}
-
-impl CompleteFaResult {
-    /// The utterances left out on purpose, checked untimed by the same
-    /// admission that measured the result.
-    pub(super) const fn exclusions(&self) -> Option<&ExclusionAccount> {
-        self.exclusions.as_ref()
-    }
-
-    pub(super) fn into_result(self) -> WritableFaResult {
-        self.result
-    }
-}
-
+/// The FA units of an utterance, each as the parts FA sends for it: the one
+/// `%wor` walk extraction uses.
 fn lexical_shape(utterance: &Utterance) -> Vec<Vec<String>> {
     let mut words = Vec::new();
-    walk_words(&utterance.main.content.content, None, &mut |leaf| {
-        let word = match leaf {
-            WordItem::Word(word) => word,
-            WordItem::ReplacedWord(replaced) => &replaced.word,
-            WordItem::Separator(_) => return,
-        };
-        if counts_for_tier(word, TierDomain::Wor) {
-            words.push(split_compound_filler(word));
-        }
+    crate::chat_ops::fa::walk_wor_units(&utterance.main.content.content, &mut |word| {
+        words.push(model_word_parts(word).map(str::to_owned).collect());
     });
     words
 }
@@ -636,44 +617,191 @@ struct UtteranceProjection {
     off_record: Option<OffRecordPostcode>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 struct WordProjection {
     text: String,
-    bullet: Option<BulletExtent>,
+    interval: Option<WrittenEndpoints>,
+    #[serde(skip)]
+    purpose: WorSlotPurpose,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WorSlotPurpose {
+    Required,
+    Other,
+}
+
+/// Literal output coordinates. Provenance is not recoverable from a CHAT bullet.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct WrittenEndpoints {
+    start_ms: u64,
+    end_ms: u64,
+}
+
+impl UtteranceProjection {
+    fn of(utterance: &Utterance) -> Self {
+        Self {
+            speaker: utterance.main.speaker.clone(),
+            words: lexical_shape(utterance),
+            bullet: utterance
+                .main
+                .content
+                .bullet
+                .as_ref()
+                .map(BulletExtent::of_state),
+            wor: utterance.wor_tier().map(|tier| {
+                tier.words()
+                    .map(|word| WordProjection {
+                        text: word.cleaned_text().to_owned(),
+                        purpose: if WorSlotMembershipPolicy::FilteredLexicalV1.admits(word) {
+                            WorSlotPurpose::Required
+                        } else {
+                            WorSlotPurpose::Other
+                        },
+                        interval: word.inline_bullet.as_ref().map(|bullet| WrittenEndpoints {
+                            start_ms: bullet.timing.start_ms,
+                            end_ms: bullet.timing.end_ms,
+                        }),
+                    })
+                    .collect()
+            }),
+            off_record: match RecordingPresence::of(utterance) {
+                RecordingPresence::InRecording => None,
+                RecordingPresence::NotInRecording(postcode) => Some(postcode),
+            },
+        }
+    }
+
+    /// Both diagnostics and the receipt read the emitted `%wor` tier.
+    /// Working main-tier timings are never evidence that a slot was written.
+    fn missing_slots(&self, count: usize) -> Option<Vec<WordIdx>> {
+        let Some(tier) = &self.wor else {
+            return Some((0..count).map(WordIdx::new).collect());
+        };
+        let mut seen = 0;
+        let mut missing = Vec::new();
+        for slot in tier
+            .iter()
+            .filter(|slot| slot.purpose == WorSlotPurpose::Required)
+        {
+            if !slot
+                .interval
+                .as_ref()
+                .is_some_and(|interval| interval.start_ms < interval.end_ms)
+            {
+                missing.push(WordIdx::new(seen));
+            }
+            seen += 1;
+        }
+        (seen == count).then_some(missing)
+    }
 }
 
 impl DurableFaTimingCensus {
     pub(crate) fn of(file: &talkbank_model::ChatFile) -> Self {
-        Self(
-            file.utterances()
-                .map(|utterance| UtteranceProjection {
-                    speaker: utterance.main.speaker.clone(),
-                    words: lexical_shape(utterance),
-                    bullet: utterance
-                        .main
-                        .content
-                        .bullet
-                        .as_ref()
-                        .map(BulletExtent::of_state),
-                    wor: utterance.wor_tier().map(|tier| {
-                        tier.words()
-                            .map(|word| WordProjection {
-                                text: word.cleaned_text().to_owned(),
-                                bullet: word.inline_bullet.as_ref().map(BulletExtent::of),
-                            })
-                            .collect()
-                    }),
-                    off_record: match RecordingPresence::of(utterance) {
-                        RecordingPresence::InRecording => None,
-                        RecordingPresence::NotInRecording(postcode) => Some(postcode),
-                    },
-                })
-                .collect(),
-        )
+        Self(file.utterances().map(UtteranceProjection::of).collect())
     }
 
     pub(crate) fn is_preserved_in(&self, file: &talkbank_model::ChatFile) -> bool {
-        self == &Self::of(file)
+        // The checker visits one candidate utterance at a time. Keep the
+        // admitted census, without constructing another file-sized copy.
+        let mut after = file.utterances().map(UtteranceProjection::of);
+        self.0
+            .iter()
+            .all(|before| after.next().as_ref() == Some(before))
+            && after.next().is_none()
+    }
+
+    /// Project the already checked census. Positional indices are in final
+    /// utterance and word-tier order, including a slot for an absent tier.
+    pub(super) fn written_word_timings(&self) -> impl serde::Serialize + '_ {
+        struct UtteranceTimings<'a>(&'a [UtteranceProjection]);
+
+        #[derive(serde::Serialize)]
+        struct UtteranceTiming<'a> {
+            speaker: &'a str,
+            wor: Option<&'a [WordProjection]>,
+        }
+
+        impl serde::Serialize for UtteranceTimings<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.iter().map(|utterance| UtteranceTiming {
+                    speaker: utterance.speaker.as_str(),
+                    wor: utterance.wor.as_deref(),
+                }))
+            }
+        }
+
+        UtteranceTimings(&self.0)
+    }
+
+    pub(super) fn boundary_origins<'a>(
+        &'a self,
+        origins: &'a crate::chat_ops::fa::WrittenBoundaryOrigins,
+    ) -> Option<impl serde::Serialize + 'a> {
+        use crate::chat_ops::fa::BoundaryPair;
+
+        #[derive(serde::Serialize)]
+        struct Evidence<'a> {
+            schema_version: u8,
+            utterances: Utterances<'a>,
+        }
+
+        struct Utterances<'a>(
+            &'a [UtteranceProjection],
+            &'a crate::chat_ops::fa::WrittenBoundaryOrigins,
+        );
+        struct Tier<'a>(
+            &'a [WordProjection],
+            Option<&'a std::collections::BTreeMap<usize, BoundaryPair>>,
+        );
+
+        #[derive(serde::Serialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Slot<'a> {
+            Recorded {
+                #[serde(flatten)]
+                pair: &'a BoundaryPair,
+            },
+            Unrecorded,
+            Untimed,
+        }
+
+        impl serde::Serialize for Utterances<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.iter().enumerate().map(|(index, utterance)| {
+                    utterance
+                        .wor
+                        .as_deref()
+                        .map(|tier| Tier(tier, self.1.slots(UtteranceIdx::new(index))))
+                }))
+            }
+        }
+
+        impl serde::Serialize for Tier<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.iter().enumerate().map(|(word, slot)| {
+                    let Some(interval) = slot
+                        .interval
+                        .as_ref()
+                        .filter(|interval| interval.start_ms < interval.end_ms)
+                    else {
+                        return Slot::Untimed;
+                    };
+                    match self.1.and_then(|origins| origins.get(&word)) {
+                        Some(pair) if pair.matches_written(interval.start_ms, interval.end_ms) => {
+                            Slot::Recorded { pair }
+                        }
+                        _ => Slot::Unrecorded,
+                    }
+                }))
+            }
+        }
+
+        origins.is_retained().then_some(Evidence {
+            schema_version: 1,
+            utterances: Utterances(&self.0, origins),
+        })
     }
 }
 
@@ -693,7 +821,7 @@ impl RequiredFaTiming {
     ) -> Result<Self, crate::chat_ops::fa::KeptBulletError> {
         Ok(Self(
             source
-                .lines
+                .lines()
                 .iter()
                 .filter_map(|line| match line {
                     Line::Utterance(utterance) => Some(utterance),
@@ -737,7 +865,7 @@ impl RequiredFaTiming {
         // explains an untimed utterance. Indexed once: decisions and untimed
         // utterances can each number in the thousands.
         let causes: BTreeMap<LineIdx, UntimedCause> = result
-            .result
+            .evidence
             .decisions
             .iter()
             .filter_map(|decision| {
@@ -772,15 +900,11 @@ impl RequiredFaTiming {
                 Some((decision.line_idx, cause))
             })
             .collect();
-        // The measured word timing the finalizer itself removed, per
-        // utterance, from its own effect records: every removing effect
-        // yields a removal (`word_timing_removal` names each non-removing
-        // one), so an utterance absent here lost no measured interval to
-        // the run. Read before the request counts, which cannot see a
-        // removal and used to describe its words as unanswered.
+        // Timing removed while ordering utterances. Source-fit drops are
+        // admitted separately against the slots still untimed after retry.
         let mut removed: BTreeMap<UtteranceIdx, Vec<WordTimingRemovalTrace>> = BTreeMap::new();
         for located in result
-            .result
+            .evidence
             .timing_decisions
             .iter()
             .filter_map(FaTimingDecisionTrace::word_timing_removal)
@@ -795,70 +919,69 @@ impl RequiredFaTiming {
         // explained by these, or by nothing: absence here is `Unrecorded`,
         // never a cause the run did not observe.
         let mut coverage: BTreeMap<UtteranceIdx, RequestCoverage> = BTreeMap::new();
-        for evidence in &result.result.group_evidence {
+        for evidence in result.evidence.group_evidence() {
             let mut group = RequestCoverage::default();
             group.count(&evidence.group.span);
             for &utterance in &evidence.group.utterances {
                 coverage.entry(utterance).or_default().add(group);
             }
         }
-        let mut utterances = result
-            .document
-            .document()
-            .lines
+        let document = result.document.document();
+        let mut utterances = document
+            .lines()
             .iter()
             .enumerate()
             .filter_map(|(line, entry)| match entry {
                 Line::Utterance(utterance) => Some((line, utterance.as_ref())),
                 _ => None,
-            });
+            })
+            .zip(&*result.document.timing_census().0);
         // Both accounts are located in the output document, the one they
         // describe; an index it does not hold is an internal fault
         // (`ServerError::UtteranceLocation`), never an invented position.
-        let document = result.document.document();
         let mut required_words = 0;
         let mut untimed = RecordedBuilder::new(document);
         let mut excluded = RecordedBuilder::new(document);
         for (ordinal, expected) in self.0.iter().enumerate() {
             let index = UtteranceIdx::new(ordinal);
-            let Some((line, utterance)) = utterances.next() else {
+            let Some(((line, utterance), written)) = utterances.next() else {
                 return Err(AlignmentCompletionFailure::SourceChanged { utterance: index }.into());
             };
-            if lexical_shape(utterance) != expected.words {
+            if written.words != expected.words {
                 return Err(AlignmentCompletionFailure::SourceChanged { utterance: index }.into());
             }
-            let timings = word_coverage(utterance);
-            if timings.len() != expected.words.len() {
+            let Some(missing) = written.missing_slots(expected.words.len()) else {
                 return Err(AlignmentCompletionFailure::SourceChanged { utterance: index }.into());
-            }
-            let missing: Vec<WordIdx> = timings
-                .iter()
-                .enumerate()
-                .filter(|(_, timing)| matches!(timing, WordTimingCoverage::Missing))
-                .map(|(word, _)| WordIdx::new(word))
-                .collect();
+            };
             match &expected.presence {
                 ObligedPresence::InRecording => {
                     required_words += expected.words.len();
                     if !missing.is_empty() {
+                        let mut removals = removed.remove(&index).unwrap_or_default();
+                        if let Some(kept) =
+                            result
+                                .evidence
+                                .kept_word_cuts
+                                .unresolved_removal(FinalUntimedSlots {
+                                    index,
+                                    utterance,
+                                    missing: &missing,
+                                })
+                        {
+                            removals.insert(0, kept);
+                        }
                         let utterance_untimed = UntimedUtterance {
                             utterance: index,
                             words: expected.words.len(),
                             untimed: missing,
-                            // A removal is the last thing that happened to
-                            // the words' timing and a fact about these words
-                            // themselves, so it is the cause whatever
-                            // grouping decided or the requests yielded.
-                            // Each utterance is visited once, so its
-                            // removals move out of the index.
                             cause: match (
-                                removed.remove(&index),
+                                (!removals.is_empty()).then_some(removals),
                                 causes.get(&LineIdx::new(line)),
                                 coverage.get(&index),
                             ) {
                                 (Some(removals), _, _) => UntimedCause::Removed {
                                     removals,
-                                    recording: result.result.recording,
+                                    recording: result.evidence.recording(),
                                 },
                                 (None, Some(decided), _) => decided.clone(),
                                 (None, None, Some(requested)) => {
@@ -877,17 +1000,9 @@ impl RequiredFaTiming {
                     // Nothing in the recording can time it: a timed word, or
                     // a bullet other than the one the input gave under a
                     // keeping policy, is a placement the pipeline invented.
-                    let bullet = utterance
-                        .main
-                        .content
-                        .bullet
-                        .as_ref()
-                        .map(BulletExtent::of_state);
-                    if missing.len() != timings.len()
-                        || collect_existing_fa_word_timings(utterance)
-                            .iter()
-                            .any(Option::is_some)
-                        || bullet != *permitted_bullet
+                    if missing.len() != expected.words.len()
+                        || has_existing_fa_word_timing(utterance)
+                        || written.bullet != *permitted_bullet
                     {
                         return Err(AlignmentCompletionFailure::OffRecordUtteranceTimed {
                             utterance: index,

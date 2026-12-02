@@ -17,7 +17,8 @@ standard that applies workspace-wide, see
 ## Parser and Command Failures
 
 CHAT parsing and validation run in Rust through Chatter. The former
-`ParsedChat.parse` / `parse_lenient` Python methods are retired. Command
+`ParsedChat.parse` / `parse_lenient` Python methods are retired, and Chatter
+0.35 removed the Rust `parse_lenient` too. Command
 processing uses typed input admission and output states, not a choice of
 legacy Python parsing modes.
 
@@ -44,24 +45,31 @@ flowchart LR
     Err --> In["SourceRefusal::in_source(error, text)"]
     Src --> In
     In --> Lines["each finding projected by SourceDiagnostic: line or typed reason"]
-    In --> Fault["AdmissionFailure::fault: RefusalFault"]
+    In --> Fault["AdmissionFault::fault: RefusalFault"]
     Fault --> Msg["message"]
     Fault --> Http["HTTP status"]
     Fault --> Cat["failure category"]
     Fault --> Exit["CLI exit code"]
 ```
 
-**Whose fault.** `AdmissionFailure::fault` decides it once, by an exhaustive
-match over Chatter's failure variant, and every reader takes it from there:
+**Whose fault.** `AdmissionFault::fault`
+(`batchalign_transform::admission_fault`) decides it once per Chatter refusal
+type, by an exhaustive match, and every reader takes it from there: the
+server, the CLI and the offline cross-mode comparison alike. A validation
+refusal is classified by Chatter's own `ValidationFailure::verdict()`, so BA3
+cannot call a file invalid that Chatter calls undetermined: incomplete parse
+provenance with no Error-severity finding is `Undetermined`, a tool failure,
+never "not valid CHAT". A parser that kept a recovery without reporting it
+(`ParseRefusal::UnreportedRecovery`) is a parser defect and also a tool
+failure.
 
 | `RefusalFault` | Message | HTTP | Failure category | CLI exit |
 | --- | --- | --- | --- | --- |
 | `InvalidInput` | "the input transcript is not valid CHAT: line 7: E316 .... Correct the transcript and submit it again; nothing was written" | 400 | `Validation` | 2 |
 | `ToolFailure` | "internal fault reading the transcript (...); this is a tool problem, not a verdict on the transcript, and nothing was written" | 500 | `System` | 6 |
 
-`ReplacementFailure::SourceUnavailable` is a tool failure, although Chatter's
-`has_internal_failure` answers `false` for it: Chatter documents it as
-asserting no invalidity. Merge-verify's other failures map into the same
+`ReplacementFailure::SourceUnavailable` is a tool failure: Chatter documents
+it as asserting no invalidity. Merge-verify's other failures map into the same
 `RefusalFault` (`MergeVerifyError::fault`).
 
 **Lines.** Chatter's findings carry byte spans in the refused source's
@@ -116,8 +124,9 @@ parsing message text. The boundary contract is enforced by
 The writer consumes the command's admitted or explicitly diagnosed output
 state. `pipeline/post_validate.rs` owns checked output construction and
 retained findings; the command's pipeline determines whether a refused
-optional result keeps its predecessor or the file fails. A legacy
-`validate_output` call alone is not the complete admission contract.
+optional result keeps its predecessor or the file fails. Chatter 0.35 removed
+the partial `validate_output` check; construction validation is the output
+check.
 
 See [CHAT validation failures](../../batchalign/developer/chat-validation-failures.md)
 for recovery and the distinction between a failed file and a retained

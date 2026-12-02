@@ -144,15 +144,29 @@ def test_an_access_refusal_stays_an_access_denial() -> None:
 def test_a_real_hub_download_against_a_closed_port_is_a_download(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The real library, not a hand-built exception: ``hf_hub_download``
-    against an endpoint nothing listens on raises what a network outage
-    raises. The Hub's own retry backoff is skipped so the test takes no
-    time."""
+    """Guards: What the real Hub library raises for an unreachable endpoint is
+      classified as a model download failure, so the worker reports an outage
+      and the server may retry.
+    Kind: contract
+    Not a type: The exception is the installed ``huggingface_hub``'s own. Its
+      class and message can change with a library upgrade, and no type of ours
+      binds them; only calling the real ``hf_hub_download`` shows it.
+    State: A temporary cache directory and a loopback port nothing listens on.
+      The Hub's retry sleep is replaced so no time passes, and offline mode is
+      turned off for this test because it would refuse before dialing.
+    Concurrency: No shared state; the cache directory is the test's own and
+      the patched module attributes are restored by ``monkeypatch``.
+    """
     import time
 
+    from huggingface_hub import constants as hub_constants
     from huggingface_hub import hf_hub_download
     from huggingface_hub.utils import _http
 
+    # The Hub reads offline mode from the environment at import. With it on,
+    # the library refuses before it dials, which is a different failure from
+    # the outage this test is about, so the test states the mode it needs.
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", False)
     monkeypatch.setattr(
         _http,
         "time",

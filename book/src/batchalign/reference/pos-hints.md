@@ -59,7 +59,7 @@ flowchart TD
     J -->|yes| L["Skip hint post-pass"]
     K --> M["Validate alignment\n(validate_mor_alignment)"]
     L --> M
-    M --> N["Serialize CHAT\n(to_chat_string)"]
+    M --> N["Validate, then write CHAT\n(the valid file's WriteChat)"]
 ```
 
 Source verified:

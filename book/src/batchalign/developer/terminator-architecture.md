@@ -167,17 +167,15 @@ exercises both halves of that boundary. The `%wor` terminators are kept in
 sync with their new main tiers. These cuts are not included in the ASR
 assembly's synthesized-end count.
 
-The pinned Chatter (v0.34.3) `UtteranceSplitPlan` rebuilds every earlier
-child with a period and has no parameter for a terminator per child, so BA3
-sets the predicted terminator after the split, in `split_source` and
-`finish_child`, the one transition from a rebuilt child to a line of the
-file, which also applies the English utterance-initial capital the file's
-language asks for. Design record: the Chatter API should take the terminator
-class per child boundary, so the plan rebuilds each child with its end and
-this post-split terminator step disappears; that change is made in Chatter
-and replaces the terminator half of the transition at the next Chatter
-release. The capitalization half stays here: it is this pipeline's English
-orthography, not a CHAT-format fact.
+Since Chatter 0.35, `UtteranceSplitPlan` takes the ends itself:
+`split_source` hands it `EarlierChildEndings::Stated` with the terminator the
+segmenter predicted at each cut (or `Period` when the ends are unstated), and
+the plan rebuilds each earlier child with that end on its main tier and its
+`%wor` tier together, counting the stated ends against the boundaries. BA3's
+own post-split terminator step and its cut-count refusal are deleted.
+`finish_child` keeps the other half: the English utterance-initial capital
+the file's language asks for, which is this pipeline's orthography, not a
+CHAT-format fact.
 
 ### 4. CHAT building from ASR
 

@@ -1,6 +1,7 @@
 //! Unique completion rights, minted with their receiving slot and progress.
 
-use super::resolution::{UnitAnswer, bind_timings};
+use super::cache::MatchedCacheReply;
+use super::resolution::bind_timings;
 use super::*;
 use std::sync::{
     Arc,
@@ -61,16 +62,6 @@ impl UnitResolution {
     }
 }
 
-/// What became of a cached answer offered to a ticket.
-#[must_use = "a refused cache answer leaves its request to be aligned"]
-pub(super) enum CacheDelivery<'unit> {
-    /// The answer fit its request and was delivered.
-    Delivered,
-    /// The answer does not answer its request: corrupt evidence for it, so
-    /// the ticket comes back and the request is aligned again.
-    Refused(ReplyTicket<'unit>),
-}
-
 /// A receiving slot cannot issue a new completion right.
 struct ReplyReceiver(oneshot::Receiver<UnitResolution>);
 
@@ -86,6 +77,25 @@ pub(in crate::fa) struct ReplyTicket<'unit> {
     unit: &'unit DispatchUnit<'unit>,
     sender: oneshot::Sender<UnitResolution>,
     progress: ReplyProgress,
+}
+
+/// One observed answer with its admission and unique delivery right. Consumers
+/// can inspect the admitted population before it is moved into the ledger.
+#[must_use = "an admitted answer must be delivered or abandoned with its attempt"]
+pub(in crate::fa) struct BoundObservedReply<'unit> {
+    ticket: ReplyTicket<'unit>,
+    resolution: UnitResolution,
+}
+
+impl BoundObservedReply<'_> {
+    #[cfg(test)]
+    pub(in crate::fa) fn observation(&self) -> (&[Option<WordTiming>], FaEvidenceSourceTrace) {
+        (&self.resolution.timings, self.resolution.source)
+    }
+
+    pub(in crate::fa) fn deliver(self) -> Result<(), ServerError> {
+        self.ticket.deliver(self.resolution)
+    }
 }
 
 impl<'p, 'g> ReplySlot<'p, 'g> {
@@ -120,24 +130,10 @@ impl<'unit> ReplyTicket<'unit> {
         self.unit
     }
 
-    /// Offer a cached answer, bound to this ticket's own request.
-    pub(super) fn cached(self, answer: UnitAnswer) -> Result<CacheDelivery<'unit>, ServerError> {
-        let (timings, source) = answer.into_parts();
-        match bind_timings(self.unit.input(), timings) {
-            Ok(timings) => {
-                self.deliver(UnitResolution { timings, source })?;
-                Ok(CacheDelivery::Delivered)
-            }
-            Err(refusal) => {
-                tracing::warn!(
-                    %refusal,
-                    request = self.unit.ordinal.0,
-                    group = self.unit.group.0,
-                    "Cached FA evidence does not answer its request; aligning it again"
-                );
-                Ok(CacheDelivery::Refused(self))
-            }
-        }
+    /// Consume the pair built from this ticket's own cache lookup.
+    pub(super) fn cached(reply: MatchedCacheReply<'unit>) -> Result<(), ServerError> {
+        let (ticket, timings, source) = reply.into_parts();
+        ticket.deliver(UnitResolution { timings, source })
     }
 
     /// Deliver a worker's answer, bound to this ticket's own request. A
@@ -149,6 +145,14 @@ impl<'unit> ReplyTicket<'unit> {
         timings: Vec<Option<WordTiming>>,
         source: FaEvidenceSourceTrace,
     ) -> Result<(), ServerError> {
+        self.bind_observed(timings, source).deliver()
+    }
+
+    pub(in crate::fa) fn bind_observed(
+        self,
+        timings: Vec<Option<WordTiming>>,
+        source: FaEvidenceSourceTrace,
+    ) -> BoundObservedReply<'unit> {
         let request = self.unit.input();
         let resolution = match bind_timings(request, timings) {
             Ok(timings) => UnitResolution { timings, source },
@@ -165,7 +169,10 @@ impl<'unit> ReplyTicket<'unit> {
                 }
             }
         };
-        self.deliver(resolution)
+        BoundObservedReply {
+            ticket: self,
+            resolution,
+        }
     }
 
     fn deliver(self, answer: UnitResolution) -> Result<(), ServerError> {

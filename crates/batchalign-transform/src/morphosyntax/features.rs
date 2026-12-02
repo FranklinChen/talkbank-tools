@@ -32,7 +32,7 @@ use super::{
     lang_fr, lang2,
 };
 use smallvec::SmallVec;
-use talkbank_model::model::dependent_tier::mor::{MorFeature, MorFeatureShapeError};
+use talkbank_model::model::dependent_tier::mor::{FlatFeature, FlatFeatureRefusal, MorFeatures};
 
 /// How the renderer classifies feature values: each distinction named once,
 /// so no call site compares a value with a string literal.
@@ -250,14 +250,16 @@ fn number_initial(value: Option<FeatValue<'_>>) -> Slot<'_> {
 /// A word's suffixes as written. Only [`render`] makes one with content.
 #[derive(Default)]
 pub(super) struct RenderedFeatures {
-    suffixes: SmallVec<[MorFeature; 4]>,
+    suffixes: SmallVec<[FlatFeature; 4]>,
 }
 
-pub(super) type FeatureRendering = Result<RenderedFeatures, MorFeatureShapeError>;
+pub(super) type FeatureRendering = Result<RenderedFeatures, FlatFeatureRefusal>;
 
 impl RenderedFeatures {
-    pub(super) fn into_suffixes(self) -> SmallVec<[MorFeature; 4]> {
-        self.suffixes
+    /// The written suffixes as one feature list. BA3 writes flat features
+    /// only, never a keyed one.
+    pub(super) fn into_features(self) -> MorFeatures {
+        MorFeatures::new(self.suffixes, None)
     }
 }
 
@@ -281,7 +283,7 @@ fn render(suffixes: Suffixes<'_>) -> FeatureRendering {
             }
         }
         if !text.is_empty() {
-            rendered.suffixes.push(MorFeature::flat(&text)?);
+            rendered.suffixes.push(FlatFeature::new(&text)?);
         }
     }
     Ok(rendered)

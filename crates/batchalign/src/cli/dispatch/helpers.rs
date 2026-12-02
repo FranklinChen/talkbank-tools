@@ -433,7 +433,10 @@ impl LanguageGroup {
         let Ok(text) = std::fs::read_to_string(path) else {
             return LanguageGroup::Unreadable;
         };
-        let (file, _warnings) = batchalign_transform::parse::parse_lenient(parser, &text);
+        // Only an admitted file is grouped; admission reports any other.
+        let Ok(file) = batchalign_transform::parse::parse_strict(parser, &text) else {
+            return LanguageGroup::Unreadable;
+        };
         let Ok(languages) = file.language_declaration() else {
             return LanguageGroup::Unreadable;
         };

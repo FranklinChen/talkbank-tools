@@ -67,7 +67,7 @@
 //! WHICH label ended the word was the same guess as which label began it.
 
 use crate::chat_ops::fa::coordinates::{
-    Clamped, FaWindow, Ms, OutsideWindow, RecordedInstant, WindowMs,
+    Clamped, FaProjectionWindow, FaWindow, Ms, OutsideWindow, RecordedInstant, WindowMs,
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -257,7 +257,7 @@ impl LabelRun {
 pub struct LabelTrack {
     norms: Vec<String>,
     onsets: Vec<RecordedInstant>,
-    window: FaWindow,
+    window: FaProjectionWindow,
 }
 
 impl LabelTrack {
@@ -273,12 +273,13 @@ impl LabelTrack {
     /// any onset can reach a span.
     fn from_engine_tokens(
         tokens: &[FaRawToken],
-        window: &FaWindow,
+        window: FaProjectionWindow,
         engine: &EngineId,
         discarded: &mut DiscardedTimings,
     ) -> Self {
         let mut norms = Vec::new();
         let mut onsets = Vec::with_capacity(tokens.len());
+        let nominal = window.request();
         for token in tokens {
             let token_text = token.text.trim();
             if token_text.starts_with("<|") && token_text.ends_with("|>") {
@@ -288,7 +289,7 @@ impl LabelTrack {
             if norm.is_empty() {
                 continue;
             }
-            match window.to_file(WindowMs::reported(token.time_s.whole_millis()), engine) {
+            match nominal.to_file(WindowMs::reported(token.time_s.whole_millis()), engine) {
                 Ok(onset) => {
                     norms.push(norm);
                     onsets.push(onset);
@@ -299,7 +300,7 @@ impl LabelTrack {
         Self {
             norms,
             onsets,
-            window: *window,
+            window,
         }
     }
 
@@ -335,7 +336,7 @@ impl LabelTrack {
             Some(next_onset) => {
                 WordSpan::end_from_next_onset(start, next_onset).map(Clamped::AsGiven)
             }
-            None => WordSpan::end_assumed(start, Ms(LAST_WORD_FALLBACK_MS), &self.window),
+            None => WordSpan::end_assumed_in(start, Ms(LAST_WORD_FALLBACK_MS), self.window),
         }
     }
 }
@@ -383,13 +384,6 @@ pub enum UntimedReason {
     /// word cannot start and end at the same instant, so the honest answer is
     /// no timing rather than an invented millisecond.
     SpanRefused(SpanFault),
-    /// A span that [`WordSpan`] proved positive was still refused by
-    /// [`WordTiming::new`].
-    ///
-    /// Unreachable while `WordSpan` guarantees `end > start`. It is a variant
-    /// rather than an `expect` so that weakening that guarantee shows up as a
-    /// reported word rather than as a panic in a long-running pipeline.
-    TimingRefusedProvenSpan,
     /// The residue was longer than [`MAX_RESIDUE_ALIGN_CHARS`] on one side, so
     /// no character alignment was attempted for it.
     ///
@@ -442,8 +436,7 @@ impl UntimedReason {
             Self::NoTimingFromHost
             | Self::ReportedOutsideWindow(_)
             | Self::NoLabelSpan
-            | Self::SpanRefused(_)
-            | Self::TimingRefusedProvenSpan => None,
+            | Self::SpanRefused(_) => None,
         }
     }
 }
@@ -634,10 +627,25 @@ struct StitchPrefix {
 /// The seam. Takes what the engine said and what the transcript says, and
 /// answers with one [`WordTimingOutcome`] per word; nothing about the
 /// attribution is left for a caller to re-derive.
+#[cfg(test)]
 pub fn map_labels_to_words(
     original: &[FaWord],
     tokens: &[FaRawToken],
     window: &FaWindow,
+    engine: &EngineId,
+) -> LabelMapping {
+    map_labels_in(
+        original,
+        tokens,
+        FaProjectionWindow::nominal(*window),
+        engine,
+    )
+}
+
+pub(super) fn map_labels_in(
+    original: &[FaWord],
+    tokens: &[FaRawToken],
+    window: FaProjectionWindow,
     engine: &EngineId,
 ) -> LabelMapping {
     let mut discarded = DiscardedTimings::default();
@@ -812,9 +820,6 @@ fn lower_to_outcome(
             // origin and clone it, so the exact route (which is most words)
             // paid two clones of a boxed provenance chain to produce the same
             // value it was handed.
-            let (start, end) = span.into_parts();
-            let (start_at, start_origin) = start.into_parts();
-            let (end_at, end_origin) = end.into_parts();
             let attributed = |origin: Origin| {
                 if attribution.edits.is_exact() {
                     origin
@@ -825,20 +830,9 @@ fn lower_to_outcome(
                     }
                 }
             };
-            let timing = WordTiming::new(
-                start_at.get(),
-                end_at.get(),
-                attributed(start_origin),
-                attributed(end_origin),
-            );
-            match timing {
-                Some(timing) => WordTimingOutcome::Timed {
-                    timing,
-                    edits: attribution.edits,
-                },
-                None => WordTimingOutcome::Untimed {
-                    reason: UntimedReason::TimingRefusedProvenSpan,
-                },
+            WordTimingOutcome::Timed {
+                timing: span.into_timing(attributed),
+                edits: attribution.edits,
             }
         }
         // A zero-width or inverted span is refused, never nudged: a word cannot

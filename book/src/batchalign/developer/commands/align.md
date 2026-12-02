@@ -115,7 +115,10 @@ and the two accounts being different types is what keeps a note from ever
 diagnosing one. It observes written `%wor` when present and the typed
 main-word timing surface for a no-`%wor` projection; retained `%wor` does not
 depend on a caller refreshing a second representation. `AdmittedFaResult`
-keeps the completion payload alongside Chatter's immutable output admission.
+lowers the completed account into its diagnostics before publication. Its
+preserved and aligned document routes carry the same reporting and run-evidence
+envelope, outside the document variant. The aligned route retains Chatter's
+admitted model and its timing census until stamping.
 Full and incremental alignment, retained `%wor` reuse and no-group paths share
 this boundary. An empty lexical population has no word-timing obligation.
 Declined alignment instead retains the separately admitted unchanged source,
@@ -127,8 +130,8 @@ derives one `timing_incomplete` shortfall from the account (totals plus the
 first 20 utterances), so the file is reported `diagnosed` (CLI exit code 7),
 never clean. The complete account is logged once. A document in which no word
 could be timed is written and diagnosed the same way. The exclusion account
-leaves on its own channel: `AdmittedFaResult::into_document` returns an
-`AlignedOutput { document, shortfalls, exclusions }`, `ChatOutput` carries the
+leaves on its own channel. The stamped result returns an
+`AlignedOutput { document, shortfalls, exclusions }` and `ChatOutput` carries the
 exclusions beside the shortfalls. The writer retains them in both private
 `WrittenOutcome` variants inside its `WrittenOutput` receipt.
 `OutputReport::of` decides clean versus diagnosed from findings and shortfalls
@@ -290,8 +293,12 @@ policy without changing the other. `--require-media-cache` resolves both to
 `RequireCache` and prevents either unresolved boundary from authorizing
 inference.
 
-`FaParams::projection_policy()` combines the engine-derived `WordEndPolicy`
-with typed `ExistingWorBoundaryPolicy` and `EndOverlapPolicy` values. Full, incremental, all-`%wor`, and empty-group paths
+`FaParams` carries the admitted `AlignBoundaryOptions` value through
+dispatch. Gap healing, existing `%wor` boundaries, end overlap and main
+bullet authority stay together as they were decoded. The CLI and stored
+job use the same option type. `FaParams::projection_policy()` combines the
+engine-derived `WordEndPolicy` with the typed existing-word and end-overlap
+policies. Full, incremental, all-`%wor`, and empty-group paths
 consume that single `FaProjectionPolicy`, preventing execution shape from
 changing the local interpretation of the same evidence. The local policies are
 deliberately absent from `cache_key()`: changing any of them must replay the
@@ -315,44 +322,101 @@ clamped away a small overlap before optional repair could average it, and the
 former reuse defect where no-injection paths silently selected the default
 overlap policy.
 
-Partial `%wor` reuse has a load-bearing phase boundary. Before grouping,
-`refresh_reusable_utterances()` always uses compatibility preservation so the
-input bullet continues to define the same audio window and raw cache key, and
-(2026-09-01 review, item 2) it is now MECHANICAL ONLY: it never writes `%wor`
-itself. It returns the utterances it touched, and `run_fa_from_ast` folds
-them into the SAME `FaApplied` write phase that this run's fresh injections
-use, via `FaApplied::also_touched`, so their `%wor` (when requested) is
-written once, after `EndOverlapPolicy` resolves, never before. The
-all-reusable path (no grouping, no inference) keeps the same phase order but
-is no longer a fast path inside `run_fa_from_ast`: since 2026-11-03 it is its
-own route, `refresh_from_complete_wor`, selected by `AlignRoute::decide` at
-admission and run with no recording resolved. It rebuilds directly from the
-existing admitted `%wor` timings via `refresh_reusable_alignment`, then
-reaches the write phase through `projection_without_injection_with_touched`
-rather than a bare `finalize_without_injection` with a separate write. The explicit projection
-policy applies only after evidence collection. The option does not force a
-fully reusable document back through raw-cache replay. A cache-required
-development experiment caught and refused an early version that rebuilt before
-grouping; that refusal is the executable reason this phase separation must
-remain visible in code and diagrams. `add_wor_tier` itself is `pub(crate)`.
-In a PRODUCTION build it has exactly one caller: that one write phase
-(`FaApplied::then_enforce_monotonicity`). The only other callers are test
-code: unit tests of `%wor` generation shape itself, which do not claim the
-ordering property, and the `refresh_existing_alignment` /
-`refresh_existing_alignment_with_boundary_policy` convenience wrappers,
-which write `%wor` directly and are `#[cfg(test)]` (2026-09-01 review, item
-12) precisely because they have no production caller left -- the cheap
-rerun path that used to call them now goes through
-`refresh_reusable_alignment` and the write phase instead, as this page
-already describes below.
+Each `ResolvedGroup` keeps its source group, answer and trace inputs together.
+One traversal binds utterance ordinals to editable utterances and source line
+coordinates. Each group captures its pre-injection evidence before handing its
+timings to a cursor that moves them into CHAT word slots. In each
+utterance, `ProjectedUtterance` binds those tokens to the actual mutable CHAT
+words, carrying each word's role and pending timing together. It finishes
+healing and clamping before writing each settled interval once. That write
+also computes the word hull and leading filler coverage. Only a revisable
+main bullet has a mutable destination, and it consumes that coverage without
+rescanning the utterance. Decision records use the bound coordinates.
+Only successful projection returns the original evidence along with the
+working CHAT state.
+
+Gap healing scans the spoken-word slots in reverse. The successor state is
+a timed adjacent word, an untimed slot, or the utterance end. An untimed
+word or untranscribed material blocks a bridge, including sound-bearing
+tokens that have no `%wor` slot. Omitted words do not block adjacency. Only
+the final spoken word can inherit a retained utterance end for an onset-derived
+interval. A shared-edge rebalance first checks that the original meeting
+point is covered by the producing bounds of both edges, then checks the
+proposed replacement against those same bounds. A temporary touch from
+healing beyond one request's limit cannot authorize moving the other word.
+The independent request-end clamp still settles the healed interval.
 
 ```mermaid
 flowchart LR
-    I["Input CHAT + existing %wor"] --> R["Pre-group refresh<br/>always Preserve"]
+    group["Resolved group owns its answer"] --> snapshot["Capture the original timing evidence"]
+    snapshot --> cursor["Move timings into one model-token cursor"]
+    cursor --> slots["ProjectedUtterance owns mutable CHAT words"]
+    source["Observe the utterance bullet and prior word tier"] --> slots
+    slots --> heal["Heal adjacent timings and stop at untimed spoken words"]
+    heal --> repair["Corroborate the original shared edge against both requests"]
+    repair --> move["Admit the replacement edge against the same limits"]
+    move --> settle["Settle each interval within its producing limits"]
+    settle --> result["Write words, tally origins and retain word coverage"]
+    result --> main["Derive only a revisable main bullet"]
+    main --> final["Apply kept limits, ordering and final word-tier policy"]
+```
+
+On the audio route, `refresh_submitted_wor()` assesses reuse against the
+working document after UTR and applies the admitted slots together. It uses
+compatibility preservation so submitted bullets can continue to localize
+the same audio for cache lookup. The affected utterances join the same
+`FaApplied` write phase as fresh injection through `FaApplied::also_touched`.
+That phase writes `%wor` once after `EndOverlapPolicy` resolves. The
+refresh producer keeps the applied intervals for preparation. Later stages
+use those slots directly and derive the write targets from the same records.
+Before candidate-cache reads, each source group either owns admitted reuse or
+enters planning. An unchanged group carries that decision to the ledger. New
+geometry from a resource partition crosses reuse admission once with its own
+word slots. Each utterance's model population must match its retained slots.
+Covered groups create no reply slots. If a split reveals usable transcript
+timings, the file has partial output even when the host cannot fit any fresh
+request. The host-memory refusal remains attached to the unaligned ranges.
+
+Refreshing a `%wor` tier and injecting fresh inference use different slot
+domains. A compound filler occupies a single CHAT word slot. The model request
+can split the same filler into several parts, which fresh projection merges.
+The refresh state admits intervals with Chatter's canonical `%wor` membership
+and writes each interval to the same word. It never feeds those intervals to
+the model-token cursor.
+
+The all-reusable route keeps its admitted transcript and selected intervals
+in `CompleteWorDocument`. The local task consumes that model and applies the
+selection once, with no recording, grouping or model requests. `NoAlign`
+likewise moves its unchanged source directly into writeback. These routes
+skip the worker retry loop and its per-attempt progress forwarder. The same
+file writer publishes either route. For refresh, the finalization phase
+enforces ordering and writes the affected word tiers. The explicit projection
+policy applies after evidence collection. Only the recording route can
+enter worker admission, obtain a cache namespace and retain per-request
+worker evidence. `FaExecutionEvidence::TranscriptOnly` carries no such
+payload. The refresh stamp records `timing=refreshed_from_wor`, and its
+debug receipt omits the optional `engine_version`. In the production write phase,
+`WorPlan` consumes the accumulated injection, refresh, retry and ordering
+targets. It deduplicates the worklist in place and writes each affected
+`%wor` in one forward walk from the ordered document. A suppressed plan
+does not accumulate or visit those write targets.
+
+```mermaid
+flowchart LR
+    I["Admitted CHAT + existing %wor"] --> S{"Every required word has reusable timing and no forced rerun?"}
+    S -->|Complete| CR["CompleteWorDocument retains source and admitted slots"]
+    CR --> CF["Consume the admitted model in one local refresh"] --> PHASE
+    S -->|Needs audio| W["Admit the worker and its cache namespace"]
+    W --> R["Assess working CHAT after UTR and refresh admitted slots"]
     R --> G["Stable group windows<br/>and raw cache keys"]
+    R --> OBS["Carry the applied CHAT slots from refresh"]
     G --> E{"Evidence state"}
-    E -->|raw hit| P["FaProjectionPolicy"]
-    E -->|wor reuse| P
+    OBS --> E
+    options["Admitted AlignBoundaryOptions"] --> params["Carry the complete boundary policy in FaParams"] --> P
+    E -->|raw hit| GR["ResolvedGroup owns source and answer"] --> P["FaProjectionPolicy"]
+    E -->|wor reuse| WR["Group owns admitted transcript slots through planning"]
+    WR --> WRITE["Ledger projects retained timings without opening replies"] --> P
+    condition["Resource partition reveals transcript coverage"] --> WR
     E -->|required miss| F["EvidenceUnavailable refusal"]
     P -->|Preserve prior bounds| C["Compatibility word projection"]
     P -->|RebuildFromEvidence| H["Admitted word hull projection"]
@@ -360,14 +424,38 @@ flowchart LR
     H --> PHASE
     PHASE --> B{"BulletRepairPolicy"}
     B -->|Disabled| O{"EndOverlapPolicy"}
-    B -->|Enabled| RPR["Repair: same three-way resolution\non measured hulls, small overlaps only"] --> O
+    B -->|Enabled| RPR["Gap fill, live overlap repair and ordered timing withdrawal"] --> O
     O -->|"PreserveCrossSpeaker (default)"| X["Same-speaker: 3-way resolution\nfrom measured hulls;<br/>cross-speaker: untouched"]
     O -->|ClampAllAdjacent| COMP["3-way resolution for EVERY\nadjacent pair, any speakers"]
-    X --> WOR["WorPlan::Pending →<br/>write %wor from RESOLVED state"]
+    X --> WOR["Consume deduplicated WorPlan<br/>in one forward write pass"]
     COMP --> WOR
 ```
 
 ---
+
+### Optional bullet repair
+
+Optional bullet repair retains the observed entry in each gap fill or timing
+withdrawal. Its reported decision comes from applying that entry once. Small
+overlaps bind the two editable utterances and the live file-order successor
+before changing either target. Later pairs see earlier edits. Repair visits
+speaker streams in first-appearance order, and the timing withdrawal pass
+reads the updated bullet population after overlap repair.
+
+```mermaid
+flowchart LR
+    snapshot["Observe current bullet entries"] --> fill["Consume admitted gap fills"]
+    fill --> pair["Bind live editable overlap pairs and their successor"]
+    pair --> reread["Observe the resulting starts again"]
+    reread --> segment["Admit revisable segments between kept anchors"]
+    segment --> withdraw["Consume selected timing withdrawals"]
+    withdraw --> evidence["Report withdrawals in source speaker order"]
+```
+
+Whole-utterance timing withdrawal uses the same CHAT word walk as evidence
+collection. Taking an inline bullet gives the recorded interval. Parser
+cleanup follows Chatter's container API into quotations, retraces and other
+groups, so a later pass cannot read a nested timing that the run withdrew.
 
 ## Four-state evidence resolution
 
@@ -383,16 +471,17 @@ path and requires no worker inference.
 
 If Tier 1 doesn't apply, prefer the immutable worker-protocol response. BA3
 re-admits it against the current request facts, then runs the current Rust
-projection. This is the research path: local reconciliation can change without
+projection. It checks that the resulting slots fit the request before using
+them in place of preparation. This lets local reconciliation change without
 running the model again.
 
 **Tier 3: Versioned derived-timing fallback**
 
 When raw evidence is absent or refused, an admitted derived timing envelope can
 still satisfy the group. It must prove the requested engine, selected-worker
-version, semantic key, and word cardinality. Historical bare vectors are
-refused because they cannot prove direct-versus-fallback provenance, while a
-new raw entry cannot be masked by an older local projection.
+version, semantic key, word cardinality, and containment in the request
+window. Historical bare vectors cannot prove direct-versus-fallback
+provenance. A refused row follows the normal preparation path when permitted.
 
 **Tier 4: Authorized inference**
 
@@ -407,7 +496,9 @@ flowchart TD
     W{"Complete, corroborated<br/>%wor timing?"}
     R{"Admitted raw worker<br/>evidence?"}
     RP["Replay through current<br/>Rust timing projection"]
-    D{"Admitted versioned<br/>derived timing envelope?"}
+    RG{"Replayed slots fit<br/>this request?"}
+    D{"Versioned derived timings<br/>fit this request?"}
+    CACHED["Retain checked cache result<br/>for this request scope"]
     P{"Cache policy permits<br/>inference?"}
     A["Typed inference authorization"]
     I["Worker inference"]
@@ -420,9 +511,12 @@ flowchart TD
     G --> W
     W -->|yes| O
     W -->|no| R
-    R -->|yes| RP --> O
+    R -->|yes| RP --> RG
     R -->|absent or refused| D
-    D -->|yes| O
+    RG -->|yes| CACHED
+    RG -->|geometry refused| D
+    D -->|yes| CACHED
+    CACHED -->|Match to its reply ticket| O
     D -->|no| P
     P -->|UseCache or SkipCache| A --> I --> V
     V -->|yes| C --> O
@@ -469,6 +563,28 @@ probability.
 ---
 
 ## UTR strategy resolution
+
+### Source-bound recovery and retry
+
+An audio-backed source becomes `ReadyAlignment` when it either finishes the
+initial recovery decision or explicitly skips it. The ready state owns the
+current anchors, retained recognizer passes and recovery report for that
+source. A fallback consumes the same source's permit and borrows it until
+the observation is recorded. This prevents issuing another attempt while
+the fallback is in flight. A successful attempt retains the report and its
+recognizer passes together. Publication uses that report for both the stamp
+and file diagnostics, and the recognizer sidecar uses the retained passes.
+
+```mermaid
+flowchart LR
+    input["Admitted audio-backed source"] --> decision{"Initial UTR needed?"}
+    decision -->|Skip| ready["ReadyAlignment owns source and recovery"]
+    decision -->|Run| initial["Observe and record initial recovery"] --> ready
+    ready --> attempt["Issue an FA attempt from this source"]
+    attempt -->|Retry with permit| fallback["Consume source-bound fallback permit"] --> ready
+    attempt -->|Success| result["Retain the attempt's recovery report and passes"]
+    result --> publish["Publish stamp, diagnostics and requested evidence"]
+```
 
 ### Checked timing projection
 
@@ -566,11 +682,13 @@ on non-English files. This is only consulted on explicit `--utr-strategy two-pas
 
 ## Incremental processing (`--before`)
 
-When `--before PATH` is provided, `process_fa_incremental()` in
-`fa_pipeline.rs` diffs the old and new CHAT files, classifies each utterance
-as Added/Removed/Modified/Unchanged, and only runs FA on content that changed.
-Stable `%wor` entries from the old file are copied directly, skipping the FA
-worker entirely for unchanged groups.
+When `--before PATH` reaches active alignment, `ComparedFaAttempt` owns the
+submitted attempt, admitted prior and their diff. For a stable lexical match,
+BA3 validates the prior `%wor` against the destination's words before it
+installs the tier or changes the destination's timing. The admitted refresh
+owns the checked intervals and the destination until it applies them. Missing
+or rejected prior timing leaves the submitted tier available for the usual
+reuse check. Both input models are indexed once for the adoption pass.
 
 See [Incremental Processing](../../architecture/incremental-processing.md).
 
@@ -656,11 +774,44 @@ with no new decisions.
 Implementation: `crates/batchalign/src/chat_ops/fa/mod.rs:506-537`. The injection layer is in
 `crates/batchalign-transform/src/decisions.rs`.
 
+
+### Submitted word timing across audio attempts
+
+The route check corroborates submitted `%wor` slots and their timing geometry
+in utterance order. A complete selection goes directly to refresh without
+recording access. The first refusal instead yields an audio route with the
+accepted prefix and the first unexamined ordinal. Initial and fallback UTR
+attach anchors and observations to the admitted source while leaving its
+CHAT model intact.
+
+```mermaid
+flowchart TD
+    Input["Admitted submitted CHAT"] --> Route{"Forced realignment?"}
+    Route -->|Yes| Force["Audio route without submitted reuse"]
+    Route -->|No| Scan["Assess submitted word tiers up to the first refusal"]
+    Scan -->|Complete selection| Refresh["Refresh without a recording"]
+    Scan -->|Audio needed| Partial["Retain accepted slots and first unexamined ordinal"]
+    Partial --> Anchors["UTR can add anchors to the same source"]
+    Anchors --> Full["First full audio attempt completes the assessment once"]
+    Full --> Attempt["Apply accepted slots to a pristine attempt"]
+    Attempt --> Retry["Retry uses the same assessment"]
+    Anchors --> Prior["Incremental adoption uses its own prior-tier decision"]
+```
+
+The full audio route resumes lexical and timing admission at the unexamined
+suffix and retains the result. Retrying can still apply the intervals to a fresh
+attempt, with submitted timing origins on both boundaries. It can use the same
+admission without rechecking an accepted tier or the first refused tier.
+An incremental comparison that falls back to full alignment can consume this
+assessment as well. When incremental adoption edits the working CHAT, it
+consumes that attempt and proceeds with its own retained timing entries.
+
+
 ### Durable alignment evidence
 
 CHAT decision tiers are no longer a projection surface. With `--debug-dir`,
 `FaResult::into_timeline_trace` produces the authoritative research record in
-`<stem>_fa_evidence.json` through `DebugDumper::dump_fa_evidence`. The dump is
+`<stem>_fa_evidence.json` through `DebugDumper::dump_retained_fa_evidence`. The dump is
 fail-closed when requested and includes:
 
 - schema version, engine, and worker-advertised engine version;
@@ -695,24 +846,140 @@ fail-closed when requested and includes:
 Cache hits and worker replies arrive out of order and per REQUEST (dispatch
 unit; `fa/units.rs`), while injection consumes timings per GROUP. The plan
 holds each group's requests in the group's own shape, and the `UnitLedger`
-holds each group's resolution in the same shape: a `%wor`-reused group has no
-request slots, and every slot is paired with the unit it awaits, so there are
-no parallel vectors to keep the same length. `UnitLedger::assemble` is the one
+holds each group's resolution in the same shape. A group covered by refreshed
+`%wor` carries the shared interval proof through dispatch and creates no reply
+slots. Assembly materializes those timings only when it needs them.
+Each remaining slot is paired with the unit it awaits. Opening the ledger
+selects the primary request scopes from those actual reply tickets.
+`PlannedFaWork` consumes its preparation registry at that boundary. A ready
+input selected by the ledger becomes a primary request owner. A ready input
+with no primary ticket can stay available under its matching supplied-window
+retry source. A retry whose scope has a primary owner can only use that
+owner's settled result. The opened ledger also retains the initial reuse
+count for reporting. `UnitLedger::assemble` is the one
 place resolutions become group timings, concatenated in word order, refusing a
 group with a missing request. It has no refusal path for a bad answer,
 because none can reach it. `bind_timings` (`fa/units/resolution.rs`) is the
 one check that an answer fits its request: one timing slot per request word,
-every timing inside the request window. A `UnitResolution`, the only thing
-`assemble` receives, is built only by a reply ticket (`fa/units/replies.rs`),
-which binds against its own unit, so an answer bound for one request cannot
-be delivered for another. Cached answers travel unbound (`UnitAnswer`) until
-then. A cached answer that does not bind hands its ticket back as a miss, so
-the request is aligned again; a worker reply that does not bind is delivered
-with every one of its words untimed and its evidence source recorded as
-`refused`, and the file is not failed for one window. The supplied-retry path
-binds a cached answer against its own request with the same check. Each `FaGroupEvidence` is built there from one group, its units'
+every timing inside the request window. A live reply crosses that boundary at
+its ticket (`fa/units/replies.rs`). A refused worker reply delivers an untimed
+slot for each requested word and records the window as `refused`. Cache
+evidence crosses the boundary earlier, before it may skip preparation.
+`ScopedFaRequest` binds the cache key and transcript positions to the source
+request. The cache registry carries one admitted answer or miss for each
+scope, and only its matched lookup can pair an admitted answer with a reply
+ticket. Preparation and supplied retry reuse that decision. Cache-only runs
+report a missing request when all cache layers fail. Each `FaGroupEvidence`
+comes from one group, its units'
 sources and keys, and the pre-injection snapshot of the same timings, so a
 trace cannot pair one group's timings with another's provenance.
+
+
+An admitted contextual reply holds observations for every request word.
+Assembly writes only the piece's owned range. The group trace pairs those
+owned timings with the pieces' context ranges and keys. Looking up a raw
+reply by its admitted request can recover the borrowed observations for
+review. Two receiving slots can refer to the same model request, including
+when one replays its evidence. That gives each slot its own projection
+authority and provides one acoustic observation.
+
+Live execution returns an `ExecutedFaAnswer` that keeps the prepared
+artifacts alongside the worker reply until evidence admission. Its
+`WindowDecodedFaAudio` carries the requested recording-clock window and
+the measured PCM descriptor. Only a `DirectFaAnswer` can consume those
+artifacts to try a fallback. The fallback obtains a new execution ID and
+reuses the prepared audio. A fallback preparation refusal has no execution
+answer. Trace logging can show the nominal window, frame count and sample
+rate with the worker reply ID.
+
+After admitting an executed reply, the `pcm_coverage` trace target can
+count which projected word intervals fit a short decode. It uses the PCM
+frame count and sample rate at the request's recording-clock origin. It
+distinguishes intervals starting beyond the samples, reported ends beyond
+the samples, and inferred ends beyond the samples. The observer reads the
+admitted projection once per short execution. `ends_within_rounding` is
+the subset of end overruns that fit when the physical end is rounded up to
+a whole millisecond.
+
+The nominal window admits all worker-reported times. A tighter rounded PCM
+end can bound the terminal duration BA3 assumes when an onset-only reply
+has no next onset. A clipped end retains its assumed duration and records
+`decoded_pcm_end` as the bound. If the bound leaves no positive interval,
+the word stays untimed. A terminal span carries its admitted limit into
+repair and compound projection even if its first estimate fits. The limit
+appears in timing provenance when it actually clips an end. Reported
+endpoints and ends taken from a following onset use their worker evidence.
+
+Raw FA cache schema 3 carries the decoded terminal offset for an onset-only
+request with a tighter bound. The derived cache uses schema 3 for these
+requests and carries the decoded end on the terminal timing. Cache
+admission rebinds both forms to the matched request. Older raw evidence uses
+the nominal window. An older derived timing with an applied decoded clamp
+recovers that end limit during deserialization.
+
+The model-free contextual replay fixture uses the production audio
+extractor and compares actual decoded PCM under each reported interval.
+It uses the same checked request view for independent crops and borrowed
+slices from a single decode. Each view carries its recording-clock origin and
+exposes only the frames supplied for that request.
+The fixture consumes the prepared view and its reply ticket at submission.
+It verifies the reply's execution ID before binding the observed timings.
+The bound reply can be inspected before its ticket delivers the same timings
+to the real ledger. A replay carries the original audio and invocation
+identity. Comparisons are scoped to one decoder recipe.
+Nominal overlap and equal source recording bytes alone allow independently
+resampled crops to disagree. The fixture admits timing geometry only when
+both requests cover the candidate intervals and supply equal sample bytes
+there. A crop-edge difference can leave interior comparisons available.
+If decoding ends early, the view retains the available frames and the
+comparison still accepts candidates inside the shared decoded prefix.
+The admission supplies a comparison of two observations. Writing timings
+continues to use the owned projection.
+
+```mermaid
+flowchart LR
+    admitted["Scoped preparation and retry sources"] --> planned["PlannedFaWork"]
+    ledger["Open ledger and actual reply tickets"] --> bound["Consume planning state"]
+    planned --> bound
+    bound --> primary["Selected primary request owners"]
+    bound --> residual["Unselected work available for retry"]
+    primary --> decoded["WindowDecodedFaAudio and admitted worker plan"]
+    decoded --> execution["ExecutedFaAnswer owns the artifacts and reply"]
+    execution -->|Direct answer can retry| fallback["Consume DirectFaAnswer and retarget the same artifacts"]
+    fallback -->|Executed| fallback_answer["Fallback ExecutedFaAnswer owns the same PCM"]
+    fallback -->|Preparation refused or limited| declined["No fallback execution answer"]
+    execution --> settled["Admit timing projection"]
+    fallback_answer --> settled
+    raw["Raw cache reply and decoded terminal offset"] --> replay["Bind offset to the matched request"]
+    replay --> settled
+    settled --> assume["Clamp only an assumed terminal end"]
+    assume --> span["Positive WordSpan carries the admitted terminal limit"]
+    span --> word["Consume the span into WordTiming"]
+    word --> derived["Derived cache keeps the terminal limit"]
+    derived --> reply
+    word --> primary_retry["Retry with the same scope uses that result"]
+    settled -.-> short["Trace coverage against measured PCM on short decodes"]
+    word --> reply["Admitted reply carries every contextual slot"]
+    reply --> owned["Only the owned slots reach group projection"]
+    owned --> repair["Repair keeps the decoded end limit"]
+```
+
+```mermaid
+flowchart LR
+    crop["Independently decoded crops"] --> view["PreparedPcmView for each request"]
+    shared["Borrowed slices of one decode"] --> view
+    view --> prepared["Own the PCM view, recipe and reply ticket"]
+    prepared --> submit["Consume the request through authored worker submission"]
+    submit --> correlated{"Reply matches the execution ID"}
+    correlated -->|No| refused["Leave the slot unresolved"]
+    correlated -->|Yes| inputs["BoundObservedReply owns the admitted timings"]
+    inputs --> delivered["Deliver through the original ticket"]
+    inputs --> joined["Join observations with matching recipe and producer"]
+    joined --> samples{"Both inputs cover the reported spans with equal PCM"}
+    samples -->|Yes| matched["SampleMatchedTimings"]
+    matched --> comparison["Compare the reported intervals"]
+    samples -->|No| unavailable["Report missing coverage or different samples"]
+```
 
 `DebugDumper::evidence_stem` preserves the plain basename for a bare filename.
 For a nested submitted identity it appends twelve hex characters from a BLAKE3
@@ -740,53 +1007,178 @@ and a grouping-empty path retain any decisions they make as well; zero fresh
 inference groups does not erase a monotonicity change or grouping refusal.
 Schema version 3 adds stable current and neighbouring utterance ordinals to
 every numeric monotonicity effect. The legacy `line_idx` fields name the input
-`ChatFile.lines` state and are retained for debugging, but they cannot alone
+`ChatFile::lines()` state and are retained for debugging, but they cannot alone
 address final CHAT because provenance serialization may insert an `@Comment`
 header. An utterance ordinal is invariant under header-only changes. Research
 consumers should corroborate both coordinates against the exact input and
 resolve the ordinal against output while checking speaker and spoken-token
-identity; they must not index final `ChatFile.lines` with the legacy value.
-`post_injection_timings`
-remains intentionally empty: the
-post-processing phase still lowers final `WordTiming` values into CHAT bullets
-before a group-shaped evidence record can retain them, particularly for split
-compound fillers. Do not describe any current schema as a complete repair history. A later
-future schema must carry a typed identity mapping across that phase rather than
-re-reading bullets and falsely labeling them observations.
+identity; they must not index final `ChatFile::lines()` with the legacy value.
+The debug sidecar also includes `written_timing`, which reuses the
+final admitted timing census. `chat_blake3` fingerprints the stamped CHAT
+candidate. The writer atomically persists the companion `_fa_output.cha`
+before publishing the sidecar. Verify the digest against the bytes you read
+because each file is replaced separately.
+Utterance positions and `wor` word positions are in output order. A null
+`wor` denotes an absent tier, and a null `interval` denotes an untimed word
+in a present tier. An unchanged source uses its original admitted bytes.
+Schema 2 adds `input_chat_blake3`, `compared_prior_chat_blake3` and
+`writer_build`. The input hash is captured with source admission before any
+timing transformations. The prior hash describes a comparison actually
+performed, even if full alignment follows. A null prior means no comparison
+ran. The writer build identifies the executable producing this receipt.
+These fields bind CHAT snapshots. Media content and per-request producer
+identity require their own evidence.
+Use the digest join to inspect what was written, or compare written intervals
+by slot across candidates with matching lexical scope. A separate
+`prior_wor_adoptions` object (schema 1) appears when an incremental comparison
+ran. Its `utterances` list contains the zero-based `prior_utterance` and
+`submitted_utterance` coordinates of each tier installed before finalization.
+Resolve them against the corresponding two input digests. An empty list
+records a comparison with no adoption. The final projection records the
+intervals that reached the output after repair. Proving which input supplied
+each final boundary requires a carried origin through those edits.
+
+`kept_word_edits` (schema 1) records the changes made when BA3 imposes kept
+main bullets, before supplied-window retries and ordering. Each affected
+utterance has an `extent`, `empty`, or `absent` bound and lists its trimmed
+and dropped intervals. A trim carries both the previous and kept intervals.
+`word_index` counts words on the indicated tier at the time of this pass.
+The trace fields named `measured_*` identify the pre-edit interval, including
+one supplied by CHAT. Final `%wor` coordinates come from `written_timing`.
+One clamp result supplies both the main-tier rewrite targets and these
+debug edits.
+
+The kept-fit assessment reads those same before and after intervals. A
+single-edge trim keeps one endpoint from the input to this pass. When a
+single retained word needed both edges replaced, the assessment marks the
+decision for review and includes `words_trimmed_at_both_edges`. The supplied
+bullet and fitted word interval still govern CHAT projection. Two different
+words each clipped at one edge do not trigger this review.
+
+For each two-edge trim, `kept_word_edits` includes `review` with a
+`written_wor_word_index`. A numeric value indexes the same utterance's final
+`written_timing.utterances[].wor` array, bound to the companion CHAT digest.
+The fit keeps its original tier and position. It binds an existing `%wor`
+position to the main word before any rewrite, then corroborates that word
+against the stamped output. The output index can differ from the fit index
+when the main tier contains excluded words such as `xxx`. A null index
+denotes an unavailable link, including a missing or uncorroborated final
+tier. The link identifies the slot for review even if a later edit changed
+its interval.
+
+The fit carries the main-tier leaf for each located drop, including drops
+originally observed on `%wor`. Completion corroborates that leaf against the
+final written tier and checks that its required slot is still untimed.
+The report includes the measured interval and the submitted extent, empty
+bullet, or preserved absence that removed it. If both tiers supplied a drop
+for the same slot, the report uses the `%wor` interval once. The debug record
+keeps both observations and their original positions. A recovered slot or
+an omitted `%wor` tier supplies no final drop attribution.
+The dashboard timeline and the reserved `post_injection_timings` column
+retain their existing schema.
+
+`written_boundary_origins` (schema 1) accompanies the written timing census
+for processed debug output. Its `utterances` array uses the exact same
+utterance order. Each array of slots follows the corresponding
+`written_timing.utterances[].wor` array, and a null tier means the file has
+no `%wor` there. Verify the companion CHAT against `written_timing.chat_blake3`
+before joining either array.
+
+A `recorded` slot carries separate `start` and `end` entries. A `captured`
+entry retains the `WordTiming` origin emitted by post-processing. An
+`adjusted` entry gives the stage, original value and previous origin for
+the changed boundary. The untouched boundary keeps its existing origin.
+Accepted supplied-window retries carry their exact window and the answer
+source. Slots without established timing are `untimed`. A timed slot with
+no retained producer evidence, such as a pre-existing tier left alone,
+is `unrecorded`. An observed late edit can also wrap an unrecorded origin.
+
+Only durable debug output requests this evidence. The working record follows
+the numeric fit events before a retry can fill a dropped slot. Then repair
+and ordering apply their actual trim or withdrawal records. The consuming
+writer uses the regenerated tier's canonical main-word correspondence, or
+the edited existing tier's own positions. It checks the corresponding
+final endpoints before publication. Audio-less pass-through continues to
+publish the written census from the exact admitted CHAT bytes.
+
+```mermaid
+flowchart TD
+    submitted["Admit exact input CHAT and retain digest"] --> working["Align or refresh working timing"]
+    submitted -->|Declared pass-through| untouched["Retain admitted source bytes"] --> output
+    prior["Compare admitted prior and submitted CHAT"] --> check{"Prior tier matches destination and passes timing checks"}
+    check -->|Admitted| apply["Install prior tier and retain both utterance ordinals"] --> working
+    check -->|Missing or rejected| keep["Check submitted tier for reuse"] --> working
+    working --> fit["Fit kept main bullets and retain word edits"]
+    fit -.-> review["Flag a word whose two endpoints were replaced"]
+    fit --> repair["Apply retry and final timing repair"]
+    working -.-> origins["Retain separate settled start and end origins"]
+    fit -.-> edits["Carry fit, retry, repair and ordering edits by word slot"]
+    origins --> edits
+    repair --> edits
+    edits --> writtenorigins["Bind origins to the final WOR slots"]
+    repair --> admitted["Check CHAT construction and capture final timing census"]
+    admitted --> completion["Complete or partial with diagnostics from the same census"]
+    fit -.-> leaf["Bind fit drops to their original main words"]
+    leaf --> loss["Match to required slots still untimed on written WOR"]
+    admitted --> loss --> completion
+    completion --> facts["Keep execution facts and compared input snapshots"]
+    facts --> stamp["Build the align stamp and verify the same timing census"]
+    recovery["Recovery report retained by this FA attempt"] --> stamp
+    recovery --> diagnostic["Report UTR shortfalls on the written file"]
+    diagnostic --> output
+    stamp --> owner["Stamped alignment owns checked census and final bytes"]
+    owner --> output["Final CHAT proof"]
+    output --> write["Primary output writer"]
+    output --> debug["Requested FA debug sidecar"]
+    writtenorigins --> debug
+    review --> link["Corroborate the reviewed source word with final WOR"]
+    output --> link --> debug
+    debug --> projection["Reuse checked word census and fingerprint stamped bytes"]
+    projection --> companion["Atomically persist companion CHAT"]
+    companion --> receipt["Atomically publish the evidence sidecar"]
+```
 
 ---
 
 ## Post-FA validation
 
 Completion consumes `WritableFaResult`, which owns the construction-admitted
-document and its run evidence together. A raw working `FaResult` cannot certify
-word coverage. The census reads the admitted document's durable `%wor` projection;
-it never treats main-tier `Word.inline_bullet` working fields as written timing.
+document and its run evidence together. `AppliedAlignOutput` captures one
+`DurableFaTimingCensus` from the checked model. Completion uses its `%wor`
+slots to compute coverage, and that same census travels through stamping and
+into the debug receipt. Main-tier `Word.inline_bullet` fields remain working
+timing and do not certify written endpoints.
 No tier means no certified word coverage, including omitted-tier projections.
 This reports actual behavior; it does not justify the inherited CA exclusion.
 Source-word obligations and off-record exclusions remain separate from internal
 timeline evidence. Synthetic tests inject timings, serialize/reparse exact CHAT,
 and compare word identities and endpoints, including partial and omitted tiers.
 
-Output admission also retains `DurableFaTimingCensus` in its alignment
-judgement: utterance/speaker order, lexical units, off-record status, main
-bullets and exact `%wor` labels/intervals. The provenance transition re-runs
-that same judgement. A later transform that changes this projection is refused
-rather than publishing an obsolete completion account, so no post-FA edit can
-silently invalidate word counts or dependent timing, even if ordinary
-construction checking accepts it. (This is why `align` no longer has
-`--merge-abbrev`: collapsing letters after alignment changed the admitted
-words, and every file it changed was refused.)
+The census records utterance and speaker order, lexical units, off-record
+status, main bullets and exact `%wor` labels and intervals. The result builds
+its align stamp from the producer's worker namespace, the source admission's
+main-bullet policy and any comparison it actually retained. The file's
+admitted language supplies `lang=`. The same observed recovery report feeds
+the stamp and the file shortfalls. Pass-through publishes its original bytes
+directly. The stamp transition checks the same census against the stamped
+model one utterance at a time. The stamped type carries that census to the receipt and
+passes the same serialized bytes to the primary writer. A changed projection
+fails before either writer can receive the artifact.
 
-Every FA path builds a draft, `FaResult<ChatFile>`, and hands it to
-`FaAdmission::finish`, which takes it through Chatter's
-`reconcile_media_timing` against the declaration admission proved usable
+Every FA path builds a draft, `FaResult<ChatFileEdit>`, and hands it to
+`FaAdmission::finish`. The draft is the working edit opened from the admitted
+source (`into_editable` on the valid file, or `edit_copy` on a source pending
+timing), carried through `SourceBoundDocument`; the source is never released
+to a bare `ChatFile` on the way. `finish` takes the edit through Chatter's
+`reconcile_media_timing`, which completes it, against the declaration
+admission proved usable
 (`AlignableMedia::reconcile`, the only constructor of `ReconciledOutput`). The
-result retains either an untimed document or a timed document with exactly one
-usable, linked `@Media` declaration. Only that state can reach the
-serialization boundary in `runner/dispatch/fa_pipeline.rs`. Dummy and
-`NoAlign` paths use the separate `FaOutput::PassThrough` variant, preserving
-their input without claiming that timing work occurred. Because admission
+result holds either an untimed document or a timed document with exactly one
+usable, linked `@Media` declaration until the construction gate takes over.
+The working model is released there. Later stages need only the admitted
+document and `FaRunEvidence`, which holds no second copy of the CHAT model.
+Dummy and `NoAlign` paths carry strict unchanged-source admission directly.
+Because admission
 decided the declaration, a `MediaTimingError` here can only mean the alignment
 changed the header; it is reported as an internal fault.
 

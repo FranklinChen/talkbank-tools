@@ -7,15 +7,17 @@ edition = "2021"
 license = "BSD-3-Clause"
 
 [build-dependencies]
-tauri-build = { version = "2.7", features = [] }
+tauri-build = { version = "2.8", features = [] }
 png = "0.18"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dependencies]
-tauri = { version = "2.12", features = [] }
-tauri-plugin-dialog = "2"
+tauri = { version = "2.13", features = [] }
+# Tauri 2.13 uses gtk-sys 0.19. The dialog plugin's default GTK backend
+# still pulls gtk-sys 0.18, so use the upstream portal backend on Linux.
+tauri-plugin-dialog = { version = "2.9", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"

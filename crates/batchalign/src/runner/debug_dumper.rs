@@ -20,7 +20,9 @@ use crate::runner::dispatch::diarize_turns::{
     SpeakerTurnsSource, TurnsBuildError, format_turns_json,
 };
 use crate::transcribe::SpeakerEvidenceTrace;
-use crate::types::traces::{FaGroupTrace, FaTimelineTrace};
+use crate::types::traces::FaGroupTrace;
+#[cfg(test)]
+use crate::types::traces::FaTimelineTrace;
 use crate::types::worker_v2::{SpeakerBackendV2, SpeakerSegmentV2};
 
 /// Pipeline debug artifact writer.
@@ -55,6 +57,33 @@ impl SerializedArtifact {
             crate::atomic_file::Existing::Replace,
             crate::atomic_file::Audience::Owner,
         )
+    }
+}
+
+/// A serialized receipt paired with the exact stamped CHAT bytes it names.
+struct SerializedFaDebugPair<'a> {
+    chat: &'a str,
+    evidence: SerializedArtifact,
+}
+
+impl<'a> SerializedFaDebugPair<'a> {
+    fn from_output(output: &'a crate::fa::RetainedFaOutput) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            chat: output.chat_text(),
+            evidence: SerializedArtifact::json(&output.written_evidence())?,
+        })
+    }
+
+    /// Release the receipt for publication only after its companion is present.
+    fn persist_chat(self, path: PathBuf) -> Result<SerializedArtifact, FaEvidenceDumpError> {
+        crate::atomic_file::write_atomically(
+            &path,
+            self.chat.as_bytes(),
+            crate::atomic_file::Existing::Replace,
+            crate::atomic_file::Audience::Owner,
+        )
+        .map_err(|source| FaEvidenceDumpError::Write { path, source })?;
+        Ok(self.evidence)
     }
 }
 
@@ -248,7 +277,7 @@ impl DebugDumper {
     /// identity includes a directory, append a digest of the complete identity
     /// so two corpus branches containing `sample.cha` cannot silently overwrite
     /// one another in a shared debug directory.
-    fn evidence_stem(filename: &str) -> String {
+    pub(crate) fn evidence_stem(filename: &str) -> String {
         let stem = Self::stem(filename);
         if Path::new(filename).components().count() <= 1 {
             return stem.to_owned();
@@ -368,41 +397,61 @@ impl DebugDumper {
         }
     }
 
-    /// Dump final aligned CHAT text after FA.
-    pub(crate) fn dump_fa_output(&self, filename: &str, chat_text: &str) {
-        let Some(dir) = self.ensure_dir() else {
-            return;
+    /// Durably retain the exact FA evidence and its stamped output projection.
+    ///
+    /// Persist the companion before publishing the receipt. Each file is
+    /// replaced atomically. Readers verify the digest across the pair.
+    pub(crate) fn dump_retained_fa_evidence(
+        &self,
+        filename: &str,
+        result: &crate::fa::RetainedFaOutput,
+    ) -> Result<FaEvidenceDumpOutcome, FaEvidenceDumpError> {
+        let Some(dir) = self.fa_evidence_dir()? else {
+            return Ok(FaEvidenceDumpOutcome::Disabled);
         };
-        let stem = Self::stem(filename);
-        let path = dir.join(format!("{stem}_fa_output.cha"));
-        if let Err(e) = std::fs::write(&path, chat_text) {
-            debug!(%e, "failed to write FA debug CHAT output");
-        }
+        let stem = Self::evidence_stem(filename);
+        let evidence = SerializedFaDebugPair::from_output(result)?
+            .persist_chat(dir.join(format!("{stem}_fa_output.cha")))?;
+        Self::publish_fa_evidence(
+            filename,
+            dir.join(format!("{stem}_fa_evidence.json")),
+            evidence,
+        )
     }
 
-    /// Durably retain the exact pre-injection FA evidence used by this run.
-    ///
-    /// Unlike the older best-effort dumps, an enabled request either writes a
-    /// complete versioned artifact or returns a typed error. This prevents a
-    /// research run from completing while silently losing the confidence and
-    /// provenance that motivated `--debug-dir`.
+    #[cfg(test)]
     pub(crate) fn dump_fa_evidence(
         &self,
         filename: &str,
         evidence: &FaTimelineTrace,
     ) -> Result<FaEvidenceDumpOutcome, FaEvidenceDumpError> {
-        let Some(dir) = self.dir.as_deref() else {
+        let Some(dir) = self.fa_evidence_dir()? else {
             return Ok(FaEvidenceDumpOutcome::Disabled);
+        };
+        let stem = Self::evidence_stem(filename);
+        Self::publish_fa_evidence(
+            filename,
+            dir.join(format!("{stem}_fa_evidence.json")),
+            SerializedArtifact::json(evidence)?,
+        )
+    }
+
+    fn fa_evidence_dir(&self) -> Result<Option<&Path>, FaEvidenceDumpError> {
+        let Some(dir) = self.dir.as_deref() else {
+            return Ok(None);
         };
         std::fs::create_dir_all(dir).map_err(|source| FaEvidenceDumpError::CreateDirectory {
             path: dir.to_owned(),
             source,
         })?;
-        let path = dir.join(format!(
-            "{}_fa_evidence.json",
-            Self::evidence_stem(filename)
-        ));
-        let artifact = SerializedArtifact::json(evidence)?;
+        Ok(Some(dir))
+    }
+
+    fn publish_fa_evidence(
+        filename: &str,
+        path: PathBuf,
+        artifact: SerializedArtifact,
+    ) -> Result<FaEvidenceDumpOutcome, FaEvidenceDumpError> {
         artifact
             .persist(&path)
             .map_err(|source| FaEvidenceDumpError::Write {
@@ -534,7 +583,7 @@ impl DebugDumper {
     pub(crate) fn dump_speaker_evidence(
         &self,
         filename: &str,
-        trace: &SpeakerEvidenceTrace<'_>,
+        trace: &SpeakerEvidenceTrace,
     ) -> Result<SpeakerEvidenceDumpOutcome, SpeakerEvidenceDumpError> {
         self.dump_speaker_artifact(filename, "speaker_evidence", trace)
     }
@@ -845,7 +894,7 @@ mod tests {
         let evidence = FaTimelineTrace {
             evidence_schema_version: crate::types::traces::CURRENT_FA_EVIDENCE_SCHEMA_VERSION,
             engine: "wav2vec_fa".to_owned(),
-            engine_version: "test-build".to_owned(),
+            engine_version: Some("test-build".to_owned()),
             groups: Vec::new(),
             pre_injection_timings: Vec::new(),
             post_injection_timings: Vec::new(),
@@ -922,7 +971,7 @@ mod tests {
         let evidence = FaTimelineTrace {
             evidence_schema_version: 1,
             engine: "wav2vec_fa".to_owned(),
-            engine_version: "test-build".to_owned(),
+            engine_version: Some("test-build".to_owned()),
             groups: Vec::new(),
             pre_injection_timings: Vec::new(),
             post_injection_timings: Vec::new(),
@@ -971,7 +1020,7 @@ mod tests {
         let evidence = FaTimelineTrace {
             evidence_schema_version: crate::types::traces::CURRENT_FA_EVIDENCE_SCHEMA_VERSION,
             engine: "wav2vec_fa".to_owned(),
-            engine_version: "test-build".to_owned(),
+            engine_version: Some("test-build".to_owned()),
             groups: Vec::new(),
             pre_injection_timings: Vec::new(),
             post_injection_timings: Vec::new(),
@@ -1016,7 +1065,6 @@ mod tests {
         dumper.dump_utr_input("test.cha", chat);
         dumper.dump_utr_tokens("test.cha", &[]);
         dumper.dump_utr_observation("test.cha", &UtrResult::not_run_no_untimed(0));
-        dumper.dump_fa_output("test.cha", chat);
         dumper.dump_asr_response("test.wav", &serde_json::json!({"tokens": []}));
         dumper.dump_post_asr_chat("test.wav", chat);
         dumper.dump_pre_utseg_chat("test.wav", chat);
@@ -1070,7 +1118,6 @@ mod tests {
         dumper.dump_utr_input("sample.cha", chat);
         dumper.dump_utr_tokens("sample.cha", &tokens);
         dumper.dump_utr_observation("sample.cha", &utr_result);
-        dumper.dump_fa_output("sample.cha", chat);
         dumper.dump_asr_response(
             "sample.wav",
             &serde_json::json!({"tokens": [{"text": "hello"}]}),
@@ -1098,7 +1145,6 @@ mod tests {
         assert!(dir.path().join("sample_utr_tokens.json").exists());
         assert!(!dir.path().join("sample_utr_output.cha").exists());
         assert!(dir.path().join("sample_utr_result.json").exists());
-        assert!(dir.path().join("sample_fa_output.cha").exists());
         assert!(dir.path().join("sample_fa_group_0.json").exists());
         assert!(dir.path().join("sample_asr_response.json").exists());
         assert!(dir.path().join("sample_post_asr.cha").exists());

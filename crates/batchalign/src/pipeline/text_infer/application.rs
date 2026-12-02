@@ -1,10 +1,8 @@
-//! Successful application owns the mutated source, layout and actual stamp.
+//! Successful application owns the mutated source and actual stamp.
 
 use super::*;
 use crate::api::{DisplayPath, FileStampOutcome};
-use crate::pipeline::post_validate::{
-    AppliedLayout, HeldOutUtterances, PostValidationFailure, ProducedOutput,
-};
+use crate::pipeline::post_validate::{HeldOutInOutput, LocalizedDiagnosis, PostValidationFailure};
 use crate::text_batch::{TextBatchFileResult, TextWorkflowFileError};
 use talkbank_model::validation::ValidChatFile;
 use tracing::info;
@@ -13,7 +11,6 @@ use tracing::info;
 pub(super) struct AppliedText {
     document: ChatFile,
     command: ReleasedCommand,
-    layout: AppliedLayout,
     stamp: FileStampOutcome,
 }
 
@@ -24,9 +21,6 @@ pub(super) struct StampedText {
 }
 
 impl StampedText {
-    pub(super) fn into_output(self) -> PostValidated {
-        self.output
-    }
     fn into_file(self, filename: DisplayPath) -> TextBatchFileResult {
         TextBatchFileResult::ok_stamped(filename, self.output, self.stamp)
     }
@@ -54,8 +48,11 @@ impl AppliedText {
         lang: &LanguageCode3,
         hooks: &TextBatchHooks<Item, Response>,
     ) -> Result<Self, TextWorkflowFileError> {
-        let mut document = source.into_unchecked();
-        (hooks.apply)(&mut document, items, &responses)
+        // The stage consumes the admitted source: editing withdraws its
+        // proof, and the output must earn a new one.
+        let mut document = hooks
+            .apply
+            .apply(source, items, &responses)
             .map_err(|error| TextWorkflowFileError::from_server_error(&error))?;
         let provenance = (hooks.provenance)(lang, &responses)
             .map_err(|error| TextWorkflowFileError::validation(error.to_string()))?;
@@ -64,7 +61,6 @@ impl AppliedText {
         Ok(Self {
             document,
             command: hooks.command,
-            layout: AppliedLayout::InPlace,
             stamp,
         })
     }
@@ -74,20 +70,6 @@ impl AppliedText {
             output: PostValidated::gate_owned(self.document, self.command)?,
             stamp: self.stamp,
         })
-    }
-
-    pub(super) fn outside(
-        self,
-        held_out: HeldOutUtterances,
-    ) -> Result<ProducedOutput, ServerError> {
-        let held_out = held_out.after(&self.layout).ok_or_else(|| ServerError::OutputAdmission {
-            command: self.command,
-            details: crate::error::OutputAdmissionRefusal::unestablished(
-                "the stage changed an utterance it was not given, so its output cannot be judged against the utterances that carry the findings",
-            ),
-        })?;
-        PostValidated::produced_outside(self.document, &held_out, self.command)
-            .map_err(|failure| failure.into_server_error())
     }
 }
 
@@ -113,17 +95,19 @@ fn stamp(
     }
 }
 
-/// Infer the collected items, apply the responses and stamp provenance: the
-/// part of a text stage that is the same whatever the document's standing.
-async fn analyze_and_apply<Item, State, Response, Failure, Infer, Observe>(
-    mut chat_file: ChatFile,
+/// Infer the collected items, apply the responses to the stage's input and
+/// stamp provenance: the part of a text stage that is the same whatever the
+/// document's standing. Returns the stamped model and what its judgement
+/// needs beside it ([`ApplyFn`]).
+async fn analyze_and_apply<Item, State, Response, Failure, Infer, Observe, Input, Placement>(
+    input: Input,
     batch_items: Vec<(usize, Item)>,
     lang: &LanguageCode3,
     services: PipelineServices<'_>,
-    hooks: &TextPipelineHooks<Item, State, Response>,
+    hooks: &TextPipelineHooks<Item, State, Response, Input, Placement>,
     infer: Infer,
     observe: Observe,
-) -> Result<AppliedText, ServerError>
+) -> Result<(ChatFile, Placement), ServerError>
 where
     Failure: std::fmt::Display,
     Infer: AsyncFnOnce(
@@ -148,19 +132,14 @@ where
     let mut state_map: HashMap<usize, State> = HashMap::new();
     (hooks.integrate)(&mut state_map, &batch_items, &responses);
 
-    let layout = (hooks.apply)(&mut chat_file, &state_map)?;
+    let (mut chat_file, placement) = (hooks.apply)(input, &state_map)?;
 
-    let stamp = stamp(
+    stamp(
         &mut chat_file,
         hooks.command,
         (hooks.provenance)(lang, &responses)?,
     )?;
-    Ok(AppliedText {
-        document: chat_file,
-        command: hooks.command,
-        layout,
-        stamp,
-    })
+    Ok((chat_file, placement))
 }
 
 /// Continue from an already admitted typed document without a CHAT reparse.
@@ -174,7 +153,7 @@ pub async fn run_admitted_text_pipeline<Item, State, Response, Failure, Infer, O
     admitted: PostValidated,
     lang: &LanguageCode3,
     services: PipelineServices<'_>,
-    hooks: TextPipelineHooks<Item, State, Response>,
+    hooks: TextPipelineHooks<Item, State, Response, ValidChatFile, ()>,
     infer: Infer,
     observe: Observe,
 ) -> Result<PostValidated, ServerError>
@@ -204,24 +183,16 @@ where
     // Editing consumes the validity proof; the output must earn a new one.
     // The whole document is judged, so where its utterances went is not
     // needed.
-    let chat_file = admitted.into_judged_document();
-    let applied = analyze_and_apply(
-        chat_file,
-        batch_items,
-        lang,
-        services,
-        &hooks,
-        infer,
-        observe,
-    )
-    .await?;
+    let command = hooks.command;
+    let input = admitted
+        .into_valid_file()
+        .map_err(|double| double.refusal(command))?;
+    let (chat_file, ()) =
+        analyze_and_apply(input, batch_items, lang, services, &hooks, infer, observe).await?;
     // The gate runs LAST, on the model that is about to become the bytes we
     // return, so the proof covers what is written and not an earlier draft of
     // it. Failing it fails the command; nothing is serialized.
-    applied
-        .strict()
-        .map(StampedText::into_output)
-        .map_err(|failure| failure.into_server_error())
+    PostValidated::gate_owned(chat_file, command).map_err(|failure| failure.into_server_error())
 }
 
 /// Continue from a generated document whose findings are confined to some
@@ -232,10 +203,10 @@ where
 /// Unlike the admitted pipeline, an empty collection still re-judges the
 /// model, because the input carried no proof to hand back.
 pub async fn run_localized_text_pipeline<Item, State, Response, Failure, Infer, Observe>(
-    localized: crate::pipeline::post_validate::LocalizedDiagnosis,
+    localized: LocalizedDiagnosis,
     lang: &LanguageCode3,
     services: PipelineServices<'_>,
-    hooks: TextPipelineHooks<Item, State, Response>,
+    hooks: TextPipelineHooks<Item, State, Response, LocalizedDiagnosis, HeldOutInOutput>,
     infer: Infer,
     observe: Observe,
 ) -> Result<crate::pipeline::post_validate::ProducedOutput, ServerError>
@@ -248,17 +219,18 @@ where
     ) -> Result<Vec<Result<Response, ItemFailure<Failure>>>, ServerError>,
     Observe: FnOnce(&[(usize, Item)], &[Response]) -> Result<(), ServerError>,
 {
-    let (chat_file, held_out) = localized.into_model();
-    let batch_items: Vec<(usize, Item)> = (hooks.collect)(&chat_file)
+    let batch_items: Vec<(usize, Item)> = (hooks.collect)(localized.model())
         .into_iter()
-        .filter(|(utterance, _)| !held_out.contains(*utterance))
+        .filter(|(utterance, _)| !localized.held_out().contains(*utterance))
         .collect();
+    let command = hooks.command;
     if batch_items.is_empty() {
-        return PostValidated::produced_outside(chat_file, &held_out.in_place(), hooks.command)
+        let (chat_file, held_out) = localized.into_model();
+        return PostValidated::produced_outside(chat_file, &held_out.in_place(), command)
             .map_err(|failure| failure.into_server_error());
     }
-    analyze_and_apply(
-        chat_file,
+    let (chat_file, held_out) = analyze_and_apply(
+        localized,
         batch_items,
         lang,
         services,
@@ -266,6 +238,7 @@ where
         infer,
         observe,
     )
-    .await?
-    .outside(held_out)
+    .await?;
+    PostValidated::produced_outside(chat_file, &held_out, command)
+        .map_err(|failure| failure.into_server_error())
 }

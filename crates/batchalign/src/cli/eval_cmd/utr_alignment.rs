@@ -87,8 +87,9 @@ pub fn run(args: &UtrAlignmentEvalArgs) -> Result<(), CliError> {
     // parseability alone cannot authorize matching or publishing evidence.
     let chat = parse_source_with_parser(&parser, chat_text)
         .admit(TranscriptName::Named(stem), &NullErrorSink)
-        .map_err(|error| {
-            CliError::ChatAdmission(crate::error::SourceRefusal::in_source(error, chat_text))
+        .map_err(|error| CliError::ChatAdmission {
+            origin: crate::cli::error::ChatParseOrigin::Artifact(args.chat.clone()),
+            refusal: crate::error::SourceRefusal::in_source(error, chat_text),
         })?
         .into_valid_file();
     let token_bytes = std::fs::read(&args.tokens)?;

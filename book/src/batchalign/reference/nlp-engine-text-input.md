@@ -1,7 +1,7 @@
 # NLP Engine Text Input Expectations
 
 **Status:** Current
-**Last updated:** 2026-11-05 21:04 EST
+**Last updated:** 2026-11-25 17:19 EST
 
 Comprehensive reference for what text format each NLP engine/tool in batchalign3
 expects as input, what preprocessing is applied, and what would break if raw
@@ -49,6 +49,86 @@ serialization but is never sent to NLP engines.
 CHAT category prefixes (`&-`, `&~`, `&+`, `0`) and form-type markers (`@c`,
 `@b`, `@s`, etc.) are also stripped by the parser before `cleaned_text()`
 returns.
+
+### The underscore `_`
+
+In CHAT, `_` writes one word in several parts: a linkage (`Santa_Claus`,
+`Green_Eggs_and_Ham`), an irregular combination (`how_about`), a spelled-out
+acronym (`c_d`), or a multiword filler (`&-you_know`). It is not a compound
+marker: `+` is (`WordContent::CompoundMarker`). The parser keeps `_` inside
+the word's `WordContent::Text`, so **`cleaned_text()` keeps it**:
+`Santa_Claus` is cleaned to `Santa_Claus`, while `ice+cream` is cleaned to
+`icecream`. (Chatter v0.34.3, `talkbank-model`
+`model/content/word/lexical.rs`: `Text` contributes its letters,
+`CompoundMarker` contributes nothing.)
+
+No single function decides what happens to `_` after that. Each consumer
+makes its own choice:
+
+| Consumer | What the engine receives for `Santa_Claus` | Where |
+| --- | --- | --- |
+| Stanza morphotag | `Santa_Claus`, one boundary of the space-joined text; the realigner holds Stanza to it, so it stays one token | `batchalign/inference/morphosyntax.py` (`StanzaInput.text`) |
+| `%mor` stem written back | the UD lemma with every `_` and `+` deleted: `SantaClaus` | `crates/batchalign-transform/src/morphosyntax/mor_word.rs` (`clean_lemma`) |
+| Stanza utseg | `Santa_Claus`, one word of the space-joined text | `crates/batchalign-transform/src/utseg.rs` (batch item text) |
+| Wave2Vec FA (default) | the word `Santa_Claus`; `_` is not in the MMS alphabet, so it becomes the `*` wildcard | `batchalign/inference/fa_ctc_resources.py` (`MmsTargetSequence.from_words`) |
+| Whisper FA | the joined text with every `_` replaced by a space: `Santa Claus` | `crates/batchalign-pyo3/src/worker_fa_exec.rs` (`join_fa_words`) |
+| Whisper FA, mapping back | letters and digits only, so `santaclaus` is matched across Whisper's tokens | `crates/batchalign/src/chat_ops/fa/alignment/token_map.rs` (`normalize_fa_alignment_unit`) |
+| FA, filler (`&-you_know`) | split at `_` into `you`, `know`, and the timings folded back into one word | `crates/batchalign/src/chat_ops/fa/mod.rs` (`model_word_parts`), merged in `chat_ops/fa/injection.rs` |
+| UTR (space-delimited languages) | one unit per CHAT word, `Santa_Claus`, against the recognizer's separate `Santa` and `Claus` | `crates/batchalign/src/chat_ops/fa/utr/token_text.rs` (`project_words`) |
+| Translation | `Santa_Claus`, unchanged | `crates/batchalign-transform/src/translate.rs` (`TranslatableWord`) |
+| WER conformance (benchmark) | split at `_` into `Santa`, `Claus` | `crates/batchalign-transform/src/wer_conform.rs` |
+
+**Observed output.** BA3 0.8.8 `morphotag` on a five-utterance authored file
+(2026-11-25):
+
+```text
+*MOT:   Santa_Claus is coming .
+%mor:   propn|SantaClaus aux|be-Fin-Ind-Pres-S3 verb|come-Part-Pres .
+*MOT:   how_about we read Green_Eggs_and_Ham ?
+%mor:   noun|howabout pron|we-Prs-Nom-P1 verb|read-Fin-Ind-Pres-P1 propn|GreenEggsandHam ?
+%gra:   1|0|ROOT 2|3|NSUBJ 3|1|ACL-RELCL 4|3|OBJ 5|1|PUNCT
+*CHI:   I want a c_d &-you_know .
+%mor:   pron|I-Prs-Nom-S1 verb|want-Fin-Ind-Pres-S1 det|a-Ind-Art noun|cd .
+*MOT:   we went to New_York for ice_cream .
+%mor:   ... propn|NewYork adp|for noun|icecream .
+*MOT:   we went for ice+cream .
+%mor:   ... adp|for noun|icecream .
+```
+
+Each linkage gets exactly one `%mor` item, so the `%mor` alignment count
+holds. A filler gets none, as for every filler.
+
+**Findings.** These are recorded here and have not been fixed:
+
+1. **The `%mor` stem loses the linkage.** `clean_lemma` deletes `_`, so
+   `ice_cream`, `ice+cream` and `icecream` all write `noun|icecream`, and
+   `Santa_Claus` writes `propn|SantaClaus`. Chatter accepts `_` in a UD
+   `%mor` stem (`propn|Santa_Claus` validates), so the deletion is not needed
+   for validity. The deletion came with the Python port and nothing records a
+   reason for it.
+   CLAN MOR keeps the parts: it sends a capitalized word containing `_` to its
+   proper-noun path, and splits a compound's stem at `+`, `_` and `-` on
+   `%mor` (CLAN source, `mor/mor.cpp`). Keeping `_` in the stem would follow CHAT more closely. One
+   catch: `sanitize_mor_text` (`morphosyntax/ud_types.rs`) already uses `_`
+   to replace `|`, `#`, `-`, `&`, `$` and `~` in stems, so a stem `_` would
+   then have two meanings.
+2. **Stanza analyzes a linkage as one unknown token.** POS for a proper-noun
+   linkage comes out right (`propn`). An irregular combination gets a guess,
+   and the guess can distort the dependency parse: `how_about` became `noun`
+   and the utterance's `ROOT`, with `read` attached to it as a relative
+   clause. Sending the parts as separate tokens and folding their analysis
+   back into one `%mor` item would need the same word-to-token mapping the
+   MWT realigner already does.
+3. **The engines disagree with one another.** Whisper FA turns `_` into a
+   space; Wave2Vec FA turns it into a wildcard. FA splits fillers but not
+   linkages, UTR splits neither, and translation and WER handle it
+   differently again. For a linkage UTR's exact fast path cannot match
+   `Santa_Claus` against the recognizer's `Santa` `Claus`, so the word is
+   left to the fuzzy aligner or to its neighbours. That last point is read
+   from the code and has not been measured. One shared, typed "parts of a
+   word" projection (a `_`-joined word as a non-empty list of parts),
+   consumed by every engine adapter, would replace these local choices.
+
 
 ---
 
@@ -328,15 +408,9 @@ start/end flags. Rust builds CHAT `%xcoref` bracket notation from these.
 
 **Task:** Align known words to audio to produce word-level timestamps.
 
-**Input (Whisper FA):** Audio chunk (tensor) + space-joined words as a single
-string:
-
-```python
-detokenized = " ".join(item.words)
-detokenized = detokenized.replace("_", " ").strip()
-```
-
-(from `batchalign/inference/fa.py:370-371`)
+**Input (Whisper FA):** Audio chunk (tensor) + one string, the words joined by `join_fa_words`
+(`crates/batchalign-pyo3/src/worker_fa_exec.rs`), which also replaces every
+`_` with a space (see [the underscore](#the-underscore-_)).
 
 Whisper FA uses `handle.processor()` which tokenizes the text internally. The
 text is fed through as a "forced" transcription target.
@@ -344,14 +418,9 @@ text is fed through as a "forced" transcription target.
 **Input (Wave2Vec FA):** Audio chunk (tensor) + word list. Wave2Vec
 operates at the character level:
 
-```python
-wildcard = dictionary["*"]
-# ...
-token = dictionary.get(char, wildcard)
-```
-
-(from `batchalign/inference/fa.py:259` for the wildcard binding and
-`:267` for the per-character lookup)
+`MmsTargetSequence.from_words` (`batchalign/inference/fa_ctc_resources.py`)
+looks each lowercased character up in the MMS alphabet and uses the `*`
+wildcard for any character the alphabet lacks, `_` included.
 
 Each word is lowercased and decomposed into individual characters for CTC
 forced alignment. Unknown characters map to the `*` wildcard token.

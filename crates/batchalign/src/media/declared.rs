@@ -31,15 +31,14 @@
 /// front of it. Trusting the claim over the evidence would make a stale header
 /// silently skip a file that can be aligned, and the ordering costs nothing:
 /// this is reached only once the search has already failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclaredMedia {
     /// `@Media: name, audio|video` with no status qualifier.
     Expected,
-    /// `@Media: name, missing`, or a `missing` STATUS. Only those two.
-    Absent {
-        /// The status token as the transcript wrote it, for the message.
-        as_written: String,
-    },
+    /// `@Media: name, audio|video, missing`: the `missing` status, only it.
+    /// The message spells it through `MediaStatus::Missing`, the one place
+    /// its spelling lives.
+    Absent,
     /// No `@Media` header.
     Undeclared,
 }
@@ -50,7 +49,7 @@ impl DeclaredMedia {
     #[must_use]
     pub fn from_document(file: &crate::chat_ops::ChatFile) -> Self {
         use talkbank_model::model::Header;
-        file.lines
+        file.lines()
             .iter()
             .take_while(|line| line.is_header())
             .filter_map(|line| line.as_header())
@@ -61,73 +60,22 @@ impl DeclaredMedia {
             .unwrap_or(Self::Undeclared)
     }
 
-    fn from_media(media: &talkbank_model::model::MediaHeader) -> Self {
-        use talkbank_model::model::header::{MediaStatus, MediaType};
-        match (&media.media_type, media.status.as_ref()) {
-            (MediaType::Missing, _) => Self::Absent {
-                as_written: MediaType::Missing.as_str().to_owned(),
-            },
-            (_, Some(MediaStatus::Missing)) => Self::Absent {
-                as_written: MediaStatus::Missing.as_str().to_owned(),
-            },
-            (_, Some(MediaStatus::Unlinked | MediaStatus::Notrans))
-            | (_, Some(MediaStatus::Unsupported(_)))
-            | (_, None) => Self::Expected,
-        }
-    }
-
-    /// Reads the declaration from a transcript's text.
+    /// ONLY a `missing` status means absent. `unlinked` and `notrans` say the
+    /// media exists (`unlinked` is the normal state before `align`, whose
+    /// whole point is to create the links that are absent), so telling an
+    /// operator such a transcript declares its media absent would be the
+    /// reverse of true. Matched exhaustively, so a status added to Chatter
+    /// has to be classified here instead of defaulting to "expected".
     ///
-    /// Only the HEADER BLOCK is parsed: headers precede the first `*` speaker
-    /// tier, and building a whole `ChatFile` to read one header is what made a
-    /// corpus-wide pass of this question take minutes instead of seconds
-    /// elsewhere in the workspace. Each candidate line goes through chatter's
-    /// `parse_header_fragment`, so what an `@Media` payload MEANS stays
-    /// chatter's decision rather than becoming a split on a comma here.
-    #[must_use]
-    pub fn read(chat_text: &str) -> Self {
-        use talkbank_model::errors::NullErrorSink;
-        use talkbank_model::model::header::Header;
-
-        // `crate::chat_parser()` rather than a private construction: it is what
-        // the other 22 parse sites in this crate use, and it goes through the
-        // `batchalign_transform` facade. The private version also had to handle
-        // its own failure, and did so by returning `Undeclared`, which reports
-        // "this transcript has no @Media header" as a fact about the transcript
-        // when the truth is that the tool could not tell. A fabricated value in
-        // exactly the sense the workspace bans.
-        let parser = crate::chat_parser();
-        for line in chat_text.lines() {
-            if line.starts_with('*') {
-                break;
-            }
-            if !line.starts_with('@') {
-                continue;
-            }
-            let Some(Header::Media(media)) = parser
-                .parse_header_fragment(line, 0, &NullErrorSink)
-                .into_option()
-            else {
-                continue;
-            };
-            // ONLY `missing` means absent. This was `status.is_some()`, which
-            // is wrong in the direction that matters most on this exact path:
-            // chatter documents `unlinked` as "the media file EXISTS but
-            // utterances have not been aligned to timestamps yet ... the NORMAL
-            // state for a transcript before forced alignment ... Processing
-            // commands SHOULD resolve and use the media, the whole point of
-            // `align` is to create the links that are currently absent."
-            // Telling an operator that such a transcript declares its media
-            // absent is the reverse of true, and on the align path it steers
-            // them away from the staging fault that actually caused the miss.
-            // `notrans` says the media exists as well.
-            //
-            // Matched exhaustively rather than with a catch-all, so a status
-            // added to chatter has to be classified here instead of defaulting
-            // to "expected".
-            return Self::from_media(&media);
+    /// The media type is not consulted: Chatter 0.35 has no `missing` media
+    /// type, and an admitted document cannot hold an unknown one.
+    fn from_media(media: &talkbank_model::model::MediaHeader) -> Self {
+        use talkbank_model::model::header::MediaStatus;
+        match media.status.as_ref() {
+            Some(MediaStatus::Missing) => Self::Absent,
+            Some(MediaStatus::Unlinked | MediaStatus::Notrans | MediaStatus::Unsupported(_))
+            | None => Self::Expected,
         }
-        Self::Undeclared
     }
 }
 
@@ -135,10 +83,10 @@ impl DeclaredMedia {
 mod declared_media_tests {
     use super::DeclaredMedia;
 
-    /// Guards: Parsed CHAT and the header-only scan classify the same media declarations.
+    /// Guards: each media status of an admitted transcript classifies as its declaration.
     /// Kind: transcript
-    /// Not a type: CHAT header bytes and the two parser entry points still
-    /// determine which typed declaration the shared policy receives.
+    /// Not a type: the status spelling in the CHAT bytes decides which
+    /// declaration the admitted header carries.
     /// State: One in-memory complete CHAT input per distinct declaration.
     /// Concurrency: The parser reads independently owned input strings.
     #[test]
@@ -147,18 +95,7 @@ mod declared_media_tests {
             ("audio", DeclaredMedia::Expected),
             ("audio, unlinked", DeclaredMedia::Expected),
             ("video, notrans", DeclaredMedia::Expected),
-            (
-                "audio, missing",
-                DeclaredMedia::Absent {
-                    as_written: "missing".into(),
-                },
-            ),
-            (
-                "missing",
-                DeclaredMedia::Absent {
-                    as_written: "missing".into(),
-                },
-            ),
+            ("audio, missing", DeclaredMedia::Absent),
         ] {
             let timing = if payload == "audio" {
                 " \u{15}0_100\u{15}"
@@ -177,23 +114,6 @@ mod declared_media_tests {
             )
             .expect("the declaration fixture is completely valid");
             assert_eq!(DeclaredMedia::from_document(admitted.document()), expected);
-            assert_eq!(DeclaredMedia::read(&source), expected);
-        }
-    }
-
-    /// Guards: Only @Media in the header block can declare a recording.
-    /// Kind: transcript
-    /// Not a type: The raw text can omit the declaration or contain a
-    /// media-looking line after the first speaker tier.
-    /// State: Two synthetic strings traverse the header fragment parser.
-    /// Concurrency: The test owns its text and uses no files.
-    #[test]
-    fn the_scan_stops_at_the_first_speaker_tier() {
-        for text in [
-            "@UTF8\n@Begin\n*CHI:\thi .\n@End\n",
-            "@UTF8\n@Begin\n*CHI:\thi .\n@Media:\tfoo, audio\n@End\n",
-        ] {
-            assert_eq!(DeclaredMedia::read(text), DeclaredMedia::Undeclared);
         }
     }
 }

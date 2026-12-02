@@ -305,9 +305,28 @@ pub(crate) fn parsed_word_text_cleaned(word: &str) -> talkbank_model::ChatCleane
     // spelling and cannot see that this one diverges instead of substituting a
     // value. Respelling a false positive, not evading the rule; nothing here
     // invents a fixture.
-    let parsed = match parser.parse_word(word) {
-        Ok(parsed) => parsed,
-        Err(e) => panic!("fixture {word:?} must parse as a CHAT word: {e:?}"),
+    let errors = talkbank_model::ErrorCollector::new();
+    let parsed = match talkbank_model::ChatParser::parse_word(&parser, word, 0, &errors) {
+        talkbank_model::ParseOutcome::Parsed(parsed) => parsed,
+        talkbank_model::ParseOutcome::Rejected => panic!(
+            "fixture {word:?} must parse as a CHAT word: {:?}",
+            errors.into_vec()
+        ),
     };
     talkbank_model::ChatCleanedText::from_word(&parsed)
+}
+
+/// A test fixture's model as the working edit align carries.
+///
+/// Align's draft is a `ChatFileEdit` opened from an admitted source; only an
+/// admitted owner can open one. A fixture a test built or changed is
+/// admitted again here, through its written text and Chatter's error-free
+/// admission, so a fixture holding a parse error fails here rather than
+/// reaching the stage under test.
+#[cfg(test)]
+pub(crate) fn fixture_edit(file: &talkbank_model::ChatFile) -> talkbank_model::ChatFileEdit {
+    let text = file.unvalidated_text().into_unvalidated_string();
+    talkbank_parser_tests::test_error::strict_parse(crate::chat_parser().parse_chat_file(&text))
+        .expect("an edited fixture still parses without errors")
+        .into_editable()
 }

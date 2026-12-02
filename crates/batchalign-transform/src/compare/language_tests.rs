@@ -8,7 +8,7 @@
 //! and a test that built the tallies by hand would skip exactly the resolution
 //! these metrics exist to report.
 
-use super::tests::{chat_text, parse_lenient};
+use super::tests::chat_text;
 use super::*;
 use talkbank_model::{ChatFile, WriteChat};
 use talkbank_parser::TreeSitterParser;
@@ -16,7 +16,11 @@ use talkbank_parser::TreeSitterParser;
 /// A parsed CHAT file declaring `languages` with the given utterance lines.
 fn chat(languages: &str, utterances: &[(&str, &str)]) -> ChatFile {
     let parser = TreeSitterParser::new().expect("parser");
-    parse_lenient(&parser, &chat_text(languages, utterances)).0
+    talkbank_parser_tests::test_error::strict_parse(
+        parser.parse_chat_file(&chat_text(languages, utterances)),
+    )
+    .expect("fixture parses without errors")
+    .into_document()
 }
 
 /// The error counts for one gold language.
@@ -135,10 +139,16 @@ fn trailing_insertions_belong_to_the_last_gold_word_whatever_utterance_holds_the
 
 /// Only a gold with no compared words leaves insertions unattributed: there
 /// is no gold language anywhere to charge them to.
+///
+/// Guards: against a complete gold with no utterances, all three main words are unattributed insertions, no language bucket appears, and the substitution-aware WER reports no denominator.
+/// Kind: measurement
+/// Not a type: which language an insertion is charged to is decided from the gold words around it at scoring time; with none present the fallback bucket is a scoring rule, not a shape a type can hold.
+/// State: none
+/// Concurrency: none
 #[test]
 fn insertions_are_unattributed_only_against_a_gold_with_no_words() {
     let main = chat("eng", &[("MOT", "can i go .")]);
-    let gold = chat("eng, spa", &[("MOT", ".")]);
+    let gold = chat("eng, spa", &[]);
 
     let metrics = compare(&main, &gold, GoldCoverage::Complete).metrics;
 
@@ -378,6 +388,11 @@ fn a_correctly_recognized_word_with_the_wrong_language_label_still_matches() {
 /// With no `@Languages` header and no precode, both utterances resolve to no
 /// language. That pair is indeterminate: counted, but neither agreeing nor
 /// differing, so accuracy has nothing to divide by rather than reading 1.0.
+/// Guards: When neither transcript says what language an utterance is in, the pair is counted as indeterminate, not as agreeing, and utterance language accuracy reports no denominator instead of 1.0.
+/// Kind: policy
+/// Not a type: Absence of any language is a legal parse result when no `@Languages` header or precode exists, and scoring two absences as indeterminate rather than equal is a metric choice with a real alternative.
+/// State: none
+/// Concurrency: none
 #[test]
 fn unresolved_languages_are_indeterminate_not_agreement() {
     let without_languages = |text: &str| {
@@ -388,7 +403,9 @@ fn unresolved_languages_are_indeterminate_not_agreement() {
             .filter(|line| !line.starts_with("@Languages:"))
             .collect::<Vec<_>>()
             .join("\n");
-        parse_lenient(&parser, &without_header).0
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(&without_header))
+            .expect("fixture parses without errors")
+            .into_document()
     };
     let main = without_languages("we want water .");
     let gold = without_languages("we want water .");

@@ -22,6 +22,12 @@ use talkbank_model::GoverningMarkKind;
 use super::outcome::{MorOutcome, MorOutcomeKind, classify_not_applicable};
 use super::types::MultilingualPolicy;
 
+mod incremental;
+pub use incremental::{
+    IncrementalMorphology, PendingIncrementalMorphology, PriorMorphologyUse,
+    select_incremental_morphology,
+};
+
 /// A provider request distinguishes observed text from a special-form mask.
 /// A mask is protocol input, never provenance-sealed transcript text.
 enum ProviderRequestWord<'a> {
@@ -46,7 +52,12 @@ impl PendingSecondaryWord {
     /// existing CHAT convention, not an analysis returned by the primary model.
     pub(super) fn staged_mor(&self) -> talkbank_model::model::dependent_tier::mor::MorWord {
         use talkbank_model::model::dependent_tier::mor::{MorStem, MorWord, PosCategory};
-        MorWord::new(PosCategory::new("L2"), MorStem::new("xxx"))
+        use talkbank_model::model::{AsciiLowercase, AsciiLowercaseText};
+        let x = AsciiLowercase::X;
+        MorWord::new(
+            PosCategory::from(talkbank_model::pos_category!("L2")),
+            MorStem::from(AsciiLowercaseText::from_letters(x, [x, x])),
+        )
     }
 }
 
@@ -336,6 +347,13 @@ pub struct UtteranceAddress {
 }
 
 impl UtteranceAddress {
+    fn from_walk(line: usize, ordinal: usize) -> Self {
+        Self {
+            line: LineIdx::new(line),
+            utterance: talkbank_model::UtteranceIdx::new(ordinal),
+        }
+    }
+
     /// The utterance's line in `ChatFile.lines` AS COLLECTED: it holds for
     /// the injection that splices into that same document, and moves as
     /// soon as a header line is inserted (provenance stamps are, before
@@ -356,18 +374,15 @@ impl UtteranceAddress {
     /// directly.
     #[cfg(test)]
     pub(crate) fn for_test(line: usize, utterance: usize) -> Self {
-        Self {
-            line: LineIdx::new(line),
-            utterance: talkbank_model::UtteranceIdx::new(utterance),
-        }
+        Self::from_walk(line, utterance)
     }
 }
 
 /// One utterance of a file collected for the worker: where it is, the item
 /// sent for it, and the words its analysis is injected into.
 ///
-/// Built only by [`collect_payloads`], so its address names an utterance of
-/// the file it was collected from.
+/// Built by the collection walk, so its address names an utterance of the
+/// file it was collected from.
 #[derive(Clone)]
 pub struct CollectedUtterance {
     address: UtteranceAddress,
@@ -512,6 +527,14 @@ impl<'source> MorphologyInput<'source> {
         })
     }
 
+    fn into_collected(self, address: UtteranceAddress) -> CollectedUtterance {
+        CollectedUtterance {
+            address,
+            item: self.item,
+            words: self.words,
+        }
+    }
+
     /// Compare semantic inputs, not source offsets, speaker identity or timing.
     /// A matching word list alone is insufficient to transfer prior analysis.
     #[must_use]
@@ -554,47 +577,20 @@ pub fn collect_payloads(
     declared_languages: talkbank_model::DeclaredLanguagesRef<'_>,
     multilingual_policy: MultilingualPolicy,
 ) -> PayloadCollection {
-    let total_utts = chat_file
-        .lines
-        .iter()
-        .filter(|l| matches!(l, Line::Utterance(_)))
-        .count();
-
     let mut batch_items: Vec<CollectedUtterance> = Vec::new();
     let mut not_applicable: Vec<MorOutcome> = Vec::new();
     let mut utt_idx = 0usize;
 
-    for (line_idx, line) in chat_file.lines.iter().enumerate() {
+    for (line_idx, line) in chat_file.lines().iter().enumerate() {
         let utt = match line {
             Line::Utterance(u) => u,
             _ => continue,
         };
 
-        let skip = multilingual_policy.should_skip_non_primary()
-            && utt.main.content.language_code.is_some()
-            && utt
-                .main
-                .content
-                .language_code
-                .as_ref()
-                .map(|precode| &precode.code)
-                != Some(primary_lang);
-
-        let has_mor = utt.dependent_tiers.iter().any(|t| match &t.tier {
-            talkbank_model::model::DependentTier::Mor(m) => !m.items().is_empty(),
-            _ => false,
-        });
-
-        if !skip && !has_mor {
+        if needs_payload(utt, primary_lang, multilingual_policy) {
             match MorphologyInput::from_utterance(utt, declared_languages) {
-                Some(input) => batch_items.push(CollectedUtterance {
-                    address: UtteranceAddress {
-                        line: LineIdx::new(line_idx),
-                        utterance: talkbank_model::UtteranceIdx::new(utt_idx),
-                    },
-                    item: input.item,
-                    words: input.words,
-                }),
+                Some(input) => batch_items
+                    .push(input.into_collected(UtteranceAddress::from_walk(line_idx, utt_idx))),
                 None => not_applicable.push(MorOutcome {
                     line_idx,
                     speaker: SpeakerCode::new(utt.main.speaker.as_str()),
@@ -611,8 +607,25 @@ pub fn collect_payloads(
     PayloadCollection {
         batch_items,
         not_applicable,
-        total_utterances: total_utts,
+        total_utterances: utt_idx,
     }
+}
+
+fn needs_payload(
+    utterance: &talkbank_model::model::Utterance,
+    primary_language: &talkbank_model::model::LanguageCode,
+    policy: MultilingualPolicy,
+) -> bool {
+    let skipped = policy.should_skip_non_primary()
+        && utterance
+            .main
+            .content
+            .language_code
+            .as_ref()
+            .is_some_and(|precode| &precode.code != primary_language);
+    !skipped && !utterance.dependent_tiers.iter().any(|entry| {
+        matches!(&entry.tier, talkbank_model::model::DependentTier::Mor(tier) if !tier.items().is_empty())
+    })
 }
 
 /// Why the morphology input language set is available.
@@ -672,59 +685,60 @@ pub fn declared_languages(
     }
 }
 
-/// Reset every existing `%mor` and `%gra` tier to an empty body in place,
-/// preserving original dependent-tier order.
+/// Reset every existing `%mor` tier to an empty body in place, preserving
+/// original dependent-tier order.
+///
+/// A `%gra` tier cannot be empty (it holds at least one relation), so it is
+/// left where it is: injection replaces it in the same slot, and
+/// [`remove_empty_morphosyntax_placeholders`] removes it together with any
+/// `%mor` that stayed empty. The empty `%mor` is the one placeholder; it
+/// marks the utterance as owing analysis.
 pub fn clear_morphosyntax(chat_file: &mut talkbank_model::model::ChatFile) {
-    for line in chat_file.lines.as_mut_slice().iter_mut() {
+    for line in chat_file.lines_mut().as_mut_slice().iter_mut() {
         if let Line::Utterance(utt) = line {
-            reset_mor_gra_in_place(utt);
+            reset_mor_in_place(utt);
         }
     }
 }
 
-fn reset_mor_gra_in_place(utterance: &mut talkbank_model::model::Utterance) {
-    use talkbank_model::model::dependent_tier::{GraTier, MorTier};
+fn reset_mor_in_place(utterance: &mut talkbank_model::model::Utterance) {
+    use talkbank_model::model::dependent_tier::MorTier;
     use talkbank_model::model::{DependentTier, Terminator};
 
     // Position-preserving so subsequent `replace_or_add_tier` finds
     // the same variant slot; a `retain`-removal would append the
     // re-injected tier at the end and reorder dependent tiers.
-    for entry in utterance.dependent_tiers.iter_mut() {
-        // Computed before assigning so the discriminant read and the write do
-        // not overlap as borrows. Assigning `entry.tier` rather than the whole
-        // entry also keeps the line's separator provenance, which is what
-        // "position-preserving" now means for a DependentTierEntry.
-        let emptied = match &entry.tier {
-            DependentTier::Mor(_) => Some(DependentTier::Mor(MorTier::new_mor(
+    for entry in utterance.edit_tiers().dependent_tiers.iter_mut() {
+        // Assigning `entry.tier` rather than the whole entry keeps the line's
+        // separator provenance, which is what "position-preserving" means
+        // for a DependentTierEntry.
+        if let DependentTier::Mor(_) = &entry.tier {
+            entry.tier = DependentTier::Mor(MorTier::new_mor(
                 Location::Unlocated,
                 Vec::new(),
                 Terminator::Period {
                     location: Location::Unlocated,
                 },
-            ))),
-            DependentTier::Gra(_) => Some(DependentTier::Gra(GraTier::new_gra(
-                Location::Unlocated,
-                Vec::new(),
-            ))),
-            _ => None,
-        };
-        if let Some(tier) = emptied {
-            entry.tier = tier;
+            ));
         }
     }
 }
 
-/// Remove any `%mor` or `%gra` tiers that are still empty after the inject pass.
+/// Remove every `%mor` that is still empty after the inject pass, and with
+/// it the utterance's `%gra`, which describes the analysis that was cleared.
 pub fn remove_empty_morphosyntax_placeholders(chat_file: &mut talkbank_model::model::ChatFile) {
     use talkbank_model::model::DependentTier;
 
-    for line in chat_file.lines.as_mut_slice().iter_mut() {
+    for line in chat_file.lines_mut().as_mut_slice().iter_mut() {
         if let Line::Utterance(utt) = line {
-            utt.dependent_tiers.retain(|tier| match &tier.tier {
-                DependentTier::Mor(m) => !m.items().is_empty(),
-                DependentTier::Gra(g) => !g.relations().is_empty(),
-                _ => true,
-            });
+            let owes_analysis = utt.dependent_tiers.iter().any(
+                |tier| matches!(&tier.tier, DependentTier::Mor(mor) if mor.items().is_empty()),
+            );
+            if owes_analysis {
+                utt.edit_tiers().dependent_tiers.retain(|tier| {
+                    !matches!(&tier.tier, DependentTier::Mor(_) | DependentTier::Gra(_))
+                });
+            }
         }
     }
 }
@@ -735,10 +749,10 @@ pub fn clear_morphosyntax_selective(
     utterance_ordinals: &std::collections::HashSet<usize>,
 ) {
     let mut utt_idx = 0usize;
-    for line in chat_file.lines.as_mut_slice().iter_mut() {
+    for line in chat_file.lines_mut().as_mut_slice().iter_mut() {
         if let Line::Utterance(utt) = line {
             if utterance_ordinals.contains(&utt_idx) {
-                reset_mor_gra_in_place(utt);
+                reset_mor_in_place(utt);
             }
             utt_idx += 1;
         }
@@ -756,7 +770,7 @@ pub fn validate_mor_alignment(
 
     let mut warnings = Vec::new();
 
-    for (line_idx, line) in chat_file.lines.iter().enumerate() {
+    for (line_idx, line) in chat_file.lines().iter().enumerate() {
         let utt = match line {
             Line::Utterance(u) => u,
             _ => continue,

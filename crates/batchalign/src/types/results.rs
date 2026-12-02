@@ -7,8 +7,8 @@
 
 use crate::chat_ops::fa::WordGapHealing;
 use crate::chat_ops::morphosyntax_ops::RetokenizationInfo;
+use crate::engine_reports::FaCacheNamespace;
 use batchalign_transform::asr_postprocess::AsrPipelineSnapshot;
-use talkbank_model::ChatFile;
 
 use super::traces::{
     AsrPipelineTrace, AsrTokenTrace, FaFallbackEventTrace, FaGroupTrace, FaTimelineTrace,
@@ -36,63 +36,79 @@ pub(crate) enum RecordingRead {
     NotRead,
 }
 
-/// Structured result from the internal `crate::fa::run_fa_from_ast` pipeline.
-///
-/// Two phases, one type: `FaResult<ChatFile>` is the DRAFT an FA path builds,
-/// whose document has not yet taken the media/timing transition, and
-/// `FaResult<FaOutput>` (the default) is the result after it. Every FA path
-/// builds a draft and hands it to `FaAdmission::finish`, which owns the
-/// source's admitted `@Media` declaration and so is the one place the
-/// transition runs, against a declaration known to admit it. The paths used
-/// to reconcile the document themselves, each with a `?` that turned an input
-/// condition (no `@Media`) into an internal error after all of the work.
-/// The fields stay crate-visible for the pass-through path and the trace
-/// conversions, but `FaOutput::Processed` holds a
-/// [`crate::fa::ReconciledOutput`], which only that transition constructs.
-pub(crate) struct FaResult<O = FaOutput> {
-    /// The CHAT document: a draft, or reconciled output.
+/// Couples the run's evidence to the document through its output transitions.
+pub(crate) struct FaResult<O> {
+    /// The CHAT document in its current phase.
     pub(crate) output: O,
-    /// Per-group evidence whose fields cannot become cardinality-misaligned.
-    pub(crate) group_evidence: Vec<FaGroupEvidence>,
-    /// Selected forced-alignment engine.
+    /// Evidence produced by the same run as the document.
+    pub(crate) evidence: FaRunEvidence,
+}
+
+/// The run facts needed by completion and the timeline. Carries no CHAT AST.
+pub(crate) struct FaRunEvidence {
+    /// The configured aligner. Only recording-backed alignment has a
+    /// reported engine identity or per-request evidence.
     pub(crate) engine: String,
-    /// The FA engine the selected worker reported: the namespace every cache
-    /// row and evidence envelope of this run was read and written under.
-    pub(crate) cache_namespace: crate::engine_reports::FaCacheNamespace,
+    pub(crate) execution: FaExecutionEvidence,
     /// Decisions made while injecting and enforcing final timing invariants,
     /// typed until the trace is written ([`Self::into_timeline_trace`]).
     pub(crate) decisions: Vec<batchalign_transform::decisions::DecisionRecord>,
     /// Numeric monotonicity effects corresponding to the generic decisions.
     pub(crate) timing_decisions: Vec<FaTimingDecisionTrace>,
+    /// Exact word edits made while fitting the kept input bullets.
+    pub(crate) kept_word_cuts: crate::chat_ops::fa::KeptWordCuts,
+    /// Boundary ancestry already bound to the final word-tier coordinates.
+    pub(crate) boundary_origins: crate::chat_ops::fa::WrittenBoundaryOrigins,
     /// Gap-healing policy used for this run.
     pub(crate) gap_healing: WordGapHealing,
+}
+
+/// Execution evidence follows the chosen input route. Transcript-only
+/// operations have no worker or audio facts to contribute.
+pub(crate) enum FaExecutionEvidence {
+    TranscriptOnly,
+    WithRecording(FaRecordingEvidence),
+}
+
+pub(crate) struct FaRecordingEvidence {
+    /// The admitted worker identity and namespace used for FA cache rows.
+    pub(crate) cache_namespace: FaCacheNamespace,
+    /// Per-group evidence paired with the request that produced it.
+    pub(crate) group_evidence: Vec<FaGroupEvidence>,
     /// Engine fallback events captured during worker inference.
     pub(crate) fallback_events: Vec<FaFallbackEventTrace>,
     /// Retry observations, absent on routes that did not collect retries.
     pub(crate) supplied_retries: Option<Vec<super::traces::FaSuppliedRetryTrace>>,
     /// Source-bound recognizer observations retained for this alignment.
-    pub(crate) recovery: Vec<std::sync::Arc<crate::fa::RetainedUtrPass>>,
-    /// Whether this run opened the recording at all.
-    pub(crate) recording: RecordingRead,
+    pub(crate) recovery: crate::fa::FaUtrEvidence,
 }
 
-/// CHAT output whose provenance determines whether media timing was allowed to
-/// transition.
-pub(crate) enum FaOutput {
-    /// A declared dummy/NoAlign path that must preserve the input document.
-    PassThrough(ChatFile),
-    /// A path that performed timing work and reconciled the document state
-    /// against its admitted `@Media` declaration.
-    Processed(crate::fa::ReconciledOutput),
-}
-
-impl FaOutput {
-    /// Borrow the AST without erasing whether it was processed or passed through.
-    pub(crate) fn as_chat_file(&self) -> &ChatFile {
-        match self {
-            Self::PassThrough(file) => file,
-            Self::Processed(output) => output.as_chat_file(),
+impl FaRecordingEvidence {
+    /// A recording-backed route can complete without issuing any FA groups,
+    /// while still retaining observations from earlier timing recovery.
+    pub(crate) fn without_groups(
+        cache_namespace: &FaCacheNamespace,
+        recovery: crate::fa::FaUtrEvidence,
+    ) -> Self {
+        Self {
+            cache_namespace: cache_namespace.clone(),
+            group_evidence: Vec::new(),
+            fallback_events: Vec::new(),
+            supplied_retries: None,
+            recovery,
         }
+    }
+}
+
+impl FaExecutionEvidence {
+    pub(crate) fn recording_without_groups(
+        cache_namespace: &FaCacheNamespace,
+        recovery: crate::fa::FaUtrEvidence,
+    ) -> Self {
+        Self::WithRecording(FaRecordingEvidence::without_groups(
+            cache_namespace,
+            recovery,
+        ))
     }
 }
 
@@ -139,63 +155,72 @@ impl FaGroupContents {
     }
 }
 
-impl FaResult<ChatFile> {
-    /// Construct a draft for a legitimate no-group path such as complete
-    /// `%wor` reuse or a file with no alignable words, saying whether the run
-    /// that built it opened the recording.
-    ///
-    /// Infallible: the media/timing transition belongs to `FaAdmission::finish`.
-    pub(crate) fn without_groups(
-        chat_file: ChatFile,
+impl FaResult<talkbank_model::ChatFileEdit> {
+    /// Pair the current CHAT draft with the execution facts it actually used.
+    /// The draft is the working edit of an admitted source; the media and
+    /// timing transition that completes it belongs to `FaAdmission::finish`.
+    pub(crate) fn from_execution(
+        chat_file: talkbank_model::ChatFileEdit,
         gap_healing: WordGapHealing,
         engine: &str,
-        cache_namespace: &crate::engine_reports::FaCacheNamespace,
-        recording: RecordingRead,
+        execution: FaExecutionEvidence,
     ) -> Self {
         Self {
             output: chat_file,
-            group_evidence: Vec::new(),
+            evidence: FaRunEvidence::from_execution(gap_healing, engine, execution),
+        }
+    }
+}
+
+impl FaRunEvidence {
+    /// Start the final evidence account with the execution already observed.
+    pub(crate) fn from_execution(
+        gap_healing: WordGapHealing,
+        engine: &str,
+        execution: FaExecutionEvidence,
+    ) -> Self {
+        Self {
             engine: engine.to_owned(),
-            cache_namespace: cache_namespace.clone(),
+            execution,
             decisions: Vec::new(),
             timing_decisions: Vec::new(),
+            kept_word_cuts: Default::default(),
+            boundary_origins: Default::default(),
             gap_healing,
-            fallback_events: Vec::new(),
-            supplied_retries: None,
-            recovery: Vec::new(),
-            recording,
+        }
+    }
+
+    pub(crate) const fn recording(&self) -> RecordingRead {
+        match self.execution {
+            FaExecutionEvidence::TranscriptOnly => RecordingRead::NotRead,
+            FaExecutionEvidence::WithRecording(_) => RecordingRead::Read,
+        }
+    }
+
+    pub(crate) fn group_evidence(&self) -> &[FaGroupEvidence] {
+        match &self.execution {
+            FaExecutionEvidence::TranscriptOnly => &[],
+            FaExecutionEvidence::WithRecording(recording) => &recording.group_evidence,
+        }
+    }
+
+    pub(crate) fn take_recovery(&mut self) -> Vec<std::sync::Arc<crate::fa::RetainedUtrPass>> {
+        match &mut self.execution {
+            FaExecutionEvidence::TranscriptOnly => Vec::new(),
+            FaExecutionEvidence::WithRecording(recording) => recording.recovery.take_passes(),
         }
     }
 }
 
 impl<O> FaResult<O> {
-    pub(crate) fn with_recovery(
-        mut self,
-        recovery: &[std::sync::Arc<crate::fa::RetainedUtrPass>],
-    ) -> Self {
-        self.recovery = recovery.to_vec();
-        self
-    }
-
-    /// Replace the document, keeping every piece of evidence with it. The
-    /// phase transition `FaAdmission::finish` is written with this, so no
-    /// evidence field can be dropped on the way from draft to output.
+    /// Replace the document while carrying the same run evidence forward.
     pub(crate) fn try_map_output<P, E>(
         self,
         transition: impl FnOnce(O) -> Result<P, E>,
     ) -> Result<FaResult<P>, E> {
         Ok(FaResult {
             output: transition(self.output)?,
-            group_evidence: self.group_evidence,
-            engine: self.engine,
-            cache_namespace: self.cache_namespace,
-            decisions: self.decisions,
-            timing_decisions: self.timing_decisions,
-            gap_healing: self.gap_healing,
-            fallback_events: self.fallback_events,
-            supplied_retries: self.supplied_retries,
-            recovery: self.recovery,
-            recording: self.recording,
+            evidence: self.evidence,
         })
     }
 
@@ -205,30 +230,42 @@ impl<O> FaResult<O> {
         mut self,
         written: crate::chat_ops::fa::WrittenFaDecisions,
     ) -> Self {
-        let (records, effects) = written.into_evidence();
-        self.decisions = records;
-        self.timing_decisions = effects.into_iter().map(Into::into).collect();
+        let retained = written.into_retained();
+        self.evidence.decisions = retained.records;
+        self.evidence.timing_decisions = retained
+            .timing_effects
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        self.evidence.kept_word_cuts = retained.kept_word_cuts;
+        self.evidence.boundary_origins = retained.origins;
         self
     }
+}
 
+impl FaRunEvidence {
     /// Convert into a [`FaTimelineTrace`] for dashboard visualization.
-    ///
-    /// This consumes the whole result, its CHAT output included. The document
-    /// itself no longer leaves through here: it leaves as the
-    /// [`crate::pipeline::post_validate::PostValidated`] proof that
-    /// `FaAdmission` produced, so a caller cannot obtain align's bytes without
-    /// also holding the evidence that they may be written.
     pub(crate) fn into_timeline_trace(self) -> FaTimelineTrace {
-        let mut groups = Vec::with_capacity(self.group_evidence.len());
-        let mut pre_injection_timings = Vec::with_capacity(self.group_evidence.len());
-        for evidence in self.group_evidence {
+        let (engine_version, group_evidence, fallback_events, supplied_retries) =
+            match self.execution {
+                FaExecutionEvidence::TranscriptOnly => (None, Vec::new(), Vec::new(), None),
+                FaExecutionEvidence::WithRecording(recording) => (
+                    Some(recording.cache_namespace.name().to_string()),
+                    recording.group_evidence,
+                    recording.fallback_events,
+                    recording.supplied_retries,
+                ),
+            };
+        let mut groups = Vec::with_capacity(group_evidence.len());
+        let mut pre_injection_timings = Vec::with_capacity(group_evidence.len());
+        for evidence in group_evidence {
             groups.push(evidence.group.into_trace());
             pre_injection_timings.push(evidence.pre_injection_timings);
         }
         FaTimelineTrace {
             evidence_schema_version: crate::types::traces::CURRENT_FA_EVIDENCE_SCHEMA_VERSION,
             engine: self.engine,
-            engine_version: self.cache_namespace.name().to_string(),
+            engine_version,
             groups,
             pre_injection_timings,
             post_injection_timings: Vec::new(), // TODO Phase 4
@@ -249,8 +286,8 @@ impl<O> FaResult<O> {
             // violations to report. The wire format still declares the field,
             // and this is the one place that has to say so.
             violations: Vec::new(),
-            fallback_events: self.fallback_events,
-            supplied_retries: self.supplied_retries,
+            fallback_events,
+            supplied_retries,
         }
     }
 }

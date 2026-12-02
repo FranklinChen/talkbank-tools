@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use serde::Serialize;
-use talkbank_model::ErrorCollector;
 use talkbank_model::model::ChatFile;
 use talkbank_parser::TreeSitterParser;
 
@@ -690,17 +689,14 @@ fn parse_artifact(
         path: path.to_path_buf(),
         detail: error.to_string(),
     })?;
-    let errors = ErrorCollector::new();
-    let chat_file = parser.parse_chat_file_streaming(&text, &errors);
-    let diagnostics = errors.into_vec();
-    if diagnostics.is_empty() {
-        Ok(chat_file)
-    } else {
-        Err(CrossRunReportError::ArtifactParse {
+    // The model's one error-free admission: a parse with an error, or one
+    // that kept recovered content, is refused here and never compared.
+    crate::parse::parse_strict(parser, &text)
+        .map(|admitted| admitted.into_document())
+        .map_err(|diagnostics| CrossRunReportError::ArtifactParse {
             path: path.to_path_buf(),
             diagnostics: format!("{diagnostics:?}"),
         })
-    }
 }
 
 /// Serialize a report together with its validated run provenance.
@@ -960,13 +956,14 @@ mod tests {
         RelativeArtifactPath, RunArtifactRoot, RunIdentity, RunManifest, ValidatedComparisonPlan,
     };
     use std::collections::BTreeMap;
-    use talkbank_model::ErrorCollector;
+
     use talkbank_parser::TreeSitterParser;
 
     fn parse(text: &str) -> ChatFile {
         let parser = TreeSitterParser::new().unwrap();
-        let errors = ErrorCollector::new();
-        parser.parse_chat_file_streaming(text, &errors)
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(text))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
     fn chat(left: &str, right: &str) -> String {

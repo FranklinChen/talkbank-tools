@@ -90,7 +90,7 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                  *SPK:\tone two three four five . \u{15}0_{}\u{15}\n@End\n",
                 ends[4]
             );
-            let mut working = read_fa_source_named(
+            let working = read_fa_source_named(
                 &source,
                 talkbank_model::model::TranscriptName::for_path(std::path::Path::new("sample.cha")),
                 MainBulletPolicy::DeriveFromWords,
@@ -112,10 +112,14 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                     end_ms: end,
                 })
                 .collect();
-            working
-                .active_mut()
-                .expect("active")
-                .recover_timing(crate::api::UtrPass::Initial, async |chat| {
+            let super::AlignRoute::NeedsAudio(alignment) = super::AlignRoute::decide(
+                working,
+                super::RealignmentRequest::from(CachePolicy::UseCache),
+            ) else {
+                panic!("the source needs alignment");
+            };
+            let ready = alignment
+                .recover_initial(&crate::options::UtrEngine::Whisper, async |chat| {
                     Ok(crate::provenance::UtrPassOutcome::Recovered(
                         crate::runner::CompletedRecognition::synthetic(
                             crate::chat_ops::fa::utr::observe_spaced(chat, &tokens),
@@ -128,9 +132,7 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                 })
                 .await
                 .expect("synthetic UTR anchors");
-            let FaInputDocument::Active(active) = working.attempt() else {
-                panic!("active")
-            };
+            let active = ready.attempt();
             let recording = Recording::of_duration(Ms(300_000)).expect("recording");
             let grouping = group_with_declared_window_limit(
                 &active.chat_file,
@@ -280,11 +282,13 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                     .expect("store fixture evidence");
             }
             let mut params = FaParams {
-                gap_healing: WordGapHealing::PreserveMeasured,
+                boundaries: crate::options::AlignBoundaryOptions {
+                    word_gaps: WordGapHealing::PreserveMeasured,
+                    existing_wor_boundaries: ExistingWorBoundaryPolicy::Preserve,
+                    end_overlap_policy: EndOverlapPolicy::PreserveCrossSpeaker,
+                    main_bullets: MainBulletPolicy::DeriveFromWords,
+                },
                 whisper_text: crate::chat_ops::fa::WhisperTextMode::SpaceJoined,
-                existing_wor_boundaries: ExistingWorBoundaryPolicy::Preserve,
-                end_overlap_policy: EndOverlapPolicy::PreserveCrossSpeaker,
-                main_bullets: MainBulletPolicy::DeriveFromWords,
                 engine: FaEngineName::Wave2Vec,
                 cache_policy: CachePolicy::RequireCache,
                 wor_tier: WorTierPolicy::Include,
@@ -293,8 +297,7 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
             };
             let grouped = control
                 .group(
-                    prepare_fa_grouping(active_attempt(&working), &params)
-                        .expect("source preparation"),
+                    prepare_fa_grouping(ready.attempt(), &params).expect("source preparation"),
                     &recording,
                 )
                 .await
@@ -330,7 +333,7 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                 panic!("anchored trace")
             };
             assert_eq!(pieces.len(), plan.units().count());
-            assert_eq!(trace.evidence_schema_version, 13);
+            assert_eq!(trace.evidence_schema_version, 14);
             match control {
                 PartitionControl::DeclaredDuration => {
                     assert!(trace.groups[0].source_windows.is_none());
@@ -449,8 +452,7 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                 params.wor_tier = WorTierPolicy::Omit;
                 let grouped = control
                     .group(
-                        prepare_fa_grouping(active_attempt(&working), &params)
-                            .expect("source preparation"),
+                        prepare_fa_grouping(ready.attempt(), &params).expect("source preparation"),
                         &recording,
                     )
                     .await
@@ -469,11 +471,11 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                 .await
                 .expect("cache-only omitted-tier control")
                 .into_document();
-                let (parsed, errors) = batchalign_transform::parse::parse_lenient(
-                    &crate::chat_parser(),
-                    omitted.document.as_str(),
-                );
-                assert!(errors.is_empty(), "{errors:?}");
+                let parsed =
+                    talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+                        crate::chat_parser().parse_chat_file(omitted.document.as_str()),
+                    )
+                    .into_document();
                 assert!(
                     parsed
                         .utterances()
@@ -554,12 +556,4 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
         "#);
         }
     })
-}
-
-/// The active attempt of a fixture the test knows is aligned, not preserved.
-fn active_attempt(working: &crate::fa::FaWorkingDocument) -> ActiveFaInput<'_> {
-    match working.attempt() {
-        FaInputDocument::Active(active) => active,
-        FaInputDocument::Preserved => panic!("the fixture is aligned, not preserved"),
-    }
 }

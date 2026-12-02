@@ -12,6 +12,7 @@ use crate::worker::pool::WorkerPool;
 use batchalign_transform::parse::is_dummy;
 use batchalign_transform::{AdmittedSourceChat, parse_source_with_parser};
 use talkbank_model::model::TranscriptName;
+use talkbank_model::validation::ValidChatFile;
 
 use crate::error::{ServerError, SourceRefusal};
 use crate::pipeline::PipelineServices;
@@ -23,6 +24,15 @@ mod responses;
 
 type IntegrateFn<Item, State, Response> =
     fn(&mut HashMap<usize, State>, &[(usize, Item)], &[Response]);
+
+/// Applies the integrated results to the document a stage is given,
+/// consuming it, and returns the edited model with what its judgement needs
+/// to know beside it: nothing for an admitted document (`Input` =
+/// `ValidChatFile`, `Placement` = `()`), which is judged whole, and where
+/// the held-out utterances went for a localized one (`Input` =
+/// `LocalizedDiagnosis`, `Placement` = `HeldOutInOutput`).
+pub type ApplyFn<Input, State, Placement> =
+    fn(Input, &HashMap<usize, State>) -> Result<(ChatFile, Placement), ServerError>;
 
 /// These workflows retain input content: no generated-tier recovery exemption
 /// applies. Only Chatter's complete source admission can produce their input.
@@ -82,10 +92,13 @@ pub type TextProvenance<Response> =
 /// Hooks for a text-only single-file pipeline.
 ///
 /// `collect` extracts payloads from the parsed CHAT; `integrate` merges
-/// responses into the state map; `apply` writes the state back into
-/// the CHAT AST. The inference function itself is a separate argument
-/// to [`run_admitted_text_pipeline`] so callers can pass any `async fn` directly.
-pub struct TextPipelineHooks<Item, State, Response> {
+/// responses into the state map; `apply` consumes the stage's input and
+/// writes the state into it. The inference function itself is a separate
+/// argument to [`run_admitted_text_pipeline`] so callers can pass any
+/// `async fn` directly. `Input` and `Placement` name the input's standing
+/// (see [`ApplyFn`]), so a hook for an admitted document cannot be handed a
+/// localized one.
+pub struct TextPipelineHooks<Item, State, Response, Input, Placement> {
     /// The command this pipeline is running, for validation, error strings
     /// and the proof its gate produces.
     pub command: ReleasedCommand,
@@ -93,12 +106,8 @@ pub struct TextPipelineHooks<Item, State, Response> {
     pub collect: fn(&ChatFile) -> Vec<(usize, Item)>,
     /// Merge inferred responses into the final application map.
     pub integrate: IntegrateFn<Item, State, Response>,
-    /// Apply all results to the parsed chat file, saying where its
-    /// utterances went (a split moves the ones after it).
-    pub apply: fn(
-        &mut ChatFile,
-        &HashMap<usize, State>,
-    ) -> Result<crate::pipeline::post_validate::AppliedLayout, ServerError>,
+    /// Apply all results to the stage's input, consuming it.
+    pub apply: ApplyFn<Input, State, Placement>,
     /// Source of the provenance comment stamped on the output.
     pub provenance: TextProvenance<Response>,
 }
@@ -116,10 +125,47 @@ pub use application::{run_admitted_text_pipeline, run_localized_text_pipeline};
 /// with its utterance index so the injector can match responses back.
 pub type TextBatchCollect<Item> = fn(&ChatFile) -> Vec<(usize, Item)>;
 
-/// Apply one file's collected items + their worker responses to the chat
-/// file's AST. Called once per file after global inference completes.
-pub type TextBatchApply<Item, Response> =
+/// Apply one file's collected items + their worker responses to that file.
+/// Called once per file after global inference completes.
+///
+/// Each command's hook has the shape its edit needs: one that edits
+/// utterances in place borrows the released model, and one that splits
+/// utterances consumes the admitted document, whose error-free utterances
+/// its split plans read, and returns the rebuilt model.
+pub enum TextBatchApply<Item, Response> {
+    /// Edits utterances where they stand (translate).
+    InPlace(InPlaceApply<Item, Response>),
+    /// Splits utterances (utseg).
+    Split(SplitApply<Item, Response>),
+}
+
+/// An in-place hook: edits the released model.
+pub type InPlaceApply<Item, Response> =
     fn(&mut ChatFile, &[(usize, Item)], &[Response]) -> Result<(), ServerError>;
+
+/// A splitting hook: consumes the admitted document and returns the rebuilt
+/// model.
+pub type SplitApply<Item, Response> =
+    fn(ValidChatFile, &[(usize, Item)], &[Response]) -> Result<ChatFile, ServerError>;
+
+impl<Item, Response> TextBatchApply<Item, Response> {
+    /// Apply one file's responses to its admitted source, consuming it.
+    fn apply(
+        &self,
+        source: ValidChatFile,
+        items: &[(usize, Item)],
+        responses: &[Response],
+    ) -> Result<ChatFile, ServerError> {
+        match self {
+            Self::InPlace(apply) => {
+                let mut document = source.into_unchecked();
+                apply(&mut document, items, responses)?;
+                Ok(document)
+            }
+            Self::Split(apply) => apply(source, items, responses),
+        }
+    }
+}
 
 pub struct TextBatchHooks<Item, Response> {
     /// The command this pipeline is running, for validation, log messages

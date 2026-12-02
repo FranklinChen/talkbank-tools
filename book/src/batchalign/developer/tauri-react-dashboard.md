@@ -342,6 +342,11 @@ response types. `DesktopContext.tsx` exposes focused capabilities; `lib/tauri.ts
 owns the dynamic native adapter. Only the dialog plugin is needed. Opening
 output consumes a native-admitted existing directory.
 
+The dialog plugin uses the XDG Desktop Portal backend on Linux. Tauri 2.13
+brings GTK 0.19 into the workspace, and the plugin's default dialog backend
+would add GTK 0.18. Cargo requires a single `gtk-sys` version for `gtk-3`
+across the resolved workspace. macOS and Windows use their native dialogs.
+
 Settings and CLI setup share `batchalign_types::asr_preferences::PreferenceEdit`.
 A validated edit owns only the selected engine and an explicitly supplied Rev
 key. Other configuration bytes survive an atomic publication; malformed or

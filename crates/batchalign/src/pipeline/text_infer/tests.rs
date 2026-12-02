@@ -17,9 +17,9 @@ fn apply_dropping_terminators(
     _r: &[()],
 ) -> Result<(), ServerError> {
     use talkbank_model::model::Line;
-    for line in &mut file.lines {
+    for line in file.lines_mut() {
         if let Line::Utterance(utt) = line {
-            utt.main.content.terminator = None;
+            utt.edit_tiers().main.content.terminator = None;
         }
     }
     Ok(())
@@ -58,15 +58,17 @@ fn localized_b2() -> crate::pipeline::post_validate::LocalizedDiagnosis {
 *PAR1:\twe took it there .\n\
 *PAR0:\tthen we went home again today .\n@End\n";
     let parser = crate::chat_parser();
-    let (mut file, errors) = batchalign_transform::parse::parse_lenient(&parser, GENERATED);
-    assert!(errors.is_empty(), "{errors:?}");
+    let mut file = talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+        parser.parse_chat_file(GENERATED),
+    )
+    .into_document();
     // The generated word CHAT cannot hold, as a producer would have
     // built it before word forms were written (an invented utterance).
     let mut ordinal = 0;
-    for line in &mut file.lines {
+    for line in file.lines_mut() {
         if let Line::Utterance(utterance) = line {
             if ordinal == 1 {
-                utterance.main.content.content = TierContentItems::new(
+                utterance.edit_tiers().main.content.content = TierContentItems::new(
                     ["we", "took", "b2", "there"]
                         .into_iter()
                         .map(|word| {
@@ -128,7 +130,7 @@ async fn collected_sources_preserve_refusals_and_no_work_bytes() {
     let hooks = TextBatchHooks {
         command: ReleasedCommand::Translate,
         collect: collect_nothing,
-        apply: apply_nothing,
+        apply: TextBatchApply::InPlace(apply_nothing),
         provenance: test_stamp,
     };
     let batch::CollectedTextBatch::Complete(results) =
@@ -188,7 +190,7 @@ async fn applied_output_preserves_provenance_or_reports_its_new_finding() {
         let hooks = TextBatchHooks {
             command: ReleasedCommand::Translate,
             collect: collect_one,
-            apply,
+            apply: TextBatchApply::InPlace(apply),
             provenance: test_stamp,
         };
         let files = [TextBatchFileInput::new("a.cha", VALID)];
@@ -215,10 +217,8 @@ async fn applied_output_preserves_provenance_or_reports_its_new_finding() {
             Application::DropTerminators => {
                 let failure = results.remove(0).result.unwrap_err();
                 assert_eq!(failure.category(), FailureCategory::System);
-                assert!(
-                    failure.to_string().contains("lost its terminator"),
-                    "{failure}"
-                );
+                // Chatter's terminator rule names it.
+                assert!(failure.to_string().contains("E305"), "{failure}");
             }
         }
     }
@@ -227,9 +227,9 @@ async fn applied_output_preserves_provenance_or_reports_its_new_finding() {
 /// Guards: a new invalid generated word outside the held-out utterance is the sole reported output finding.
 /// Kind: contract
 /// Not a type: the actual segmented CHAT content and relocated finding ownership require semantic validation.
-/// State: synthetic generated CHAT, a local unused pool and noop cache satisfy
-/// the normal entry API, while a typed response double replaces model inference.
-/// Concurrency: the runtime owns all fixtures, with no model, process or shared state.
+/// State: the diagnosed synthetic transcript, an unused test pool and noop cache,
+/// a splitting inference double and a defective apply hook that writes `c3` into the first split.
+/// Concurrency: the runtime owns the pool, cache and closures; the defective hook mutates only the document it is handed.
 #[tokio::test]
 async fn segmentation_that_adds_a_finding_outside_the_held_out_utterance_is_refused() {
     let pool = WorkerPool::new(PoolConfig::for_tests());
@@ -258,14 +258,14 @@ async fn segmentation_that_adds_a_finding_outside_the_held_out_utterance_is_refu
                     );
                 }
             },
-            apply: |file, state| {
+            apply: |localized, state| {
                 use talkbank_model::model::{Line, TierContentItems, UtteranceContent, Word};
-                let layout = crate::utseg::apply_utseg_document(file, state)?;
+                let (mut file, held_out) = crate::utseg::split_localized(localized, state)?;
                 // A defective application: the first child of the first
                 // split carries a word CHAT cannot hold.
-                for line in &mut file.lines {
+                for line in file.lines_mut() {
                     if let Line::Utterance(utterance) = line {
-                        utterance.main.content.content = TierContentItems::new(
+                        utterance.edit_tiers().main.content.content = TierContentItems::new(
                             ["the", "c3", "ball"]
                                 .into_iter()
                                 .map(|word| {
@@ -280,9 +280,7 @@ async fn segmentation_that_adds_a_finding_outside_the_held_out_utterance_is_refu
                         break;
                     }
                 }
-                Ok(crate::pipeline::post_validate::AppliedLayout::Segmented(
-                    layout,
-                ))
+                Ok((file, held_out))
             },
             provenance: |_lang, _responses| {
                 Ok(TextStamp::NotStamped(
@@ -316,9 +314,9 @@ async fn segmentation_that_adds_a_finding_outside_the_held_out_utterance_is_refu
 /// Guards: only sound utterances reach inference and actual segmentation preserves the held-out generated word.
 /// Kind: contract
 /// Not a type: actual utterance splitting changes positions and must preserve the source word bytes and finding attribution.
-/// State: synthetic generated CHAT, a local unused pool and noop cache satisfy
-/// the normal entry API, while a typed response double replaces model inference.
-/// Concurrency: the runtime owns all fixtures, with no model, process or shared state.
+/// State: the diagnosed synthetic transcript with the real utseg apply, and an
+/// inference double that records which utterance positions it is asked about.
+/// Concurrency: the recording vector is owned by the test and captured by one async closure, so no task shares it.
 #[tokio::test]
 async fn a_diagnosed_transcript_is_segmented_outside_its_faulty_utterance() {
     let localized = localized_b2();
@@ -353,11 +351,7 @@ async fn a_diagnosed_transcript_is_segmented_outside_its_faulty_utterance() {
                     );
                 }
             },
-            apply: |file, state| {
-                crate::utseg::apply_utseg_document(file, state)
-                    .map(crate::pipeline::post_validate::AppliedLayout::Segmented)
-                    .map_err(ServerError::from)
-            },
+            apply: crate::utseg::split_localized,
             provenance: |_lang, _responses| {
                 Ok(TextStamp::NotStamped(
                     crate::provenance::NoStampReason::NothingApplied,
@@ -411,7 +405,7 @@ async fn batch_response_population_is_admitted_before_application() {
             TextBatchHooks {
                 command: ReleasedCommand::Translate,
                 collect: collect_one,
-                apply: apply_nothing,
+                apply: TextBatchApply::InPlace(apply_nothing),
                 provenance: test_stamp,
             },
             async |_pool: &WorkerPool,
@@ -432,7 +426,7 @@ async fn batch_response_population_is_admitted_before_application() {
                 command: ReleasedCommand::Translate,
                 collect: collect_one,
                 integrate: |_state: &mut HashMap<usize, ()>, _items, _responses| {},
-                apply: |_file, _state| Ok(crate::pipeline::post_validate::AppliedLayout::InPlace),
+                apply: |admitted, _state| Ok((admitted.into_unchecked(), ())),
                 provenance: test_stamp,
             },
             async |_pool: &WorkerPool,

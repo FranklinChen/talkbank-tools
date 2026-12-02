@@ -3,24 +3,29 @@
 //! neighbours, optionally bound the words to an authoritative utterance
 //! bullet, and settle what survives into the AST.
 //!
-//! It does NOT update the utterance bullet. That is
-//! `chat_ops::fa::update_utterance_bullet_with_boundary_policy`, called
-//! by `chat_ops::fa::orchestrate` after this module has run; the doc comments
-//! here claimed it as a fourth step until 2026-09-07.
+//! The write pass carries settled word coverage forward to the main-bullet
+//! projection. Kept bullets and kept absence grant no mutable destination.
 
-use talkbank_model::alignment::helpers::{WordItem, WordItemMut, walk_words, walk_words_mut};
-use talkbank_model::model::{
-    Bullet, BulletSource, Utterance, UtteranceContent, Word, WordCategory,
+#[cfg(test)]
+use talkbank_model::alignment::helpers::{WordItem, walk_words};
+use talkbank_model::alignment::helpers::{WordItemMut, walk_words_mut};
+use talkbank_model::model::{Utterance, Word};
+
+use super::bullet_extent::{
+    ExistingWordTier, MainBulletProjection, TranscriptBoundary, WordCoverage,
 };
-
 use super::coordinates::{FileMs, Ms};
+#[cfg(test)]
 use super::get_word_timing;
-use super::injection::InjectedTimings;
+use super::injection::{TimingCursor, WordRole, project_word};
+use super::main_bullets::GivenMutability;
 use super::origin::{ClampBound, Origin, ProvenanceTally};
 use super::{
-    DegenerateWordTiming, DroppedWordTimings, ExistingWorBoundaryPolicy, LAST_WORD_FALLBACK_MS,
-    TimeSpan, WordEndPolicy, WordTiming,
+    DegenerateWordTiming, DroppedWordTimings, ExistingWorBoundaryPolicy, TimeSpan, WordEndPolicy,
+    WordRequestBounds, WordTiming,
 };
+#[cfg(test)]
+use talkbank_model::model::UtteranceContent;
 
 /// A word's extent while post-processing is still deciding it, WITH the record
 /// of how it got there.
@@ -60,30 +65,16 @@ use super::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PendingTiming {
     span: TimeSpan,
-    request_window: Option<super::coordinates::FaWindow>,
+    request_bounds: WordRequestBounds,
     model_score: Option<super::ModelAlignmentScore>,
     start_origin: Origin,
     end_origin: Origin,
 }
 
-/// A retained transcript boundary, never a provisional runtime UTR hint.
-///
-/// Borrowed from this postprocessing pass's utterance. Only this checked
-/// observation can supply an inherited word end or a transcript clamp.
-#[derive(Clone, Copy)]
-struct TranscriptBoundary<'a>(&'a Bullet);
-
-impl<'a> TranscriptBoundary<'a> {
-    const fn observe(bullet: &'a Bullet) -> Option<Self> {
-        match bullet.source {
-            BulletSource::Authoritative => Some(Self(bullet)),
-            BulletSource::Utr => None,
-        }
-    }
-
+impl TranscriptBoundary {
     fn extend_derived_end(self, timing: PendingTiming) -> PendingTiming {
-        let end_ms = self.0.timing.end_ms;
-        if end_ms > timing.start_ms && end_ms > timing.end_ms {
+        let end_ms = self.span().end_ms;
+        if end_ms > timing.end_ms {
             timing.with_end(
                 end_ms,
                 Origin::InheritedFromNeighbour {
@@ -100,27 +91,15 @@ impl<'a> TranscriptBoundary<'a> {
 ///
 /// # Why the tally rides along
 ///
-/// The write-back lowers every `WordTiming` into a `Bullet`, which is two
-/// integers, so the per-word provenance ends there and cannot be recovered
-/// downstream. A summary CAN cross that boundary, and a caller that wants to
-/// tell a reviewer "one of these sixteen timings was invented" has nowhere else
-/// to get it. Returning it is the difference between provenance that reaches
-/// the artifact and provenance that only reaches a cache.
+/// The CHAT bullet carries numerical endpoints. The writer receives the
+/// settled `WordTiming` by word position at the same transition, and decides
+/// whether to retain the per-boundary evidence. The tally summarizes these
+/// same timings for alignment diagnostics on either route.
 pub struct PostprocessOutcome {
     /// Words that lost their timing, by reason.
     pub dropped: DroppedWordTimings,
     /// How the surviving timings were produced.
     pub provenance: ProvenanceTally,
-}
-
-impl From<DroppedWordTimings> for PostprocessOutcome {
-    /// For the early returns, where no timing was examined at all.
-    fn from(dropped: DroppedWordTimings) -> Self {
-        Self {
-            dropped,
-            provenance: ProvenanceTally::default(),
-        }
-    }
 }
 
 /// One boundary of a word that a pass has just moved.
@@ -157,13 +136,19 @@ impl MovedBoundary {
 impl PendingTiming {
     /// A timing this run produced, keeping the provenance it was given.
     fn from_aligned(timing: WordTiming) -> Self {
-        let span = *timing;
-        Self {
-            model_score: timing.model_score(),
-            request_window: timing.request_window,
-            start_origin: timing.start_origin().clone(),
-            end_origin: timing.end_origin().clone(),
+        let WordTiming {
             span,
+            request_bounds,
+            model_score,
+            start_origin,
+            end_origin,
+        } = timing;
+        Self {
+            span,
+            request_bounds,
+            model_score,
+            start_origin,
+            end_origin,
         }
     }
 
@@ -171,7 +156,7 @@ impl PendingTiming {
     const fn from_transcript(span: TimeSpan) -> Self {
         Self {
             span,
-            request_window: None,
+            request_bounds: WordRequestBounds::Unbound,
             model_score: None,
             start_origin: Origin::TranscriptBullet,
             end_origin: Origin::TranscriptBullet,
@@ -204,7 +189,7 @@ impl PendingTiming {
         let was = self.span;
         Self {
             span,
-            request_window: self.request_window,
+            request_bounds: self.request_bounds,
             model_score: self.model_score,
             start_origin: if span.start_ms == was.start_ms {
                 self.start_origin
@@ -241,9 +226,12 @@ impl PendingTiming {
     /// ignoring the argument. A closure that discards its only parameter is the
     /// tell that the operation was the wrong shape.
     fn with_end(self, end_ms: u64, origin: Origin) -> Self {
+        if end_ms == self.span.end_ms {
+            return self;
+        }
         Self {
             span: TimeSpan::new(self.span.start_ms, end_ms),
-            request_window: self.request_window,
+            request_bounds: self.request_bounds,
             model_score: self.model_score,
             start_origin: self.start_origin,
             end_origin: origin,
@@ -277,13 +265,6 @@ impl PendingTiming {
         }
     }
 
-    /// A working span for a test fixture, standing for one the transcript
-    /// carried. Test-only, for the same reason `WordTiming::fixture` is.
-    #[cfg(test)]
-    pub(super) const fn fixture(span: TimeSpan) -> Self {
-        Self::from_transcript(span)
-    }
-
     /// Settle the extent, or refuse. The phase transition out of this module.
     ///
     /// `Result`, not `Option`: the caller counts refusals, and
@@ -293,27 +274,29 @@ impl PendingTiming {
         // Every postprocessing path converges here. Neither explicit healing,
         // a retained bullet, nor a rebalance can erase dispatch containment.
         // A clamp keeps the attempted derivation underneath its own origin.
-        if let Some(window) = self.request_window {
-            if self.span.start_ms < window.audio_start().get() {
-                let original = self.span.start_ms;
-                self.span.start_ms = window.audio_start().get();
-                self.start_origin = Origin::ClampedTo {
-                    bound: ClampBound::RequestStart,
-                    was: Box::new(self.start_origin),
-                    original: FileMs::new(original),
-                    overshoot: Ms(self.span.start_ms - original),
-                };
-            }
-            if self.span.end_ms > window.end().get() {
-                let original = self.span.end_ms;
-                self.span.end_ms = window.end().get();
-                self.end_origin = Origin::ClampedTo {
-                    bound: ClampBound::RequestEnd,
-                    was: Box::new(self.end_origin),
-                    original: FileMs::new(original),
-                    overshoot: Ms(original - self.span.end_ms),
-                };
-            }
+        if let Some(start) = self.request_bounds.start()
+            && self.span.start_ms < start.get()
+        {
+            let original = self.span.start_ms;
+            self.span.start_ms = start.get();
+            self.start_origin = Origin::ClampedTo {
+                bound: ClampBound::RequestStart,
+                was: Box::new(self.start_origin),
+                original: FileMs::new(original),
+                overshoot: Ms(self.span.start_ms - original),
+            };
+        }
+        if let Some(limit) = self.request_bounds.end_limit()
+            && self.span.end_ms > limit.at().get()
+        {
+            let original = self.span.end_ms;
+            self.span.end_ms = limit.at().get();
+            self.end_origin = Origin::ClampedTo {
+                bound: limit.clamp_bound(),
+                was: Box::new(self.end_origin),
+                original: FileMs::new(original),
+                overshoot: Ms(original - self.span.end_ms),
+            };
         }
         WordTiming::new(
             self.span.start_ms,
@@ -322,7 +305,7 @@ impl PendingTiming {
             self.end_origin,
         )
         .map(|mut timing| {
-            timing.request_window = self.request_window;
+            timing.request_bounds = self.request_bounds;
             match self.model_score {
                 Some(score) => timing.with_model_score(score),
                 None => timing,
@@ -423,355 +406,296 @@ const MAX_HEALED_WORD_PROPORTION_DENOMINATOR: u64 = 5;
 const MIN_HEALED_FINAL_WORD_DURATION_MS: u64 = 100;
 const MAX_HEALED_FINAL_WORD_OVERRUN_MS: u64 = 500;
 
-/// Post-process one utterance's word timings, in this order.
-///
-/// 1. Under `WordEndPolicy`'s healing and derived-end settings: give the LAST
-///    timed word an end (the utterance bullet if there is one, otherwise an
-///    assumed duration), extend each earlier word to its successor's onset
-///    where the internal gap is plausibly small, and rebalance a lexical word
-///    that collapsed to near-zero duration against its neighbour.
-/// 2. Bound the words to the utterance bullet, but ONLY when that bullet is
-///    `BulletSource::Authoritative`, the utterance already has a `%wor` tier,
-///    and the boundary policy is `Preserve`. The long comment at that block
-///    says why each condition is load-bearing; "bound all word times within
-///    utterance bullet range" was the previous wording here and is true of
-///    none of the other cases.
-/// 3. Settle each timing, dropping any with no positive extent.
-/// 4. Write the survivors back to the AST and tally how they were produced.
-///
-/// It does NOT touch the utterance's own bullet; see the module doc.
-///
-/// Returns the words that lost their timing, by cause, and the provenance
-/// tally of the ones that survived.
-pub fn postprocess_utterance_timings(
-    utterance: &mut Utterance,
-    policy: WordEndPolicy,
-    injected: &InjectedTimings,
-) -> PostprocessOutcome {
-    postprocess_utterance_timings_with_boundary_policy(
-        utterance,
-        policy,
-        ExistingWorBoundaryPolicy::Preserve,
-        injected,
-    )
+/// The pending decision and the only word that can receive it stay together.
+struct ProjectedWord<'chat> {
+    destination: &'chat mut Word,
+    role: WordRole,
+    pending: Option<PendingTiming>,
 }
 
-/// Post-process with an explicit policy for boundaries inherited from `%wor`.
-pub fn postprocess_utterance_timings_with_boundary_policy(
-    utterance: &mut Utterance,
-    policy: WordEndPolicy,
-    existing_wor_boundaries: ExistingWorBoundaryPolicy,
-    injected: &InjectedTimings,
-) -> PostprocessOutcome {
-    // Origins come from the VALUES, never from the bullets they were written
-    // into, which are two integers and cannot carry one. This was a two-variant
-    // `TimingSeed` until 2026-08-15, whose second variant read the bullets back
-    // and stamped every one `TranscriptBullet`; production never selected it,
-    // so an enum with one reachable variant was standing in for a plain
-    // argument. Fixtures that need transcript spans build them through
-    // `InjectedTimings::from_transcript`, which is `#[cfg(test)]`.
-    let mut word_timings: Vec<Option<PendingTiming>> = injected
-        .as_slice()
-        .iter()
-        .map(|timing| timing.clone().map(PendingTiming::from_aligned))
-        .collect();
-    let mut word_is_compound_filler: Vec<bool> = Vec::new();
-    collect_compound_filler_flags(
-        &utterance.main.content.content,
-        &mut word_is_compound_filler,
-    );
-    let mut word_is_filler: Vec<bool> = Vec::new();
-    collect_filler_flags(&utterance.main.content.content, &mut word_is_filler);
+/// The word projection owns the mutable CHAT slots it inspected. It consumes
+/// itself to settle and write their timings once, without a second AST walk.
+pub(super) struct ProjectedUtterance<'chat> {
+    main_bullet: MainBulletProjection<'chat>,
+    words: Vec<ProjectedWord<'chat>>,
+}
 
-    let mut dropped = DroppedWordTimings::default();
-    if word_timings.is_empty() {
-        return PostprocessOutcome::from(dropped);
+impl<'chat> ProjectedUtterance<'chat> {
+    pub(super) fn from_model(
+        utterance: &'chat mut Utterance,
+        cursor: &mut TimingCursor,
+        main_bullet: GivenMutability,
+    ) -> Self {
+        Self::bind(utterance, main_bullet, |word| project_word(word, cursor))
     }
-    debug_assert_eq!(word_timings.len(), word_is_compound_filler.len());
-    debug_assert_eq!(word_timings.len(), word_is_filler.len());
-    let transcript_boundary = utterance
-        .main
-        .content
-        .bullet
-        .as_ref()
-        .and_then(talkbank_model::BulletState::as_parsed)
-        .and_then(TranscriptBoundary::observe);
-    let utterance_span_ms = utterance
-        .main
-        .content
-        .bullet
-        .as_ref()
-        .and_then(talkbank_model::BulletState::as_parsed)
-        .map(|bullet| bullet.timing.end_ms.saturating_sub(bullet.timing.start_ms))
-        .or_else(|| {
-            let first = word_timings
-                .iter()
-                .find_map(|timing| timing.as_ref().map(|span| span.start_ms))?;
-            let last = word_timings
-                .iter()
-                .rev()
-                .find_map(|timing| timing.as_ref().map(|span| span.end_ms))?;
-            Some(last.saturating_sub(first))
+
+    fn bind(
+        utterance: &'chat mut Utterance,
+        mutability: GivenMutability,
+        mut project: impl FnMut(&Word) -> (WordRole, Option<WordTiming>),
+    ) -> Self {
+        let prior_wor = ExistingWordTier::of(utterance);
+        let content = &mut utterance.edit_tiers().main.content;
+        let main_bullet = MainBulletProjection::bind(&mut content.bullet, prior_wor, mutability);
+        let mut words = Vec::new();
+        // Replaced words bind the original that the speaker said. Domain
+        // None keeps the same container traversal as model-token extraction.
+        walk_words_mut(content.content.as_mut_slice(), None, &mut |leaf| {
+            let destination = match leaf {
+                WordItemMut::Word(word) => word,
+                WordItemMut::ReplacedWord(replaced) => &mut replaced.word,
+                WordItemMut::Separator(_) => return,
+            };
+            let (role, timing) = project(destination);
+            words.push(ProjectedWord {
+                destination,
+                role,
+                pending: timing.map(PendingTiming::from_aligned),
+            });
         });
+        Self { main_bullet, words }
+    }
 
-    // Under `Heal`: set each word's end_ms to the next word's start_ms.
-    // Uses a backward pass (O(w)) instead of per-word forward scan (O(w²)).
-    if policy.heals() {
-        let n = word_timings.len();
+    #[cfg(test)]
+    pub(super) fn finish(
+        self,
+        policy: WordEndPolicy,
+        existing_wor_boundaries: ExistingWorBoundaryPolicy,
+    ) -> PostprocessOutcome {
+        self.finish_with_origins(policy, existing_wor_boundaries, |_, _| {})
+    }
 
-        // Last timed word: it has no successor, so its end is the one the
-        // engine could not supply. A retained transcript boundary may supply
-        // a better answer; a provisional UTR hint cannot authorize extension.
+    pub(super) fn finish_with_origins(
+        self,
+        policy: WordEndPolicy,
+        existing_wor_boundaries: ExistingWorBoundaryPolicy,
+        mut retain: impl FnMut(usize, WordTiming),
+    ) -> PostprocessOutcome {
+        let Self {
+            main_bullet,
+            mut words,
+        } = self;
+        let mut dropped = DroppedWordTimings::default();
+        if policy.heals() {
+            let utterance_span_ms = main_bullet.duration().or_else(|| {
+                let first = words
+                    .iter()
+                    .find_map(|word| word.pending.as_ref().map(|span| span.start_ms))?;
+                let last = words
+                    .iter()
+                    .rev()
+                    .find_map(|word| word.pending.as_ref().map(|span| span.end_ms))?;
+                Some(last.saturating_sub(first))
+            });
+            heal_word_ends(
+                &mut words,
+                policy,
+                main_bullet.retained(),
+                utterance_span_ms,
+            );
+            rebalance_near_zero_lexical_words_from_following_spans(&mut words);
+            rebalance_near_zero_lexical_words_from_preceding_spans(&mut words);
+        }
+
+        // Bound by utterance bullet range, but ONLY when both conditions hold:
         //
-        // A measured end is left alone: only a derived one may be replaced,
-        // and only ever extended, never shortened.
-        // Move the timing into the checked boundary's operation, without
-        // copying its provenance chain or manufacturing a missing slot.
-        if policy.ends_are_derived()
-            && let Some(idx) = word_timings.iter().rposition(Option::is_some)
-        {
-            // Without a transcript boundary, keep the admitted producer end.
-            // Its onset-only fallback has already passed recording admission;
-            // repeating start + 500 here undid a recording-end clamp and
-            // erased its origin. Neither absence nor a UTR hint supplies new
-            // word-end evidence; both retain the producer's original origin.
-            if let Some(boundary) = transcript_boundary
-                && let Some(span) = word_timings[idx].take()
-            {
-                word_timings[idx] = Some(boundary.extend_derived_end(span));
-            }
-        }
+        // 1. The bullet is `BulletSource::Authoritative` (not a runtime UTR hint).
+        //    UTR-hinted bullets (`BulletSource::Utr`) are provisional estimates from
+        //    ASR token timestamps.  They can be much narrower than the actual speech
+        //    window: e.g., Rev.AI may produce a 220ms hint for a 3-second utterance
+        //    when it only recognised the first word.  Clamping FA word timings to a
+        //    UTR hint would drop every word beyond the first.
+        //
+        // 2. The utterance already has a `%wor` tier (i.e., this is a RE-alignment,
+        //    not a first-time alignment).
+        //    After `transcribe` + `utseg`, utterance bullets are ASR-derived (from
+        //    UTR token matching) and are serialized as `Authoritative` (BulletSource
+        //    is not persisted in CHAT text).  These bullets can be as narrow as the
+        //    ASR-matched span for one word (e.g., 220ms for a 3-second sentence when
+        //    Rev.AI only matched the first word).  FA, given a wider group audio
+        //    window, correctly aligns all words, but clamping to the narrow bullet
+        //    would drop all but the first, breaking the output.
+        //    The `%wor` tier is only present after a previous FA run, which means the
+        //    utterance bullet was established by FA from word timings and is wide
+        //    enough to cover the speech.  That is the only case where clamping is safe.
+        //
+        // Self-healing: `update_utterance_bullet` overwrites UTR hints with the FA
+        // word span after postprocess.  Clamping to a narrow UTR/ASR bullet before
+        // that overwrite would prevent the self-healing from ever running.
+        if let Some(boundary) = main_bullet.clamp_bound(existing_wor_boundaries) {
+            let range = boundary.span();
+            let utt_start = range.start_ms;
+            let utt_end = range.end_ms;
+            let last_timed_idx = words.iter().rposition(|word| word.pending.is_some());
 
-        // Backward pass: track the next timed word's start_ms and propagate it
-        // as the current word's end_ms only for plausibly small internal gaps.
-        let mut next_start: Option<u64> = None;
-        let mut next_is_filler = false;
-        for i in (0..n).rev() {
-            // Scalars through a borrow. This used to `.clone()` EVERY word on
-            // every run to read three integers, and the clone is two `Origin`s,
-            // one of which is commonly a `Box`ed chain by this point. The value
-            // is moved out with `take()` only in the two branches below that
-            // write it back.
-            if let Some((span_start_ms, span_end_ms)) =
-                word_timings[i].as_ref().map(|s| (s.start_ms, s.end_ms))
-            {
-                if let Some(ns) = next_start {
-                    let gap_ms = ns.saturating_sub(span_end_ms);
-                    let bridged_duration = ns.saturating_sub(span_start_ms);
-                    let lexical_to_filler_bridge_is_plausible = if next_is_filler
-                        && !word_is_filler[i]
+            for (idx, word) in words.iter_mut().enumerate() {
+                let timing = &mut word.pending;
+                if let Some(span) = timing {
+                    let clamped_start = span.start_ms.max(utt_start);
+                    let mut clamped_end = span.end_ms.min(utt_end);
+                    if Some(idx) == last_timed_idx
+                        && clamped_end < span.end_ms
+                        && clamped_end.saturating_sub(clamped_start)
+                            < MIN_HEALED_FINAL_WORD_DURATION_MS
                     {
-                        span_end_ms.saturating_sub(span_start_ms) < MIN_HEALABLE_WORD_DURATION_MS
-                            && bridged_duration_stays_within_proportion_cap(
-                                utterance_span_ms,
-                                bridged_duration,
-                            )
-                    } else {
-                        true
-                    };
-                    let filler_bridge_is_plausible = if word_is_filler[i] {
-                        bridged_duration_stays_within_proportion_cap(
-                            utterance_span_ms,
-                            bridged_duration,
-                        )
-                    } else {
-                        true
-                    };
-                    let should_fill_gap = if next_is_filler {
-                        lexical_to_filler_bridge_is_plausible && filler_bridge_is_plausible
-                    } else {
-                        gap_ms <= MAX_HEALED_INTERNAL_GAP_MS && filler_bridge_is_plausible
-                    };
-                    if should_fill_gap && !word_is_compound_filler[i] {
-                        // Refusing here is not the same as letting the
-                        // write-back drop it: this KEEPS the measured span,
-                        // where the boundary would discard the word entirely.
-                        // A non-monotonic response asks for exactly this, and
-                        // no gate above notices, because `gap_ms` saturates to
-                        // zero when the next word begins before this one ends.
-                        // The guard is load-bearing and is NOT the same as
-                        // letting the write-back drop it: refusing here KEEPS
-                        // the measured span, where a backwards heal would
-                        // replace it with an end preceding its own start. A
-                        // non-monotonic engine response asks for exactly that,
-                        // and no gate above notices, because `gap_ms` saturates
-                        // to zero when the next word begins before this one
-                        // ends.
-                        if ns > span_start_ms
-                            && let Some(span) = word_timings[i].take()
-                        {
-                            word_timings[i] = Some(span.with_end(ns, Origin::DerivedFromNextOnset));
-                        }
-                    } else if span_start_ms == span_end_ms {
-                        // Reachable only if an engine reports `start == end`
-                        // for a word that HAS a successor: the onset-only
-                        // parser no longer emits that shape, but a
-                        // word-interval model could. The next onset caps the
-                        // fallback, so this is a floor rather than an invented
-                        // duration.
-                        let assumed = span_start_ms + LAST_WORD_FALLBACK_MS;
-                        let capped_end = assumed.min(ns);
-                        let invented = Origin::FallbackDuration {
-                            assumed: Ms(LAST_WORD_FALLBACK_MS),
-                        };
-                        // The cap is itself an adjustment, and it wraps the
-                        // assumption rather than replacing it, so the value
-                        // still says it was invented before it was cut. Chosen
-                        // as an ORIGIN rather than as a boxed closure: both arms
-                        // ignored the previous origin, so the trait object
-                        // bought nothing but two allocations per word.
-                        let origin = if capped_end < assumed {
-                            Origin::ClampedTo {
-                                bound: ClampBound::NextOnset,
-                                was: Box::new(invented),
-                                original: FileMs::new(assumed),
-                                overshoot: Ms(assumed - capped_end),
-                            }
-                        } else {
-                            invented
-                        };
-                        if let Some(span) = word_timings[i].take() {
-                            word_timings[i] = Some(span.with_end(capped_end, origin));
+                        let overrun_ms = span.end_ms.saturating_sub(utt_end);
+                        if overrun_ms <= MAX_HEALED_FINAL_WORD_OVERRUN_MS {
+                            clamped_end = span.end_ms;
                         }
                     }
+                    // Moved out rather than borrowed: `clamped_to_bullet` consumes
+                    // the value so it can hand each moved boundary's origin to the
+                    // new one without cloning either.
+                    *timing = match timing
+                        .take()
+                        .and_then(|span| span.clamped_to_bullet(clamped_start, clamped_end))
+                    {
+                        Some(clamped) => Some(clamped),
+                        None => {
+                            // Counted, not logged per word. The count is RETURNED in
+                            // `DroppedWordTimings`, which is the contract; a `warn!`
+                            // inside the loop added nothing a caller could branch on
+                            // and emitted one line per dropped word. Its aggregate
+                            // now sits beside `without_extent` below, so the two drop
+                            // reasons are reported the same way instead of one being
+                            // per-word noise and the other a single summary.
+                            dropped.clamped_to_utterance_boundary += 1;
+                            None
+                        }
+                    };
                 }
-                next_start = Some(span_start_ms);
-                next_is_filler = word_is_filler[i];
             }
         }
 
-        rebalance_near_zero_lexical_words_from_following_spans(&mut word_timings, &word_is_filler);
-        rebalance_near_zero_lexical_words_from_preceding_spans(&mut word_timings, &word_is_filler);
-    }
-
-    // Bound by utterance bullet range, but ONLY when both conditions hold:
-    //
-    // 1. The bullet is `BulletSource::Authoritative` (not a runtime UTR hint).
-    //    UTR-hinted bullets (`BulletSource::Utr`) are provisional estimates from
-    //    ASR token timestamps.  They can be much narrower than the actual speech
-    //    window: e.g., Rev.AI may produce a 220ms hint for a 3-second utterance
-    //    when it only recognised the first word.  Clamping FA word timings to a
-    //    UTR hint would drop every word beyond the first.
-    //
-    // 2. The utterance already has a `%wor` tier (i.e., this is a RE-alignment,
-    //    not a first-time alignment).
-    //    After `transcribe` + `utseg`, utterance bullets are ASR-derived (from
-    //    UTR token matching) and are serialized as `Authoritative` (BulletSource
-    //    is not persisted in CHAT text).  These bullets can be as narrow as the
-    //    ASR-matched span for one word (e.g., 220ms for a 3-second sentence when
-    //    Rev.AI only matched the first word).  FA, given a wider group audio
-    //    window, correctly aligns all words, but clamping to the narrow bullet
-    //    would drop all but the first, breaking the output.
-    //    The `%wor` tier is only present after a previous FA run, which means the
-    //    utterance bullet was established by FA from word timings and is wide
-    //    enough to cover the speech.  That is the only case where clamping is safe.
-    //
-    // Self-healing: `update_utterance_bullet` overwrites UTR hints with the FA
-    // word span after postprocess.  Clamping to a narrow UTR/ASR bullet before
-    // that overwrite would prevent the self-healing from ever running.
-    let has_fa_wor = utterance.wor_tier().is_some();
-    if let Some(boundary) = transcript_boundary
-        && has_fa_wor
-        && existing_wor_boundaries == ExistingWorBoundaryPolicy::Preserve
-    {
-        let utt_start = boundary.0.timing.start_ms;
-        let utt_end = boundary.0.timing.end_ms;
-        let last_timed_idx = word_timings.iter().rposition(|timing| timing.is_some());
-
-        for (idx, timing) in word_timings.iter_mut().enumerate() {
-            if let Some(span) = timing {
-                let clamped_start = span.start_ms.max(utt_start);
-                let mut clamped_end = span.end_ms.min(utt_end);
-                if Some(idx) == last_timed_idx
-                    && clamped_end < span.end_ms
-                    && clamped_end.saturating_sub(clamped_start) < MIN_HEALED_FINAL_WORD_DURATION_MS
-                {
-                    let overrun_ms = span.end_ms.saturating_sub(utt_end);
-                    if overrun_ms <= MAX_HEALED_FINAL_WORD_OVERRUN_MS {
-                        clamped_end = span.end_ms;
-                    }
-                }
-                // Moved out rather than borrowed: `clamped_to_bullet` consumes
-                // the value so it can hand each moved boundary's origin to the
-                // new one without cloning either.
-                *timing = match timing
-                    .take()
-                    .and_then(|span| span.clamped_to_bullet(clamped_start, clamped_end))
-                {
-                    Some(clamped) => Some(clamped),
-                    None => {
-                        // Counted, not logged per word. The count is RETURNED in
-                        // `DroppedWordTimings`, which is the contract; a `warn!`
-                        // inside the loop added nothing a caller could branch on
-                        // and emitted one line per dropped word. Its aggregate
-                        // now sits beside `without_extent` below, so the two drop
-                        // reasons are reported the same way instead of one being
-                        // per-word noise and the other a single summary.
-                        dropped.clamped_to_utterance_boundary += 1;
-                        None
-                    }
-                };
-            }
-        }
-    }
-
-    // Write timings back to the AST.
-    //
-    // This is the phase transition: everything above works on `TimeSpan`,
-    // which carries no invariant because an extent under construction may not
-    // have one yet. Nothing without a real extent gets past here, so a word's
-    // bullet cannot hold a zero-length or backwards span however the
-    // intermediate arithmetic went. A span that fails is dropped rather than
-    // written, which is the same outcome the clamping block already chose for
-    // the case it happens to cover.
-    // `into_iter`, not `iter`: `word_timings` is not read after this, and
-    // settling by value hands the two origins straight to the `WordTiming`
-    // instead of deep-copying a `Box`ed provenance chain per word.
-    let validated: Vec<Option<WordTiming>> = word_timings
-        .into_iter()
-        .map(|timing| {
-            timing.and_then(|pending| {
+        // WordTiming settles extent and supplies the only way to turn this
+        // pending value into a CHAT bullet. Record the origins at the same
+        // transition, before lowering the result to numerical endpoints.
+        let mut provenance = ProvenanceTally::default();
+        let mut coverage = WordCoverage::default();
+        for (ordinal, word) in words.into_iter().enumerate() {
+            let settled = word.pending.and_then(|pending| {
                 pending
                     .settle()
                     .inspect_err(|_| dropped.without_extent += 1)
                     .ok()
-            })
-        })
-        .collect();
+            });
+            coverage.observe(word.role, settled.as_ref().map(|timing| timing.span));
+            word.destination.inline_bullet = settled.map(|timing| {
+                provenance.record(timing.start_origin());
+                provenance.record(timing.end_origin());
+                let bullet = timing.bullet();
+                retain(ordinal, timing);
+                bullet
+            });
+        }
+        main_bullet.write(coverage, existing_wor_boundaries);
+        if dropped.without_extent > 0 {
+            tracing::warn!(
+                without_extent = dropped.without_extent,
+                "post-processing produced word timings with no extent; those words are left unaligned"
+            );
+        }
+        if dropped.clamped_to_utterance_boundary > 0 {
+            tracing::warn!(
+                clamped_to_utterance_boundary = dropped.clamped_to_utterance_boundary,
+                "word timings dropped: clamping to the utterance boundary left no extent"
+            );
+        }
 
-    // What survived, and how each one came to be. Counted here because this is
-    // the last point the origins exist: the write below lowers them into
-    // `Bullet`, which is two integers.
-    let mut provenance = ProvenanceTally::default();
-    // BOTH boundaries are counted: a word has two, they are routinely produced
-    // differently, and counting one was the loss this pass exists to stop.
-    for timing in validated.iter().flatten() {
-        provenance.record(timing.start_origin());
-        provenance.record(timing.end_origin());
+        PostprocessOutcome {
+            dropped,
+            provenance,
+        }
     }
-    if dropped.without_extent > 0 {
-        tracing::warn!(
-            without_extent = dropped.without_extent,
-            "post-processing produced word timings with no extent; those words are left unaligned"
-        );
-    }
-    if dropped.clamped_to_utterance_boundary > 0 {
-        tracing::warn!(
-            clamped_to_utterance_boundary = dropped.clamped_to_utterance_boundary,
-            "word timings dropped: clamping to the utterance boundary left no extent"
-        );
-    }
+}
 
-    let mut idx = 0;
-    set_word_timings(
-        utterance.main.content.content.as_mut_slice(),
-        &validated,
-        &mut idx,
-    );
+/// The immediate successor in the spoken CHAT word sequence. An untimed
+/// word uses up adjacency even though it supplies no boundary.
+#[derive(Clone, Copy)]
+enum FollowingWord {
+    UtteranceEnd,
+    Untimed,
+    Timed { onset_ms: u64, role: WordRole },
+}
 
-    PostprocessOutcome {
-        dropped,
-        provenance,
+/// Heal ends in one reverse pass. Only the final spoken word may inherit a
+/// transcript boundary. An internal repair needs its adjacent spoken onset.
+fn heal_word_ends(
+    words: &mut [ProjectedWord<'_>],
+    policy: WordEndPolicy,
+    transcript_boundary: Option<TranscriptBoundary>,
+    utterance_span_ms: Option<u64>,
+) {
+    let mut following = FollowingWord::UtteranceEnd;
+    for word in words
+        .iter_mut()
+        .rev()
+        .filter(|word| word.role != WordRole::Excluded)
+    {
+        let Some(span) = word.pending.as_ref() else {
+            following = FollowingWord::Untimed;
+            continue;
+        };
+        let onset_ms = span.start_ms;
+        match following {
+            FollowingWord::UtteranceEnd => {
+                // A measured end, or an onset-derived end without a retained
+                // transcript boundary, keeps its admitted producer value.
+                if policy.ends_are_derived()
+                    && let Some(boundary) = transcript_boundary
+                {
+                    word.pending = word
+                        .pending
+                        .take()
+                        .map(|span| boundary.extend_derived_end(span));
+                }
+            }
+            FollowingWord::Timed {
+                onset_ms: next,
+                role,
+            } => {
+                if word.role != WordRole::CompoundFiller
+                    && adjacent_gap_is_healable(word.role, span, next, role, utterance_span_ms)
+                {
+                    word.pending = word
+                        .pending
+                        .take()
+                        .map(|span| span.with_end(next, Origin::DerivedFromNextOnset));
+                }
+            }
+            FollowingWord::Untimed => {}
+        }
+        following = FollowingWord::Timed {
+            onset_ms,
+            role: word.role,
+        };
+    }
+}
+
+fn adjacent_gap_is_healable(
+    role: WordRole,
+    span: &PendingTiming,
+    next_onset_ms: u64,
+    next_role: WordRole,
+    utterance_span_ms: Option<u64>,
+) -> bool {
+    let Some(bridged_duration) = next_onset_ms
+        .checked_sub(span.start_ms)
+        .filter(|duration| *duration > 0)
+    else {
+        return false;
+    };
+    let within_proportion_cap =
+        || bridged_duration_stays_within_proportion_cap(utterance_span_ms, bridged_duration);
+    match (role.is_filler(), next_role.is_filler()) {
+        (false, true) => {
+            span.duration_ms() < MIN_HEALABLE_WORD_DURATION_MS && within_proportion_cap()
+        }
+        (true, true) => within_proportion_cap(),
+        (is_filler, false) => {
+            next_onset_ms.saturating_sub(span.end_ms) <= MAX_HEALED_INTERNAL_GAP_MS
+                && (!is_filler || within_proportion_cap())
+        }
     }
 }
 
@@ -794,112 +718,119 @@ fn rebalanced_with_neighbour(moved: MovedBoundary) -> Origin {
     }
 }
 
-fn rebalance_near_zero_lexical_words_from_following_spans(
-    word_timings: &mut [Option<PendingTiming>],
-    word_is_filler: &[bool],
-) {
-    debug_assert_eq!(word_timings.len(), word_is_filler.len());
-
-    for i in 0..word_timings.len().saturating_sub(1) {
-        // Borrowed, not cloned: the guards below reject almost every pair, and
-        // an origin a previous pass nested carries a `Box`, so a discarded clone
-        // here is a heap deep-copy. Work happens only on the hit.
-        let (Some(current), Some(next)) = (&word_timings[i], &word_timings[i + 1]) else {
-            continue;
-        };
-        if word_is_filler[i] {
-            continue;
-        }
-        if current.duration_ms() >= MIN_HEALABLE_WORD_DURATION_MS {
-            continue;
-        }
-        if current.end_ms != next.start_ms {
-            continue;
-        }
-
-        let needed_ms = MIN_HEALABLE_WORD_DURATION_MS - current.duration_ms();
-        if next.duration_ms() < needed_ms + MIN_HEALABLE_WORD_DURATION_MS {
-            continue;
-        }
-
-        // Both words are re-timed: the boundary between them MOVED, so neither
-        // side of it is any longer what was measured. `remeasured` marks
-        // whichever boundary each word actually lost, which is the fix: the old
-        // shared closure derived ONE `original` from ONE field and applied it to
-        // both words, so `next`, whose START moved, recorded its END's position
-        // and kept its start's measured origin unchanged.
-        let new_boundary = next.start_ms + needed_ms;
-        let current_span = TimeSpan::new(current.start_ms, new_boundary);
-        let next_span = TimeSpan::new(new_boundary, next.end_ms);
-
-        // The borrows end above. Taken in separate statements because two
-        // `&mut` into one slice in a single expression do not coexist.
-        let taken_current = word_timings[i].take();
-        let taken_next = word_timings[i + 1].take();
-        match (taken_current, taken_next) {
-            (Some(current), Some(next)) => {
-                word_timings[i] = Some(current.remeasured(current_span, rebalanced_with_neighbour));
-                word_timings[i + 1] = Some(next.remeasured(next_span, rebalanced_with_neighbour));
-            }
-            // The guards above proved both slots occupied. Written out rather
-            // than unwrapped, and it puts back what it took, so a change to
-            // those guards cannot silently discard a word's timing.
-            (current, next) => {
-                word_timings[i] = current;
-                word_timings[i + 1] = next;
-            }
-        }
+fn rebalance_near_zero_lexical_words_from_following_spans(words: &mut [ProjectedWord<'_>]) {
+    for i in 0..words.len().saturating_sub(1) {
+        let (before, after) = words.split_at_mut(i + 1);
+        rebalance_boundary(&mut before[i], &mut after[0], DonorSide::Following);
     }
 }
 
-fn rebalance_near_zero_lexical_words_from_preceding_spans(
-    word_timings: &mut [Option<PendingTiming>],
-    word_is_filler: &[bool],
+fn rebalance_near_zero_lexical_words_from_preceding_spans(words: &mut [ProjectedWord<'_>]) {
+    for i in 1..words.len() {
+        let (before, after) = words.split_at_mut(i);
+        rebalance_boundary(&mut before[i - 1], &mut after[0], DonorSide::Preceding);
+    }
+}
+
+enum DonorSide {
+    Preceding,
+    Following,
+}
+
+fn rebalance_boundary(
+    left: &mut ProjectedWord<'_>,
+    right: &mut ProjectedWord<'_>,
+    donor: DonorSide,
 ) {
-    debug_assert_eq!(word_timings.len(), word_is_filler.len());
+    if let Some(edit) = AdmittedNeighbourMove::admit(left, right, donor) {
+        edit.apply();
+    }
+}
 
-    for i in 1..word_timings.len() {
-        // Same: guard on borrows, clone only when the rebalance actually fires.
-        let (Some(previous), Some(current)) = (&word_timings[i - 1], &word_timings[i]) else {
-            continue;
+/// The two live word edges meet at a boundary that both producing
+/// requests covered. A proposed heal can create numerical equality outside
+/// one of the requests before settlement clamps it. Such a touch cannot
+/// supply a shared boundary to rebalance.
+struct SharedRequestBoundary {
+    point: FileMs,
+    limits: WordRequestBounds,
+}
+
+impl SharedRequestBoundary {
+    fn admit(left: &PendingTiming, right: &PendingTiming) -> Option<Self> {
+        let point = FileMs::new(left.end_ms);
+        let limits = WordRequestBounds::from_limits(
+            right.request_bounds.start(),
+            left.request_bounds.end_limit(),
+        );
+        (left.end_ms == right.start_ms && Self::contains(limits, point))
+            .then_some(Self { point, limits })
+    }
+
+    fn contains(limits: WordRequestBounds, point: FileMs) -> bool {
+        limits.start().is_none_or(|start| start <= point)
+            && limits.end_limit().is_none_or(|end| point <= end.at())
+    }
+
+    fn displaced(self, donor: DonorSide, amount_ms: u64) -> Option<u64> {
+        let at = self.point.get();
+        let moved = match donor {
+            DonorSide::Preceding => at.checked_sub(amount_ms),
+            DonorSide::Following => at.checked_add(amount_ms),
+        }?;
+        Self::contains(self.limits, FileMs::new(moved)).then_some(moved)
+    }
+}
+
+/// Both words must admit the same new boundary. Applying the move consumes
+/// the proof while it still owns both editable slots.
+struct AdmittedNeighbourMove<'slots> {
+    left: &'slots mut Option<PendingTiming>,
+    right: &'slots mut Option<PendingTiming>,
+    left_span: TimeSpan,
+    right_span: TimeSpan,
+}
+
+impl<'slots> AdmittedNeighbourMove<'slots> {
+    fn admit(
+        left: &'slots mut ProjectedWord<'_>,
+        right: &'slots mut ProjectedWord<'_>,
+        donor: DonorSide,
+    ) -> Option<Self> {
+        let left_timing = left.pending.as_ref()?;
+        let right_timing = right.pending.as_ref()?;
+        let shared = SharedRequestBoundary::admit(left_timing, right_timing)?;
+        let (recipient, recipient_role, donor_timing) = match donor {
+            DonorSide::Preceding => (right_timing, right.role, left_timing),
+            DonorSide::Following => (left_timing, left.role, right_timing),
         };
-        if word_is_filler[i] {
-            continue;
+        if recipient_role.is_filler() || recipient.duration_ms() >= MIN_HEALABLE_WORD_DURATION_MS {
+            return None;
         }
-        if current.duration_ms() >= MIN_HEALABLE_WORD_DURATION_MS {
-            continue;
+        let needed_ms = MIN_HEALABLE_WORD_DURATION_MS - recipient.duration_ms();
+        if donor_timing.duration_ms() < needed_ms + MIN_HEALABLE_WORD_DURATION_MS {
+            return None;
         }
-        if previous.end_ms != current.start_ms {
-            continue;
-        }
+        let boundary = shared.displaced(donor, needed_ms)?;
+        let left_span = TimeSpan::new(left_timing.start_ms, boundary);
+        let right_span = TimeSpan::new(boundary, right_timing.end_ms);
+        Some(Self {
+            left: &mut left.pending,
+            right: &mut right.pending,
+            left_span,
+            right_span,
+        })
+    }
 
-        let needed_ms = MIN_HEALABLE_WORD_DURATION_MS - current.duration_ms();
-        if previous.duration_ms() < needed_ms + MIN_HEALABLE_WORD_DURATION_MS {
-            continue;
-        }
-
-        // Same move, borrowing from the preceding word instead. This pass had
-        // the mirror of the other's defect: its shared closure recorded
-        // `t.start_ms` for both words, so `previous`, whose END moved, recorded
-        // its start's position.
-        let new_boundary = current.start_ms - needed_ms;
-        let previous_span = TimeSpan::new(previous.start_ms, new_boundary);
-        let current_span = TimeSpan::new(new_boundary, current.end_ms);
-
-        let taken_previous = word_timings[i - 1].take();
-        let taken_current = word_timings[i].take();
-        match (taken_previous, taken_current) {
-            (Some(previous), Some(current)) => {
-                word_timings[i - 1] =
-                    Some(previous.remeasured(previous_span, rebalanced_with_neighbour));
-                word_timings[i] = Some(current.remeasured(current_span, rebalanced_with_neighbour));
-            }
-            // As above: put back what was taken rather than unwrap.
-            (previous, current) => {
-                word_timings[i - 1] = previous;
-                word_timings[i] = current;
-            }
-        }
+    fn apply(self) {
+        *self.left = self
+            .left
+            .take()
+            .map(|timing| timing.remeasured(self.left_span, rebalanced_with_neighbour));
+        *self.right = self
+            .right
+            .take()
+            .map(|timing| timing.remeasured(self.right_span, rebalanced_with_neighbour));
     }
 }
 
@@ -917,97 +848,18 @@ fn bridged_duration_stays_within_proportion_cap(
 ///
 /// Visits ALL words (no alignability filter). For replaced words, only the
 /// original (spoken) word's timing is collected.
-pub(super) fn collect_word_timings(
-    content: &[UtteranceContent],
-    out: &mut Vec<Option<PendingTiming>>,
-) {
-    // domain=None: recurse into all groups unconditionally
-    walk_words(content, None, &mut |leaf| match leaf {
-        WordItem::Word(word) => {
-            out.push(get_word_timing(word).map(PendingTiming::from_transcript));
-        }
-        WordItem::ReplacedWord(replaced) => {
-            out.push(get_word_timing(&replaced.word).map(PendingTiming::from_transcript));
-        }
-        WordItem::Separator(_) => {}
-    });
-}
-
-/// The spans a transcript already carries, in the same document order as
-/// [`collect_word_timings`].
-///
-/// Test-only: its one caller is `InjectedTimings::from_transcript`, which is
-/// how fixtures seed post-processing now that `TimingSeed::FromTranscript` is
-/// gone.
 #[cfg(test)]
-pub(super) fn collect_transcript_spans(
-    content: &[UtteranceContent],
-    out: &mut Vec<Option<super::TimeSpan>>,
-) {
-    walk_words(content, None, &mut |leaf| match leaf {
-        WordItem::Word(word) => out.push(get_word_timing(word)),
-        WordItem::ReplacedWord(replaced) => out.push(get_word_timing(&replaced.word)),
-        WordItem::Separator(_) => {}
-    });
-}
-
-fn collect_compound_filler_flags(content: &[UtteranceContent], out: &mut Vec<bool>) {
-    walk_words(content, None, &mut |leaf| match leaf {
-        WordItem::Word(word) => {
-            out.push(super::split_compound_filler(word).len() > 1);
-        }
-        WordItem::ReplacedWord(replaced) => {
-            out.push(super::split_compound_filler(&replaced.word).len() > 1);
-        }
-        WordItem::Separator(_) => {}
-    });
-}
-
-fn collect_filler_flags(content: &[UtteranceContent], out: &mut Vec<bool>) {
-    walk_words(content, None, &mut |leaf| match leaf {
-        WordItem::Word(word) => {
-            out.push(word.category == Some(WordCategory::Filler));
-        }
-        WordItem::ReplacedWord(replaced) => {
-            out.push(replaced.word.category == Some(WordCategory::Filler));
-        }
-        WordItem::Separator(_) => {}
-    });
-}
-
-/// Write timings back into word AST nodes.
-///
-/// Visits ALL words in document order (same order as `collect_word_timings`).
-/// For replaced words, sets timing on the original (spoken) word only.
-fn set_word_timings(
-    content: &mut [UtteranceContent],
-    timings: &[Option<WordTiming>],
-    idx: &mut usize,
-) {
+pub(super) fn collect_word_timings(content: &[UtteranceContent], out: &mut Vec<Option<TimeSpan>>) {
     // domain=None: recurse into all groups unconditionally
-    walk_words_mut(content, None, &mut |leaf| match leaf {
-        WordItemMut::Word(word) => {
-            set_word_timing(word, timings, idx);
+    walk_words(content, None, &mut |leaf| match leaf {
+        WordItem::Word(word) => {
+            out.push(get_word_timing(word));
         }
-        WordItemMut::ReplacedWord(replaced) => {
-            set_word_timing(&mut replaced.word, timings, idx);
+        WordItem::ReplacedWord(replaced) => {
+            out.push(get_word_timing(&replaced.word));
         }
-        WordItemMut::Separator(_) => {}
+        WordItem::Separator(_) => {}
     });
-}
-
-fn set_word_timing(word: &mut Word, timings: &[Option<WordTiming>], idx: &mut usize) {
-    if *idx < timings.len() {
-        match &timings[*idx] {
-            Some(span) => {
-                word.inline_bullet = Some(span.bullet());
-            }
-            None => {
-                word.inline_bullet = None;
-            }
-        }
-    }
-    *idx += 1;
 }
 
 #[cfg(test)]
@@ -1025,13 +877,18 @@ mod moved_boundary_tests {
     fn word(start_ms: u64, end_ms: u64) -> PendingTiming {
         PendingTiming {
             span: TimeSpan::new(start_ms, end_ms),
-            request_window: None,
+            request_bounds: WordRequestBounds::Unbound,
             model_score: None,
             start_origin: measured("wav2vec_fa"),
             end_origin: measured("wav2vec_fa"),
         }
     }
 
+    /// Guards: Repair preserves measured provenance and respects a terminal decode limit even when the original assumption already fitted. Derived timing replay preserves that limit.
+    /// Kind: policy
+    /// Not a type: A valid request can admit intervals whose later repairs seek different out-of-window endpoints.
+    /// State: Authored model reports cross projection, derived timing serialization and real settlement.
+    /// Concurrency: Uses only owned timing values and no external state.
     #[test]
     fn request_containment_survives_repairs_and_retains_score_and_origins() {
         use super::super::coordinates::{FaWindow, Recording};
@@ -1056,7 +913,6 @@ mod moved_boundary_tests {
             .unwrap();
         assert_eq!((repaired.start_ms, repaired.end_ms), (100, 300));
         assert_eq!(repaired.model_score(), Some(score));
-        assert_eq!(repaired.request_window, Some(window));
         assert!(matches!(repaired.start_origin(), Origin::ClampedTo {
             bound: ClampBound::RequestStart, was, ..
         } if matches!(was.as_ref(), Origin::RebalancedWithNeighbour { .. })));
@@ -1070,66 +926,66 @@ mod moved_boundary_tests {
                 .is_err(),
             "containment must not manufacture positive duration"
         );
-    }
-
-    #[test]
-    fn a_pass_that_moves_only_the_start_marks_the_start_and_not_the_end() {
-        // The defect this replaced `rederived` to fix. That function rewrote
-        // `end_origin` unconditionally and kept `start_origin`, so a boundary
-        // the program had just relocated kept the origin of the measurement it
-        // displaced, and the untouched end was stamped with a clamp that never
-        // happened.
-        let moved_start = word(1_000, 2_000).remeasured(TimeSpan::new(1_200, 2_000), |m| {
-            Origin::RebalancedWithNeighbour {
-                was: Box::new(m.was),
-                original: m.original,
-            }
-        });
-
-        // The start moved, so it is no longer an observation, and it names
-        // where it came FROM.
-        assert!(!moved_start.start_origin.is_observation());
-        assert_eq!(
-            moved_start.start_origin,
-            Origin::RebalancedWithNeighbour {
-                was: Box::new(measured("wav2vec_fa")),
-                original: FileMs::new(1_000),
-            }
-        );
-        // The end did not move, so it is untouched and still measured.
-        assert_eq!(moved_start.end_origin, measured("wav2vec_fa"));
-        assert!(moved_start.end_origin.is_observation());
-    }
-
-    #[test]
-    fn postprocessing_preserves_the_model_score_while_marking_rebalances() {
-        let score = ModelAlignmentScore::try_from_f64(0.73).unwrap();
-        let aligned = WordTiming::new(100, 300, measured("wav2vec_fa"), measured("wav2vec_fa"))
-            .unwrap()
-            .with_model_score(score);
-
-        let settled = PendingTiming::from_aligned(aligned)
-            .remeasured(TimeSpan::new(120, 300), |moved| {
-                Origin::RebalancedWithNeighbour {
-                    was: Box::new(moved.was),
-                    original: moved.original,
-                }
-            })
-            .settle()
+        use super::super::coordinates::FaProjectionWindow;
+        use super::super::origin::EngineId;
+        use crate::api::AudioPositionSeconds;
+        use crate::chat_ops::nlp::{FaRawResponse, FaRawToken};
+        let words = super::super::tests::make_fa_words(&["finish"]);
+        let window = FaWindow::within(&recording, FileMs::new(100), FileMs::new(1_000)).unwrap();
+        for (decoded_length, initial_end, bounded_end) in [(150, 250, 250), (700, 640, 800)] {
+            let projected = super::super::align_fa_response_in(
+                FaRawResponse::TokenLevel {
+                    tokens: vec![FaRawToken {
+                        text: "finish".into(),
+                        time_s: AudioPositionSeconds::try_from(0.04).unwrap(),
+                    }],
+                },
+                &words,
+                FaProjectionWindow::from_decoded_length(window, Ms(decoded_length)),
+                &EngineId::new("whisper_fa"),
+            )
             .unwrap();
-
-        assert_eq!(settled.model_score(), Some(score));
-        assert!(!settled.start_origin().is_observation());
+            let terminal = projected.into_iter().next().flatten().unwrap();
+            assert_eq!(terminal.end_ms, initial_end);
+            let stored = serde_json::to_value(&terminal).unwrap();
+            let replayed: WordTiming = serde_json::from_value(stored.clone()).unwrap();
+            let mut invalid = stored.clone();
+            invalid["decoded_terminal_end_ms"] = serde_json::json!(initial_end - 1);
+            assert!(serde_json::from_value::<WordTiming>(invalid).is_err());
+            if initial_end == bounded_end {
+                let mut legacy = stored;
+                legacy
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("decoded_terminal_end_ms");
+                assert_eq!(
+                    serde_json::from_value::<WordTiming>(legacy).unwrap(),
+                    replayed
+                );
+            }
+            for timing in [terminal, replayed] {
+                let admitted = timing.bind_request(window).unwrap();
+                let extended = PendingTiming::from_aligned(admitted)
+                    .remeasured(TimeSpan::new(140, 900), rebalanced_with_neighbour)
+                    .settle()
+                    .unwrap();
+                assert_eq!((extended.start_ms, extended.end_ms), (140, bounded_end));
+                assert!(matches!(
+                    extended.end_origin(),
+                    Origin::ClampedTo {
+                        bound: ClampBound::DecodedPcmEnd,
+                        ..
+                    }
+                ));
+            }
+        }
     }
 
-    #[test]
-    fn a_pass_that_moves_nothing_wraps_nothing() {
-        let unchanged = word(1_000, 2_000)
-            .remeasured(TimeSpan::new(1_000, 2_000), |_| Origin::TranscriptBullet);
-        assert_eq!(unchanged.start_origin, measured("wav2vec_fa"));
-        assert_eq!(unchanged.end_origin, measured("wav2vec_fa"));
-    }
-
+    /// Guards: A shared move records the original measured endpoint on each affected word with its actual direction.
+    /// Kind: policy
+    /// Not a type: Two runtime intervals meet at a number the policy can move, and the report must preserve each displaced edge.
+    /// State: Two measured timings bind to an authored CHAT pair before the real rebalance operation.
+    /// Concurrency: The transcript and the pending timing ownership are private to this test.
     #[test]
     fn each_rebalanced_word_records_the_boundary_it_actually_lost() {
         // Both rebalance passes moved a boundary of two adjacent words in
@@ -1138,12 +994,25 @@ mod moved_boundary_tests {
         //
         // `current` is under the healable floor and abuts `next`, which is long
         // enough to donate. The shared boundary at 2_000 moves later.
-        let mut timings = vec![Some(word(1_980, 2_000)), Some(word(2_000, 3_000))];
-        rebalance_near_zero_lexical_words_from_following_spans(&mut timings, &[false, false]);
+        let timings = [
+            word(1_980, 2_000).settle().ok(),
+            word(2_000, 3_000).settle().ok(),
+        ];
+        use super::super::tests::{get_test_utterance, parse_chat, proof_chat};
+        let mut chat = parse_chat(&proof_chat("alpha beta ."));
+        let mut projected = ProjectedUtterance::from_model(
+            get_test_utterance(&mut chat, 0),
+            &mut TimingCursor::new(timings.into()),
+            GivenMutability::ReadOnly,
+        );
+        rebalance_near_zero_lexical_words_from_following_spans(&mut projected.words);
 
         let (current, next) = (
-            timings[0].as_ref().expect("current survives"),
-            timings[1].as_ref().expect("next survives"),
+            projected.words[0]
+                .pending
+                .as_ref()
+                .expect("current survives"),
+            projected.words[1].pending.as_ref().expect("next survives"),
         );
         // They still meet, at the new boundary.
         assert_eq!(current.span.end_ms, next.span.start_ms);

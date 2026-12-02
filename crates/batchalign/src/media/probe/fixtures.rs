@@ -53,10 +53,24 @@ pub fn write_unpadded_cbr_mpeg2_mp3(path: &Path) {
 /// the container of what it is handed, so arbitrary bytes no longer stand in
 /// for a recording there.
 pub fn write_pcm_wav(path: &Path, seed: u8) {
-    const RATE_HZ: u32 = 16_000;
+    write_pcm_wav_deciseconds(path, seed, 1);
+}
+
+/// A PCM fixture with an exact length in tenths of a second.
+pub fn write_pcm_wav_deciseconds(path: &Path, seed: u8, deciseconds: u32) {
+    write_pcm_wav_at_rate(path, seed, deciseconds, 16_000);
+}
+
+/// Authored waveform at a selected rate for resampling controls.
+pub(crate) fn write_pcm_wav_at_rate(path: &Path, seed: u8, deciseconds: u32, rate_hz: u32) {
+    write_pcm_wav_frames(path, seed, (rate_hz / 10) * deciseconds, rate_hz);
+}
+
+/// Authored PCM with an exact frame count, including fractional milliseconds.
+pub(crate) fn write_pcm_wav_frames(path: &Path, seed: u8, frame_count: u32, rate_hz: u32) {
     const CHANNELS: u16 = 1;
     const BITS_PER_SAMPLE: u16 = 16;
-    let samples: Vec<i16> = (0..RATE_HZ / 10)
+    let samples: Vec<i16> = (0..frame_count)
         .map(|index| {
             let phase = i64::from(index) * (i64::from(seed) + 3);
             i16::try_from((phase * 97) % 20_000 - 10_000).expect("within i16")
@@ -72,8 +86,8 @@ pub fn write_pcm_wav(path: &Path, seed: u8) {
     bytes.extend_from_slice(&16u32.to_le_bytes());
     bytes.extend_from_slice(&1u16.to_le_bytes());
     bytes.extend_from_slice(&CHANNELS.to_le_bytes());
-    bytes.extend_from_slice(&RATE_HZ.to_le_bytes());
-    bytes.extend_from_slice(&(RATE_HZ * u32::from(block_align)).to_le_bytes());
+    bytes.extend_from_slice(&rate_hz.to_le_bytes());
+    bytes.extend_from_slice(&(rate_hz * u32::from(block_align)).to_le_bytes());
     bytes.extend_from_slice(&block_align.to_le_bytes());
     bytes.extend_from_slice(&BITS_PER_SAMPLE.to_le_bytes());
     bytes.extend_from_slice(b"data");

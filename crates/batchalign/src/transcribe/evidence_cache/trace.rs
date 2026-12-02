@@ -67,18 +67,18 @@ impl SpeakerSegmentsDigest {
 }
 
 /// Versioned causal receipt for one dedicated-speaker projection.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct SpeakerEvidenceTrace<'a> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpeakerEvidenceTrace {
     trace_schema_version: u32,
     cache_key_algorithm: &'static str,
     #[serde(flatten)]
-    request: &'a SpeakerEvidenceTraceSeed,
+    request: SpeakerEvidenceTraceSeed,
     cache_outcome: SpeakerEvidenceCacheOutcome,
-    producer: &'a SpeakerEvidenceProducer,
+    producer: SpeakerEvidenceProducer,
     projection_revision: SpeakerProjectionRevision,
     segment_digest_revision: &'static str,
     projected_segment_count: usize,
-    projected_segments_blake3: &'a SpeakerSegmentsDigest,
+    projected_segments_blake3: SpeakerSegmentsDigest,
 }
 
 #[cfg(test)]
@@ -90,7 +90,7 @@ pub struct SpeakerEvidenceSemanticProjection<'a> {
     projected_segments_blake3: &'a SpeakerSegmentsDigest,
 }
 
-impl SpeakerEvidenceTrace<'_> {
+impl SpeakerEvidenceTrace {
     #[cfg(test)]
     pub(crate) const fn cache_outcome(&self) -> SpeakerEvidenceCacheOutcome {
         self.cache_outcome
@@ -99,19 +99,19 @@ impl SpeakerEvidenceTrace<'_> {
     #[cfg(test)]
     pub(crate) const fn semantic_projection(&self) -> SpeakerEvidenceSemanticProjection<'_> {
         SpeakerEvidenceSemanticProjection {
-            request: self.request,
+            request: &self.request,
             projection_revision: self.projection_revision,
             projected_segment_count: self.projected_segment_count,
-            projected_segments_blake3: self.projected_segments_blake3,
+            projected_segments_blake3: &self.projected_segments_blake3,
         }
     }
 }
 
 impl SpeakerEvidenceResolution {
-    pub(crate) const fn trace(
+    pub(crate) fn trace(
         &self,
         projection_revision: SpeakerProjectionRevision,
-    ) -> SpeakerEvidenceTrace<'_> {
+    ) -> SpeakerEvidenceTrace {
         let cache_outcome = match self.source {
             SpeakerEvidenceSource::ReplayedDerived => SpeakerEvidenceCacheOutcome::ReplayedDerived,
             SpeakerEvidenceSource::DerivedFromRaw => SpeakerEvidenceCacheOutcome::DerivedFromRaw,
@@ -125,13 +125,13 @@ impl SpeakerEvidenceResolution {
         SpeakerEvidenceTrace {
             trace_schema_version: SPEAKER_TRACE_SCHEMA_VERSION,
             cache_key_algorithm: "blake3",
-            request: &self.trace_seed,
+            request: self.trace_seed.clone(),
             cache_outcome,
-            producer: &self.evidence.producer,
+            producer: self.evidence.producer.clone(),
             projection_revision,
             segment_digest_revision: SPEAKER_SEGMENT_DIGEST_REVISION,
             projected_segment_count: self.evidence.segments.len(),
-            projected_segments_blake3: &self.evidence.segments_digest,
+            projected_segments_blake3: self.evidence.segments_digest.clone(),
         }
     }
 }

@@ -315,7 +315,7 @@ impl AsrBackend {
 /// workstream exists to stop. The override is still admitted, and still
 /// refused when it is not stamp-safe, by [`AsrBackend::admit_checkpoint`] at
 /// submission and at plan admission.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct AsrIdentity {
     engine: crate::api::StampSafeText,
     /// The models the run actually loaded, once one has reported them.

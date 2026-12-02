@@ -211,7 +211,7 @@ pub enum UtteranceEndTrace {
 // ---------------------------------------------------------------------------
 
 /// Schema written by the current [`FaTimelineTrace`] producer.
-pub const CURRENT_FA_EVIDENCE_SCHEMA_VERSION: u32 = 13;
+pub const CURRENT_FA_EVIDENCE_SCHEMA_VERSION: u32 = 14;
 
 /// Forced alignment trace: grouping, timing injection, and post-processing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,17 +260,21 @@ pub struct FaTimelineTrace {
     /// no arm for the new kind and reads a count where a list now is. Version
     /// 10 also adds the `search_corridor` decision and its `search_corridor`
     /// field on the decision record: the window an order corridor gave an
-    /// untimed utterance, with the provenance of each edge.
+    /// untimed utterance, with the provenance of each edge. Version 14 makes
+    /// `engine_version` optional (omitted when no worker ran: a transcript-only
+    /// refresh or a passed-through file), adds the `kept_bullet_fit` removal
+    /// effect with its kept-bound record, and adds the `decoded_pcm_end` clamp
+    /// bound. A version-13 reader requires `engine_version` and has no arm for
+    /// either new value.
     #[serde(default)]
     pub evidence_schema_version: u32,
     /// Forced-alignment engine selected for this run.
     #[serde(default)]
     pub engine: String,
-    /// The FA engine name the selected worker reported after FA loaded
-    /// (`FaCacheNamespace`), byte for byte: the namespace this run's FA
-    /// cache rows and evidence envelopes are written and admitted under.
-    #[serde(default)]
-    pub engine_version: String,
+    /// Worker-reported FA namespace for recording-backed runs. Omitted when
+    /// the output is passed through or refreshed using only the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
     /// Utterance groups for batched FA, each with how it was executed and
     /// where each request's evidence came from.
     pub groups: Vec<FaGroupTrace>,
@@ -1018,7 +1022,7 @@ pub struct DroppedWordTimingRecord {
     /// The boundary this measurement conflicted with, which is why it was
     /// removed: the clamp bound for a dropped word, or, for a word of a
     /// stripped utterance (schema 9), the start or end the utterance could
-    /// not be ordered against ([`RemovalEffectTrace::boundary_ms`]).
+    /// not be ordered against ([`RemovalEffectTrace::single_ordering_boundary_ms`]).
     pub bound_ms: u64,
 }
 
@@ -1028,18 +1032,15 @@ pub struct DroppedWordTimingRecord {
 /// This is the cause the completion account gives a word the run itself
 /// untimed ([`crate::api::UntimedCauseRecord::Removed`]), so it is a wire
 /// record: it is stored in the file's diagnostics and shown in the report.
-/// Built only by [`FaTimingDecisionTrace::word_timing_removal`], from the
-/// effect the finalizer recorded at the moment it removed the timing, and
-/// only when that effect removed at least one measured interval, so a
-/// record never says "removed" about an utterance that had no word timing
-/// to lose.
+/// Built from the producer's recorded effect when it removed at least one
+/// interval. Kept-bullet fit additionally checks the final untimed slots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct WordTimingRemovalTrace {
     /// The finalization rule that removed the timing, with the boundary it
     /// enforced.
     pub effect: RemovalEffectTrace,
-    /// The measured word intervals it removed, in word order within each
+    /// The word intervals it removed, in word order within each
     /// tier, main tier first; at least one.
     pub measured: Vec<DroppedWordTimingTrace>,
 }
@@ -1049,14 +1050,17 @@ pub struct WordTimingRemovalTrace {
 /// only a bullet (`end_clamped_coverage_only`, `end_clamped_boundary_from_words`)
 /// or trims a word without dropping it.
 ///
-/// Each variant carries what a reader needs to find the conflict in the
-/// transcript: the boundary the utterance collided with and the line that
-/// supplied it. The full effect, with both utterances' ordinals and
-/// speakers, stays in [`FaTimelineTrace::timing_decisions`].
+/// Each variant carries the constraint that removed the timing. Ordering
+/// effects also retain the neighbouring utterance and its boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemovalEffectTrace {
+    /// Fitting the existing word timing to the submitted main bullet.
+    KeptBulletFit {
+        /// The submitted extent, empty bullet, or preserved absence.
+        bound: KeptFitBoundTrace,
+    },
     /// Pass 1: the utterance's measured start came after the next accepted
     /// start, and the whole utterance's timing was stripped.
     StartAheadStripped {
@@ -1142,13 +1146,34 @@ pub enum RemovalEffectTrace {
     },
 }
 
+/// The original main-bullet constraint used by the kept word-fit pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum KeptFitBoundTrace {
+    /// A positive submitted extent.
+    Extent {
+        /// Beginning of the submitted bullet.
+        start_ms: u64,
+        /// End of the submitted bullet.
+        end_ms: u64,
+    },
+    /// The source supplied a zero-length bullet.
+    Empty {
+        /// Position of the zero-length bullet.
+        at_ms: u64,
+    },
+    /// Exact mode preserved the absence of a submitted bullet.
+    Absent,
+}
+
 impl RemovalEffectTrace {
-    /// The boundary the removed timing conflicted with: for a clamp the
-    /// bound the words were cut to, for a strip the start or end the
-    /// utterance could not be ordered against.
+    /// The single boundary enforced by an ordering effect. Kept-bullet fit
+    /// carries the submitted constraint as a whole, including absence.
     #[must_use]
-    pub const fn boundary_ms(&self) -> u64 {
-        match self {
+    pub const fn single_ordering_boundary_ms(&self) -> Option<u64> {
+        Some(match self {
+            Self::KeptBulletFit { .. } => return None,
             Self::StartRegressionStripped {
                 preceding_start_ms, ..
             }
@@ -1164,7 +1189,7 @@ impl RemovalEffectTrace {
                 kept_boundary_ms, ..
             } => *kept_boundary_ms,
             Self::YieldedToKeptEndLeadingWordsDropped { kept_end_ms, .. } => *kept_end_ms,
-        }
+        })
     }
 }
 
@@ -1173,7 +1198,13 @@ impl std::fmt::Display for WordTimingRemovalTrace {
     /// the boundary it enforced. Several intervals are summarised by their
     /// count and hull.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("measured ")?;
+        f.write_str(
+            if matches!(self.effect, RemovalEffectTrace::KeptBulletFit { .. }) {
+                "previously timed "
+            } else {
+                "measured "
+            },
+        )?;
         match self.measured.as_slice() {
             [] => f.write_str("nothing")?,
             [only] => write!(f, "{}-{}", only.start_ms, only.end_ms)?,
@@ -1187,6 +1218,23 @@ impl std::fmt::Display for WordTimingRemovalTrace {
             }
         }
         match &self.effect {
+            RemovalEffectTrace::KeptBulletFit { bound } => match bound {
+                KeptFitBoundTrace::Extent { start_ms, end_ms } => {
+                    write!(
+                        f,
+                        " removed to fit the kept main bullet {start_ms}-{end_ms}"
+                    )
+                }
+                KeptFitBoundTrace::Empty { at_ms } => {
+                    write!(
+                        f,
+                        " removed because the kept main bullet is empty at {at_ms}"
+                    )
+                }
+                KeptFitBoundTrace::Absent => {
+                    f.write_str(" removed to preserve the missing main bullet")
+                }
+            },
             RemovalEffectTrace::StartAheadStripped {
                 utterance_start_ms,
                 following_start_ms,
@@ -1316,7 +1364,9 @@ impl LocatedWordTimingRemoval {
 
     /// The flat per-word records, one per removed interval.
     fn into_dropped_records(self) -> Vec<DroppedWordTimingRecord> {
-        let bound_ms = self.removal.effect.boundary_ms();
+        let Some(bound_ms) = self.removal.effect.single_ordering_boundary_ms() else {
+            return Vec::new();
+        };
         self.removal
             .measured
             .into_iter()
@@ -2103,6 +2153,7 @@ impl From<&Origin> for OriginTrace {
                 bound: match bound {
                     ClampBound::RecordingEnd => "recording_end",
                     ClampBound::RequestEnd => "request_end",
+                    ClampBound::DecodedPcmEnd => "decoded_pcm_end",
                     ClampBound::RequestStart => "request_start",
                     ClampBound::UtteranceBullet => "utterance_bullet",
                     ClampBound::NextOnset => "next_onset",

@@ -191,6 +191,59 @@ pub async fn write_chat_output_artifact_with_provenance_gate(
     Ok(())
 }
 
+/// Whether a destination now contains the exact current producer buffer.
+/// An older provenance-equivalent file has no claim on this run's evidence.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ChatPublication {
+    WrittenCurrent,
+    RetainedExact,
+    RetainedDifferent,
+}
+
+/// One writeback decision per destination, with a hash if that destination
+/// contains precisely the bytes produced by this invocation.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct WrittenChatFingerprints {
+    current_chat_blake3: String,
+    primary: ChatPublication,
+    staged: ChatPublication,
+}
+
+/// The exact render and destination decisions from one writer invocation.
+pub(crate) struct FingerprintedChat<'a> {
+    render: &'a str,
+    fingerprints: WrittenChatFingerprints,
+}
+
+impl<'a> FingerprintedChat<'a> {
+    pub(crate) fn into_parts(self) -> (&'a str, WrittenChatFingerprints) {
+        (self.render, self.fingerprints)
+    }
+}
+
+pub(crate) async fn write_chat_with_fingerprints<'a>(
+    target: OutputTarget<'_, super::materialize::PrimaryArtifact>,
+    document: &'a impl crate::pipeline::post_validate::WritableChat,
+) -> std::io::Result<FingerprintedChat<'a>> {
+    let content = document.chat_text();
+    let command = document.chat_command();
+    let primary = write_chat_if_meaningful_diff(target.primary_path(), content, command).await?;
+    let staged = if target.staged_path() == target.primary_path() {
+        primary
+    } else {
+        write_chat_if_meaningful_diff(target.staged_path(), content, command).await?
+    };
+    Ok(FingerprintedChat {
+        render: content,
+        fingerprints: WrittenChatFingerprints {
+            current_chat_blake3: blake3::hash(content.as_bytes()).to_hex().to_string(),
+            primary,
+            staged,
+        },
+    })
+}
+
 /// Read the existing file at `path` (if any), compare it to `candidate`
 /// for the specific `command`'s provenance gate, and write only if a
 /// real (non-provenance-only) difference exists.
@@ -211,7 +264,7 @@ async fn write_chat_if_meaningful_diff(
     path: &Path,
     candidate: &str,
     command: ReleasedCommand,
-) -> std::io::Result<()> {
+) -> std::io::Result<ChatPublication> {
     match tokio::fs::metadata(path).await {
         Ok(meta) => {
             let existing_len = meta.len();
@@ -222,12 +275,16 @@ async fn write_chat_if_meaningful_diff(
                 // could contribute; the gate cannot possibly fire and
                 // there is no point reading the existing file just to
                 // compare. Write through.
-                return publish_text(path, candidate).await;
+                return publish_text(path, candidate)
+                    .await
+                    .map(|()| ChatPublication::WrittenCurrent);
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // First run: file does not exist yet. Write through.
-            return publish_text(path, candidate).await;
+            return publish_text(path, candidate)
+                .await
+                .map(|()| ChatPublication::WrittenCurrent);
         }
         Err(error) => return Err(error),
     }
@@ -236,20 +293,24 @@ async fn write_chat_if_meaningful_diff(
         Ok(existing) => {
             if existing == candidate {
                 // Bytes already match. Skip, avoid mtime churn.
-                return Ok(());
+                return Ok(ChatPublication::RetainedExact);
             }
             if crate::provenance::is_provenance_only_difference(&existing, candidate, command) {
                 // The only would-be change is inside the command's
                 // provenance line. Per the no-spurious-update policy,
                 // do not write.
-                return Ok(());
+                return Ok(ChatPublication::RetainedDifferent);
             }
-            publish_text(path, candidate).await
+            publish_text(path, candidate)
+                .await
+                .map(|()| ChatPublication::WrittenCurrent)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Race: file existed at metadata time but is gone now.
             // Treat as first-run and write through.
-            publish_text(path, candidate).await
+            publish_text(path, candidate)
+                .await
+                .map(|()| ChatPublication::WrittenCurrent)
         }
         Err(error) => Err(error),
     }

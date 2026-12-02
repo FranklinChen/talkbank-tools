@@ -84,19 +84,17 @@ use crate::chat_ops::{ChatFile, Header, Line};
 use crate::engine_reports::FaCacheNamespace;
 use crate::morphosyntax::identity::AppliedAnalyses;
 use crate::transcribe::types::AsrIdentity;
-#[cfg(test)]
-use crate::types::engines::UtrEngine;
 use crate::utseg::AdmittedUtsegPrediction;
 use crate::utseg_evidence::UtsegEngineIdentities;
 use batchalign_transform::parse::parse_strict;
-use batchalign_transform::serialize::to_chat_string;
 
 mod utr;
 #[cfg(test)]
 pub(crate) use utr::UtrRecoveryFailure;
 pub(crate) use utr::{
-    UtrContribution, UtrModels, UtrPassOutcome, UtrPassReport, UtrProducer, UtrRecognitionEvidence,
-    UtrRecognitionWindow, UtrRecovery, UtrRecoveryStop, UtrTokenRejection, UtrTokenRejectionReason,
+    PendingUtrFallback, UtrContribution, UtrModels, UtrPassOutcome, UtrPassReport, UtrProducer,
+    UtrRecognitionEvidence, UtrRecognitionWindow, UtrRecovery, UtrRecoveryStop, UtrTokenRejection,
+    UtrTokenRejectionReason,
 };
 
 // ---------------------------------------------------------------------------
@@ -340,7 +338,7 @@ pub(crate) struct EngineNames(BTreeSet<StampSafeText>);
 
 impl EngineNames {
     /// The separator between names, shared by the join and by
-    /// [`incremental_morphotag_provenance`], which reads a written list back.
+    /// the prior-stamp reader (`record`), which splits a written list back.
     const JOINER: StampJoiner = StampJoiner::Plus;
 
     /// Whether no engine is named.
@@ -813,11 +811,11 @@ pub(crate) struct CommentSlot<'a> {
 impl<'a> CommentSlot<'a> {
     pub(crate) fn in_preamble(file: &'a mut ChatFile) -> Self {
         let preamble = file
-            .lines
+            .lines()
             .iter()
-            .take_while(|line| matches!(line, Line::Header { .. }))
+            .take_while(|line| matches!(line, Line::Header(_)))
             .count();
-        let lines = &mut file.lines.as_mut_slice()[..preamble];
+        let lines = &mut file.lines_mut().as_mut_slice()[..preamble];
         let anchor = lines.iter().rposition(|line| {
             matches!(
                 line.as_header(),
@@ -858,7 +856,7 @@ impl<'a> CommentSlot<'a> {
     }
 
     pub(crate) fn insert(self, content: talkbank_model::model::CommentContent) {
-        self.file.lines.insert(
+        self.file.lines_mut().insert(
             self.index,
             Line::header(Location::Unlocated, Header::Comment { content }),
         );
@@ -866,7 +864,7 @@ impl<'a> CommentSlot<'a> {
 
     fn inherit(self, records: impl Iterator<Item = Line>) {
         for (offset, record) in records.enumerate() {
-            self.file.lines.insert(self.index + offset, record);
+            self.file.lines_mut().insert(self.index + offset, record);
         }
     }
 }
@@ -879,51 +877,15 @@ impl<'a> CommentSlot<'a> {
 pub fn inject_provenance(
     file: &mut ChatFile,
     comment: &ProvenanceComment,
-) -> Result<(), talkbank_model::model::BlankContent> {
+) -> Result<(), talkbank_model::model::CommentTextError> {
     let new_content = comment.format();
     let content = talkbank_model::model::CommentContent::try_from_text(&new_content)?;
 
     // Remove existing provenance comment for this command.
-    file.lines.retain(|line| {
-        if let Line::Header { header, .. } = line
-            && let Header::Comment { content } = header.as_ref()
-        {
-            return !is_stamp_for(
-                &content.as_bullet_content().to_chat_string(),
-                comment.command,
-            );
-        }
-        true
-    });
+    retain_comments(file, |text| is_stamp_for(text, comment.command));
 
     CommentSlot::in_preamble(file).insert(content);
     Ok(())
-}
-
-/// Carry the source's morphology records with morphology copied from it.
-///
-/// This is retention, not a new inference stamp: keep the original build,
-/// timestamp and even damaged optional metadata verbatim as evidence. A prior
-/// with no stamp cannot justify retaining a different stamp from the current
-/// document. Unrelated current comments and other commands' stamps stay put.
-pub(crate) fn inherit_morphotag_provenance(
-    prior: &batchalign_transform::AdmittedSourceChat<'_>,
-    destination: &mut ChatFile,
-) {
-    let records_morphology = |line: &Line| {
-        matches!(line,
-            Line::Header { header, .. }
-            if matches!(header.as_ref(), Header::Comment { content }
-                if is_stamp_for(&content.as_bullet_content().to_chat_string(), ReleasedCommand::Morphotag)))
-    };
-    let inherited = prior
-        .document()
-        .lines
-        .iter()
-        .filter(|line| records_morphology(line))
-        .cloned();
-    destination.lines.retain(|line| !records_morphology(line));
-    CommentSlot::in_preamble(destination).inherit(inherited);
 }
 
 /// Inject a provenance comment into serialized CHAT text.
@@ -940,7 +902,7 @@ pub enum ProvenanceInjectionError {
     Parse(#[from] talkbank_model::ParseErrors),
     /// The producer supplied blank provenance content.
     #[error("generated provenance header was blank: {0}")]
-    Header(#[from] talkbank_model::model::BlankContent),
+    Header(#[from] talkbank_model::model::CommentTextError),
 }
 
 /// Parse strictly, then admit and insert the generated provenance header.
@@ -949,9 +911,12 @@ pub fn inject_provenance_into_text(
     comment: &ProvenanceComment,
 ) -> Result<String, ProvenanceInjectionError> {
     let parser = crate::chat_parser();
-    let mut file = parse_strict(&parser, chat_text)?;
+    // The source was admitted error-free and the edit adds one generated
+    // header; the text is that edit's own rendering, named unvalidated
+    // because this convenience wrapper runs no model validation.
+    let mut file = parse_strict(&parser, chat_text)?.into_editable();
     inject_provenance(&mut file, comment)?;
-    Ok(to_chat_string(&file))
+    Ok(file.unvalidated_text().into_unvalidated_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,29 +1015,115 @@ impl MorphologyProvenanceReport {
     }
 }
 
-/// Finalize attribution without discarding already installed morphology.
-/// `prior` is present only when its tiers actually contributed to this output.
-/// The report must travel with the document to writeback; logging is insufficient.
+/// Finalize attribution from the prior that actually contributed tiers.
 pub(crate) fn finish_incremental_morphotag_provenance(
     destination: &mut ChatFile,
-    prior: Option<&ChatFile>,
+    reused: Option<batchalign_transform::morphosyntax::PriorMorphologyUse<'_>>,
     lang: &LanguageCode3,
     applied: &AppliedAnalyses,
     retokenize: bool,
-) -> Result<MorphologyProvenanceReport, talkbank_model::model::BlankContent> {
-    let candidate = match prior {
-        Some(prior) => incremental_morphotag_provenance(prior, lang, applied, retokenize),
-        None => Ok(Some(morphotag_provenance(lang, applied, retokenize))),
-    };
-    Ok(match candidate {
-        Ok(Some(stamp)) => {
-            inject_provenance(destination, &stamp)?;
-            MorphologyProvenanceReport::Complete
+) -> Result<MorphologyProvenanceReport, talkbank_model::model::CommentTextError> {
+    match reused {
+        Some(source) => ObservedPriorMorphology::observe(source.into_source()).finish(
+            destination,
+            lang,
+            applied,
+            retokenize,
+        ),
+        None => {
+            inject_provenance(
+                destination,
+                &morphotag_provenance(lang, applied, retokenize),
+            )?;
+            Ok(MorphologyProvenanceReport::Complete)
         }
-        Ok(None) => MorphologyProvenanceReport::Complete,
-        Err(cause) => {
-            // Keep prior records verbatim. This extra record names only known
-            // new models, never an invented union or total historical count.
+    }
+}
+
+enum IncompleteMarker {
+    Absent,
+    Present,
+}
+
+/// Raw prior lines and their admitted attribution come from one observation.
+/// Raw evidence remains available even after a field refuses admission.
+struct ObservedPriorMorphology<'a> {
+    records: PriorMorphologyRecords<'a>,
+    attribution: Result<StampedMorphotagRecord, IncrementalMorphotagStampError>,
+    marker: IncompleteMarker,
+}
+
+impl<'a> ObservedPriorMorphology<'a> {
+    fn observe(prior: &'a ChatFile) -> Self {
+        let mut records = Vec::new();
+        let mut attribution = Ok(StampedMorphotagRecord::default());
+        let mut marker = IncompleteMarker::Absent;
+        for line in prior.lines() {
+            let Some(Header::Comment { content }) = line.as_header() else {
+                continue;
+            };
+            let text = content.as_bullet_content().to_chat_string();
+            let RecognizedComment::Stamp(stamp) = RecognizedComment::classify(&text) else {
+                continue;
+            };
+            if !stamp.records(ReleasedCommand::Morphotag) {
+                continue;
+            }
+            records.push(line);
+            let parsed = stamp.parse();
+            // Observe later markers even when the first refusal has already
+            // fixed the reason for incomplete attribution.
+            if parsed.as_ref().is_ok_and(StampBody::marks_incomplete) {
+                marker = IncompleteMarker::Present;
+            }
+            attribution = attribution.and_then(|mut record| {
+                record.record(parsed?)?;
+                Ok(record)
+            });
+        }
+        let attribution = attribution.and_then(|record| {
+            if record.engines.is_empty() {
+                Err(IncrementalMorphotagStampError::MissingPriorAttribution)
+            } else {
+                Ok(record)
+            }
+        });
+        Self {
+            records: PriorMorphologyRecords(records),
+            attribution,
+            marker,
+        }
+    }
+
+    fn finish(
+        self,
+        destination: &mut ChatFile,
+        lang: &LanguageCode3,
+        applied: &AppliedAnalyses,
+        retokenize: bool,
+    ) -> Result<MorphologyProvenanceReport, talkbank_model::model::CommentTextError> {
+        let Self {
+            records,
+            attribution,
+            marker,
+        } = self;
+        let cause = match attribution {
+            Ok(_) if applied.ran_no_model() => {
+                records.install(destination, None);
+                return Ok(MorphologyProvenanceReport::Complete);
+            }
+            Ok(record) => match record.combine(lang, applied, retokenize) {
+                Ok(stamp) => {
+                    // The new stamp subsumes the readable old attribution,
+                    // so never clone or insert the old lines on this path.
+                    inject_provenance(destination, &stamp)?;
+                    return Ok(MorphologyProvenanceReport::Complete);
+                }
+                Err(cause) => cause,
+            },
+            Err(cause) => cause,
+        };
+        let new = if !applied.ran_no_model() || matches!(marker, IncompleteMarker::Absent) {
             let names = applied
                 .engine_names()
                 .into_iter()
@@ -1081,208 +1132,165 @@ pub(crate) fn finish_incremental_morphotag_provenance(
             let stamp = morphotag_comment(lang, &names, retokenize, applied.repair_count())
                 .field_if(StampField::Incremental, true)
                 .field_if(StampField::ProvenanceIncomplete, true);
-            let already_marked = destination.lines.iter().any(|line| {
-                let Line::Header { header, .. } = line else { return false; };
-                let Header::Comment { content } = header.as_ref() else { return false; };
-                let text = content.as_bullet_content().to_chat_string();
-                matches!(RecognizedComment::classify(&text), RecognizedComment::Stamp(record)
-                    if record.records(ReleasedCommand::Morphotag)
-                    && record.parse().is_ok_and(|parsed| parsed.fields.contains_key(StampField::ProvenanceIncomplete.as_str())))
-            });
-            if !applied.ran_no_model() || !already_marked {
-                let content = talkbank_model::model::CommentContent::try_from_text(stamp.format())?;
-                CommentSlot::in_preamble(destination).insert(content);
-            }
-            MorphologyProvenanceReport::Incomplete(cause)
-        }
-    })
+            let content = talkbank_model::model::CommentContent::try_from_text(stamp.format())?;
+            Some(Line::header(
+                Location::Unlocated,
+                Header::Comment { content },
+            ))
+        } else {
+            None
+        };
+        records.install(destination, new);
+        Ok(MorphologyProvenanceReport::Incomplete(cause))
+    }
 }
 
-/// Build the stamp for an incremental morphotag run, which reanalyzes only the
-/// utterances an edit changed and copies every other `%mor`/`%gra` tier from
-/// `prior`, the `--before` document.
-///
-/// `None` when no model ran: nothing was reanalyzed, so the document keeps the
-/// stamp it already carries, which names the models behind the tiers it kept.
-/// Otherwise the output holds tiers from both runs, so `engine=` names the
-/// models `prior`'s morphotag stamps name (read back through [`StampCodec`])
-/// together with the models that ran now, and `incremental=true` is set.
-///
-/// A written list is read back by splitting on the separator [`EngineNames`]
-/// joins with. That is exact only when no name contains the separator, so a
-/// model that ran now with such a name is refused rather than written into a
-/// list the next incremental run would misread.
-fn incremental_morphotag_provenance(
-    prior: &ChatFile,
-    lang: &LanguageCode3,
-    applied: &AppliedAnalyses,
-    retokenize: bool,
-) -> Result<Option<ProvenanceComment>, IncrementalMorphotagStampError> {
-    let prior_record = stamped_morphotag_record(prior, ReleasedCommand::Morphotag)?;
-    if prior_record.engines.is_empty() {
-        return Err(IncrementalMorphotagStampError::MissingPriorAttribution);
+struct PriorMorphologyRecords<'a>(Vec<&'a Line>);
+
+impl PriorMorphologyRecords<'_> {
+    fn install(self, destination: &mut ChatFile, new: Option<Line>) {
+        retain_comments(destination, |text| {
+            is_stamp_for(text, ReleasedCommand::Morphotag)
+        });
+        CommentSlot::in_preamble(destination)
+            .inherit(new.into_iter().chain(self.0.into_iter().cloned()));
     }
-    if applied.ran_no_model() {
-        return Ok(None);
-    }
-    let separator = EngineNames::JOINER.as_str();
-    let mut names = prior_record.engines;
-    for name in applied.engine_names() {
-        if name.as_str().contains(separator) {
-            return Err(IncrementalMorphotagStampError::SeparatorInModelName(name));
-        }
-        names.extend([name]);
-    }
-    // The output holds tiers from both runs, so the count covers both, exactly
-    // as `engine=` names the models of both. Saturating because a count that
-    // large is not a fact about any transcript, and wrapping it would be the
-    // one way to report FEWER repairs than were made.
-    let repairs = NonZeroUsize::new(
-        prior_record
-            .repairs
-            .saturating_add(applied.repair_count().map_or(0, NonZeroUsize::get)),
-    );
-    Ok(Some(
-        morphotag_comment(lang, &names, retokenize, repairs)
-            .field_if(StampField::Incremental, true),
-    ))
 }
 
-/// What the stamps a `--before` document already carries record about the
-/// morphotag tiers it keeps.
-///
-/// One walk produces both, because both are read from the same stamps for the
-/// same reason: the incremental output holds those tiers beside the new ones,
-/// so its stamp must account for them together.
+/// What the retained morphotag stamps say about engines and UD repairs.
 #[derive(Debug, Default)]
 struct StampedMorphotagRecord {
-    /// Every engine name the stamps record. A stamp with no `engine=` field
-    /// names nothing.
     engines: EngineNames,
-    /// How many UD repairs (of every kind) the stamps record.
-    /// A stamp with no `ud_repairs=` field records none, which is what the
-    /// grammar's absence means. A stamp written by a build older than the field records none
-    /// too, and is indistinguishable from one that repaired nothing: the
-    /// grammar cannot say "unknown", and inventing a spelling for it would
-    /// change what every existing file means.
+    /// An absent count represents zero under the existing stamp grammar.
     repairs: usize,
 }
 
-/// Read what the stamps for `command` in `file` record, through the codec.
-fn stamped_morphotag_record(
-    file: &ChatFile,
-    command: ReleasedCommand,
-) -> Result<StampedMorphotagRecord, IncrementalMorphotagStampError> {
-    let separator = EngineNames::JOINER.as_str();
-    let mut record = StampedMorphotagRecord::default();
-    for line in &file.lines {
-        let Line::Header { header, .. } = line else {
-            continue;
-        };
-        let Header::Comment { content } = header.as_ref() else {
-            continue;
-        };
-        let text = content.as_bullet_content().to_chat_string();
-        let stamp = match RecognizedComment::classify(&text) {
-            RecognizedComment::Stamp(stamp) if stamp.records(command) => stamp,
-            // Another command's stamp, our warning, someone else's comment, or
-            // a stamp too damaged to attribute to any command: none of them
-            // names an engine behind THIS command's tiers.
-            RecognizedComment::Stamp(_)
-            | RecognizedComment::Unnamed(_)
-            | RecognizedComment::UncheckedAsrWarning { .. }
-            | RecognizedComment::Foreign => continue,
-        };
-        let parsed = stamp.parse()?;
-        if parsed
-            .fields
+impl StampBody<'_> {
+    fn marks_incomplete(&self) -> bool {
+        self.fields
             .contains_key(StampField::ProvenanceIncomplete.as_str())
-        {
+    }
+}
+
+impl StampedMorphotagRecord {
+    fn record(&mut self, stamp: StampBody<'_>) -> Result<(), IncrementalMorphotagStampError> {
+        if stamp.marks_incomplete() {
             return Err(IncrementalMorphotagStampError::PriorIncomplete);
         }
-        if let Some(list) = parsed.fields.get(StampField::Engine.as_str()) {
-            for name in list.split(separator) {
-                record.engines.extend([StampSafeText::try_from(name)?]);
+        if let Some(list) = stamp.fields.get(StampField::Engine.as_str()) {
+            for name in list.split(EngineNames::JOINER.as_str()) {
+                self.engines.extend([StampSafeText::try_from(name)?]);
             }
         }
-        if let Some(count) = parsed.fields.get(StampField::UdRepairs.as_str()) {
+        if let Some(count) = stamp.fields.get(StampField::UdRepairs.as_str()) {
             let count: usize = count.parse().map_err(|_| {
                 IncrementalMorphotagStampError::UnreadablePriorRepairCount((*count).to_owned())
             })?;
-            record.repairs = record.repairs.saturating_add(count);
+            self.repairs = self.repairs.saturating_add(count);
         }
+        Ok(())
     }
-    Ok(record)
+
+    fn combine(
+        mut self,
+        lang: &LanguageCode3,
+        applied: &AppliedAnalyses,
+        retokenize: bool,
+    ) -> Result<ProvenanceComment, IncrementalMorphotagStampError> {
+        for name in applied.engine_names() {
+            if name.as_str().contains(EngineNames::JOINER.as_str()) {
+                return Err(IncrementalMorphotagStampError::SeparatorInModelName(name));
+            }
+            self.engines.extend([name]);
+        }
+        // Saturating prevents an impossible count from understating repairs.
+        let repairs = NonZeroUsize::new(
+            self.repairs
+                .saturating_add(applied.repair_count().map_or(0, NonZeroUsize::get)),
+        );
+        Ok(morphotag_comment(lang, &self.engines, retokenize, repairs)
+            .field_if(StampField::Incremental, true))
+    }
 }
 
 /// Where an align run's word timing came from, as its stamp says it.
 ///
-/// One value per route (`crate::fa::AlignRoute`), so the stamp cannot claim a
-/// source the route did not have. Only the refresh writes a field: a reader
-/// of an align stamp without `timing=` is reading a run that aligned against
-/// audio, as every align stamp before 2026-11-03 was.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AlignTiming {
-    /// Words were aligned against the recording (in full, in part, or
-    /// incrementally).
-    Aligned,
-    /// Bullets were refreshed from a complete `%wor`; no recording was read.
+/// The align route determines which producer facts may appear in its stamp.
+pub(crate) enum AlignTiming<'a> {
+    /// The recording route has an admitted worker identity and may carry
+    /// timing recovery and incremental comparison evidence.
+    WithRecording {
+        engine: &'a FaCacheNamespace,
+        utr: &'a UtrContribution,
+        incremental: bool,
+    },
+    /// Bullets were refreshed from `%wor` on the transcript-only route.
     RefreshedFromWor,
-    /// A declared no-op: no stamp is written at all, so no field is either.
-    Preserved,
 }
 
-/// Build a provenance comment for align: `fa=` is the FA engine the selected
-/// worker reported (also the FA cache namespace), `utr=` names the timing
-/// recovery engine when a recovery pass ran, `main_bullets=` records
-/// whether the input's utterance bullets were kept (`keep`) or derived from
-/// the aligned words (`derive`), and `timing=refreshed_from_wor` says the run
-/// read no recording and refreshed the bullets from the file's own complete
-/// `%wor`. `main_bullets=` is always written, the default included: a reader
-/// must not have to know which value is the default to tell whether an
-/// output's bullets are the input's.
+/// A stamp produced for Align. Other commands' comments cannot enter the
+/// aligned-output publication transition.
+pub(crate) struct AlignStamp(ProvenanceComment);
+
+impl AlignStamp {
+    pub(crate) const fn comment(&self) -> &ProvenanceComment {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn format(&self) -> String {
+        self.0.format()
+    }
+}
+
+/// Build align provenance from the route's admitted facts. `main_bullets=`
+/// is always explicit on a stamped output, including the default policy.
 pub(crate) fn align_provenance(
     lang: &LanguageCode3,
-    fa: &FaCacheNamespace,
-    utr: &UtrContribution,
-    wor: bool,
-    incremental: bool,
+    timing: AlignTiming<'_>,
     main_bullets: crate::chat_ops::fa::MainBulletPolicy,
-    timing: AlignTiming,
-) -> ProvenanceComment {
-    let comment = ProvenanceComment::new(ReleasedCommand::Align)
-        .field(StampField::Fa, StampFieldValue::from(fa.name()))
+) -> AlignStamp {
+    let base = ProvenanceComment::new(ReleasedCommand::Align);
+    let base = match &timing {
+        AlignTiming::WithRecording { engine, .. } => {
+            base.field(StampField::Fa, StampFieldValue::from(engine.name()))
+        }
+        AlignTiming::RefreshedFromWor => base,
+    };
+    let comment = base
         .field(StampField::Lang, StampFieldValue::from(lang))
         .field(
             StampField::MainBullets,
             StampFieldValue(StampSafeText::from_static(main_bullets.stamp_name())),
         );
-    let comment = match timing {
-        AlignTiming::Aligned | AlignTiming::Preserved => comment,
+    AlignStamp(match timing {
         AlignTiming::RefreshedFromWor => comment.field(
             StampField::Timing,
             StampFieldValue(StampSafeText::from_static("refreshed_from_wor")),
         ),
-    };
-    let comment = match utr.completed() {
-        None => comment,
-        Some(producer) => comment
-            .field(
-                StampField::Utr,
-                StampFieldValue::from(producer.engine().stamp_name()),
-            )
-            .field_if_some(
-                StampField::UtrModel,
-                producer.model_stamp().map(StampFieldValue::from),
-            ),
-    };
-    comment
-        .field_if_some(
-            StampField::UtrUnavailable,
-            utr.unavailable_stamp().map(StampFieldValue::from),
-        )
-        .field_if(StampField::Wor, wor)
-        .field_if(StampField::Incremental, incremental)
+        AlignTiming::WithRecording {
+            utr, incremental, ..
+        } => {
+            let comment = match utr.completed() {
+                None => comment,
+                Some(producer) => comment
+                    .field(
+                        StampField::Utr,
+                        StampFieldValue::from(producer.engine().stamp_name()),
+                    )
+                    .field_if_some(
+                        StampField::UtrModel,
+                        producer.model_stamp().map(StampFieldValue::from),
+                    ),
+            };
+            comment
+                .field_if_some(
+                    StampField::UtrUnavailable,
+                    utr.unavailable_stamp().map(StampFieldValue::from),
+                )
+                .field_if(StampField::Incremental, incremental)
+        }
+    })
 }
 
 /// Build a provenance comment for transcribe: `asr=` names the engine,
@@ -1529,19 +1537,12 @@ fn our_warning_engine(text: &str) -> Option<&str> {
 pub(crate) fn inject_unchecked_warning(
     file: &mut ChatFile,
     asr: &AsrIdentity,
-) -> Result<(), talkbank_model::model::BlankContent> {
+) -> Result<(), talkbank_model::model::CommentTextError> {
     let warning_text = UncheckedAsrWarning { asr }.to_string();
     let content = talkbank_model::model::CommentContent::try_from_text(warning_text)?;
 
     // Remove existing unchecked warning (if re-transcribing).
-    file.lines.retain(|line| {
-        if let Line::Header { header, .. } = line
-            && let Header::Comment { content } = header.as_ref()
-        {
-            return our_warning_engine(&content.as_bullet_content().to_chat_string()).is_none();
-        }
-        true
-    });
+    retain_comments(file, |text| our_warning_engine(text).is_some());
 
     CommentSlot::in_preamble(file).insert(content);
     Ok(())
@@ -1697,6 +1698,18 @@ pub struct ProvenanceEntry {
     pub timestamp: String,
 }
 
+/// Drop every `@Comment` header whose text `drop` claims, keeping every
+/// other line where it stands: the one way a writer removes its own earlier
+/// comment before writing a fresh one.
+fn retain_comments(file: &mut ChatFile, drop: impl Fn(&str) -> bool) {
+    file.lines_mut().retain(|line| {
+        let Some(Header::Comment { content }) = line.as_header() else {
+            return true;
+        };
+        !drop(&content.as_bullet_content().to_chat_string())
+    });
+}
+
 /// The abbreviation policy a transcript's own transcribe stamp records:
 /// [`MergeAbbrevPolicy::Merge`](crate::params::MergeAbbrevPolicy::Merge) when
 /// it carries `merge_abbrev`, `Keep` otherwise (including a transcript with no
@@ -1705,9 +1718,8 @@ pub struct ProvenanceEntry {
 pub(crate) fn stamped_abbreviation_policy(
     file: &ChatFile,
 ) -> Result<crate::params::MergeAbbrevPolicy, UnparseableStamp> {
-    for line in file.lines.as_slice() {
-        if let Line::Header { header, .. } = line
-            && let Header::Comment { content } = header.as_ref()
+    for line in file.lines().as_slice() {
+        if let Some(Header::Comment { content }) = line.as_header()
             && let Some(GeneratedComment::Stamp(entry)) =
                 recognize_generated_comment(&content.as_bullet_content().to_chat_string())?
             && entry.command == ReleasedCommand::Transcribe.as_str()
@@ -1815,7 +1827,6 @@ mod tests {
     const NOT_REQUESTED: crate::pipeline::transcribe::AbbreviationMerging =
         crate::pipeline::transcribe::AbbreviationMerging::NotRequested;
     use super::*;
-    use batchalign_transform::parse::parse_lenient;
 
     fn value(text: &'static str) -> StampFieldValue {
         StampFieldValue::from(StampSafeText::try_from(text).expect("valid test field value"))
@@ -2517,13 +2528,16 @@ mod tests {
 @End
 ";
         let parser = crate::chat_parser();
-        let (mut file, _) = parse_lenient(&parser, chat);
+        let mut file =
+            talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+                .expect("fixture parses without errors")
+                .into_document();
         let rev = asr_identity(
             crate::types::engines::AsrEngineName::RevAi,
             &BTreeMap::new(),
         );
         inject_unchecked_warning(&mut file, &rev).unwrap();
-        let result = to_chat_string(&file);
+        let result = file.unvalidated_text().into_unvalidated_string();
 
         assert!(!result.contains("Batchalign 0.8.5"), "{result}");
         assert!(!result.contains("0.9.0-old-build"), "{result}");
@@ -2559,13 +2573,16 @@ mod tests {
 @End
 ";
         let parser = crate::chat_parser();
-        let (mut file, _) = parse_lenient(&parser, chat);
+        let mut file =
+            talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
+                .expect("fixture parses without errors")
+                .into_document();
         let whisper = asr_identity(
             crate::types::engines::AsrEngineName::Whisper,
             &BTreeMap::new(),
         );
         inject_unchecked_warning(&mut file, &whisper).unwrap();
-        let result = to_chat_string(&file);
+        let result = file.unvalidated_text().into_unvalidated_string();
 
         let birth_pos = result
             .find("@Birth of")
@@ -2814,8 +2831,9 @@ mod tests {
              @Comment:\t[ba3 morphotag | {engine_field} ; lang=eng | 2026-03-28T10:00:00-04:00]\n\
              *PAR:\thello .\n@End\n"
         );
-        let (file, _) = parse_lenient(&crate::chat_parser(), &chat);
-        file
+        talkbank_parser_tests::test_error::strict_parse(crate::chat_parser().parse_chat_file(&chat))
+            .expect("fixture parses without errors")
+            .into_document()
     }
 
     /// What one analyzed utterance reported, as the incremental path collects
@@ -2842,124 +2860,53 @@ mod tests {
         .1
     }
 
-    /// An incremental run's output holds tiers from both runs, so its stamp
-    /// accounts for both runs' repairs, exactly as `engine=` names both runs'
-    /// models. The prior count is read back through the codec and added.
+    /// Guards: Combined provenance replaces the prior records once and preserves the union of engine names and both runs' repair counts.
+    /// Kind: wire
+    /// Not a type: Existing CHAT comment bytes encode counts and model identities that may repeat or be absent.
+    /// State: none
+    /// Concurrency: none
     #[test]
-    fn incremental_morphotag_sums_prior_and_new_repair_counts() {
-        let stamp = incremental_morphotag_provenance(
-            &prior_document("engine=stanza-1.10.0 ; ud_repairs=3"),
-            &LanguageCode3::eng(),
-            &applied_that_repaired(1),
-            false,
-        )
-        .expect("the prior stamp reads back")
-        .expect("a model ran")
-        .format();
-        assert!(stamp.contains(" ud_repairs=4 "), "{stamp}");
-
-        // A prior stamp with no count states none, so only this run's repairs
-        // are counted.
-        let stamp = incremental_morphotag_provenance(
-            &prior_document("engine=stanza-1.10.0"),
-            &LanguageCode3::eng(),
-            &applied_that_repaired(2),
-            false,
-        )
-        .expect("the prior stamp reads back")
-        .expect("a model ran")
-        .format();
-        assert!(stamp.contains(" ud_repairs=2 "), "{stamp}");
-    }
-
-    /// A prior count that is not a count is refused, rather than read as none:
-    /// treating it as zero would silently undercount the written document.
-    #[test]
-    fn incremental_morphotag_refuses_an_unreadable_prior_repair_count() {
-        assert_eq!(
-            incremental_morphotag_provenance(
-                &prior_document("ud_repairs=many"),
-                &LanguageCode3::eng(),
-                &applied_that_ran("1.11.1"),
-                false,
-            )
-            .map(|stamp| stamp.map(|stamp| stamp.format())),
-            Err(IncrementalMorphotagStampError::UnreadablePriorRepairCount(
-                "many".to_owned()
-            ))
-        );
-    }
-
-    /// An incremental run that ran no model writes no stamp, so the document
-    /// keeps the one naming the models behind the tiers it kept.
-    #[test]
-    fn incremental_morphotag_that_ran_no_model_leaves_the_existing_stamp() {
-        let prior = prior_document("engine=stanza-1.10.0");
-        assert_eq!(
-            incremental_morphotag_provenance(
-                &prior,
-                &LanguageCode3::eng(),
-                &AppliedAnalyses::none(),
-                false,
-            )
-            .map(|stamp| stamp.map(|stamp| stamp.format())),
-            Ok(None)
-        );
-    }
-
-    /// An incremental run that reanalyzed utterances names the models the
-    /// prior stamp named, read back through the codec, alongside the ones that
-    /// ran now. Reading its own stamp back on the next run changes nothing.
-    #[test]
-    fn incremental_morphotag_names_prior_and_new_models() {
-        let expected = format!(
-            "{}engine=stanza-1.10.0+stanza-1.11.1:eng:standard ; incremental=true ; lang=eng | ",
-            written_stamp_opening("morphotag")
-        );
-        for prior_engines in [
-            "engine=stanza-1.10.0",
-            "engine=stanza-1.10.0+stanza-1.11.1:eng:standard",
+    fn incremental_morphotag_combines_attribution_and_repair_counts() {
+        for (fields, expected_repairs) in [
+            ("engine=stanza-1.10.0 ; ud_repairs=3", 5),
+            ("engine=stanza-1.10.0+stanza-1.11.1:eng:standard", 2),
         ] {
-            let stamp = incremental_morphotag_provenance(
-                &prior_document(prior_engines),
-                &LanguageCode3::eng(),
-                &applied_that_ran("1.11.1"),
-                false,
-            )
-            .expect("the prior stamp reads back")
-            .expect("a model ran")
-            .format();
-            assert!(stamp.starts_with(&expected), "{prior_engines}: {stamp}");
+            let prior = prior_document(fields);
+            let mut output = prior_document("engine=unrelated-current-stamp");
+            let report = ObservedPriorMorphology::observe(&prior)
+                .finish(
+                    &mut output,
+                    &LanguageCode3::eng(),
+                    &applied_that_repaired(2),
+                    false,
+                )
+                .expect("the old and new attribution can be combined");
+            assert!(matches!(report, MorphologyProvenanceReport::Complete));
+            let text = output.unvalidated_text().into_unvalidated_string();
+            assert!(text.contains("engine=stanza-1.10.0+stanza-1.11.1:eng:standard"));
+            assert!(text.contains(&format!(" ud_repairs={expected_repairs} ")));
+            assert!(!text.contains("unrelated-current-stamp"));
+            assert_eq!(text.matches("engine=").count(), 1);
+
+            let combined = output.clone();
+            let report = ObservedPriorMorphology::observe(&combined)
+                .finish(
+                    &mut output,
+                    &LanguageCode3::eng(),
+                    &AppliedAnalyses::none(),
+                    false,
+                )
+                .expect("a reuse-only run can retain the combined record");
+            assert!(matches!(report, MorphologyProvenanceReport::Complete));
+            assert_eq!(output.unvalidated_text().into_unvalidated_string(), text);
         }
     }
 
-    /// A prior stamp that does not parse, or a model name its list could not be
-    /// read back into, fails the run rather than writing a stamp that
-    /// understates or garbles what produced the tiers.
-    #[test]
-    fn incremental_morphotag_refuses_what_it_cannot_read_back() {
-        assert!(matches!(
-            incremental_morphotag_provenance(
-                &prior_document("engine=stanza-1.10.0 ; lang"),
-                &LanguageCode3::eng(),
-                &applied_that_ran("1.11.1"),
-                false,
-            ),
-            Err(IncrementalMorphotagStampError::UnparseablePriorStamp(_))
-        ));
-        assert!(matches!(
-            incremental_morphotag_provenance(
-                &prior_document("engine=stanza-1.10.0"),
-                &LanguageCode3::eng(),
-                &applied_that_ran("1.11.1+cpu"),
-                false,
-            ),
-            Err(IncrementalMorphotagStampError::SeparatorInModelName(_))
-        ));
-    }
-
-    /// Encoding refusal is a metadata shortfall, never permission to lose the
-    /// installed document. Its incomplete marker is read back on later runs.
+    /// Guards: Damaged prior metadata remains as evidence, reports its first defect, and does not duplicate an existing incomplete marker on reuse-only output.
+    /// Kind: wire
+    /// Not a type: Authored prior stamps can fail parsing or field admission while a later marker still parses correctly.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn incremental_provenance_recovers_and_stays_incomplete_on_readback() {
         for fields in [
@@ -2970,16 +2917,16 @@ mod tests {
         ] {
             let prior = prior_document(fields);
             let mut output = prior.clone();
-            let report = finish_incremental_morphotag_provenance(
-                &mut output,
-                Some(&prior),
-                &LanguageCode3::eng(),
-                &applied_that_repaired(2),
-                false,
-            )
-            .unwrap();
+            let report = ObservedPriorMorphology::observe(&prior)
+                .finish(
+                    &mut output,
+                    &LanguageCode3::eng(),
+                    &applied_that_repaired(2),
+                    false,
+                )
+                .unwrap();
             assert!(matches!(report, MorphologyProvenanceReport::Incomplete(_)));
-            let text = batchalign_transform::serialize::to_chat_string(&output);
+            let text = output.unvalidated_text().into_unvalidated_string();
             assert!(text.contains(fields), "original evidence: {text}");
             assert!(text.contains("engine=stanza-1.11.1:eng:standard"), "{text}");
             assert!(text.contains("provenance_incomplete=true"), "{text}");
@@ -2987,19 +2934,16 @@ mod tests {
             assert!(text.contains("*PAR:\thello ."), "{text}");
             // Reuse alone adds no new inference claim or duplicate marker.
             let retained = output.clone();
-            let report = finish_incremental_morphotag_provenance(
-                &mut output,
-                Some(&retained),
-                &LanguageCode3::eng(),
-                &AppliedAnalyses::none(),
-                false,
-            )
-            .unwrap();
+            let report = ObservedPriorMorphology::observe(&retained)
+                .finish(
+                    &mut output,
+                    &LanguageCode3::eng(),
+                    &AppliedAnalyses::none(),
+                    false,
+                )
+                .unwrap();
             assert!(matches!(report, MorphologyProvenanceReport::Incomplete(_)));
-            assert_eq!(
-                batchalign_transform::serialize::to_chat_string(&output),
-                text
-            );
+            assert_eq!(output.unvalidated_text().into_unvalidated_string(), text);
             // A fresh run, with no reused tiers, must not inherit that defect.
             let report = finish_incremental_morphotag_provenance(
                 &mut output,
@@ -3010,98 +2954,64 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(report, MorphologyProvenanceReport::Complete));
-            let fresh = batchalign_transform::serialize::to_chat_string(&output);
+            let fresh = output.unvalidated_text().into_unvalidated_string();
             assert!(!fresh.contains("provenance_incomplete"));
             assert!(!fresh.contains("stanza-1.10.0"));
         }
         let prior = prior_document("engine=stanza-1.10.0");
         let mut output = prior.clone();
-        let report = finish_incremental_morphotag_provenance(
-            &mut output,
-            Some(&prior),
-            &LanguageCode3::eng(),
-            &applied_that_ran("1.11.1+cpu"),
-            false,
-        )
-        .unwrap();
+        let report = ObservedPriorMorphology::observe(&prior)
+            .finish(
+                &mut output,
+                &LanguageCode3::eng(),
+                &applied_that_ran("1.11.1+cpu"),
+                false,
+            )
+            .unwrap();
         assert!(matches!(
             report,
             MorphologyProvenanceReport::Incomplete(
                 IncrementalMorphotagStampError::SeparatorInModelName(_)
             )
         ));
-        let text = batchalign_transform::serialize::to_chat_string(&output);
+        let text = output.unvalidated_text().into_unvalidated_string();
         assert!(
             !text.contains("engine=stanza-1.11.1+cpu"),
             "must not write an ambiguous engine list"
         );
-    }
-
-    /// Align records the reported FA engine byte for byte, and `utr=` only
-    /// when a recovery pass actually ran.
-    #[test]
-    fn align_provenance_records_utr_only_when_recovery_ran() {
-        let fa = FaCacheNamespace::for_test("wave2vec-fa-v1");
-        let derive = crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords;
-        let ran = align_provenance(
-            &LanguageCode3::eng(),
-            &fa,
-            &UtrContribution::Ran(super::utr::UtrProducer::for_test(
-                UtrEngine::Whisper,
-                UtrModels::Unreported,
-            )),
-            false,
-            false,
-            derive,
-            AlignTiming::Aligned,
-        )
-        .format();
-        assert!(
-            ran.starts_with(&format!(
-                "{}fa=wave2vec-fa-v1 ; lang=eng ; main_bullets=derive ; utr=whisper | ",
-                written_stamp_opening("align")
-            )),
-            "{ran}"
+        // A malformed field can precede a readable incomplete marker in the
+        // same file. Keep both records and report the first defect.
+        let raw = prior_document("engine=stanza-1.10.0 ; ud_repairs=many")
+            .unvalidated_text()
+            .into_unvalidated_string()
+            .replace(
+            "*PAR:",
+            "@Comment:\t[ba3 morphotag | lang=eng ; provenance_incomplete=true | 2026-03-29T10:00:00-04:00]\n*PAR:",
         );
-
-        let recovery =
-            UtrRecovery::from_initial(&UtrEngine::RevAi, Ok(UtrPassReport::NothingUntimed))
-                .unwrap();
-        let contribution = recovery.contribution();
-        assert_eq!(*contribution, UtrContribution::NotRun);
-        let not_run = align_provenance(
-            &LanguageCode3::eng(),
-            &fa,
-            contribution,
-            false,
-            false,
-            derive,
-            AlignTiming::Aligned,
+        let prior = talkbank_parser_tests::test_error::strict_parse(
+            crate::chat_parser().parse_chat_file(&raw),
         )
-        .format();
-        assert!(
-            not_run.starts_with(&format!(
-                "{}fa=wave2vec-fa-v1 ; lang=eng ; main_bullets=derive | ",
-                written_stamp_opening("align")
-            )),
-            "{not_run}"
+        .expect("fixture parses without errors")
+        .into_document();
+        let mut output = prior_document("engine=stale-output");
+        let report = ObservedPriorMorphology::observe(&prior)
+            .finish(
+                &mut output,
+                &LanguageCode3::eng(),
+                &AppliedAnalyses::none(),
+                false,
+            )
+            .expect("both original records can be retained");
+        assert!(matches!(
+            report,
+            MorphologyProvenanceReport::Incomplete(
+                IncrementalMorphotagStampError::UnreadablePriorRepairCount(count)
+            ) if count == "many"
+        ));
+        assert_eq!(
+            output.unvalidated_text().into_unvalidated_string(),
+            prior.unvalidated_text().into_unvalidated_string(),
         );
-    }
-
-    #[test]
-    fn align_provenance_records_the_main_bullet_policy() {
-        let fa = FaCacheNamespace::for_test("wave2vec-fa-v1");
-        let kept = align_provenance(
-            &LanguageCode3::eng(),
-            &fa,
-            &UtrContribution::NotRun,
-            false,
-            false,
-            crate::chat_ops::fa::MainBulletPolicy::KeepGiven,
-            AlignTiming::Aligned,
-        )
-        .format();
-        assert!(kept.contains("main_bullets=keep"), "{kept}");
     }
 
     // ---- is_provenance_only_difference tests ----

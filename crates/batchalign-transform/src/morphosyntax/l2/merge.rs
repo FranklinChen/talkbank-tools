@@ -306,7 +306,7 @@ fn with_model_pos(mut mor: Mor, pos: ModelAssignedPos) -> Mor {
     match pos.source() {
         PosSource::SecondaryTag => {}
         PosSource::PhrasalParticle => {
-            mor.main.pos = PosCategory::new(pos.pos().to_chat_pos_name());
+            mor.main.pos = PosCategory::from(pos.pos().to_chat_pos());
         }
     }
     mor

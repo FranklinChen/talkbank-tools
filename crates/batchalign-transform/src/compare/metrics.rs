@@ -764,7 +764,7 @@ pub fn format_metrics_csv(metrics: &CompareMetrics) -> Result<String, CompareSer
 #[cfg(test)]
 mod tests {
     use super::super::language::languaged_utterances;
-    use super::super::tests::{chat_text, parse_lenient};
+    use super::super::tests::chat_text;
     use super::*;
     use talkbank_parser::TreeSitterParser;
 
@@ -777,13 +777,19 @@ mod tests {
     /// utterance 0 and the boundary `w` in either, so both cancel: 0 edits.
     /// Letting the boundary `w` take utterance 0's missing word first strands
     /// both the inner `w` and utterance 1's missing one: 2 edits.
+    /// Guards: A missing and an extra `w` inside utterance 0 cancel before a boundary `w` can claim utterance 0's gap, so the tally reports 0 edits rather than 2.
+    /// Kind: measurement
+    /// Not a type: The edit count depends on the order cancellations are tried among equal words; that order is an algorithm property, not a value shape.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn settling_cancels_an_utterances_own_words_before_boundary_words() {
         let parser = TreeSitterParser::new().expect("parser");
-        let (file, _) = parse_lenient(
-            &parser,
-            &chat_text("eng", &[("CHI", "a w b ."), ("CHI", "w c .")]),
-        );
+        let file = talkbank_parser_tests::test_error::strict_parse(
+            parser.parse_chat_file(&chat_text("eng", &[("CHI", "a w b ."), ("CHI", "w c .")])),
+        )
+        .expect("fixture parses without errors")
+        .into_document();
         let utterances = languaged_utterances::<Gold>(&file);
         let mut indices = utterances
             .iter()

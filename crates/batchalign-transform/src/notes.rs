@@ -113,7 +113,7 @@ pub fn replace_notes(
 ) -> Result<(), NoteError> {
     let label = UserDefinedDependentTierLabel::new(NOTE_TIER)?;
     let utterance_count = chat
-        .lines
+        .lines()
         .iter()
         .filter(|line| matches!(line, Line::Utterance(_)))
         .count();
@@ -136,7 +136,7 @@ pub fn replace_notes(
     written.sort_by_key(|(position, _)| *position);
     let mut pending = written.into_iter().peekable();
     let utterances = chat
-        .lines
+        .lines_mut()
         .as_mut_slice()
         .iter_mut()
         .filter_map(|line| match line {
@@ -145,10 +145,11 @@ pub fn replace_notes(
         });
     for (position, utterance) in utterances.enumerate() {
         utterance
+            .edit_tiers()
             .dependent_tiers
             .retain(|entry| !is_note_of(entry, command));
         while let Some((_, entry)) = pending.next_if(|(at, _)| *at == position) {
-            utterance.dependent_tiers.push(entry);
+            utterance.edit_tiers().dependent_tiers.push(entry);
         }
     }
     Ok(())
@@ -190,7 +191,7 @@ fn note_tier(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use talkbank_model::WriteChat;
+
     use talkbank_parser::TreeSitterParser;
     use talkbank_parser_tests::test_error::ParseProductTestExt;
 
@@ -198,7 +199,8 @@ mod tests {
         TreeSitterParser::new()
             .expect("parser")
             .parse_chat_file(text)
-            .expect_built()
+            .expect_error_free()
+            .into_document()
     }
 
     /// The file's first utterance.
@@ -209,6 +211,11 @@ mod tests {
     /// The one boundary: a note is written as a `%xbatchalign` tier that
     /// names its command, a rerun replaces only that command's notes, and
     /// another command's note survives.
+    /// Guards: Each command writes `%xbatchalign` notes prefixed with its own name, and a later run of one command clears only its notes, leaving another command's note in place.
+    /// Kind: wire
+    /// Not a type: The tier is user-defined in CHAT, so ownership lives in the note's text prefix; telling `align:` from `morphotag:` is a runtime reading of that text.
+    /// State: A one-utterance transcript parsed in memory and three successive `replace_notes` calls.
+    /// Concurrency: none
     #[test]
     fn a_rerun_replaces_its_own_notes_and_keeps_others() {
         let mut chat = parse(
@@ -227,7 +234,7 @@ mod tests {
             [UtteranceNote::new(first(), "not analysed;\nworker\tfailed")],
         )
         .expect("first morphotag note");
-        let text = chat.to_chat_string();
+        let text = chat.unvalidated_text().into_unvalidated_string();
         assert!(text.contains("%xbatchalign:\talign: not timed\n"), "{text}");
         assert!(
             text.contains("%xbatchalign:\tmorphotag: not analysed; worker failed\n"),
@@ -237,7 +244,7 @@ mod tests {
         // The next morphotag run has nothing to note: its old note goes, the
         // align note stays.
         replace_notes(&mut chat, NoteCommand::Morphotag, []).expect("rerun");
-        let text = chat.to_chat_string();
+        let text = chat.unvalidated_text().into_unvalidated_string();
         assert!(!text.contains("morphotag:"), "{text}");
         assert!(text.contains("%xbatchalign:\talign: not timed\n"), "{text}");
     }
@@ -245,6 +252,11 @@ mod tests {
     /// A rerun on the WRITTEN file: the note is reparsed from text, as a
     /// second morphotag run sees it, and is still recognized as morphotag's
     /// own, so the rerun leaves exactly one note, not two.
+    /// Guards: A note written, serialized and parsed back is still recognized as morphotag's own, so the second run leaves exactly one note carrying the new text.
+    /// Kind: wire
+    /// Not a type: After a round trip the note is only parsed tier text; recognizing it depends on the written bytes matching what `NoteCommand::wrote` reads.
+    /// State: The first run's output is serialized and reparsed with the real parser before the second run.
+    /// Concurrency: none
     #[test]
     fn a_rerun_on_the_reparsed_file_replaces_its_note() {
         let mut chat = parse(
@@ -257,14 +269,14 @@ mod tests {
             [UtteranceNote::new(first(), "not analysed; first run")],
         )
         .expect("first run");
-        let mut reparsed = parse(&chat.to_chat_string());
+        let mut reparsed = parse(&chat.unvalidated_text().into_unvalidated_string());
         replace_notes(
             &mut reparsed,
             NoteCommand::Morphotag,
             [UtteranceNote::new(first(), "not analysed; second run")],
         )
         .expect("second run");
-        let text = reparsed.to_chat_string();
+        let text = reparsed.unvalidated_text().into_unvalidated_string();
         assert_eq!(
             text.matches("%xbatchalign:\tmorphotag:").count(),
             1,
@@ -276,6 +288,11 @@ mod tests {
 
     /// A refused note leaves the document as it was: the earlier note of
     /// the same command is not cleared, and no note is half written.
+    /// Guards: A batch containing one out-of-range note is refused with NoSuchUtterance and the document keeps its earlier note, with nothing half cleared or half written.
+    /// Kind: policy
+    /// Not a type: `UtteranceIdx` is not bound to a document, so range is checked at run time; checking every note before the first mutation is an ordering inside `replace_notes` (a two-phase plan type is recorded as a finding).
+    /// State: A parsed one-utterance transcript given an earlier note, then a two-note batch naming utterance 3.
+    /// Concurrency: none
     #[test]
     fn a_refused_note_leaves_the_file_untouched() {
         let mut chat = parse(
@@ -288,7 +305,7 @@ mod tests {
             [UtteranceNote::new(first(), "earlier")],
         )
         .expect("earlier run");
-        let before = chat.to_chat_string();
+        let before = chat.unvalidated_text().into_unvalidated_string();
         let refused = replace_notes(
             &mut chat,
             NoteCommand::Morphotag,
@@ -301,7 +318,7 @@ mod tests {
             refused,
             Err(NoteError::NoSuchUtterance { utterance: 3 })
         ));
-        assert_eq!(chat.to_chat_string(), before);
+        assert_eq!(chat.unvalidated_text().into_unvalidated_string(), before);
     }
 
     #[test]

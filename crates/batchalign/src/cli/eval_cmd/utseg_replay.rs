@@ -45,6 +45,7 @@ use crate::cli::args::{
 use crate::cli::error::ChatParseOrigin;
 use crate::cli::error::CliError;
 use crate::cli::eval_cmd::InputIdentity;
+use crate::error::SourceRefusal;
 use crate::provenance::{GeneratedComment, UnparseableStamp, recognize_generated_comment};
 use crate::utseg::{
     AdmittedUtsegPrediction, apply_utseg_document, collect_utseg_batch_items,
@@ -56,11 +57,11 @@ use crate::utseg_evidence::{
 };
 use batchalign_transform::asr_postprocess;
 use batchalign_transform::build_chat;
-use batchalign_transform::parse::parse_lenient;
-use batchalign_transform::serialize::to_chat_string;
 use batchalign_transform::utseg::UtsegBatchItem;
-use batchalign_transform::validate::{ValidityLevel, validate_to_level};
-use talkbank_model::{CompletedDiagnostics, InternalFailure, ParseError, SemanticEq};
+use batchalign_transform::{AdmittedSourceChat, ValidatedParseError, parse_source_with_parser};
+use talkbank_model::model::TranscriptName;
+use talkbank_model::validation::ValidChatFile;
+use talkbank_model::{ErrorFreeChatFile, NullErrorSink, SemanticEq};
 
 /// Run one utterance-segmentation replay.
 ///
@@ -234,15 +235,17 @@ impl fmt::Display for BindingMismatch {
 enum UtsegReplayRefusal {
     /// The replay producer could not write its own header.
     #[error("generated header was blank: {0}")]
-    GeneratedHeader(talkbank_model::model::BlankContent),
-    /// The parser failed internally, without establishing artifact validity.
-    #[error("{origin}: {failure}")]
-    InternalParser {
-        /// Original artifact or rebuilt representation whose attempt failed.
+    GeneratedHeader(talkbank_model::model::CommentTextError),
+    /// Chatter refused a CHAT artifact or a document this replay rebuilt.
+    /// Whose fault that is (the artifact's or the tool's) is the refusal's own
+    /// [`crate::error::RefusalFault`], the verdict every BA3 command reads.
+    #[error("{origin}: {refusal}")]
+    ChatAdmission {
+        /// The artifact or rebuilt representation Chatter refused.
         origin: ChatParseOrigin,
-        /// Full failed-attempt evidence, including any ordinary findings.
+        /// The refusal, each finding located in the refused text.
         #[source]
-        failure: InternalFailure,
+        refusal: SourceRefusal<ValidatedParseError>,
     },
     /// Retained assignments cannot preserve the producing CHAT structure.
     #[error(transparent)]
@@ -264,23 +267,6 @@ enum UtsegReplayRefusal {
         /// Where the encoding failed.
         #[source]
         source: std::str::Utf8Error,
-    },
-    /// A CHAT artifact does not parse.
-    #[error("{} did not parse as CHAT: {details}", path.display())]
-    Unparseable {
-        /// The artifact named on the command line.
-        path: PathBuf,
-        /// The parse errors, joined.
-        details: String,
-    },
-    /// The input document is not valid enough for segmentation, so the run
-    /// being replayed could not have accepted it either.
-    #[error("{} does not pass the utseg input gate: {details}", path.display())]
-    InputRefused {
-        /// The artifact named on the command line.
-        path: PathBuf,
-        /// The gate failures, joined.
-        details: String,
     },
     /// ASR post-processing refused the retained response, so there is nothing
     /// to compare the retained transcript against.
@@ -334,14 +320,6 @@ enum UtsegReplayRefusal {
     /// The transcript could not be rebuilt from the replayed utterances.
     #[error("could not rebuild the transcript from the replayed segmentation: {0}")]
     Rebuild(String),
-    /// A document this replay rebuilt does not parse back.
-    #[error("the {stage} this replay rebuilt did not parse back as CHAT: {details}")]
-    RebuiltUnparseable {
-        /// What was rebuilt.
-        stage: &'static str,
-        /// The parse errors, joined.
-        details: String,
-    },
     /// The retained output declares languages this pass cannot reproduce.
     #[error(
         "the retained output declares @Languages {declared} and this replay builds with \
@@ -412,14 +390,12 @@ impl From<UtsegReplayRefusal> for CliError {
     fn from(refusal: UtsegReplayRefusal) -> Self {
         match refusal {
             UtsegReplayRefusal::GeneratedHeader(error) => Self::Server(error.into()),
-            UtsegReplayRefusal::InternalParser { origin, failure } => {
-                Self::ChatParserFailure { origin, failure }
+            UtsegReplayRefusal::ChatAdmission { origin, refusal } => {
+                Self::ChatAdmission { origin, refusal }
             }
             artifact @ (UtsegReplayRefusal::Partition(_)
             | UtsegReplayRefusal::Read { .. }
             | UtsegReplayRefusal::NotUtf8 { .. }
-            | UtsegReplayRefusal::Unparseable { .. }
-            | UtsegReplayRefusal::InputRefused { .. }
             | UtsegReplayRefusal::Preparation { .. }
             | UtsegReplayRefusal::Evidence(_)
             | UtsegReplayRefusal::AsrResponse { .. }
@@ -427,7 +403,6 @@ impl From<UtsegReplayRefusal> for CliError {
             | UtsegReplayRefusal::PopulationMismatch { .. }
             | UtsegReplayRefusal::Binding { .. }
             | UtsegReplayRefusal::Rebuild(_)
-            | UtsegReplayRefusal::RebuiltUnparseable { .. }
             | UtsegReplayRefusal::DetectedLanguages { .. }
             | UtsegReplayRefusal::CodeSwitchPrecode { .. }
             | UtsegReplayRefusal::MediaNameDisagreement { .. }
@@ -440,21 +415,6 @@ impl From<UtsegReplayRefusal> for CliError {
 // ---------------------------------------------------------------------------
 // Artifacts
 // ---------------------------------------------------------------------------
-
-/// What a replay requires of one CHAT artifact it reads.
-///
-/// Closed, and matched exhaustively where the artifact is parsed, so a new kind
-/// of input cannot silently inherit another's gate.
-#[derive(Debug, Clone, Copy)]
-enum ChatAdmission {
-    /// A document a run segmented. Gated exactly as the `utseg` command gates
-    /// its own input, so the replay refuses what that command would refuse.
-    SegmentationInput,
-    /// A document a run wrote. It must parse, which is all a comparison of its
-    /// lines needs; gating an output would refuse files the run itself
-    /// produced.
-    RetainedOutput,
-}
 
 /// One artifact a replay read, held with the path it came from.
 struct ReplayArtifact {
@@ -488,60 +448,41 @@ impl ReplayArtifact {
         })
     }
 
-    /// Parse this artifact with the parser every other BA3 command uses.
-    fn parse_chat(&self, admission: ChatAdmission) -> Result<ChatFile, UtsegReplayRefusal> {
+    /// Admit this artifact as the document a run segmented, through the
+    /// complete named source admission the `utseg` command runs on its own
+    /// input, so the replay refuses exactly what that command would refuse.
+    fn admit_segmentation_input(&self) -> Result<ValidChatFile, UtsegReplayRefusal> {
         let text = self.text()?;
         let parser = crate::chat_parser();
-        let (file, parse_errors) = parse_lenient(&parser, text);
-        self.admit_parse(file, parse_errors, admission)
+        parse_source_with_parser(&parser, text)
+            .admit(TranscriptName::for_path(&self.path), &NullErrorSink)
+            .map(AdmittedSourceChat::into_valid_file)
+            .map_err(|error| UtsegReplayRefusal::ChatAdmission {
+                origin: ChatParseOrigin::Artifact(self.path.clone()),
+                refusal: SourceRefusal::in_source(error, text),
+            })
     }
 
-    /// Neither replay side can use a model from an internally failed attempt.
-    fn admit_parse(
-        &self,
-        file: ChatFile,
-        parse_errors: Vec<ParseError>,
-        admission: ChatAdmission,
-    ) -> Result<ChatFile, UtsegReplayRefusal> {
-        let completed =
-            complete_attempt(ChatParseOrigin::Artifact(self.path.clone()), parse_errors)?;
-        match admission {
-            // Exactly what the utseg pipeline does with an input: parse
-            // leniently, then hand the gate the document AND its parse errors
-            // and let the gate decide. L0 is part of L1, so a parse error still
-            // refuses, but it refuses through the same gate, with the same
-            // message, as the run being replayed.
-            ChatAdmission::SegmentationInput => {
-                validate_to_level(&file, &completed, ValidityLevel::StructurallyComplete).map_err(
-                    |errors| UtsegReplayRefusal::InputRefused {
-                        path: self.path.clone(),
-                        details: join_display(errors.iter()),
-                    },
-                )?;
-            }
-            // An output is not gated: production never re-gates what it wrote,
-            // and gating one here would refuse documents a run really produced.
-            // It must parse, because comparing lines needs lines.
-            ChatAdmission::RetainedOutput => {
-                if !completed.diagnostics().is_empty() {
-                    return Err(UtsegReplayRefusal::Unparseable {
-                        path: self.path.clone(),
-                        details: join_display(completed.diagnostics().iter()),
-                    });
-                }
-            }
-        }
-        Ok(file)
+    /// Admit this artifact as a document a run wrote. It must parse free of
+    /// errors, which is all a comparison of its lines needs; gating an
+    /// output on validation would refuse files the run itself produced.
+    fn parse_retained_output(&self) -> Result<ChatFile, UtsegReplayRefusal> {
+        let text = self.text()?;
+        parse_error_free(text, ChatParseOrigin::Artifact(self.path.clone()))
     }
 }
 
-/// Admit the complete attempt before classifying input or rebuilt CHAT.
-fn complete_attempt(
-    origin: ChatParseOrigin,
-    diagnostics: Vec<ParseError>,
-) -> Result<CompletedDiagnostics, UtsegReplayRefusal> {
-    CompletedDiagnostics::admit(diagnostics)
-        .map_err(|failure| UtsegReplayRefusal::InternalParser { origin, failure })
+/// Chatter's error-free parse admission of `text`, refused with each finding
+/// located in it. A parser defect (an unreported recovery) and an internal
+/// failure are tool faults, never the text's: the shared classifier decides.
+fn parse_error_free(text: &str, origin: ChatParseOrigin) -> Result<ChatFile, UtsegReplayRefusal> {
+    let parser = crate::chat_parser();
+    ErrorFreeChatFile::admit(parser.parse_chat_file(text))
+        .map(|admitted| admitted.into_document())
+        .map_err(|refusal| UtsegReplayRefusal::ChatAdmission {
+            origin,
+            refusal: SourceRefusal::in_source(ValidatedParseError::Refused(refusal), text),
+        })
 }
 
 /// The one basis both passes compare on: the AST of the CHAT TEXT a run writes.
@@ -552,17 +493,9 @@ fn complete_attempt(
 /// so a serialization-only defect is visible in both rather than in whichever
 /// one happened to reparse.
 fn comparison_basis(file: &ChatFile, stage: &'static str) -> Result<ChatFile, UtsegReplayRefusal> {
-    let serialized = to_chat_string(file);
-    let parser = crate::chat_parser();
-    let (reparsed, parse_errors) = parse_lenient(&parser, &serialized);
-    let completed = complete_attempt(ChatParseOrigin::Rebuilt(stage), parse_errors)?;
-    if !completed.diagnostics().is_empty() {
-        return Err(UtsegReplayRefusal::RebuiltUnparseable {
-            stage,
-            details: join_display(completed.diagnostics().iter()),
-        });
-    }
-    Ok(reparsed)
+    // The rebuilt model is not validated here; its text is named so.
+    let serialized = file.unvalidated_text().into_unvalidated_string();
+    parse_error_free(&serialized, ChatParseOrigin::Rebuilt(stage))
 }
 
 /// Refuse a retained output whose languages this pass cannot reproduce.
@@ -579,10 +512,8 @@ fn refuse_detected_languages(
     retained: &ChatFile,
     language: &str,
 ) -> Result<(), UtsegReplayRefusal> {
-    for line in retained.lines.as_slice() {
-        if let Line::Header { header, .. } = line
-            && let Header::Languages { codes } = header.as_ref()
-        {
+    for line in retained.lines().as_slice() {
+        if let Some(Header::Languages { codes }) = line.as_header() {
             let declared: Vec<&str> = codes.as_slice().iter().map(LanguageCode::as_str).collect();
             if declared.as_slice() != [language] {
                 return Err(UtsegReplayRefusal::DetectedLanguages {
@@ -644,8 +575,8 @@ fn refuse_rebuild_property_disagreement(
 
 /// The media file a document's `@Media` header names, if it has one.
 fn media_name(file: &ChatFile) -> Option<&str> {
-    file.lines.as_slice().iter().find_map(|line| match line {
-        Line::Header { header, .. } => match header.as_ref() {
+    file.lines().as_slice().iter().find_map(|line| match line {
+        Line::Header(header_line) => match header_line.header() {
             Header::Media(media) => Some(media.filename.as_str()),
             _ => None,
         },
@@ -655,7 +586,7 @@ fn media_name(file: &ChatFile) -> Option<&str> {
 
 /// Whether any utterance in a document carries a `%wor` tier.
 fn has_wor_tier(file: &ChatFile) -> bool {
-    file.lines.as_slice().iter().any(|line| match line {
+    file.lines().as_slice().iter().any(|line| match line {
         Line::Utterance(utterance) => utterance
             .dependent_tiers
             .iter()
@@ -679,14 +610,6 @@ fn describe_wor(present: bool) -> String {
     } else {
         "does not carry".to_owned()
     }
-}
-
-/// Render a list of failures into one line.
-fn join_display(items: impl Iterator<Item = impl fmt::Display>) -> String {
-    items
-        .map(|item| item.to_string())
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 // ---------------------------------------------------------------------------
@@ -862,9 +785,8 @@ fn comparable_lines<'a>(
     set_aside: &mut Vec<SetAsideComment>,
 ) -> Result<Vec<&'a Line>, UnparseableStamp> {
     let mut lines = Vec::new();
-    for line in file.lines.as_slice() {
-        if let Line::Header { header, .. } = line
-            && let Header::Comment { content } = header.as_ref()
+    for line in file.lines().as_slice() {
+        if let Some(Header::Comment { content }) = line.as_header()
             && let Some(generated) =
                 recognize_generated_comment(&content.as_bullet_content().to_chat_string())?
         {
@@ -919,19 +841,20 @@ fn replay_post_chat(
     let (language, items) =
         AdmittedUtsegEvidence::admit(&evidence.bytes, UtsegEvidencePhase::PostChat)?.into_parts();
 
-    let mut chat = input.parse_chat(ChatAdmission::SegmentationInput)?;
-    let retained_chat = retained.parse_chat(ChatAdmission::RetainedOutput)?;
+    let admitted_input = input.admit_segmentation_input()?;
+    let retained_chat = retained.parse_retained_output()?;
 
     // The collector the utseg pipeline itself uses: the population is defined
     // by the current build, and binding then proves the evidence describes it.
-    let collected = collect_utseg_batch_items(&chat);
+    let collected = collect_utseg_batch_items(admitted_input.document());
     let bound = bind(&collected, items)?;
 
-    let utterances_before = chat.utterances().count();
+    let utterances_before = admitted_input.document().utterances().count();
     let mut segmentations: HashMap<usize, batchalign_types::segmentation::UtteranceSegmentation> =
         HashMap::new();
     integrate_admitted_segmentations(&mut segmentations, &collected, bound.as_slice());
-    apply_utseg_document(&mut chat, &segmentations)?;
+    // The split consumes the admitted input, as the pipeline's does.
+    let chat = apply_utseg_document(admitted_input, &segmentations)?;
     let utterances_after = chat.utterances().count();
 
     let recomputed = comparison_basis(&chat, "reapplied segmentation")?;
@@ -982,7 +905,7 @@ fn replay_pre_asr(args: &UtsegPreAsrReplayArgs) -> Result<UtsegReplayReport, Uts
         });
     }
     let lang = response.lang.clone();
-    let retained_chat = retained.parse_chat(ChatAdmission::RetainedOutput)?;
+    let retained_chat = retained.parse_retained_output()?;
     refuse_detected_languages(&retained_chat, lang.as_ref())?;
 
     let asr_output = crate::transcribe::convert_asr_response(&response);
@@ -1090,74 +1013,6 @@ mod tests {
     const INPUT: &str = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n\
 @ID:\teng|test|CHI|3;|male|||Target_Child|||\n*CHI:\thello there how are you .\n@End\n";
 
-    /// Guards: Parser faults from artifact or reconstruction report a runtime exit with origin and diagnostic.
-    /// Kind: contract
-    /// Not a type: A parser can report internal codes at either severity and must retain the origin.
-    /// State: Synthetic findings and a real parsed fixture exercise the conversion to CLI errors.
-    /// Concurrency: Every control owns its own diagnostics.
-    #[test]
-    fn internal_parser_failure_on_either_replay_side_is_a_runtime_error() {
-        let artifact = ReplayArtifact {
-            path: PathBuf::from("replay.cha"),
-            bytes: INPUT.as_bytes().to_vec(),
-        };
-        let file = artifact
-            .parse_chat(ChatAdmission::RetainedOutput)
-            .expect("valid retained fixture");
-        for severity in [
-            talkbank_model::Severity::Error,
-            talkbank_model::Severity::Warning,
-        ] {
-            for admission in [
-                ChatAdmission::SegmentationInput,
-                ChatAdmission::RetainedOutput,
-            ] {
-                let mut diagnostic = ParseError::internal(
-                    "parser carrier mismatch",
-                    talkbank_model::Span::new(0, 1),
-                );
-                diagnostic.severity = severity;
-                let refusal = artifact
-                    .admit_parse(file.clone(), vec![diagnostic], admission)
-                    .expect_err("neither replay side may admit an internal failure");
-                let UtsegReplayRefusal::InternalParser { origin, failure } = &refusal else {
-                    panic!("parser failure must not become artifact invalidity: {refusal}");
-                };
-                let ChatParseOrigin::Artifact(path) = origin else {
-                    panic!("artifact failure must preserve its path");
-                };
-                assert_eq!(path, &artifact.path);
-                assert_eq!(failure.diagnostics().len(), 1);
-                assert_eq!(failure.diagnostics()[0].severity, severity);
-                let error = CliError::from(refusal);
-                assert_eq!(error.exit_code(), CliError::EXIT_LOCAL_RUNTIME);
-                assert!(error.to_string().contains("parser carrier mismatch"));
-            }
-        }
-
-        for severity in [
-            talkbank_model::Severity::Error,
-            talkbank_model::Severity::Warning,
-        ] {
-            let mut diagnostic = ParseError::internal(
-                "rebuilt parser carrier mismatch",
-                talkbank_model::Span::new(0, 1),
-            );
-            diagnostic.severity = severity;
-            let refusal =
-                complete_attempt(ChatParseOrigin::Rebuilt("comparison"), vec![diagnostic])
-                    .expect_err("rebuilt parser failure cannot become completion evidence");
-            let error = CliError::from(refusal);
-            assert_eq!(error.exit_code(), CliError::EXIT_LOCAL_RUNTIME);
-            assert!(error.to_string().contains("rebuilt comparison"));
-            assert!(
-                error
-                    .to_string()
-                    .contains("rebuilt parser carrier mismatch")
-            );
-        }
-    }
-
     /// The words the collector extracts from `INPUT`.
     fn words() -> Vec<&'static str> {
         vec!["hello", "there", "how", "are", "you"]
@@ -1185,16 +1040,21 @@ mod tests {
     /// The document a run applying `assignments` to `INPUT` would have written,
     /// produced by the transform the production path uses.
     fn retained_output(assignments: Vec<usize>) -> String {
-        let parser = crate::chat_parser();
-        let (mut chat, errors) = parse_lenient(&parser, INPUT);
-        assert!(errors.is_empty(), "fixture must parse cleanly");
+        // The admission the replay applies to its segmentation input.
+        let admitted = parse_source_with_parser(&crate::chat_parser(), INPUT)
+            .admit(
+                TranscriptName::for_path(Path::new("input.cha")),
+                &NullErrorSink,
+            )
+            .expect("fixture is valid CHAT")
+            .into_valid_file();
         let mut map = HashMap::new();
         map.insert(
             0,
             batchalign_types::segmentation::UtteranceSegmentation::unstated(assignments),
         );
-        apply_utseg_document(&mut chat, &map).expect("admitted replay split");
-        to_chat_string(&chat)
+        let chat = apply_utseg_document(admitted, &map).expect("admitted replay split");
+        chat.unvalidated_text().into_unvalidated_string()
     }
 
     /// Write the three post-CHAT artifacts and replay them.
@@ -1371,9 +1231,10 @@ mod tests {
     /// Parse a fixture the way this module parses every artifact.
     fn parse_fixture(text: &str) -> ChatFile {
         let parser = crate::chat_parser();
-        let (chat, errors) = parse_lenient(&parser, text);
-        assert!(errors.is_empty(), "fixture must parse cleanly: {errors:?}");
-        chat
+        talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
+            parser.parse_chat_file(text),
+        )
+        .into_document()
     }
 
     /// The two properties the evidence cannot check are refused BY NAME rather

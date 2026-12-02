@@ -321,8 +321,9 @@ flowchart TB
         FA2 --> FA3["dump_utr_output()"]
         FA3 --> FA4["dump_fa_grouping()"]
         FA4 --> FA5["dump_fa_group_result() x N"]
-        FA5 --> FAE["dump_fa_evidence()\n(versioned, fail-closed)"]
-        FAE --> FA6["dump_fa_output()"]
+        FA5 --> FAE["Serialize retained CHAT evidence"]
+        FAE --> FA6["Atomically persist companion CHAT"]
+        FA6 --> FA7["Atomically publish the evidence sidecar"]
     end
 
     subgraph "Transcribe Pipeline (pipeline/transcribe.rs)"
@@ -373,18 +374,31 @@ For a transcribe job on `sample.wav` with `--debug-dir /tmp/debug`:
   sample_fa_group_0.json         # Per-group words + timings
   sample_fa_group_1.json
   sample_fa_evidence.json        # Versioned score/provenance/decision evidence
-  sample_fa_output.cha           # Final aligned CHAT
+  sample_fa_output.cha           # Stamped CHAT candidate
 ```
 
 `sample_fa_evidence.json` differs from the older best-effort stage dumps: if
 artifact collection was requested and this versioned evidence cannot be
-serialized or written, the align job fails with a persistence error. Schema
-version 2 records group identity/source/cache keys and pre-injection timing,
-model score, complete boundary provenance, and the exact typed decisions that
-later altered or removed timing. Decisions remain in the sidecar while CHAT
-contains no review-tier projection. The `post_injection_timings` field is
-intentionally empty until the complete typed per-word post-processing identity
-path is connected.
+serialized or written, the align job fails with a persistence error. The
+versioned timeline records group identity, evidence source and cache keys. It
+carries pre-injection intervals with their boundary origins and model scores,
+along with the recorded decisions that later altered or removed timing.
+`engine_version` records the namespace only for a recording-backed route.
+Decisions remain in the sidecar without a CHAT review tier. The separate
+`written_timing` section (schema 2) contains the final tier projection and the
+stamped CHAT candidate's BLAKE3 digest. BA3 publishes the sidecar after the
+companion CHAT write succeeds. Readers verify the digest across the two
+independently replaced files. The sidecar also fingerprints the submitted CHAT and any incremental
+prior actually compared, and records the writer build. `prior_wor_adoptions`
+identifies tiers successfully adopted from the compared snapshot before
+finalization. `written_timing` stores endpoints as written. The reserved
+`post_injection_timings` timeline field still awaits a complete post-processing
+origin chain. See [durable alignment evidence](commands/align.md#durable-alignment-evidence)
+for the distinction.
+
+`kept_word_edits` describes the exact intervals trimmed or dropped while
+fitting to the supplied main bullets. It retains each edit's tier and word
+index before retry, ordering, and `%wor` regeneration.
 
 The fail-closed FA evidence and same-job speaker-turn artifacts are fully
 materialized before a temporary file is opened, synchronized, and atomically
@@ -461,8 +475,8 @@ sequenceDiagram
     BC->>UT: chat_text
     UT->>DD: dump_pre_utseg_chat(chat_text)
     DD-->>DD: write sample_pre_utseg.cha
-    UT->>UT: parse_lenient(chat_text)
-    Note over UT: parse error detected!
+    UT->>UT: parse_strict(chat_text)
+    Note over UT: admission refused: parse error
     UT->>LOG: warn!(chat_text, errors)
     UT-->>BC: Err("the input transcript is not valid CHAT")
 ```

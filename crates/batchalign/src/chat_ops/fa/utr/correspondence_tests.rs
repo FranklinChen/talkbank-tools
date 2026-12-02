@@ -36,6 +36,11 @@ fn tokens(text: &str) -> Vec<AsrTimingToken> {
         .collect()
 }
 
+/// Guards: When a 524,289-token reference exceeds the inspection score-storage cap, a unique common match still injects and anchors, existing timing is kept, and an ambiguous needle is reported Uninspected with an InspectionBudgetExhausted decision, never unmatched.
+/// Kind: measurement
+/// Not a type: The cap is a byte budget compared with the table size this input demands; whether it is crossed depends on the reference length, and the JSON refusal fields are read by other tools.
+/// State: none
+/// Concurrency: none
 #[test]
 fn inspection_storage_refusal_preserves_proof_projection_and_honest_unknowns() {
     // A one-word full table would exceed the inspection score-storage cap.
@@ -99,7 +104,7 @@ fn inspection_storage_refusal_preserves_proof_projection_and_honest_unknowns() {
     }
     "###);
     // Existing timing is not refused by the independent diagnostic cap.
-    let before = batchalign_transform::serialize::to_chat_string(&document);
+    let before = document.unvalidated_text().into_unvalidated_string();
     let kept = PreparedGlobalUtr::plan(
         &mut document,
         &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&reference),
@@ -109,7 +114,7 @@ fn inspection_storage_refusal_preserves_proof_projection_and_honest_unknowns() {
     .project();
     assert_eq!((kept.injected(), kept.skipped()), (0, 1));
     assert_eq!(
-        batchalign_transform::serialize::to_chat_string(&document),
+        document.unvalidated_text().into_unvalidated_string(),
         before
     );
 
@@ -1188,6 +1193,11 @@ fn correspondence_missing_word_does_not_destroy_unique_remaining_recovery() {
 /// go either way, so neither endpoint has a common correspondence. Each turn
 /// still gets a hint, and each hint contains both tokens its endpoint may
 /// match, so whichever reading is true none of its speech is cropped.
+/// Guards: When two adjacent `had` tokens can serve either turn, each turn's hint spans every token its boundary word may match, giving bullets 100_380 and 200_480 so no reading's speech is cropped.
+/// Kind: policy
+/// Not a type: Taking the union of candidate extents instead of abstaining or picking one optimum is a chosen rule over ambiguous token evidence, decided per input.
+/// State: none
+/// Concurrency: none
 #[test]
 fn an_endpoint_matched_in_every_optimum_bounds_its_hint_by_every_candidate() {
     let mut chat = admitted_dialogue("*PAR:\tthe had .\n*INV:\thad was .");
@@ -1204,7 +1214,7 @@ fn an_endpoint_matched_in_every_optimum_bounds_its_hint_by_every_candidate() {
         plan.utterances
     );
     let bullets: Vec<_> = chat
-        .lines
+        .lines()
         .iter()
         .filter_map(|line| match line {
             Line::Utterance(utterance) => utterance

@@ -122,11 +122,10 @@ not proof of speaker accuracy. No strict refusal policy is implied by admission.
 With `--debug-dir`, `<stem>_speaker_projection.json` is an atomic, required
 native debug artifact. Failure to retain requested evidence refuses the
 postprocessing transition. This artifact is separate from `_speaker_evidence.json`
-(model/cache lineage) and `.turns.json` (diarization intervals); their schemas
-are unchanged. Live transcription and admitted offline replay use the same
+(model/cache lineage) and `.turns.json` (diarization intervals). Live transcription and admitted offline replay use the same
 projection producer.
 
-Its schema version is **1**:
+Its schema version is **2**:
 
 | Field | Meaning |
 | --- | --- |
@@ -143,10 +142,51 @@ An assignment carries `source: {chunk, word}` (zero-based prepared-input address
 `basis` observations. Timing distinguishes `not_observed`, `untimed`,
 `invalid_interval`, `gap` (segment ordinal and distance) and `overlap` (number
 of positive labels, number of tied winners and winning accumulated milliseconds).
+Each `overlap` carries `labels[]`, ordered by `diarization_index`. Each label
+has `total_overlap_ms` and its contributing `segments[]`, in original input
+order. Each contribution records the zero-based `segment` ordinal, the
+intersection's `start_ms` on the recording clock and its positive
+`overlap_ms` duration. The end is `start_ms + overlap_ms`. Ordinals are into
+the ordered input bound by `evidence.segments_blake3`, after speaker
+evidence normalization. They are not ordinals in the original provider reply
+or the grouped `.turns.json` artifact. The totals sum the individual intersections, including any coincident time in distinct segments.
+Gap records keep the nearest original ordinal and distance.
 Basis distinguishes `direct_overlap`, `nearest_segment`, `previous_word`,
-`following_word`, `first_label_default` and `retained_asr`. Neighbor bases carry
-their source-address witness. A contested winner remains contested even if its
-overlap is greater than every alternative.
+`following_word`, `first_label_default` and `retained_asr`. A neighbor witness
+points directly to a timed assignment in the same prepared chunk and to
+the same diarization track. `previous_word` points to an earlier source
+token and `following_word` to a later one. Direct overlap and nearest-segment
+fallback can both supply a witness, with their original support preserved.
+Inherited and default assignments cannot supply a witness. A contested
+winner remains contested even if its overlap is greater than every alternative.
+The same pass measures gaps and intersections. The first positive intersection
+moves the token into an overlap-only selection state, so gap candidates cannot
+replace it. The observation and selected coordinate move together into the
+prepared-token record.
+
+Projection visits tokens in prepared-input order. Before the first timed
+assignment it holds only the unresolved prefix's addresses and timing reasons.
+The prefix's words already occupy the first output run. Once a timed witness is
+available, subsequent words go directly into the output run and evidence
+ledger. An inherited assignment carries the timed witness and cannot issue a
+new one. The producer records each outcome and updates its counts in the same
+operation, so logs, CHAT warnings and receipt writers share those counts.
+
+```mermaid
+flowchart TD
+    Start["Prepared chunk"] --> Prefix["Buffer unresolved prefix evidence"]
+    Prefix -->|First timed assignment| Active["Emit prefix with following witness and retain timed witness"]
+    Prefix -->|Chunk ends with no timed assignment| Default["Emit prefix with first-label fallback"]
+    Active -->|New timed assignment| Active
+    Active -->|Unresolved token| Inherit["Emit token with preceding timed witness"]
+    Inherit --> Active
+    Active -->|Chunk ends| Output["Projected words and counted assignment evidence"]
+    Default --> Output
+```
+
+The coordinate, timing support and basis on the wire come from one assignment
+variant. The standalone projection and donor receipt retain their schema
+versions.
 
 Counts include punctuation and other untimed slots: they are **not lexical
 accuracy percentages**. An inherited punctuation assignment therefore also
@@ -158,6 +198,85 @@ The contracts retain historical assignment choices, source fingerprint changes,
 wire summary derivation, full offline replay and a deterministic evidence-write
 failure. No sleeps, live model downloads or clock-dependent assertions are
 needed for these boundary tests.
+
+Transcribe boxes its stage futures and the recognition-to-output continuation at
+the live and replay entry points. The bounded-stack replay fixture checks the
+actual polling path on a 512 KiB thread.
+
+### Fresh transcribe donor receipt
+
+`transcribe --debug-dir` publishes `*_transcribe_donor.json` (schema 3)
+after the primary CHAT writer has settled its destinations. The debug route
+takes a private file-backed snapshot and hashes the same stream it copies.
+Audio preparation and inference use that snapshot. Ordinary transcription
+does not take the extra snapshot or collect PCM digests.
+
+```mermaid
+flowchart TD
+    Supplied["Supplied recording"] --> Snapshot["Owned recording snapshot and BLAKE3"]
+    Snapshot --> Inference["ASR and optional dedicated diarization"]
+    Inference --> Prepared["Prepared tokens with source addresses"]
+    Prepared --> Timed{"Observe each timed token against the ordered segments"}
+    Timed -->|Positive intersection| Overlap["Group measured intersections by diarization label"]
+    Timed -->|No positive intersection| Gap["Keep nearest original segment and distance"]
+    Overlap --> Projection["Carry selections and resolve unscored tokens from timed witnesses or the default"]
+    Gap --> Projection
+    Projection --> Rewrite["Split chunks and join abbreviations"]
+    Rewrite --> Emit["Emit CHAT words with token ancestry and the selected speaker index"]
+    Emit --> Slots["Project lexical slots and speaker codes from the final CHAT model"]
+    Slots --> Publication{"Writer records disposition for each destination"}
+    Publication -->|Written current or retained exact| Verify["Check projected speaker codes against the exact render"]
+    Verify -->|Match| Receipt["Publish receipt bound to the render's BLAKE3"]
+    Verify -->|Mismatch| Refuse["Report receipt failure"]
+    Publication -->|Retained different| Unavailable["Destination has no current receipt binding"]
+```
+
+| Field | Wire contract |
+| --- | --- |
+| `supplied_recording_blake3` | Lowercase BLAKE3 hex of the full submitted recording snapshot, before any container conversion or provider presentation. |
+| `output.current_chat_blake3` | Lowercase BLAKE3 hex of the exact judged CHAT render, including its processing stamps. A destination is eligible only when its `output.primary` or `output.staged` disposition is `written_current` or `retained_exact`. `retained_different` means that destination has no binding for the current run. A single destination reports the same disposition in both roles. |
+| `ba3_build`, `asr`, `rev`, `speaker_producer` | Build, effective ASR identity, and existing producer/request traces as available. Rev's `provider_transcript_blake3` hashes exact retained provider JSON when available. The original observations and the current cache outcomes have separate fields. |
+| `position_units`, `asr_audio` | Assignment intervals and gaps use milliseconds. The prepared PCM record, where available, carries BLAKE3 of exactly the raw PCM view submitted to the worker or passed to native Whisper, plus format, channel count, sample rate in Hz, frame count and byte length. Worker-owned decode and hosted decode are explicitly unobserved. |
+| `speaker_producer.producer.invocation.prepared_pcm` | Same PCM clock and digest for the audio passed to the dedicated speaker worker, when retained by its original inference. This is the worker input, even if it later calls a hosted service. Earlier cache rows and runs without capture can lack this field. |
+| `slots[]` | Zero-based main-tier utterance index and zero-based word index within that utterance, in CHAT model traversal order. Count words inside retraces, including their original word in replacements, and exclude separators and terminators. The coordinates are independent of `%wor`. A slot has `one_to_one` with one local `source`, `many_to_one` with ordered `sources`, or `no_correspondence`. One source can contribute to more than one written slot. |
+| `utterance_speakers[]` | One row per final main tier in write order. Each row contains the same zero-based `utterance` coordinate used by `slots[]`, the exact `speaker_code` without the CHAT tier delimiters, and `source`. An observed source has `{"kind":"observed","coordinate":{"space":"diarization","index":0}}` (or `"space":"asr"`). If no carried index survives, source is `{"kind":"unobserved"}`. If surviving words carry different source coordinates, source is `{"kind":"conflicting"}`. |
+| `speaker_projection` | The original admitted speaker projection when performed. Join slot contributors to `evidence.assignments[]` by exact `{chunk, word}`. Each observation keeps its original support and fallback, including neighbor witnesses. A join supplies no aggregate speaker assignment. |
+
+Verify a destination's disposition and both byte digests before joining slots.
+A retained file with differing bytes cannot acquire a new binding even when
+the difference is confined to processing provenance. Reruns that replay
+provider evidence can produce a new output binding with the original observation
+identity. An observed utterance coordinate records the producer's selection
+and can differ from the numeric suffix of the written code. Word-level
+support, including contested overlap and fallback, still comes from the
+prepared-token observations. An inherited witness names a timed assignment
+in the same prepared chunk, in the recorded direction. Direct overlap and
+nearest-segment fallback can supply that witness, and they retain their
+distinct kinds. Inheritance and defaults cannot supply witnesses.
+
+Schema 1 receipts retain the slot contract. Schema 2 adds
+`utterance_speakers[]`. Schema 3 preserves those fields and uses the
+schema-2 speaker projection. The earlier nested projection schema supplies
+aggregate overlap counts. Consumers need schema 3 to read the individual
+label and segment contributions.
+
+The authored `fbi_rev.json` and
+`rev_cold_and_replayed_transcribe_bind_the_fbi_donor_receipt` journey exercise
+the real writer, with a mock Rev response and speaker inference. The first
+written slot is `FBI`. It joins three prepared addresses with contested overlap,
+nearest-segment fallback and direct single-speaker overlap, respectively.
+For `F`, index 0 has 90 ms across projection segments 0 and 2, and index 1 has
+60 ms from segment 1. `B` is 40 ms from original segment 3.
+The same fixture writes `*PAR7:` for diarization index 0 and `*PAR3:` for
+index 1 on both runs. It verifies exact recording and CHAT hashes, older
+retained CHAT, and the separate untimed `today` slot that inherits from `I`.
+
+To export the authored writer fixture for consumer testing, set
+`BA3_DONOR_FIXTURE_DIR` to an existing empty output directory and run
+`cargo test --locked -p batchalign --lib rev_cold_and_replayed_transcribe_bind_the_fbi_donor_receipt`
+with FFmpeg on `PATH`. The export includes `sample.wav`, each run's
+`.cha` and `.json` pair and ordered `-segments.json` input, along with
+the `other.wav` and `retained-different.cha` rejection controls.
 
 ---
 

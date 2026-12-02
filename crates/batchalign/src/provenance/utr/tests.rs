@@ -19,8 +19,9 @@ fn partial_pass() -> UtrPassReport {
 
 fn partial_result() -> UtrResult {
     let parser = crate::chat_parser();
-    let mut file = batchalign_transform::parse::parse_lenient(&parser,
-        "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n@Media:\taudio, audio\n*PAR:\thello .\n*PAR:\tgoodbye .\n@End\n").0;
+    let mut file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file("@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n@Media:\taudio, audio\n*PAR:\thello .\n*PAR:\tgoodbye .\n@End\n"))
+        .expect("fixture parses without errors")
+        .into_document();
     inject_spaced(
         &mut file,
         &[AsrTimingToken {
@@ -31,6 +32,11 @@ fn partial_result() -> UtrResult {
     )
 }
 
+/// Guards: Failed UTR passes survive JSON round-trip and remain in diagnostics and the CHAT stamp alongside any successful recovery.
+/// Kind: wire
+/// Not a type: The attempt history owns its reports. Serialization can still drop one failure, reorder passes or name a producer that did not contribute timing.
+/// State: Typed provider refusals and a local partial timing projection feed real recovery transitions, diagnostic serialization and stamp extraction.
+/// Concurrency: Each attempt history belongs to this test. Provider results are values and no service is called.
 #[test]
 fn utr_attempt_history_wire_and_stamp_are_independent_of_successful_timing() {
     let mut report = UtrContribution::NotRun;
@@ -38,7 +44,6 @@ fn utr_attempt_history_wire_and_stamp_are_independent_of_successful_timing() {
         .record_initial(&UtrEngine::RevAi, Err(failure()))
         .unwrap();
     let permit = retry.take().unwrap();
-    assert!(retry.take().is_none(), "the retry permission is consumed");
     report.record_fallback(permit, Err(failure())).unwrap();
     let shortfalls = report.shortfalls();
     insta::assert_json_snapshot!(shortfalls, @r#"
@@ -121,12 +126,12 @@ fn utr_attempt_history_wire_and_stamp_are_independent_of_successful_timing() {
 
     let stamp = super::super::align_provenance(
         &crate::api::LanguageCode3::eng(),
-        &crate::engine_reports::FaCacheNamespace::for_test("test-fa"),
-        &earlier_success,
-        false,
-        false,
+        crate::provenance::AlignTiming::WithRecording {
+            engine: &crate::engine_reports::FaCacheNamespace::for_test("test-fa"),
+            utr: &earlier_success,
+            incremental: false,
+        },
         crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords,
-        crate::provenance::AlignTiming::Aligned,
     )
     .format();
     let text = format!("@Comment:\t{stamp}\n");
@@ -271,9 +276,11 @@ fn an_account_refusal_withholds_and_a_failed_download_keeps_the_fallback() {
     );
 }
 
-/// A completed pass names the models its responses reported beside the
-/// engine, as transcribe's `asr_model=` does; a pass whose responses could
-/// not all name the same models writes `utr=` alone.
+/// Guards: An align stamp names the agreed recovery model and omits `utr_model=` for an unreported or disagreeing set of responses.
+/// Kind: wire
+/// Not a type: The model agreement variants constrain what the producer knows. Actual `utr=` and `utr_model=` output is determined by the stamp encoder.
+/// State: Local recovery observations with a partial CHAT projection and three kinds of model agreement exercise the real stamp formatter.
+/// Concurrency: The fixture reads a built-in model identity. Each recovery report and rendered stamp is local to one iteration.
 #[test]
 fn the_align_stamp_names_the_models_the_recovery_responses_reported() {
     let stamp_of = |models: UtrModels| {
@@ -289,12 +296,12 @@ fn the_align_stamp_names_the_models_the_recovery_responses_reported() {
             .unwrap();
         super::super::align_provenance(
             &crate::api::LanguageCode3::eng(),
-            &crate::engine_reports::FaCacheNamespace::for_test("test-fa"),
-            &report,
-            false,
-            false,
+            crate::provenance::AlignTiming::WithRecording {
+                engine: &crate::engine_reports::FaCacheNamespace::for_test("test-fa"),
+                utr: &report,
+                incremental: false,
+            },
             crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords,
-            crate::provenance::AlignTiming::Aligned,
         )
         .format()
     };

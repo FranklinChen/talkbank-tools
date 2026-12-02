@@ -73,6 +73,7 @@ pub use talkbank_transform::*;
 // Batchalign-specific transforms. These need ML-pipeline context (ASR output,
 // neural morphotag, forced-alignment decisions, utterance segmentation), so
 // they live on the Batchalign side, NOT in the generic talkbank-transform crate.
+pub mod admission_fault;
 pub mod asr_postprocess;
 pub mod build_chat;
 pub mod compare;
@@ -137,9 +138,13 @@ pub(crate) fn parsed_word_text(word: &str) -> (ChatCleanedText, ChatRawText) {
     // spelling and cannot see that this one diverges instead of substituting a
     // value. Respelling a false positive, not evading the rule; nothing here
     // invents a fixture.
-    let parsed = match parser.parse_word(word) {
-        Ok(parsed) => parsed,
-        Err(e) => panic!("fixture {word:?} must parse as a CHAT word: {e:?}"),
+    let errors = talkbank_model::ErrorCollector::new();
+    let parsed = match talkbank_model::ChatParser::parse_word(&parser, word, 0, &errors) {
+        talkbank_model::ParseOutcome::Parsed(parsed) => parsed,
+        talkbank_model::ParseOutcome::Rejected => panic!(
+            "fixture {word:?} must parse as a CHAT word: {:?}",
+            errors.into_vec()
+        ),
     };
     (
         ChatCleanedText::from_word(&parsed),

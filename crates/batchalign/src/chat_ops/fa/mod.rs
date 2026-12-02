@@ -7,6 +7,8 @@
 //! -> inject timings -> postprocess -> generate %wor -> enforce monotonicity/E704.
 
 pub mod alignment;
+mod boundary_evidence;
+mod bullet_extent;
 pub mod coordinates;
 mod expand_for_fillers;
 mod extraction;
@@ -26,6 +28,8 @@ mod split;
 pub(crate) mod supplied_retry;
 pub mod timing;
 pub mod utr;
+mod wor_refresh;
+mod word_slots;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -34,18 +38,21 @@ use self::coordinates::FaWindow;
 use self::origin::Origin;
 use crate::types::engines::FaTimingResolution;
 use serde::{Deserialize, Serialize};
-use talkbank_model::alignment::CompleteWorTimingSlot;
-use talkbank_model::model::{
-    Bullet, ChatFile, DependentTier, Line, Utterance, UtteranceContent, Word, WordCategory,
-};
+use talkbank_model::model::{ChatFile, DependentTier, Line, Utterance, Word, WordCategory};
 use talkbank_model::{UtteranceIdx, WordIdx};
-#[cfg(test)]
-use talkbank_parser_tests::test_error::ParseProductTestExt;
 
 // Re-export public API so that `crate::chat_ops::fa::Foo` paths remain unchanged.
+pub(crate) use self::alignment::align_fa_response_in;
 pub use self::alignment::{align_fa_response, parse_fa_response};
+pub(crate) use self::boundary_evidence::{
+    BoundaryEvidencePolicy, BoundaryPair, WrittenBoundaryOrigins,
+};
+pub use self::bullet_extent::{
+    update_utterance_bullet, update_utterance_bullet_with_boundary_policy,
+};
 pub use self::expand_for_fillers::expand_bullets_for_edge_fillers;
 pub use self::extraction::collect_fa_words;
+pub(crate) use self::extraction::walk_wor_units;
 #[cfg(test)]
 pub(crate) use self::grouping::group_with_declared_window_limit;
 pub use self::grouping::{
@@ -55,22 +62,26 @@ pub use self::grouping::{
 pub(crate) use self::grouping::{
     GroupUnit, GroupUnits, SourceBoundDocument, SourceBoundUtrInput, SourceIdentity,
 };
-pub use self::injection::inject_timings_for_utterance;
 pub use self::main_bullets::{
     FaProjection, GivenBulletError, KeptBulletError, KeptBulletsHeld, MainBulletAuthority,
+    UnparsedBullet,
 };
-pub(crate) use self::main_bullets::{SuppliedRetrySource, SuppliedRetrySources};
-pub(crate) use self::orchestrate::WrittenFaDecisions;
+pub(crate) use self::main_bullets::{KeptWordCuts, SuppliedRetrySource, SuppliedRetrySources};
 pub use self::orchestrate::{
     DroppedWordTiming, FaApplied, FaDecisions, FaFinalized, KeptBulletYield, MonotonicityEffect,
-    MonotonicityResult, OverlapEdge, TrimmedWordTiming, WordTier,
-    apply_fa_results_with_projection_policy, finalize_without_injection,
-    has_reusable_wor_timing_for_utterance, projection_without_injection_with_touched,
-    refresh_existing_alignment_for_utterance, refresh_reusable_alignment,
-    refresh_reusable_utterances, retain_decision_evidence, strip_timing_from_content,
+    MonotonicityResult, OverlapEdge, TrimmedWordTiming, WordTier, finalize_without_injection,
+    projection_without_injection_with_touched, retain_decision_evidence,
     strip_wor_from_monotonicity_stripped_utterances,
 };
+pub(crate) use self::orchestrate::{WrittenFaDecisions, apply_resolved_fa_groups};
 pub use self::split::{AnchoredPart, AnchoredPiece, AnchoredSplit, Pieces, UnavailablePiece};
+#[cfg(test)]
+pub(crate) use self::wor_refresh::refresh_submitted_wor;
+pub(crate) use self::wor_refresh::{
+    CompleteWorAdmission, CompleteWorDocument, PartialWorAssessment, RefreshedWorDocument,
+    RefreshedWorEntry, RefreshedWordSlots, adopt_prior_wor,
+    refresh_existing_alignment_for_utterance,
+};
 // `#[cfg(test)]` (2026-09-01 review, item 12): test-fixture conveniences with
 // no production caller; see their own doc comments in `orchestrate.rs`. The
 // derive-only entry points (`apply_fa_results`, `enforce_monotonicity*`)
@@ -78,11 +89,8 @@ pub use self::split::{AnchoredPart, AnchoredPiece, AnchoredSplit, Pieces, Unavai
 // `FaProjection`, so a derive-only shortcut is a route around the keep policy.
 #[cfg(test)]
 pub use self::orchestrate::{
-    apply_fa_results, enforce_monotonicity, enforce_monotonicity_with_policy,
-    refresh_existing_alignment, refresh_existing_alignment_with_boundary_policy,
-};
-pub use self::postprocess::{
-    postprocess_utterance_timings, postprocess_utterance_timings_with_boundary_policy,
+    apply_fa_results, apply_fa_results_with_projection_policy, enforce_monotonicity,
+    enforce_monotonicity_with_policy,
 };
 pub use self::presence::RecordingPresence;
 pub(crate) use self::presence::{StrippedOffRecordTiming, strip_off_record_timing};
@@ -136,6 +144,74 @@ impl TimeSpan {
     }
 }
 
+/// The two independent limits on changes to a word's boundaries.
+/// A compound can receive its first and last edges from different requests.
+/// Only those actual contributors may supply the limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordRequestBounds {
+    Unbound,
+    Start(coordinates::FileMs),
+    End(RequestEndLimit),
+    Both {
+        start: coordinates::FileMs,
+        end: RequestEndLimit,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestEndLimit {
+    Nominal(coordinates::FileMs),
+    Decoded(coordinates::DecodedTerminalEnd),
+}
+
+impl RequestEndLimit {
+    const fn at(self) -> coordinates::FileMs {
+        match self {
+            Self::Nominal(at) => at,
+            Self::Decoded(end) => end.at(),
+        }
+    }
+
+    const fn clamp_bound(self) -> origin::ClampBound {
+        match self {
+            Self::Nominal(_) => origin::ClampBound::RequestEnd,
+            Self::Decoded(_) => origin::ClampBound::DecodedPcmEnd,
+        }
+    }
+}
+
+impl WordRequestBounds {
+    const fn from_limits(start: Option<coordinates::FileMs>, end: Option<RequestEndLimit>) -> Self {
+        match (start, end) {
+            (None, None) => Self::Unbound,
+            (Some(start), None) => Self::Start(start),
+            (None, Some(end)) => Self::End(end),
+            (Some(start), Some(end)) => Self::Both { start, end },
+        }
+    }
+
+    const fn start(self) -> Option<coordinates::FileMs> {
+        match self {
+            Self::Start(start) | Self::Both { start, .. } => Some(start),
+            Self::End(_) | Self::Unbound => None,
+        }
+    }
+
+    const fn end_limit(self) -> Option<RequestEndLimit> {
+        match self {
+            Self::End(end) | Self::Both { end, .. } => Some(end),
+            Self::Start(_) | Self::Unbound => None,
+        }
+    }
+
+    const fn decoded_end(self) -> Option<coordinates::DecodedTerminalEnd> {
+        match self.end_limit() {
+            Some(RequestEndLimit::Decoded(end)) => Some(end),
+            Some(RequestEndLimit::Nominal(_)) | None => None,
+        }
+    }
+}
+
 /// A word's timing, guaranteed to cover a positive extent.
 ///
 /// [`TimeSpan`] deliberately carries no invariant, because post-processing
@@ -166,9 +242,9 @@ impl TimeSpan {
 #[serde(try_from = "WordTimingWire", into = "WordTimingWire")]
 pub struct WordTiming {
     span: TimeSpan,
-    /// Ephemeral dispatch authority, rebound after cache admission. Persisted
-    /// timing alone cannot certify the context of the current request.
-    request_window: Option<coordinates::FaWindow>,
+    /// Producing limits. Derived cache rows keep the decoded end only; the
+    /// nominal request is rebound after the cache identity has been admitted.
+    request_bounds: WordRequestBounds,
     /// Optional score emitted by the alignment model for this word.
     ///
     /// This is deliberately not called a probability or accuracy confidence:
@@ -203,6 +279,8 @@ struct WordTimingWire {
     span: TimeSpan,
     #[serde(default)]
     model_score: Option<ModelAlignmentScore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decoded_terminal_end_ms: Option<coordinates::DecodedTerminalEnd>,
     start_origin: Origin,
     end_origin: Origin,
 }
@@ -212,27 +290,53 @@ impl From<WordTiming> for WordTimingWire {
         Self {
             span: timing.span,
             model_score: timing.model_score,
+            decoded_terminal_end_ms: timing.request_bounds.decoded_end(),
             start_origin: timing.start_origin,
             end_origin: timing.end_origin,
         }
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum StoredWordTimingError {
+    #[error(transparent)]
+    Extent(#[from] DegenerateWordTiming),
+    #[error("stored decoded terminal bound conflicts with word extent or provenance")]
+    InvalidDecodedTerminalBound,
+}
+
 impl TryFrom<WordTimingWire> for WordTiming {
-    type Error = DegenerateWordTiming;
+    type Error = StoredWordTimingError;
 
     fn try_from(wire: WordTimingWire) -> Result<Self, Self::Error> {
-        Self::new(
+        use origin::DecodedClampEvidence;
+        let decoded_end = match (
+            wire.decoded_terminal_end_ms,
+            wire.end_origin.decoded_pcm_end(),
+        ) {
+            (stored, DecodedClampEvidence::Absent) => stored,
+            (None, DecodedClampEvidence::End(legacy)) => Some(legacy),
+            (Some(stored), DecodedClampEvidence::End(legacy)) if stored == legacy => Some(stored),
+            (_, DecodedClampEvidence::End(_) | DecodedClampEvidence::Invalid) => {
+                return Err(StoredWordTimingError::InvalidDecodedTerminalBound);
+            }
+        };
+        if decoded_end.is_some_and(|end| end.at().get() < wire.span.end_ms) {
+            return Err(StoredWordTimingError::InvalidDecodedTerminalBound);
+        }
+        let mut timing = Self::new(
             wire.span.start_ms,
             wire.span.end_ms,
             wire.start_origin,
             wire.end_origin,
         )
-        .map(|timing| timing.with_model_score_option(wire.model_score))
         .ok_or(DegenerateWordTiming {
             start_ms: wire.span.start_ms,
             end_ms: wire.span.end_ms,
-        })
+        })?;
+        timing.request_bounds =
+            WordRequestBounds::from_limits(None, decoded_end.map(RequestEndLimit::Decoded));
+        Ok(timing.with_model_score_option(wire.model_score))
     }
 }
 
@@ -253,7 +357,7 @@ impl WordTiming {
     ) -> Option<Self> {
         (end_ms > start_ms).then_some(Self {
             span: TimeSpan::new(start_ms, end_ms),
-            request_window: None,
+            request_bounds: WordRequestBounds::Unbound,
             model_score: None,
             start_origin,
             end_origin,
@@ -267,7 +371,19 @@ impl WordTiming {
         if self.start_ms < window.audio_start().get() || self.end_ms > window.end().get() {
             return Err(self);
         }
-        self.request_window = Some(window);
+        let end = match self.request_bounds.decoded_end() {
+            None => RequestEndLimit::Nominal(window.end()),
+            Some(end) if end.at() > window.audio_start() && end.at() < window.end() => {
+                RequestEndLimit::Decoded(end)
+            }
+            Some(_) => {
+                return Err(self);
+            }
+        };
+        self.request_bounds = WordRequestBounds::Both {
+            start: window.audio_start(),
+            end,
+        };
         Ok(self)
     }
 
@@ -299,44 +415,6 @@ impl WordTiming {
     #[must_use]
     pub const fn end_origin(&self) -> &Origin {
         &self.end_origin
-    }
-
-    /// A timing read from a span already present in the transcript.
-    ///
-    /// Replaces the old `TryFrom<TimeSpan>`, which could turn any pair of
-    /// integers into a timing with no statement of where they came from. Naming
-    /// the route makes the provenance automatic: a span lifted off a `%wor`
-    /// tier is an observation, because a human or an earlier run put it there,
-    /// and it is not one this run measured.
-    pub fn from_transcript(span: TimeSpan) -> Result<Self, DegenerateWordTiming> {
-        Self::new(
-            span.start_ms,
-            span.end_ms,
-            Origin::TranscriptBullet,
-            Origin::TranscriptBullet,
-        )
-        .ok_or(DegenerateWordTiming {
-            start_ms: span.start_ms,
-            end_ms: span.end_ms,
-        })
-    }
-
-    /// A timing lifted from a lexically corroborated, complete `%wor` slot.
-    ///
-    /// Accepting the complete-state slot, rather than two raw integers, makes
-    /// this conversion infallible: Chatter has already proved that the
-    /// interval is present and positive and that it belongs to the matching
-    /// main-tier word.
-    #[must_use]
-    pub fn from_complete_wor_slot(slot: &CompleteWorTimingSlot<'_>) -> Self {
-        let interval = slot.timing();
-        Self {
-            span: TimeSpan::new(interval.start().get(), interval.end().get()),
-            request_window: None,
-            model_score: None,
-            start_origin: Origin::TranscriptBullet,
-            end_origin: Origin::TranscriptBullet,
-        }
     }
 }
 
@@ -493,24 +571,18 @@ pub struct DegenerateWordTiming {
     pub end_ms: u64,
 }
 
-/// Split a compound filler's cleaned text at underscores, or return the
-/// text as a single element. Only applies to `WordCategory::Filler` words;
-/// regular compounds are unchanged.
+/// The model tokens of one eligible CHAT word. A compound filler contributes
+/// each nonempty part. Other words contribute their cleaned text as one token.
 ///
 /// Both extraction and injection must agree on the split count, extraction
 /// sends N parts to FA, injection consumes N timings from the cursor. This
 /// shared helper is the single source of truth for the splitting rule.
-pub fn split_compound_filler(word: &talkbank_model::model::Word) -> Vec<String> {
-    use talkbank_model::model::WordCategory;
+pub(crate) fn model_word_parts(word: &Word) -> impl Iterator<Item = &str> {
     let text = word.cleaned_text();
-    if word.category == Some(WordCategory::Filler) && text.contains('_') {
-        text.split('_')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect()
-    } else {
-        vec![text.to_string()]
-    }
+    let compound = word.category() == Some(&WordCategory::Filler) && text.contains('_');
+    let unsplit = (!compound).then_some(text);
+    let split = compound.then(|| text.split('_').filter(|part| !part.is_empty()));
+    unsplit.into_iter().chain(split.into_iter().flatten())
 }
 
 /// A word extracted for forced alignment, with its position in the AST.
@@ -558,7 +630,7 @@ pub enum WordGapHealing {
     /// Extend a word to the next word's start when the gap between them is
     /// small and plausible, so words read as contiguous speech.
     ///
-    /// See `postprocess::postprocess_utterance_timings` for the plausibility
+    /// See `postprocess::ProjectedUtterance::finish` for the plausibility
     /// caps; the healing is bounded, not unconditional.
     #[serde(alias = "Heal")]
     Heal,
@@ -994,6 +1066,7 @@ pub(crate) fn overlaps_previous_utterance(utterance: &Utterance) -> bool {
 /// Remove existing %wor tier from an utterance (if any).
 pub fn remove_wor_tier(utterance: &mut Utterance) {
     utterance
+        .edit_tiers()
         .dependent_tiers
         .retain(|t| !matches!(t.tier, DependentTier::Wor(_)));
 }
@@ -1009,144 +1082,15 @@ pub fn remove_wor_tier(utterance: &mut Utterance) {
 /// slot. The position-preserving replace fixes that entire class of
 /// diff noise.
 ///
-/// `pub(crate)`, not `pub` (2026-09-01 review, item 2): this crate's ONLY
-/// production route to a `%wor` WRITE for a real alignment or refresh run is
-/// `orchestrate::FaApplied::then_enforce_monotonicity`, reached through
-/// `then_finalize` or called directly, always AFTER monotonicity has
-/// resolved same-speaker overlaps (see `WorPlan`). Every whole-file refresh
-/// helper in `orchestrate.rs` that has a PRODUCTION caller
-/// (`refresh_reusable_alignment`, `refresh_reusable_utterances`) is
-/// mechanical only and returns its touched utterances for a caller to fold
-/// into that SAME write phase; neither calls this function directly.
-///
-/// The remaining direct callers: unit tests of `%wor` GENERATION shape
-/// itself (`chat_ops/fa/tests/replaced_word_and_compound.rs`,
-/// `chat_ops/morphosyntax_ops/tests.rs`), which build a fixture and are not
-/// claiming anything about monotonicity ordering; and
-/// `orchestrate::refresh_existing_alignment_with_boundary_policy` (and its
-/// `refresh_existing_alignment` wrapper), which have NO production caller
-/// and exist only to build test fixtures with `%wor` written from
-/// refreshed-but-not-yet-resolved state, documented at their own
-/// definition.
-///
-/// Test-only since 2026-11-12: production writes `%wor` only through the
-/// write phase's `TimedWorTier`, which writes a tier only if it is timed.
+/// Test-only projection helper. Production refresh reports the affected
+/// utterances to `WorPlan`, which writes timed tiers after ordering resolves.
 #[cfg(test)]
 pub(crate) fn add_wor_tier(utterance: &mut Utterance) {
     let wor_tier = utterance.main.generate_wor_tier();
     batchalign_transform::inject::replace_or_add_tier(
-        &mut utterance.dependent_tiers,
+        &mut utterance.edit_tiers().dependent_tiers,
         DependentTier::Wor(wor_tier),
     );
-}
-
-/// Return `true` when every alignable FA word in the file already has reusable
-/// `%wor` timing.
-///
-/// This intentionally does **not** look at `main` tier `inline_bullet` alone.
-/// After a parse roundtrip, main-tier word timing may be represented as
-/// `InternalBullet` tokens, while `%wor` carries the durable first-class timing
-/// bullets. For the cheap rerun path we therefore verify that `%wor` fully and
-/// cleanly aligns back to the main tier.
-#[must_use]
-pub fn has_reusable_wor_timing(chat_file: &ChatFile) -> bool {
-    let mut saw_alignable_word = false;
-    let reusable = find_reusable_utterance_indices(chat_file);
-    let mut expected_reusable = 0usize;
-    let mut utt_idx = 0usize;
-
-    for line in &chat_file.lines {
-        let Line::Utterance(utterance) = line else {
-            continue;
-        };
-
-        // An utterance not in the recording owes no timing, so it is no
-        // reason to leave the fast path; neither is one with no word.
-        let owes_timing = match RecordingPresence::of(utterance) {
-            RecordingPresence::NotInRecording(_) => false,
-            RecordingPresence::InRecording => count_alignable_main_words(utterance) > 0,
-        };
-        if !owes_timing {
-            utt_idx += 1;
-            continue;
-        }
-        saw_alignable_word = true;
-        expected_reusable += 1;
-        if !reusable.contains(&utt_idx) {
-            return false;
-        }
-        utt_idx += 1;
-    }
-
-    saw_alignable_word && reusable.len() == expected_reusable
-}
-
-/// Find utterance indices that have reusable `%wor` timing.
-///
-/// Returns a set of utterance ordinal indices where
-/// [`has_reusable_wor_timing_for_utterance()`] succeeds. Used by the plain
-/// rerun path to selectively skip FA for utterances whose `%wor` is still
-/// clean after manual edits to other utterances.
-pub fn find_reusable_utterance_indices(chat_file: &ChatFile) -> std::collections::HashSet<usize> {
-    struct ReuseCandidate {
-        utt_idx: usize,
-        has_alignable_words: bool,
-        wor_span: Option<WordTiming>,
-        main_start_ms: Option<u64>,
-    }
-
-    let mut candidates = Vec::new();
-    let mut reusable = std::collections::HashSet::new();
-    let mut utt_idx = 0usize;
-    for line in &chat_file.lines {
-        let Line::Utterance(utterance) = line else {
-            continue;
-        };
-        let has_alignable_words = count_alignable_main_words(utterance) > 0;
-        candidates.push(ReuseCandidate {
-            utt_idx,
-            has_alignable_words,
-            wor_span: if has_alignable_words {
-                self::orchestrate::collect_wor_backed_span(utterance)
-            } else {
-                None
-            },
-            main_start_ms: utterance
-                .main
-                .content
-                .bullet
-                .as_ref()
-                .and_then(talkbank_model::BulletState::as_parsed)
-                .map(|bullet| bullet.timing.start_ms),
-        });
-        utt_idx += 1;
-    }
-
-    let mut next_timed_start = None;
-    let mut next_timed_start_after = vec![None; candidates.len()];
-    for i in (0..candidates.len()).rev() {
-        next_timed_start_after[i] = next_timed_start;
-        if let Some(start_ms) = candidates[i].main_start_ms {
-            next_timed_start = Some(start_ms);
-        }
-    }
-
-    for (i, candidate) in candidates.iter().enumerate() {
-        if !candidate.has_alignable_words {
-            continue;
-        }
-        let Some(ref span) = candidate.wor_span else {
-            continue;
-        };
-        if let Some(next_start_ms) = next_timed_start_after[i]
-            && span.end_ms > next_start_ms
-        {
-            continue;
-        }
-        reusable.insert(candidate.utt_idx);
-    }
-
-    reusable
 }
 
 /// Count Wor-alignable words in the main tier: the FA units extraction
@@ -1157,187 +1101,19 @@ pub(crate) fn count_alignable_main_words(utterance: &Utterance) -> usize {
     count
 }
 
-/// Update the utterance-level bullet from word timings.
-///
-/// The behavior depends on the bullet's provenance (`BulletSource`):
-///
-/// - **No pre-existing bullet**, sets bullet directly from the FA word span.
-///
-/// - **`BulletSource::Utr`**: overwrites with the FA word span. The UTR
-///   bullet was a provisional grouping hint; once FA has produced word
-///   timings the hint is discarded and the FA span is authoritative.
-///
-/// - **`BulletSource::Authoritative`**: usually unions the existing bullet
-///   with the FA word span when that preserves plausible leading/trailing
-///   coverage. On reruns with an existing `%wor` tier, a large lead before the
-///   first aligned word is only preserved when untimed leading filler coverage
-///   still remains. Otherwise it is treated as stale inherited timing and reset
-///   to the FA word start. Trailing coverage still never shrinks so gestures
-///   and similar non-alignable material are preserved.
-///
-/// When FA produces no word timings at all (all `None`), the existing bullet
-/// is left unchanged: the UTR hint is the only timing we have and must be
-/// preserved.
-///
-/// # Invariant
-///
-/// Every bullet written by this function has `BulletSource::Authoritative`,
-/// marking it as FA-derived (no longer a provisional UTR hint).
-pub fn update_utterance_bullet(utterance: &mut Utterance) {
-    update_utterance_bullet_with_boundary_policy(utterance, ExistingWorBoundaryPolicy::Preserve);
-}
-
-/// Update the utterance bullet under an explicit prior-boundary policy.
-///
-/// [`ExistingWorBoundaryPolicy::RebuildFromEvidence`] writes the exact hull of
-/// the admitted word evidence. This can shrink prior leading or trailing
-/// coverage, so callers must opt into it explicitly; the compatibility entry
-/// point [`update_utterance_bullet`] continues to preserve that coverage.
-pub fn update_utterance_bullet_with_boundary_policy(
-    utterance: &mut Utterance,
-    existing_wor_boundaries: ExistingWorBoundaryPolicy,
-) {
-    use talkbank_model::model::BulletSource;
-
-    const MAX_AUTHORITATIVE_START_LEAD_MS: u64 = 2_000;
-
-    let mut first_start: Option<u64> = None;
-    let mut last_end: Option<u64> = None;
-
-    let mut timings: Vec<Option<postprocess::PendingTiming>> = Vec::new();
-    postprocess::collect_word_timings(&utterance.main.content.content, &mut timings);
-    let has_fa_wor = utterance.wor_tier().is_some();
-    let has_untimed_leading_filler_coverage =
-        has_untimed_leading_filler_coverage(&utterance.main.content.content);
-
-    for span in timings.iter().flatten() {
-        if first_start.is_none_or(|s| span.start_ms < s) {
-            first_start = Some(span.start_ms);
-        }
-        if last_end.is_none_or(|e| span.end_ms > e) {
-            last_end = Some(span.end_ms);
-        }
-    }
-
-    if let (Some(word_start), Some(word_end)) = (first_start, last_end) {
-        let (final_start, final_end) = match (
-            existing_wor_boundaries,
-            utterance
-                .main
-                .content
-                .bullet
-                .as_ref()
-                .and_then(talkbank_model::BulletState::as_parsed),
-        ) {
-            // Research projection: prior boundaries are revisable output, not
-            // constraints on newly admitted evidence.
-            (ExistingWorBoundaryPolicy::RebuildFromEvidence, _) => (word_start, word_end),
-            // Provisional UTR hint: FA word span is authoritative, overwrite.
-            (_, Some(existing)) if existing.source == BulletSource::Utr => (word_start, word_end),
-            // Authoritative hand-linked/FA bullet: reruns with an existing %wor
-            // can preserve stale starts from a previous pass. If that lead is
-            // implausibly large and there is no untimed leading filler coverage
-            // left to preserve, snap the start back to the FA word span.
-            // Otherwise keep the old leading coverage.
-            (_, Some(existing)) => {
-                let start_lead_ms = word_start.saturating_sub(existing.timing.start_ms);
-                let final_start = if !has_fa_wor
-                    || has_untimed_leading_filler_coverage
-                    || start_lead_ms <= MAX_AUTHORITATIVE_START_LEAD_MS
-                {
-                    word_start.min(existing.timing.start_ms)
-                } else {
-                    word_start
-                };
-                (final_start, word_end.max(existing.timing.end_ms))
-            }
-            // No pre-existing bullet: set from word span.
-            (_, None) => (word_start, word_end),
-        };
-        // The resulting bullet is authoritative (FA-derived).
-        utterance.main.content.bullet =
-            Some(Bullet::new(talkbank_model::Location::Unlocated, final_start, final_end).into());
-    }
-    // If no word timings: leave existing bullet unchanged, UNLESS it is
-    // zero-duration (start >= end), which is an invalid timing that would
-    // produce E362. A zero-duration bullet from a previous buggy run must be
-    // cleared; no bullet is valid CHAT, an invalid bullet is not.
-    if let Some(existing) = utterance
-        .main
-        .content
-        .bullet
-        .as_ref()
-        .and_then(talkbank_model::BulletState::as_parsed)
-        && existing.timing.start_ms >= existing.timing.end_ms
-    {
-        utterance.main.content.bullet = None;
-    }
-}
-
-fn has_untimed_leading_filler_coverage(content: &[UtteranceContent]) -> bool {
-    let mut before_first_timed_word = true;
-    let mut has_untimed_leading_filler = false;
-
-    extraction::walk_wor_units(content, &mut |word| {
-        if !before_first_timed_word {
-            return;
-        }
-        if get_word_timing(word).is_some() {
-            before_first_timed_word = false;
-            return;
-        }
-        if word.category == Some(WordCategory::Filler) {
-            has_untimed_leading_filler = true;
-        }
-    });
-
-    has_untimed_leading_filler
-}
-
-/// Collect current main-tier word timings in the exact order FA uses for
-/// extraction and injection.
-///
-/// This is the stable timing surface for selective reuse: when an utterance has
-/// already been refreshed from `%wor`, the returned vector can be stitched
-/// directly into a preserved FA group without a worker roundtrip.
-#[must_use]
-pub fn collect_existing_fa_word_timings(utterance: &Utterance) -> Vec<Option<WordTiming>> {
-    let mut timings = Vec::new();
-    // The FA units extraction sends: a replaced word's unit is the original
-    // word, whose bullet injection writes (replacement words never get one).
+/// Detect positive working main-tier timing without materializing slots.
+pub(crate) fn has_existing_fa_word_timing(utterance: &Utterance) -> bool {
+    let mut has_timing = false;
     extraction::walk_wor_units(&utterance.main.content.content, &mut |word| {
-        timings.push(get_word_timing(word).and_then(|span| WordTiming::from_transcript(span).ok()));
+        has_timing =
+            has_timing || get_word_timing(word).is_some_and(|span| span.start_ms < span.end_ms);
     });
-    timings
+    has_timing
 }
 
 // ---------------------------------------------------------------------------
 // Helpers shared across submodules
 // ---------------------------------------------------------------------------
-
-/// The LINE index of the nth utterance, or `None` if there is no nth utterance.
-///
-/// `UtteranceIdx` counts only utterances; `LineIdx` counts every line, headers
-/// included. The two never coincide, because a CHAT file always opens with
-/// headers, so converting between them requires walking the file. That is why
-/// this is a function taking the file rather than a cast: a producer holding
-/// an ordinal cannot fabricate a line index without looking.
-pub(super) fn utterance_line_idx(
-    chat_file: &talkbank_model::model::ChatFile,
-    utt_idx: UtteranceIdx,
-) -> Option<batchalign_transform::decisions::LineIdx> {
-    use talkbank_model::model::Line;
-    let mut seen = 0;
-    for (line_idx, line) in chat_file.lines.as_slice().iter().enumerate() {
-        if matches!(line, Line::Utterance(_)) {
-            if seen == utt_idx.raw() {
-                return Some(batchalign_transform::decisions::LineIdx::new(line_idx));
-            }
-            seen += 1;
-        }
-    }
-    None
-}
 
 /// Every utterance with its LINE index and its utterance ordinal, in file order.
 ///
@@ -1347,7 +1123,7 @@ pub(super) fn utterances_indexed(
     chat_file: &ChatFile,
 ) -> impl Iterator<Item = (usize, UtteranceIdx, &Utterance)> {
     chat_file
-        .lines
+        .lines()
         .iter()
         .enumerate()
         .filter_map(|(line_idx, line)| match line {
@@ -1363,7 +1139,7 @@ pub(super) fn utterances_indexed_mut(
     chat_file: &mut ChatFile,
 ) -> impl Iterator<Item = (usize, UtteranceIdx, &mut Utterance)> {
     chat_file
-        .lines
+        .lines_mut()
         .as_mut_slice()
         .iter_mut()
         .enumerate()
@@ -1373,24 +1149,6 @@ pub(super) fn utterances_indexed_mut(
         })
         .enumerate()
         .map(|(ordinal, (line_idx, utterance))| (line_idx, UtteranceIdx::new(ordinal), utterance))
-}
-
-/// Get a mutable reference to the nth utterance in the file.
-pub(super) fn get_utterance_mut(
-    chat_file: &mut talkbank_model::model::ChatFile,
-    utt_idx: UtteranceIdx,
-) -> Option<&mut Utterance> {
-    use talkbank_model::model::Line;
-    let mut current = 0;
-    for line in &mut chat_file.lines {
-        if let Line::Utterance(utt) = line {
-            if current == utt_idx.raw() {
-                return Some(utt);
-            }
-            current += 1;
-        }
-    }
-    None
 }
 
 /// Get the inline timing from a word, if present.
@@ -1669,44 +1427,4 @@ pub fn cache_key(
         audio_identity.0
     );
     crate::chat_ops::CacheKey::from_content(&input)
-}
-
-#[cfg(test)]
-mod utterance_line_idx_tests {
-    use super::*;
-
-    /// The conversion must SKIP headers, which is the whole reason it exists.
-    ///
-    /// `orchestrate` previously stored an utterance ordinal in a field that
-    /// indexes lines. It compiled because both were `usize`, and the effect was
-    /// invisible: the decision either vanished or attached to the wrong
-    /// utterance. `LineIdx` now rejects the assignment, and this pins the
-    /// conversion that replaced it.
-    #[test]
-    fn converts_an_utterance_ordinal_to_a_line_index() {
-        let chat_text = "\
-@UTF8
-@Begin
-@Languages:\teng
-@Participants:\tCHI Target_Child
-@ID:\teng|test|CHI|2;0.0||||Target_Child|||
-*CHI:\thello .
-*CHI:\tworld .
-@End
-";
-        let parser = talkbank_parser::TreeSitterParser::new().expect("parser init");
-        let chat = parser.parse_chat_file(chat_text).expect_built();
-
-        // Five headers precede the first utterance, so the spaces differ.
-        assert_eq!(
-            utterance_line_idx(&chat, UtteranceIdx::new(0)).map(|l| l.raw()),
-            Some(5)
-        );
-        assert_eq!(
-            utterance_line_idx(&chat, UtteranceIdx::new(1)).map(|l| l.raw()),
-            Some(6)
-        );
-        // Past the end is None, not a fabricated index.
-        assert_eq!(utterance_line_idx(&chat, UtteranceIdx::new(2)), None);
-    }
 }

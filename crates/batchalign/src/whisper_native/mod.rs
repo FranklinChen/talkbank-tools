@@ -83,13 +83,34 @@ pub fn transcribe(
     lang: Option<LanguageCode3>,
     cfg: &WhisperNativeConfig,
 ) -> Result<WhisperChunkResultV2, WhisperNativeError> {
+    transcribe_observed(
+        audio_path,
+        lang,
+        cfg,
+        crate::transcribe::donor::AudioEvidencePolicy::Skip,
+    )
+    .map(|(result, _)| result)
+}
+
+pub(crate) fn transcribe_observed(
+    audio_path: &Path,
+    lang: Option<LanguageCode3>,
+    cfg: &WhisperNativeConfig,
+    policy: crate::transcribe::donor::AudioEvidencePolicy,
+) -> Result<
+    (
+        WhisperChunkResultV2,
+        Option<crate::transcribe::donor::PreparedPcmEvidence>,
+    ),
+    WhisperNativeError,
+> {
     #[cfg(feature = "whisper-rs-backend")]
     {
-        backend::transcribe_impl(audio_path, lang, cfg)
+        backend::transcribe_impl(audio_path, lang, cfg, policy)
     }
     #[cfg(not(feature = "whisper-rs-backend"))]
     {
-        let _ = (audio_path, lang, cfg);
+        let _ = (audio_path, lang, cfg, policy);
         Err(WhisperNativeError::FeatureDisabled)
     }
 }
