@@ -3,13 +3,15 @@
 use std::sync::{Arc, OnceLock};
 
 use talkbank_model::UtteranceIdx;
-use talkbank_model::alignment::helpers::{TierDomain, WordItemMut, walk_words_mut};
+use talkbank_model::alignment::helpers::{
+    TierDomain, WordItem, WordItemMut, walk_words, walk_words_mut,
+};
 use talkbank_model::alignment::{
-    WorRecordedInterval, WorSlotMembershipPolicy, WorTimingHull, WorTimingSequence,
-    assess_wor_timing_sequence,
+    CompleteWorTimings, WorRecordedInterval, WorSlotMembershipPolicy, WorTimingHull,
+    WorTimingSequence, assess_wor_timing_sequence,
 };
 use talkbank_model::model::dependent_tier::WorTier;
-use talkbank_model::model::{Bullet, ChatFile, DependentTier, Line, Utterance};
+use talkbank_model::model::{Bullet, ChatFile, DependentTier, Line, MainTier, Utterance};
 
 use super::grouping::SourceIdentity;
 use super::orchestrate::{corroborated_wor, strip_internal_bullet_tokens};
@@ -330,13 +332,52 @@ impl RefreshedWordSlots {
     }
 }
 
-/// Intervals for the canonical CHAT slots of one corroborated main tier.
-/// A compound filler owns one of these slots, regardless of how many model
-/// tokens a fresh FA request would use for the same word.
+/// Intervals for the canonical CHAT slots of one corroborated main tier,
+/// and the time `%wor` recorded for each of its untranscribed stretches.
+/// A compound filler owns one of the word slots, regardless of how many
+/// model tokens a fresh FA request would use for the same word.
 struct WorRefreshSlots {
     membership: WorSlotMembershipPolicy,
     intervals: Arc<[WorRecordedInterval]>,
+    stretches: MainStretchTimes,
     hull: WorTimingHull,
+}
+
+/// One entry per main-tier untranscribed stretch marker (`xxx`, `yyy`,
+/// `www`), in `%wor` walk order: the time its `%wor` slot recorded, or
+/// `None` when the slot was omitted or written without a bullet.
+///
+/// Chatter reports only the stretches whose slot the tier writes, so each
+/// is bound to its marker by identity, never by ordinal: an omitted marker
+/// never takes a neighbour's time.
+struct MainStretchTimes(Box<[Option<WorRecordedInterval>]>);
+
+impl MainStretchTimes {
+    /// Place each stretch `complete` bound on the main-tier marker it is.
+    ///
+    /// `complete` was derived from this very `main`, so every bound stretch
+    /// is one of its markers and is met in order. Should one not be, the
+    /// pairing is not trusted: `None` refuses reuse, and the utterance takes
+    /// the recording route like any other refused one.
+    fn bind(main: &MainTier, complete: &CompleteWorTimings<'_>) -> Option<Self> {
+        let membership = complete.membership_policy();
+        let mut bound = complete.untranscribed_stretches().iter().peekable();
+        let mut times = Vec::new();
+        walk_words(&main.content.content, Some(TierDomain::Wor), &mut |item| {
+            let word = match item {
+                WordItem::Word(word) => word,
+                WordItem::ReplacedWord(replaced) => &replaced.word,
+                WordItem::Separator(_) => return,
+            };
+            if membership.is_untranscribed_stretch(word) {
+                // Identity, not spelling: two `xxx` on one tier are
+                // different markers.
+                let placed = bound.next_if(|stretch| std::ptr::eq(stretch.main_word(), word));
+                times.push(placed.and_then(|stretch| stretch.interval()));
+            }
+        });
+        bound.peek().is_none().then(|| Self(times.into()))
+    }
 }
 
 impl WorRefreshSlots {
@@ -351,8 +392,21 @@ impl WorRefreshSlots {
         RefreshedWordSlots(Arc::clone(&self.intervals))
     }
 
-    fn write_to(&self, main: &mut talkbank_model::model::MainTier) {
-        let mut intervals = self.intervals.iter().copied();
+    /// Write every admitted time onto the main tier it was admitted from:
+    /// each word slot's interval, and each untranscribed stretch's time
+    /// (or its absence) on the marker itself, where `generate_wor_tier`
+    /// reads it. Both sequences were derived from this main tier, so the
+    /// walk meets exactly as many slots and markers as they hold.
+    fn write_to(&self, main: &mut MainTier) {
+        // Named in full so a field added to the slots cannot go unwritten.
+        let Self {
+            membership,
+            intervals,
+            stretches: MainStretchTimes(stretches),
+            hull: _,
+        } = self;
+        let mut intervals = intervals.iter().copied();
+        let mut stretches = stretches.iter().copied();
         walk_words_mut(
             main.content.content.as_mut_slice(),
             Some(TierDomain::Wor),
@@ -362,18 +416,25 @@ impl WorRefreshSlots {
                     WordItemMut::ReplacedWord(replaced) => &mut replaced.word,
                     WordItemMut::Separator(_) => return,
                 };
-                if self.membership.admits(word)
+                if membership.admits(word)
                     && let Some(timing) = intervals.next()
                 {
-                    word.inline_bullet = Some(Bullet::new(
-                        talkbank_model::Location::Unlocated,
-                        timing.start().get(),
-                        timing.end().get(),
-                    ));
+                    word.inline_bullet = Some(recorded_bullet(timing));
+                } else if membership.is_untranscribed_stretch(word) {
+                    word.inline_bullet = stretches.next().flatten().map(recorded_bullet);
                 }
             },
         );
     }
+}
+
+/// The unlocated bullet that writes one admitted `%wor` interval back.
+fn recorded_bullet(timing: WorRecordedInterval) -> Bullet {
+    Bullet::new(
+        talkbank_model::Location::Unlocated,
+        timing.start().get(),
+        timing.end().get(),
+    )
 }
 
 fn collect_wor_backed_timings(utterance: &Utterance) -> Option<WorRefreshSlots> {
@@ -406,6 +467,7 @@ fn admit_wor_backed_timings(utterance: &Utterance, wor: &WorTier) -> Option<WorR
     Some(WorRefreshSlots {
         membership: complete.membership_policy(),
         intervals: slots.iter().map(|slot| slot.timing()).collect(),
+        stretches: MainStretchTimes::bind(&utterance.main, &complete)?,
         hull,
     })
 }

@@ -476,9 +476,19 @@ durable first-class timing bullets. The server therefore:
 1. verifies that every alignable main-tier word has a clean main↔`%wor`
    positional mapping,
 2. verifies that every mapped `%wor` word has a timing bullet,
-3. copies those timings back onto main-tier words,
+3. copies those timings back onto main-tier words, and the time `%wor`
+   records for an untranscribed stretch (`xxx`, `yyy`, `www`) onto that
+   main-tier marker,
 4. removes parsed `InternalBullet` tokens, and
 5. refreshes utterance bullets and optionally regenerates `%wor`.
+
+A stretch is not a word slot and is never aligned, but a `%wor` may write
+its optional slot with a time (`one 0_100 xxx 100_200 two 250_300 .`).
+Chatter binds each written marker to the main-tier marker it is, and
+`generate_wor_tier` writes a stretch's slot only when that main-tier marker
+carries a time, so step 3 places each bound stretch's time on its own
+marker, matched by identity rather than by count. The regenerated `%wor` keeps every timed stretch where it was; a stretch whose
+slot was omitted or written without a time stays untimed and is not written.
 
 If that verifier succeeds, `align` retains the source and admitted slots as
 one refresh capability. It skips audio resolution and applies those same

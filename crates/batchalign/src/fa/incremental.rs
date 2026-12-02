@@ -835,7 +835,8 @@ mod tests {
                         .as_ref()
                         .map(|b| (b.timing.start_ms, b.timing.end_ms)),
                 ),
-                // An untranscribed stretch is not a word: no slot, no time.
+                // An untranscribed stretch is not a word, so its time (if
+                // any) is not among the word timings.
                 talkbank_model::model::dependent_tier::WorItem::Untranscribed(_)
                 | talkbank_model::model::dependent_tier::WorItem::Separator { .. } => None,
             })

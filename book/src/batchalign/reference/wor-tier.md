@@ -143,6 +143,20 @@ Untranscribed placeholders (`xxx`, `yyy`, `www`) are similarly excluded from
          (xxx excluded, no phoneme sequence regardless of replacement)
 ```
 
+An untranscribed placeholder is never a word slot and is never offered to
+the aligner, but a `%wor` may carry the optional slot of that stretch with
+the time recorded for it:
+
+```text
+*CHI:    one xxx two .
+%wor:    one 0_100 xxx 100_200 two 250_300 .
+```
+
+`align` never measures such a time, but when it refreshes a transcript that
+already has one it keeps it at that marker (see
+[forced alignment](forced-alignment.md)). A placeholder with no time gets no
+slot in the regenerated tier.
+
 ### Omission with replacement
 
 If an omission (`0word`) has a replacement, the omission is still excluded

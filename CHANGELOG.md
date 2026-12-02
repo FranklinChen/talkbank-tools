@@ -5,6 +5,17 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- `align` no longer drops the time a `%wor` gives an untranscribed stretch
+  when it refreshes a transcript that already has `%wor`. A timed `xxx`,
+  `yyy` or `www` (`one 0_100 xxx 100_200 two 250_300 .`) used to vanish from
+  the regenerated `%wor`, leaving `one 0_100 two 250_300 .`; it is now kept
+  at its own marker, with its interval unchanged. Words keep their intervals
+  as before, and a stretch the `%wor` did not time is still not written.
+  On a refreshed utterance the stretch time counts toward the utterance's
+  timing extent, so overlap resolution can cut it like a word time. An
+  utterance that is aligned from the recording instead of refreshed still
+  gets no stretch time, as before.
+
 - English numbers that ASR post-processing writes out now spell a tens
   and units compound (21 to 99) as two words, cardinal and ordinal alike:
   `24` becomes `twenty four` and `21st` becomes `twenty first`, where they

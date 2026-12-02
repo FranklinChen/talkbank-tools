@@ -1627,6 +1627,59 @@ mod tests {
         );
     }
 
+    /// The refresh route keeps the time `%wor` records for an untranscribed
+    /// stretch. Each stretch's time is written back on the main-tier marker
+    /// it was bound to, so the regenerated tier carries it at that marker:
+    /// the middle `xxx` of three keeps its interval while the omitted outer
+    /// two stay omitted, a timed `yyy` keeps its interval, and a `www`
+    /// written without a bullet stays untimed.
+    /// Guards: A refreshed `%wor` keeps each timed `xxx` and `yyy` at its own
+    ///   marker, leaves untimed stretches untimed and leaves every word
+    ///   interval, both main tiers and both utterance bullets unchanged.
+    /// Kind: transcript
+    /// Not a type: `MainStretchTimes` carries each bound stretch to its
+    ///   marker and the writer cannot skip the field, but that the written
+    ///   tier places the time at the right one of three `xxx` depends on
+    ///   Chatter's placement of a partly supplied run and on
+    ///   `generate_wor_tier` reading the marker's bullet, which only the
+    ///   bytes the refresh route writes show.
+    /// State: Authored CHAT, validated by Chatter and CLAN CHECK, through the
+    ///   production refresh route and its CHAT writer, with no recording.
+    /// Concurrency: The test owns its source and its output; no audio,
+    ///   worker or cache is involved.
+    #[test]
+    fn the_refresh_route_keeps_the_time_wor_records_for_an_untranscribed_stretch() {
+        const STRETCHES: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
+@Participants:\tCHI Target_Child\n\
+@ID:\teng|test|CHI|||||Target_Child|||\n\
+@Media:\tsample, audio\n\
+*CHI:\txxx one xxx two xxx . \u{15}0_500\u{15}\n\
+%wor:\tone \u{15}100_200\u{15} xxx \u{15}200_300\u{15} two \u{15}300_400\u{15} .\n\
+*CHI:\tthree yyy four www . \u{15}600_1000\u{15}\n\
+%wor:\tthree \u{15}600_700\u{15} yyy \u{15}700_800\u{15} four \u{15}800_900\u{15} www .\n\
+@End\n";
+        let params = refresh_params();
+        let complete = complete_wor(STRETCHES, &params);
+
+        let (output, _) = refresh_from_complete_wor(
+            complete,
+            &params,
+            crate::chat_ops::fa::BoundaryEvidencePolicy::Retain,
+        )
+        .expect("a complete %wor file is refreshed")
+        .into_document_and_timeline();
+        assert!(output.shortfalls.is_empty(), "{:?}", output.shortfalls);
+        let text = output.document.as_str();
+        for line in [
+            "*CHI:\txxx one xxx two xxx . \u{15}0_500\u{15}\n",
+            "%wor:\tone \u{15}100_200\u{15} xxx \u{15}200_300\u{15} two \u{15}300_400\u{15} .\n",
+            "*CHI:\tthree yyy four www . \u{15}600_1000\u{15}\n",
+            "%wor:\tthree \u{15}600_700\u{15} yyy \u{15}700_800\u{15} four \u{15}800_900\u{15} .\n",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in:\n{text}");
+        }
+    }
+
     /// Run the real FA entry point on `source` against a real 300 s
     /// recording, with a pool that has no workers: every case using it is
     /// decided without inference. Unsupported untimed utterances have no

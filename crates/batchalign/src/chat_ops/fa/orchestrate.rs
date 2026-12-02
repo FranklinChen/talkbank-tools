@@ -139,8 +139,11 @@ impl WorPlan {
 }
 
 /// A `%wor` tier generated from the utterance's CURRENT main tier, proved
-/// by its own words to carry at least one timing bullet: the only thing the
-/// write phase writes. The proof is the tier itself, not a look at the
+/// by its own items to carry at least one timing bullet: the only thing the
+/// write phase writes. The bullet may be a word's or the time of an
+/// untranscribed stretch that refresh kept on its marker; a stretch's time
+/// is recorded timing, so a tier holding only that is still written, and
+/// its untimed words are reported by the completion account. The proof is the tier itself, not a look at the
 /// utterance, because the writer builds `%wor` from the main tier alone: a
 /// check that also read the old `%wor` let an utterance whose main tier
 /// forced alignment left untimed pass on its previous `%wor` timing, which
@@ -1110,14 +1113,8 @@ pub(super) fn furthest_word_timing_end(utterance: &Utterance) -> Option<u64> {
     let wor_end = utterance.wor_tier().and_then(|wor| {
         wor.items
             .iter()
-            .filter_map(|item| match item {
-                WorItem::Word(word) => word
-                    .inline_bullet
-                    .as_ref()
-                    .map(|bullet| bullet.timing.end_ms),
-                // An untranscribed stretch is not a word and carries no time.
-                WorItem::Untranscribed(_) | WorItem::Separator { .. } => None,
-            })
+            .filter_map(recorded_wor_item_bullet)
+            .map(|bullet| bullet.timing.end_ms)
             .max()
     });
 
@@ -1149,18 +1146,29 @@ pub(super) fn earliest_word_timing_start(utterance: &Utterance) -> Option<u64> {
     let wor_start = utterance.wor_tier().and_then(|wor| {
         wor.items
             .iter()
-            .filter_map(|item| match item {
-                WorItem::Word(word) => word
-                    .inline_bullet
-                    .as_ref()
-                    .map(|bullet| bullet.timing.start_ms),
-                // An untranscribed stretch is not a word and carries no time.
-                WorItem::Untranscribed(_) | WorItem::Separator { .. } => None,
-            })
+            .filter_map(recorded_wor_item_bullet)
+            .map(|bullet| bullet.timing.start_ms)
             .min()
     });
 
     main_start.into_iter().chain(wor_start).min()
+}
+
+/// The word time a `%wor` item records, for the `%wor` half of the extents
+/// above.
+///
+/// An untranscribed stretch (`xxx`, `yyy`, `www`) does record a time, the
+/// time of that stretch, but it is not read here. Refresh writes it onto
+/// the main-tier marker, where the main-tier walk already counts it and
+/// where a clamp or strip can cut it. On `%wor` itself neither can reach
+/// it (`WorTier::rewrite_words` and `WorTier::words` visit words only), so
+/// counting it here would ask for an overlap resolution nothing can carry
+/// out. A separator is never timed.
+fn recorded_wor_item_bullet(item: &WorItem) -> Option<&Bullet> {
+    match item {
+        WorItem::Word(word) => word.inline_bullet.as_ref(),
+        WorItem::Untranscribed(_) | WorItem::Separator { .. } => None,
+    }
 }
 
 /// The `%wor` tier, mutable, if `utterance` has one.
@@ -1251,7 +1259,9 @@ pub struct TrimmedWordTiming {
 /// keeps a separately-incremented count that could drift from the list it is
 /// supposedly counting (shape D). Each record carries its tier, which the
 /// `%wor` write phase reads to learn whether the MAIN tier changed (it
-/// regenerates `%wor` from the main tier).
+/// regenerates `%wor` from the main tier). The main-tier walk visits every
+/// leaf, so a timed untranscribed stretch marker (a time refresh kept from
+/// `%wor`) is cut and recorded here like a word, at its leaf position.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ClampedWordCounts {
     /// Words cut to a shorter positive extent, with what they lost. One
