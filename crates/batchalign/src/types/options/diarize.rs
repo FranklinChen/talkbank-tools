@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use talkbank_model::SpeakerCode;
-use talkbank_model::validation::{Validate, ValidationContext};
+use talkbank_model::validation::MainTierSpeaker;
 
 /// Syntactically checked anonymous tracks mapped to CHAT participant codes.
 ///
@@ -43,15 +43,17 @@ impl FromStr for SpeakerTrackMapping {
                 .ok_or_else(|| {
                     SpeakerTrackMappingRefusal(format!("noncanonical track {track:?}"))
                 })?;
-            let target = SpeakerCode::new(target);
-            let errors = talkbank_model::ErrorCollector::new();
-            target.validate(&ValidationContext::default(), &errors);
-            if !errors.into_vec().is_empty() {
-                return Err(SpeakerTrackMappingRefusal(format!(
-                    "invalid participant code {:?}",
-                    target.as_str()
-                )));
-            }
+            // The participant becomes a main tier's speaker, so it must pass
+            // both of Chatter's steps: the character rule and the main-tier
+            // length limit.
+            let target = MainTierSpeaker::admit(SpeakerCode::new(target))
+                .map_err(|refusal| {
+                    SpeakerTrackMappingRefusal(format!(
+                        "invalid participant code {target:?}: {refusal}"
+                    ))
+                })?
+                .as_code()
+                .clone();
             if entries.insert(index, target).is_some() {
                 return Err(SpeakerTrackMappingRefusal(format!(
                     "duplicate track {track}"
@@ -142,6 +144,16 @@ mod tests {
         assert!("PAR0=CHI,PAR1=CHI".parse::<SpeakerTrackMapping>().is_ok());
     }
 
+    /// Guards: a track mapping from the CLI or the job wire is refused when it
+    ///   is malformed, duplicates a track, or names a participant that cannot
+    ///   stand as a main tier's speaker (a reserved character, or longer than
+    ///   CLAN's eight-character tier name).
+    /// Kind: boundary
+    /// Not a type: these are external strings; the admission into
+    ///   `SpeakerTrackMapping` (and Chatter's `MainTierSpeaker`) is the type,
+    ///   and this checks that both entry points reach it.
+    /// State: none; literal strings and JSON values in memory.
+    /// Concurrency: none.
     #[test]
     fn malformed_or_duplicate_mapping_is_refused_on_both_boundaries() {
         for value in [
@@ -154,7 +166,7 @@ mod tests {
             "PAR0=CHI,PAR0=MOT",
             "PAR0=Ä",
             "PAR0=CH:I",
-            "PAR0=CHILDREN",
+            "PAR0=CHILDREN2",
         ] {
             assert!(
                 value.parse::<SpeakerTrackMapping>().is_err(),

@@ -3986,7 +3986,6 @@ crates/batchalign/src/types/engines.rs::whisper_hub_is_not_rust_owned	d596bbbae7
 crates/batchalign/src/types/engines.rs::whisper_hub_wire_roundtrip	4e2009e0dc1e708a
 crates/batchalign/src/types/engines.rs::whisper_rs_is_rust_owned_but_not_revai	2732e472a62da7bf
 crates/batchalign/src/types/engines.rs::whisper_rs_wire_roundtrip	bb9020bdbed242ad
-crates/batchalign/src/types/options/diarize.rs::malformed_or_duplicate_mapping_is_refused_on_both_boundaries	47d9523d648219de
 crates/batchalign/src/types/options/diarize.rs::mapping_has_one_checked_cli_and_wire_constructor	7c76fb18a37a1c31
 crates/batchalign/src/types/options/legacy.rs::a_stored_align_job_asking_for_the_merge_loads_without_it	36b76201c57fa6b4
 crates/batchalign/src/types/options/legacy.rs::every_retired_command_reads_a_stored_value	e1ad2b12bff4e674
