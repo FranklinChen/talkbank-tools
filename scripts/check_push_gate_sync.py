@@ -23,6 +23,8 @@ REPO = Path(__file__).resolve().parents[1]
 GATE = REPO / "scripts" / "gate.sh"
 MAKEFILE = REPO / "Makefile"
 WORKFLOWS = REPO / ".github" / "workflows"
+#: The make target that runs CI's Clippy for CI's own target (x86_64 Linux).
+CROSS_LINT = "lint-cross-linux"
 
 
 @dataclass(frozen=True)
@@ -524,6 +526,19 @@ def main() -> int:
         print(
             "\nAdd it to scripts/gate.sh, or add it to EXEMPT in this file "
             "WITH a reason.",
+            file=sys.stderr,
+        )
+        return 1
+
+    # The platform dimension, which target names alone cannot show: CI lints
+    # on x86_64 Linux and the gate runs on a developer machine. Type sizes
+    # differ by target, so a host-only lint passed two pushes on 2026-12-02
+    # that CI rejected (clippy::large_futures, 16,416 bytes on Linux). Any
+    # gate that reaches `lint` must also reach the Linux cross-lint.
+    if "lint" in hook_targets and CROSS_LINT not in hook_targets:
+        print(
+            f"local gate lints only the host platform: CI lints on x86_64 "
+            f"Linux, so scripts/gate.sh must run 'make {CROSS_LINT}' too",
             file=sys.stderr,
         )
         return 1

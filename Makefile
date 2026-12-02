@@ -1,4 +1,4 @@
-.PHONY: gate gate-receipts-test help hooks-check lint fmt-check lint-shell lint-actionlint test test-affected batchalign-check batchalign-test-rust batchalign-test-integration batchalign-test-worker-integration batchalign-test-ml-golden batchalign-test-python-golden batchalign-build-pyo3 batchalign-build-wheel batchalign-build-ci-wheel batchalign-python-prepare batchalign-test-python batchalign-typecheck-python batchalign-typecheck-python-source batchalign-stubtest batchalign-ci-python batchalign-runtime-check batchalign-dashboard-api-check batchalign-dashboard-schema-check batchalign-dashboard-build batchalign-dashboard-e2e batchalign-dashboard-e2e-real batchalign-server-smoke batchalign-ci-rust build clean check check-affected lint-affected verify book-check book book-serve smoke ci-local ci-full install-hooks _batchalign-test-python _batchalign-typecheck-python audit-status audit-streak audit-scan audit-flag-staleness audit-prose-references
+.PHONY: gate gate-receipts-test help hooks-check lint lint-cross-linux fmt-check lint-shell lint-actionlint test test-affected batchalign-check batchalign-test-rust batchalign-test-integration batchalign-test-worker-integration batchalign-test-ml-golden batchalign-test-python-golden batchalign-build-pyo3 batchalign-build-wheel batchalign-build-ci-wheel batchalign-python-prepare batchalign-test-python batchalign-typecheck-python batchalign-typecheck-python-source batchalign-stubtest batchalign-ci-python batchalign-runtime-check batchalign-dashboard-api-check batchalign-dashboard-schema-check batchalign-dashboard-build batchalign-dashboard-e2e batchalign-dashboard-e2e-real batchalign-server-smoke batchalign-ci-rust build clean check check-affected lint-affected verify book-check book book-serve smoke ci-local ci-full install-hooks _batchalign-test-python _batchalign-typecheck-python audit-status audit-streak audit-scan audit-flag-staleness audit-prose-references
 
 help:
 	@echo "talkbank-tools task index (batchalign3 workspace)"
@@ -407,6 +407,21 @@ lint-shell:
 lint-actionlint:
 	actionlint
 
+# The crates and lint flags CI's Clippy gate uses, defined once so the host
+# lint (`lint`) and the Linux cross-lint (`lint-cross-linux`) cannot disagree.
+CLIPPY_CRATES := -p batchalign-types -p batchalign-core -p batchalign-fa-core \
+	-p batchalign -p batchalign-transform -p batchalign-pyo3
+CLIPPY_FLAGS := -D warnings \
+	-W clippy::large_futures -W clippy::large_stack_frames \
+	-W clippy::large_stack_arrays -W clippy::large_types_passed_by_value
+
+# CI lints on x86_64 Linux; the local gate runs on another platform. Type
+# sizes differ by target, so a lint near its threshold (large_futures at
+# 16,384 bytes) can pass here and fail CI: two pushes on 2026-12-02 went red
+# exactly that way. This runs CI's Clippy for CI's target from any host.
+lint-cross-linux:
+	bash scripts/cross-lint.sh $(CLIPPY_CRATES) --all-targets -- $(CLIPPY_FLAGS)
+
 lint:
 	@echo "==> rustfmt"
 	@# Safe to run from here even though CI invokes `lint` via
@@ -424,11 +439,7 @@ lint:
 	@# GTK/glib system libraries the CI runner does not have. A `--workspace`
 	@# clippy therefore passed locally and failed CI with a `glib-sys` build
 	@# error, which is why every other CI-gated target here enumerates crates.
-	cargo clippy -p batchalign-types -p batchalign-core -p batchalign-fa-core \
-		-p batchalign -p batchalign-transform -p batchalign-pyo3 \
-		--all-targets -- -D warnings \
-		-W clippy::large_futures -W clippy::large_stack_frames \
-		-W clippy::large_stack_arrays -W clippy::large_types_passed_by_value
+	cargo clippy $(CLIPPY_CRATES) --all-targets -- $(CLIPPY_FLAGS)
 	@echo "==> push gate covers CI"
 	@# Static check that scripts/gate.sh runs what the workflow runs. The
 	@# hook drifted into a weaker subset and reported success for three pushes

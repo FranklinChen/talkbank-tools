@@ -11,6 +11,9 @@ make lint-actionlint
 make test-rubric
 make gate-receipts-test
 make batchalign-ci-rust
+# CI lints on x86_64 Linux; this host is not that platform, so run CI's Clippy
+# for CI's target too (type sizes differ by target; see scripts/cross-lint.sh).
+make lint-cross-linux
 make batchalign-lint-python-source
 make batchalign-typecheck-python-source
 make batchalign-dev-workflow-test

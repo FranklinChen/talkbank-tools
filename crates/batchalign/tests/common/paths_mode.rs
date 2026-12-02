@@ -180,7 +180,12 @@ pub async fn submit_paths_and_complete_direct_with_speakers(
         before_paths: vec![],
     };
 
-    let (info, detail) = session.run_submission(submission).await;
+    // Boxed once here, where the large submission future is born, so the
+    // paths-mode wrappers stay small. Its size differs by target (CI's x86_64
+    // Linux measured 16,416 bytes against Clippy's 16,384-byte `large_futures`
+    // limit while arm64 macOS stayed under it), so it is boxed rather than left
+    // at the threshold.
+    let (info, detail) = Box::pin(session.run_submission(submission)).await;
 
     if info.status != JobStatus::Completed {
         eprintln!(
@@ -270,7 +275,12 @@ pub async fn submit_paths_with_before_and_complete_direct(
             .collect(),
     };
 
-    let (info, detail) = session.run_submission(submission).await;
+    // Boxed once here, where the large submission future is born, so the
+    // paths-mode wrappers stay small. Its size differs by target (CI's x86_64
+    // Linux measured 16,416 bytes against Clippy's 16,384-byte `large_futures`
+    // limit while arm64 macOS stayed under it), so it is boxed rather than left
+    // at the threshold.
+    let (info, detail) = Box::pin(session.run_submission(submission)).await;
 
     if info.status != JobStatus::Completed {
         eprintln!(
