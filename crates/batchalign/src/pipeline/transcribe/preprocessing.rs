@@ -27,7 +27,7 @@ pub(super) async fn stage_asr_postprocess<'a, P: TranscribePlan>(
 
     let resolved_lang = ctx.state.language.clone();
     let PostprocessedSpeech {
-        mut utterances,
+        utterances,
         speaker_assignments,
         word_segmenter,
         abbreviations,
@@ -37,20 +37,29 @@ pub(super) async fn stage_asr_postprocess<'a, P: TranscribePlan>(
     // this the emptiness travelled on to CHAT assembly unremarked. An
     // utterance that kept only the record of its dropped tokens is not a
     // kept utterance either: it has no words to write.
-    if utterances
-        .iter()
-        .all(|utterance| utterance.words.is_empty())
-    {
-        return Err(ServerError::EmptyTranscription(
-            EmptyTranscription::Postprocess,
-        ));
-    }
+    //
+    // This is the one refusal of an empty recognition: the nonempty list it
+    // makes is what naming and CHAT assembly take, so neither checks again.
+    let mut utterances = match talkbank_model::model::NonEmptyVec::try_from(utterances) {
+        Ok(utterances)
+            if utterances
+                .iter()
+                .any(|utterance| !utterance.words.is_empty()) =>
+        {
+            utterances
+        }
+        Ok(_) | Err(_) => {
+            return Err(ServerError::EmptyTranscription(
+                EmptyTranscription::Postprocess,
+            ));
+        }
+    };
     // The recognizer's window seams it settled by rule go on the utterance
     // that keeps each copy, now that the utterances exist. Retokenization
     // rewrites words but keeps their timing, which is what the record is
     // placed by; see `asr_postprocess::seam`. Refused only with no utterance
     // at all, which the emptiness check above has already excluded.
-    crate::transcribe::place_response_seams(&mut utterances, &ctx.state.response)
+    crate::transcribe::place_response_seams(utterances.as_mut_slice(), &ctx.state.response)
         .map_err(|unplaced| ServerError::Validation(unplaced.to_string()))?;
     info!(
         num_utterances = utterances.len(),
@@ -563,10 +572,12 @@ mod prechat_segmentation_tests {
             .expect("the prediction is the chunk's");
             let mut utterances = asr_postprocess::utterances_from_segmented_chunks(pieces);
             asr_postprocess::finalize_utterances(&mut utterances, "eng");
-            let transcript =
-                batchalign_transform::build_chat::NamedAsrUtterances::numbered(&utterances)
-                    .into_transcript(&["eng".to_owned()], None, false)
-                    .expect("transcript");
+            let transcript = batchalign_transform::build_chat::NamedAsrUtterances::numbered(
+                &talkbank_model::model::NonEmptyVec::try_from(utterances.clone())
+                    .expect("fixture has utterances"),
+            )
+            .into_transcript(&["eng".to_owned()], None, false)
+            .expect("transcript");
             let built = batchalign_transform::build_chat::build_chat(transcript.description)
                 .expect("CHAT builds")
                 .into_file();
@@ -675,7 +686,8 @@ mod abbreviation_tests {
     fn transcript(chunks: Vec<PreparedMonologueChunk>) -> ProducedOutput {
         let utterances = punctuation_utterances(chunks, "eng", None);
         let description = batchalign_transform::build_chat::transcript_from_asr_utterances(
-            &utterances,
+            &talkbank_model::model::NonEmptyVec::try_from(utterances.clone())
+                .expect("fixture has utterances"),
             &["PAR".to_string()],
             &["eng".to_string()],
             Some(talkbank_model::model::MediaFilename::parse("clip").expect("fixture media name")),

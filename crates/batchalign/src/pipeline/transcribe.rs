@@ -79,7 +79,9 @@ impl Recognized {
 
 struct Postprocessed {
     asr: Recognized,
-    utterances: Vec<Utterance>,
+    /// Nonempty, and at least one utterance has words: post-processing
+    /// refuses anything less as an empty transcription.
+    utterances: talkbank_model::model::NonEmptyVec<Utterance>,
     speaker_assignments: SpeakerAssignmentOutcome,
     /// The segmenter that changed the words, for the provenance stamp:
     /// `None` when the language has none or nothing was segmented.

@@ -50,10 +50,6 @@ use utterances::build_utterance_lines;
 /// carried a typed error since v0.9.0; this is the same shape.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildChatError {
-    /// CHAT requires at least one participant.
-    #[error("at least one participant is required")]
-    NoParticipants,
-
     /// The tree-sitter parser could not be created.
     #[error("failed to create parser: {0}")]
     ParserInit(String),
@@ -84,25 +80,14 @@ pub enum BuildChatError {
         message: String,
     },
 
-    /// The description carried no utterances at all.
-    ///
-    /// A CHAT document of headers and nothing else is not a transcript of
-    /// anything, and it is indistinguishable from a transcript of a silent
-    /// recording. Whatever produced no utterances has to say so; assembling
-    /// the empty sequence into a plausible-looking file is how a run that
-    /// recognized nothing was delivered as a success.
-    #[error("a transcript needs at least one utterance, and this description carried none")]
-    NoUtterances,
-
     /// Every described utterance reduced to no CHAT content.
     ///
-    /// Distinct from [`NoUtterances`] because the emptiness was produced
-    /// HERE rather than upstream: words arrived and none of them was content.
+    /// Distinct from an empty ASR population (refused at the bridge, where
+    /// the description is made) because the emptiness was produced HERE:
+    /// words arrived and none of them was content.
     /// The shape that does this is a transcript whose every token is a
     /// terminator or a separator, which is what a Cantonese engine returns
     /// when it recognizes only punctuation.
-    ///
-    /// [`NoUtterances`]: BuildChatError::NoUtterances
     #[error(
         "none of the {described} described utterance(s) produced any CHAT content: \
          every one held only terminators, separators or empty text"
@@ -212,18 +197,10 @@ pub struct SynthesizedEnd {
 /// re-checked.
 pub fn build_chat(desc: TranscriptDescription) -> Result<BuiltChat, BuildChatError> {
     let desc = &desc;
-    // An empty transcript before participants: a description with no
-    // utterance also names no speaker (the ASR bridge lists only speakers it
-    // observed), and "no participants" would hide what produced nothing.
-    // The languages were parsed where the description was built.
+    // The languages were parsed, and the participants and utterances
+    // admitted as nonempty, where the description was built.
     let parser = talkbank_parser::TreeSitterParser::new()
         .map_err(|e| BuildChatError::ParserInit(e.to_string()))?;
-    if desc.utterances.is_empty() {
-        return Err(BuildChatError::NoUtterances);
-    }
-    if desc.participants.is_empty() {
-        return Err(BuildChatError::NoParticipants);
-    }
     let mut lines = build_header_lines(desc)?;
     let utterances::BuiltUtterances {
         lines: utterances,

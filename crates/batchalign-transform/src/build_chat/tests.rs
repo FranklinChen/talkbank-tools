@@ -3,6 +3,21 @@ use crate::asr_postprocess;
 use crate::parse::TreeSitterParser;
 use talkbank_model::model::TranscriptName;
 
+/// Fixture utterances as post-processing admits them: nonempty.
+fn admitted(
+    utterances: &[asr_postprocess::Utterance],
+) -> talkbank_model::model::NonEmptyVec<asr_postprocess::Utterance> {
+    talkbank_model::model::NonEmptyVec::try_from(utterances.to_vec())
+        .expect("fixture has utterances")
+}
+
+/// A fixture's nonempty list, written like `vec!`.
+macro_rules! nonempty {
+    ($first:expr $(, $rest:expr)* $(,)?) => {
+        talkbank_model::model::NonEmptyVec::new($first, [$($rest),*])
+    };
+}
+
 /// Helper: create a regular `WordDesc` with validated text and explicit kind.
 fn wd(text: &str, start_ms: Option<u64>, end_ms: Option<u64>) -> WordDesc {
     WordDesc {
@@ -67,14 +82,14 @@ fn a_synthesized_end_is_written_as_a_period_and_reported() {
     };
     let desc = TranscriptDescription {
         langs: eng(),
-        participants: vec![ParticipantDesc {
+        participants: nonempty![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
         media: None,
-        utterances: vec![
+        utterances: nonempty![
             utterance(observed("?")),
             // Reduces to nothing, so it is not a written utterance and does
             // not count in the positions below.
@@ -161,7 +176,7 @@ fn test_build_chat_with_timing() {
     let parser = TreeSitterParser::new().unwrap();
     let desc = TranscriptDescription {
         langs: eng(),
-        participants: vec![ParticipantDesc {
+        participants: nonempty![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
@@ -171,7 +186,7 @@ fn test_build_chat_with_timing() {
             name: talkbank_model::model::MediaFilename::parse("test").expect("fixture media name"),
             media_type: talkbank_model::model::KnownMediaType::Audio,
         }),
-        utterances: vec![UtteranceDesc {
+        utterances: nonempty![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Words {
                 words: vec![
@@ -209,7 +224,7 @@ fn test_build_chat_with_timing() {
 fn word_utterance_main_bullets_are_derived_from_own_word_hulls() {
     let desc = TranscriptDescription {
         langs: eng(),
-        participants: vec![ParticipantDesc {
+        participants: nonempty![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
@@ -219,7 +234,7 @@ fn word_utterance_main_bullets_are_derived_from_own_word_hulls() {
             name: talkbank_model::model::MediaFilename::parse("3039").expect("fixture media name"),
             media_type: talkbank_model::model::KnownMediaType::Audio,
         }),
-        utterances: vec![
+        utterances: nonempty![
             UtteranceDesc {
                 speaker: "PAR".into(),
                 body: UtteranceBody::Words {
@@ -275,14 +290,14 @@ fn word_utterance_main_bullets_are_derived_from_own_word_hulls() {
 fn test_build_chat_text_utterance() {
     let desc = TranscriptDescription {
         langs: eng(),
-        participants: vec![ParticipantDesc {
+        participants: nonempty![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
         media: None,
-        utterances: vec![UtteranceDesc {
+        utterances: nonempty![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Text {
                 text: "hello world .".to_string(),
@@ -309,7 +324,7 @@ fn test_build_chat_text_utterance() {
 fn test_write_wor_false_suppresses_wor_tier() {
     let desc = TranscriptDescription {
         langs: eng(),
-        participants: vec![ParticipantDesc {
+        participants: nonempty![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
@@ -319,7 +334,7 @@ fn test_write_wor_false_suppresses_wor_tier() {
             name: talkbank_model::model::MediaFilename::parse("test").expect("fixture media name"),
             media_type: talkbank_model::model::KnownMediaType::Audio,
         }),
-        utterances: vec![UtteranceDesc {
+        utterances: nonempty![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Words {
                 words: vec![
@@ -365,29 +380,22 @@ fn test_numbered_asr_names_require_no_dense_speaker_population() {
     }];
 
     assert!(matches!(
-        transcript_from_asr_utterances(&utterances, &[], &["eng".to_string()], None, false),
+        transcript_from_asr_utterances(
+            &admitted(&utterances),
+            &[],
+            &["eng".to_string()],
+            None,
+            false
+        ),
         Err(TranscriptBuildError::MissingParticipantCode(_))
     ));
-    let desc = NamedAsrUtterances::numbered(&utterances)
+    let desc = NamedAsrUtterances::numbered(&admitted(&utterances))
         .into_transcript(&["eng".to_string()], None, false)
         .expect("test: transcript_from_asr_utterances should succeed")
         .description;
     assert_eq!(desc.participants.len(), 1);
     assert_eq!(desc.participants[0].id, format!("PAR{}", usize::MAX));
     assert_eq!(desc.utterances[0].speaker.as_str(), desc.participants[0].id);
-}
-
-#[test]
-fn test_numbered_asr_empty_population_and_missing_language() {
-    let empty = NamedAsrUtterances::numbered(&[])
-        .into_transcript(&["eng".to_string()], None, false)
-        .unwrap();
-    assert!(empty.description.participants.is_empty());
-    assert!(empty.description.utterances.is_empty());
-    assert!(matches!(
-        NamedAsrUtterances::numbered(&[]).into_transcript(&[], None, false),
-        Err(TranscriptBuildError::MissingPrimaryLanguage)
-    ));
 }
 
 // ── ASR-to-CHAT validation gap regression tests ──────────────────────
@@ -420,6 +428,11 @@ fn test_numbered_asr_empty_population_and_missing_language() {
 //     malformed CHAT silently would corrupt the file beyond CHECK's
 //     ability to flag it.
 
+/// Guards: A boundary quote glued to an ASR token is stripped, so the word reaches the description as `My` and the transcript is not refused.
+/// Kind: policy
+/// Not a type: Quote marks arrive inside external recognizer text; which characters normalization strips rather than refuses is a policy over runtime strings.
+/// State: none
+/// Concurrency: none
 #[test]
 fn quote_mark_in_asr_token_is_silently_stripped() {
     // `"My` arrives at the pipeline; Stage 2c boundary-quote strip
@@ -432,11 +445,8 @@ fn quote_mark_in_asr_token_is_silently_stripped() {
     )
     .expect("Stage 2c should silently strip the leading quote and pass validation");
 
-    let first_word = result
-        .description
-        .utterances
+    let first_word = words_of(result.description.utterances.first())
         .first()
-        .and_then(|u| words_of(u).first())
         .expect("first utterance has at least one word");
     assert_eq!(
         first_word.text.as_str(),
@@ -491,6 +501,11 @@ fn alphanumeric_token_under_eng_is_emitted_verbatim_for_review() {
     );
 }
 
+/// Guards: A letter-digit token passes word admission under `zho`, where digits are legal, so the digit rule is language-specific.
+/// Kind: policy
+/// Not a type: Digit legality depends on the runtime language code under Chatter's per-language word rules.
+/// State: none
+/// Concurrency: none
 #[test]
 fn alphanumeric_token_passes_zho_validation_gate() {
     // Counterpart to the eng test: numeric digits ARE legal in some
@@ -516,7 +531,7 @@ fn alphanumeric_token_passes_zho_validation_gate() {
         seam_ambiguities: Vec::new(),
     }];
     let result = transcript_from_asr_utterances(
-        &utterances,
+        &admitted(&utterances),
         &["PAR".to_string()],
         &["zho".to_string()],
         None,
@@ -536,18 +551,6 @@ fn test_tag_marker_separator() {
     assert!(tag_marker_separator("hello").is_none());
 }
 
-#[test]
-fn test_empty_participants_error() {
-    let desc = TranscriptDescription {
-        langs: eng(),
-        participants: vec![],
-        media: None,
-        utterances: vec![],
-        write_wor: false,
-    };
-    assert!(build_chat(desc).is_err());
-}
-
 // -- Retrace AST construction tests --
 
 /// Helper: create a retrace `WordDesc`.
@@ -565,14 +568,14 @@ fn wd_retrace(text: &str, start_ms: Option<u64>, end_ms: Option<u64>) -> WordDes
 fn build_single_utterance(words: Vec<WordDesc>) -> String {
     let desc = TranscriptDescription {
         langs: eng(),
-        participants: vec![ParticipantDesc {
+        participants: nonempty![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
         media: None,
-        utterances: vec![UtteranceDesc {
+        utterances: nonempty![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Words {
                 words,
@@ -689,7 +692,7 @@ fn disfluency_and_retrace_end_to_end() {
         .expect("test: ASR post-processing must not refuse this input");
 
     let desc = transcript_from_asr_utterances(
-        &utts,
+        &admitted(&utts),
         &["PAR".to_string()],
         &["eng".to_string()],
         None,
@@ -765,7 +768,7 @@ fn run_transcribe_to_description(
     let utts = asr_postprocess::process_raw_asr(&output, lang)
         .expect("test: ASR post-processing must not refuse this input");
     transcript_from_asr_utterances(
-        &utts,
+        &admitted(&utts),
         &["PAR1".to_string()],
         &[lang.to_string()],
         None,
@@ -958,7 +961,7 @@ fn asr_to_chat_roundtrip(
     let utts = asr_postprocess::process_raw_asr(output, lang)
         .expect("test: ASR post-processing must not refuse this input");
     let desc = transcript_from_asr_utterances(
-        &utts,
+        &admitted(&utts),
         &["PAR".to_string()],
         &[lang.to_string()],
         None,
@@ -1118,7 +1121,7 @@ fn red_reporter_c465e6e8_97c_end_to_end_canary() {
     let utts = asr_postprocess::process_raw_asr(&output, "eng")
         .expect("test: ASR post-processing must not refuse this input");
     let desc = transcript_from_asr_utterances(
-        &utts,
+        &admitted(&utts),
         &["PAR0".to_string(), "PAR1".to_string()],
         &["eng".to_string()],
         Some(talkbank_model::model::MediaFilename::parse("545").expect("fixture media name")),
@@ -1330,6 +1333,11 @@ fn transcript_languages_are_refused_where_they_enter() {
 /// `build_chat` must populate it itself. Downstream consumers that
 /// consult `chat_file.participants` instead of re-parsing header lines
 /// would otherwise see an empty roster on ASR-built files.
+/// Guards: A built file's typed participant roster matches its `@Participants` header rather than staying empty.
+/// Kind: contract
+/// Not a type: `ChatFile::new` leaves the derived roster empty by Chatter's design, so the builder must run the population step itself.
+/// State: none
+/// Concurrency: none
 #[test]
 fn built_chat_file_exposes_participants_from_headers() {
     let utterances = vec![
@@ -1352,7 +1360,7 @@ fn built_chat_file_exposes_participants_from_headers() {
     ];
     let ids = vec!["PAR".to_string(), "INV".to_string()];
     let desc = transcript_from_asr_utterances(
-        &utterances,
+        &admitted(&utterances),
         &ids,
         &["eng".to_string()],
         Some(talkbank_model::model::MediaFilename::parse("test").expect("fixture media name")),
@@ -1492,7 +1500,7 @@ fn a_clean_transcript_reports_no_language_invalid_words() {
 fn generated_bullets_come_only_from_positive_intervals() {
     let desc = TranscriptDescription {
         langs: eng(),
-        participants: vec![ParticipantDesc {
+        participants: nonempty![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
@@ -1503,7 +1511,7 @@ fn generated_bullets_come_only_from_positive_intervals() {
                 .expect("fixture media name"),
             media_type: talkbank_model::model::KnownMediaType::Audio,
         }),
-        utterances: vec![UtteranceDesc {
+        utterances: nonempty![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Words {
                 words: vec![
@@ -1543,7 +1551,7 @@ fn generated_bullets_come_only_from_positive_intervals() {
 /// (so the sanitizer has run), as CHAT text.
 fn finalized_chat(mut utterances: Vec<asr_postprocess::Utterance>) -> String {
     asr_postprocess::finalize_utterances(&mut utterances, "eng");
-    let desc = NamedAsrUtterances::numbered(&utterances)
+    let desc = NamedAsrUtterances::numbered(&admitted(&utterances))
         .into_transcript(
             &["eng".to_owned()],
             Some(
@@ -1719,14 +1727,14 @@ fn a_dropped_token_comment_escapes_what_would_break_the_line() {
 fn an_utterance_with_no_positive_word_has_no_bullet() {
     let desc = TranscriptDescription {
         langs: eng(),
-        participants: vec![ParticipantDesc {
+        participants: nonempty![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
         media: None,
-        utterances: vec![UtteranceDesc {
+        utterances: nonempty![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Words {
                 words: vec![wd("zero", Some(500), Some(500)), wd("none", None, None)],
@@ -1756,7 +1764,7 @@ fn tagged_utterances(langs: &[&str], tags: &[Option<&str>]) -> TranscriptDescrip
             &langs.iter().map(ToString::to_string).collect::<Vec<_>>(),
         )
         .expect("test: declared codes"),
-        participants: vec![ParticipantDesc {
+        participants: nonempty![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
@@ -1775,7 +1783,9 @@ fn tagged_utterances(langs: &[&str], tags: &[Option<&str>]) -> TranscriptDescrip
                 dropped_tokens: Vec::new(),
                 seam_ambiguities: Vec::new(),
             })
-            .collect(),
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("test: at least one tag"),
         write_wor: false,
     }
 }

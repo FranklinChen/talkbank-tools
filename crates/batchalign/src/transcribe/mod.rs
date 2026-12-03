@@ -370,6 +370,11 @@ mod tests {
         );
     }
 
+    /// Guards: Numbered naming lists one participant per observed speaker, in speaker-index order.
+    /// Kind: policy
+    /// Not a type: Which speakers occur, and in what order, are runtime facts of the recognition.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn test_observed_participant_ids() {
         let utterances = vec![
@@ -394,9 +399,12 @@ mod tests {
                 seam_ambiguities: Vec::new(),
             },
         ];
-        let transcript = build_chat::NamedAsrUtterances::numbered(&utterances)
-            .into_transcript(&["eng".to_string()], None, false)
-            .unwrap();
+        let transcript = build_chat::NamedAsrUtterances::numbered(
+            &talkbank_model::model::NonEmptyVec::try_from(utterances.clone())
+                .expect("fixture has utterances"),
+        )
+        .into_transcript(&["eng".to_string()], None, false)
+        .unwrap();
         let ids: Vec<_> = transcript
             .description
             .participants
@@ -406,6 +414,11 @@ mod tests {
         assert_eq!(ids, vec!["PAR0", "PAR1"]);
     }
 
+    /// Guards: A sparse speaker index keeps its own number (`PAR9`) instead of being compacted to the first free code.
+    /// Kind: policy
+    /// Not a type: The speaker indices a recognizer emits are runtime values.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn test_observed_participant_ids_sparse_speakers() {
         let utterances = vec![asr_postprocess::Utterance {
@@ -418,9 +431,12 @@ mod tests {
             dropped_tokens: Vec::new(),
             seam_ambiguities: Vec::new(),
         }];
-        let transcript = build_chat::NamedAsrUtterances::numbered(&utterances)
-            .into_transcript(&["eng".to_string()], None, false)
-            .unwrap();
+        let transcript = build_chat::NamedAsrUtterances::numbered(
+            &talkbank_model::model::NonEmptyVec::try_from(utterances.clone())
+                .expect("fixture has utterances"),
+        )
+        .into_transcript(&["eng".to_string()], None, false)
+        .unwrap();
         assert_eq!(transcript.description.participants.len(), 1);
         assert_eq!(transcript.description.participants[0].id, "PAR9");
     }
@@ -763,16 +779,19 @@ mod tests {
         let asr_output = convert_asr_response(response);
         let utterances = asr_postprocess::process_raw_asr(&asr_output, response.lang.as_ref())
             .expect("test: ASR post-processing must not refuse this input");
-        let desc = build_chat::NamedAsrUtterances::numbered(&utterances)
-            .into_transcript(
-                &[response.lang.to_string()],
-                media_name.map(|name| {
-                    talkbank_model::model::MediaFilename::parse(name).expect("fixture media name")
-                }),
-                false,
-            )
-            .expect("test: transcript_from_asr_utterances should succeed")
-            .description;
+        let desc = build_chat::NamedAsrUtterances::numbered(
+            &talkbank_model::model::NonEmptyVec::try_from(utterances.clone())
+                .expect("fixture has utterances"),
+        )
+        .into_transcript(
+            &[response.lang.to_string()],
+            media_name.map(|name| {
+                talkbank_model::model::MediaFilename::parse(name).expect("fixture media name")
+            }),
+            false,
+        )
+        .expect("test: transcript_from_asr_utterances should succeed")
+        .description;
         let chat_file = build_chat::build_chat(desc)
             .expect("build_chat must succeed")
             .into_file();
@@ -1008,6 +1027,11 @@ mod tests {
     /// admitted. Before, the first was written as `b2` (E220) and the second
     /// as `Www` (E241), and each made its whole file diagnosed. The
     /// utterances are invented; the token shapes are the ones observed.
+    /// Guards: Letter-digit and marker-spelled tokens become admitted CHAT words, so the produced transcript passes producer admission.
+    /// Kind: journey
+    /// Not a type: Token spellings arrive from the recognizer at runtime, and their rewriting is a normalization policy.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn letter_digit_and_reserved_marker_tokens_become_admitted_chat_words() {
         let token = |text: &str, start: f64, speaker: &str| AsrToken {
@@ -1033,17 +1057,17 @@ mod tests {
         let asr_output = convert_asr_response(&response);
         let utterances = asr_postprocess::process_raw_asr(&asr_output, response.lang.as_ref())
             .expect("post-processing");
-        let desc = build_chat::NamedAsrUtterances::numbered(&utterances)
-            .into_transcript(
-                &[response.lang.to_string()],
-                Some(
-                    talkbank_model::model::MediaFilename::parse("test")
-                        .expect("fixture media name"),
-                ),
-                false,
-            )
-            .expect("transcript")
-            .description;
+        let desc = build_chat::NamedAsrUtterances::numbered(
+            &talkbank_model::model::NonEmptyVec::try_from(utterances.clone())
+                .expect("fixture has utterances"),
+        )
+        .into_transcript(
+            &[response.lang.to_string()],
+            Some(talkbank_model::model::MediaFilename::parse("test").expect("fixture media name")),
+            false,
+        )
+        .expect("transcript")
+        .description;
         let chat_file = build_chat::build_chat(desc)
             .expect("build_chat")
             .into_file();

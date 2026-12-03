@@ -939,10 +939,15 @@ fn replay_pre_asr(args: &UtsegPreAsrReplayArgs) -> Result<UtsegReplayReport, Uts
     .map_err(|error| UtsegReplayRefusal::Rebuild(error.to_string()))?;
     let mut utterances = asr_postprocess::utterances_from_segmented_chunks(split);
     asr_postprocess::finalize_utterances(&mut utterances, lang.as_ref());
+    // Transcribe refuses a recognition that keeps no utterance, so a retained
+    // transcript was never built from one; a rebuild that keeps none cannot
+    // reproduce it.
+    let mut utterances = talkbank_model::model::NonEmptyVec::try_from(utterances)
+        .map_err(|_| UtsegReplayRefusal::Rebuild("the rebuild kept no utterance".to_owned()))?;
     // The retained response's window-seam records, placed as transcribe
     // placed them, so a seam comment in the retained transcript is reproduced
     // rather than counted as a segmentation difference.
-    crate::transcribe::place_response_seams(&mut utterances, &response)
+    crate::transcribe::place_response_seams(utterances.as_mut_slice(), &response)
         .map_err(|unplaced| UtsegReplayRefusal::Rebuild(unplaced.to_string()))?;
 
     let transcript = build_chat::NamedAsrUtterances::numbered(&utterances)

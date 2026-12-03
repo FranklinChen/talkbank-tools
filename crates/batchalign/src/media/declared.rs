@@ -67,7 +67,7 @@ impl DeclaredMedia {
     /// reverse of true. Matched exhaustively, so a status added to Chatter
     /// has to be classified here instead of defaulting to "expected".
     ///
-    /// The media type is not consulted: Chatter 0.35 has no `missing` media
+    /// The media type is not consulted: Chatter has no `missing` media
     /// type, and an admitted document cannot hold an unknown one.
     fn from_media(media: &talkbank_model::model::MediaHeader) -> Self {
         use talkbank_model::model::KnownMediaStatus;

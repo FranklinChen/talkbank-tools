@@ -572,6 +572,12 @@ mod integration_tests {
         process_raw_asr,
     };
 
+    /// Post-processed fixture utterances as transcribe admits them: nonempty.
+    fn admitted(utterances: &[Utterance]) -> talkbank_model::model::NonEmptyVec<Utterance> {
+        talkbank_model::model::NonEmptyVec::try_from(utterances.to_vec())
+            .expect("test: post-processing kept an utterance")
+    }
+
     /// One monologue holding one ASR element timed in seconds.
     fn single_element(value: &str, start_s: f64, end_s: f64) -> AsrOutput {
         AsrOutput {
@@ -601,7 +607,7 @@ mod integration_tests {
     ) -> String {
         let parser = talkbank_parser::TreeSitterParser::new().unwrap();
         let desc = crate::build_chat::transcript_from_asr_utterances(
-            utterances,
+            &admitted(utterances),
             speakers,
             &[lang.to_string()],
             Some(talkbank_model::model::MediaFilename::parse("clip").expect("fixture media name")),
@@ -628,13 +634,18 @@ mod integration_tests {
     /// marking that replaced it was a word kind any word could carry. The
     /// end is now the utterance's own field: synthesized here, observed for
     /// punctuation the recognizer gave, and counted where CHAT is built.
+    /// Guards: An unpunctuated recognizer chunk ends synthesized and is reported as a synthesized end where CHAT is built; a punctuated one ends observed and is not reported.
+    /// Kind: transcript
+    /// Not a type: The end type carries the distinction, but which chunks the pipeline has to close depends on the recognized text.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn a_terminator_the_pipeline_adds_is_the_utterances_synthesized_end() {
         let built = |output: &AsrOutput| {
             let utterances = process_raw_asr(output, "eng")
                 .expect("test: ASR post-processing must not refuse this input");
             let desc = crate::build_chat::transcript_from_asr_utterances(
-                &utterances,
+                &admitted(&utterances),
                 &["PAR".to_string()],
                 &["eng".to_string()],
                 Some(
@@ -673,38 +684,28 @@ mod integration_tests {
     }
 
     /// A Cantonese monologue of nothing but CJK punctuation yields no
-    /// utterance, and assembly refuses instead of writing a headers-only file.
+    /// utterance, which transcribe then refuses as an empty transcription
+    /// instead of writing a headers-only file.
     ///
     /// The words survive normalization intact (`。` is not a Han character
     /// and the tables do not touch it) and become utterance ends at
     /// tokenization: an end is not content, so each utterance holds no word
     /// and post-processing drops it. The emptiness is visible here, where the
-    /// utterances are formed, and assembly names it.
+    /// utterances are formed, and the nonempty list naming takes cannot be
+    /// made from it.
+    /// Guards: Recognition of nothing but CJK punctuation leaves no utterance after post-processing.
+    /// Kind: policy
+    /// Not a type: The nonempty list makes the refusal mandatory, but whether post-processing turns punctuation-only recognition into no utterance depends on runtime text.
+    /// State: none
+    /// Concurrency: none
     #[test]
-    fn a_cantonese_transcript_of_only_punctuation_is_refused_not_written_empty() {
+    fn a_cantonese_transcript_of_only_punctuation_keeps_no_utterance() {
         let output = single_element("。。", 0.0, 1.0);
         let utterances = process_raw_asr(&output, "yue")
             .expect("test: ASR post-processing must not refuse this input");
         assert!(
             utterances.is_empty(),
             "an utterance of nothing but its end holds no content: {utterances:?}"
-        );
-
-        let desc = crate::build_chat::transcript_from_asr_utterances(
-            &utterances,
-            &["PAR".to_string()],
-            &["yue".to_string()],
-            Some(talkbank_model::model::MediaFilename::parse("clip").expect("fixture media name")),
-            true,
-        )
-        .expect("test: transcript_from_asr_utterances should succeed")
-        .description;
-
-        let refusal = crate::build_chat::build_chat(desc)
-            .expect_err("a transcript with no utterance content must be refused");
-        assert!(
-            matches!(refusal, crate::build_chat::BuildChatError::NoUtterances),
-            "the refusal must name what produced nothing, got: {refusal}"
         );
     }
 

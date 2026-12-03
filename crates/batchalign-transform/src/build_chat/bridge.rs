@@ -1,4 +1,4 @@
-use talkbank_model::model::LanguageCode;
+use talkbank_model::model::{LanguageCode, NonEmptyVec};
 
 use crate::asr_postprocess;
 
@@ -174,48 +174,50 @@ struct NamedAsrUtterance<'a> {
 /// Speaker names bound to their immutable source utterances. Numbered naming
 /// allocates only for observed utterances, never for a requested count or the
 /// largest numeric speaker label. Explicit names must cover every speaker.
+/// The source is nonempty: post-processing refuses an empty recognition
+/// where it is formed, and the proof travels here, so naming has no
+/// emptiness left to check.
 pub struct NamedAsrUtterances<'a> {
     source: &'a [asr_postprocess::Utterance],
-    named: Vec<NamedAsrUtterance<'a>>,
+    named: NonEmptyVec<NamedAsrUtterance<'a>>,
 }
 
 impl<'a> NamedAsrUtterances<'a> {
     /// Assign neutral PAR codes while preserving provider speaker indices.
     #[must_use]
-    pub fn numbered(source: &'a [asr_postprocess::Utterance]) -> Self {
+    pub fn numbered(source: &'a NonEmptyVec<asr_postprocess::Utterance>) -> Self {
+        let name = |utterance: &'a asr_postprocess::Utterance| NamedAsrUtterance {
+            utterance,
+            speaker_id: format!("PAR{}", utterance.speaker.as_usize()),
+        };
         Self {
-            source,
-            named: source
-                .iter()
-                .map(|utterance| NamedAsrUtterance {
-                    utterance,
-                    speaker_id: format!("PAR{}", utterance.speaker.as_usize()),
-                })
-                .collect(),
+            source: source.as_slice(),
+            named: NonEmptyVec::new(name(source.first()), source.rest().iter().map(name)),
         }
     }
 
     /// Admit explicit codes for this source; missing codes are not invented.
     pub fn with_participant_ids(
-        source: &'a [asr_postprocess::Utterance],
+        source: &'a NonEmptyVec<asr_postprocess::Utterance>,
         ids: &[String],
     ) -> Result<Self, TranscriptBuildError> {
-        let named = source
-            .iter()
-            .map(|utterance| {
-                let speaker_id = ids
-                    .get(utterance.speaker.as_usize())
-                    .ok_or(TranscriptBuildError::MissingParticipantCode(
-                        utterance.speaker,
-                    ))?
-                    .clone();
-                Ok(NamedAsrUtterance {
-                    utterance,
-                    speaker_id,
-                })
+        let name = |utterance: &'a asr_postprocess::Utterance| -> Result<_, TranscriptBuildError> {
+            let speaker_id = ids
+                .get(utterance.speaker.as_usize())
+                .ok_or(TranscriptBuildError::MissingParticipantCode(
+                    utterance.speaker,
+                ))?
+                .clone();
+            Ok(NamedAsrUtterance {
+                utterance,
+                speaker_id,
             })
-            .collect::<Result<_, TranscriptBuildError>>()?;
-        Ok(Self { source, named })
+        };
+        let named = NonEmptyVec::try_new(name(source.first())?, source.rest().iter().map(name))?;
+        Ok(Self {
+            source: source.as_slice(),
+            named,
+        })
     }
 
     /// Build from the exact utterances admitted with these names.
@@ -246,7 +248,7 @@ impl<'a> NamedAsrUtterances<'a> {
 ///
 /// [try_lang]: asr_postprocess::ChatWordText::try_from_lang
 pub fn transcript_from_asr_utterances(
-    utterances: &[asr_postprocess::Utterance],
+    utterances: &NonEmptyVec<asr_postprocess::Utterance>,
     participant_ids: &[String],
     langs: &[String],
     media_name: Option<talkbank_model::model::MediaFilename>,
@@ -267,57 +269,66 @@ fn build_named_asr_transcript(
         write_utterance_dump(std::path::Path::new(&path), utterances)?;
     }
 
-    let participants = build_asr_participants(&input.named);
     // Every language parsed once, here: the description carries the typed
     // list, so assembly neither defaults nor re-parses one.
     let languages = TranscriptLanguages::parse(langs)?;
+    // The utterances arrived nonempty, so the participants they name are
+    // too, and `build_chat` has neither emptiness left to check.
+    let named = input.named;
+    let participants = build_asr_participants(&named);
 
-    let mut utterance_descs = Vec::with_capacity(utterances.len());
     let mut language_invalid: Vec<LanguageInvalidWord> = Vec::new();
-    for (utt_idx, named) in input.named.into_iter().enumerate() {
-        let utterance = named.utterance;
-        let speaker_id = named.speaker_id;
-        // The utterance's own language, parsed once and carried typed; its
-        // words are judged under it, or under the primary when it has none.
-        let declared_lang = utterance
-            .lang
-            .as_deref()
-            .map(|raw| {
-                LanguageCode::new(raw).map_err(|source| TranscriptBuildError::InvalidLanguageCode {
-                    lang: raw.to_string(),
-                    source,
+    let mut utt_idx = 0usize;
+    let utterance_descs =
+        named.try_map(|named| -> Result<UtteranceDesc, TranscriptBuildError> {
+            let this_idx = utt_idx;
+            utt_idx += 1;
+            let utterance = named.utterance;
+            let speaker_id = named.speaker_id;
+            // The utterance's own language, parsed once and carried typed; its
+            // words are judged under it, or under the primary when it has none.
+            let declared_lang = utterance
+                .lang
+                .as_deref()
+                .map(|raw| {
+                    LanguageCode::new(raw).map_err(|source| {
+                        TranscriptBuildError::InvalidLanguageCode {
+                            lang: raw.to_string(),
+                            source,
+                        }
+                    })
                 })
-            })
-            .transpose()?;
-        let utterance_lang = declared_lang.as_ref().unwrap_or(languages.primary());
+                .transpose()?;
+            let utterance_lang = declared_lang.as_ref().unwrap_or(languages.primary());
 
-        let mut words = Vec::with_capacity(utterance.words.len());
-        for (word_idx, word) in utterance.words.iter().enumerate() {
-            let admitted = validate_asr_word(word, &speaker_id, utterance_lang, utt_idx, word_idx)?;
-            // Exhaustive: a future admission outcome must state what the
-            // caller owes it rather than falling through this match.
-            match admitted {
-                WordAdmission::LanguageProved(desc) => words.push(desc),
-                WordAdmission::StructuralOnly { desc, refusal } => {
-                    words.push(desc);
-                    language_invalid.push(refusal);
+            let mut words = Vec::with_capacity(utterance.words.len());
+            for (word_idx, word) in utterance.words.iter().enumerate() {
+                let admitted =
+                    validate_asr_word(word, &speaker_id, utterance_lang, this_idx, word_idx)?;
+                // Exhaustive: a future admission outcome must state what the
+                // caller owes it rather than falling through this match.
+                match admitted {
+                    WordAdmission::LanguageProved(desc) => words.push(desc),
+                    WordAdmission::StructuralOnly { desc, refusal } => {
+                        words.push(desc);
+                        language_invalid.push(refusal);
+                    }
                 }
             }
-        }
 
-        utterance_descs.push(UtteranceDesc {
-            speaker: super::UtteranceSpeaker::from_asr(speaker_id, utterance.speaker),
-            // Word-level utterances take their span from their words, and
-            // their end travels as the field it is.
-            body: UtteranceBody::Words {
-                words,
-                end: utterance.end.clone(),
-            },
-            lang: declared_lang,
-            dropped_tokens: utterance.dropped_tokens.clone(),
-            seam_ambiguities: utterance.seam_ambiguities.clone(),
-        });
-    }
+            Ok(UtteranceDesc {
+                speaker: super::UtteranceSpeaker::from_asr(speaker_id, utterance.speaker),
+                // Word-level utterances take their span from their words, and
+                // their end travels as the field it is.
+                body: UtteranceBody::Words {
+                    words,
+                    end: utterance.end.clone(),
+                },
+                lang: declared_lang,
+                dropped_tokens: utterance.dropped_tokens.clone(),
+                seam_ambiguities: utterance.seam_ambiguities.clone(),
+            })
+        })?;
 
     Ok(AsrTranscript {
         description: TranscriptDescription {
@@ -336,28 +347,34 @@ fn build_named_asr_transcript(
     })
 }
 
-fn build_asr_participants(utterances: &[NamedAsrUtterance<'_>]) -> Vec<ParticipantDesc> {
-    let mut seen_speakers = std::collections::BTreeMap::new();
-    for named in utterances {
-        seen_speakers
-            .entry(named.utterance.speaker)
-            .or_insert(&named.speaker_id);
+/// One participant per observed speaker, in speaker-index order. Nonempty
+/// because the utterances are; a transcript has a handful of speakers, so
+/// the membership scan over them is cheap.
+fn build_asr_participants(
+    utterances: &NonEmptyVec<NamedAsrUtterance<'_>>,
+) -> NonEmptyVec<ParticipantDesc> {
+    let first = utterances.first();
+    let mut speakers = NonEmptyVec::new((first.utterance.speaker, first.speaker_id.as_str()), []);
+    for named in utterances.rest() {
+        let speaker = named.utterance.speaker;
+        if !speakers.iter().any(|(seen, _)| *seen == speaker) {
+            speakers.push((speaker, named.speaker_id.as_str()));
+        }
     }
+    speakers.as_mut_slice().sort_by_key(|(speaker, _)| *speaker);
+    speakers.map(|(_, id)| asr_participant(id))
+}
 
-    seen_speakers
-        .into_values()
-        .map(|id| {
-            // ASR knows nothing of roles. Every production code is
-            // `PAR{n}`, and a role guessed from a code's letters would be a
-            // fabricated fact, so every ASR participant is a Participant.
-            ParticipantDesc {
-                id: id.clone(),
-                name: None,
-                role: talkbank_model::model::StandardRole::Participant,
-                corpus: String::new(),
-            }
-        })
-        .collect()
+/// An ASR participant. ASR knows nothing of roles. Every production code is
+/// `PAR{n}`, and a role guessed from a code's letters would be a fabricated
+/// fact, so every ASR participant is a Participant.
+fn asr_participant(id: &str) -> ParticipantDesc {
+    ParticipantDesc {
+        id: id.to_owned(),
+        name: None,
+        role: talkbank_model::model::StandardRole::Participant,
+        corpus: String::new(),
+    }
 }
 
 /// How much proof one ASR token carries into the transcript.

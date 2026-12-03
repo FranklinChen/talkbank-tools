@@ -499,7 +499,7 @@ fn record_losses(
             .iter()
             .map(|loss| {
                 format!(
-                    "input utterance {} %{} ({:?})",
+                    "input utterance {} %{} ({})",
                     loss.utterance_ordinal() + 1,
                     loss.tier_kind(),
                     loss.reason(),

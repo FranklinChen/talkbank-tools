@@ -39,7 +39,7 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
             let (declared, tags) =
                 lang_detect::UtteranceLanguages::detect(&utt_text_refs, resolved_lang.primary())
                     .into_parts();
-            for (utt, tag) in utterances.iter_mut().zip(tags) {
+            for (utt, tag) in utterances.as_mut_slice().iter_mut().zip(tags) {
                 utt.lang = tag;
             }
             declared
@@ -99,13 +99,18 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
         // engine that recognized only punctuation produces. Carried as the
         // typed emptiness so the failure names the stage, rather than being
         // flattened into a validation message.
-        build_chat::BuildChatError::NoUtterances => {
-            ServerError::EmptyTranscription(EmptyTranscription::ChatBuild { described: 0 })
-        }
         build_chat::BuildChatError::NoUtteranceSurvivedBuild { described } => {
             ServerError::EmptyTranscription(EmptyTranscription::ChatBuild { described })
         }
-        other => ServerError::Validation(format!("Failed to build CHAT: {other}")),
+        // Listed rather than caught, so a new refusal has to be classified
+        // here. Their classification as validation is unchanged.
+        other @ (build_chat::BuildChatError::ParserInit(_)
+        | build_chat::BuildChatError::BlankComment
+        | build_chat::BuildChatError::UnwritableComment { .. }
+        | build_chat::BuildChatError::Utterance { .. }
+        | build_chat::BuildChatError::UndeclaredUtteranceLanguage { .. }) => {
+            ServerError::Validation(format!("Failed to build CHAT: {other}"))
+        }
     })?;
     report_synthesized_terminators(&ctx, &built.synthesized_ends);
     let synthesized_terminators = std::num::NonZeroUsize::new(built.synthesized_ends.len());
@@ -138,9 +143,8 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
 
     // CHAT construction validity is not acoustic speaker accuracy. Retain the
     // producer-derived caveat even when no debug directory was requested.
-    // Chatter places it at the end of the opening headers: before the first
-    // utterance, gem, `@New Episode` or `@End`, so a transcript with no
-    // utterances keeps it before `@End`.
+    // Chatter owns the placement: the end of the opening headers, before the
+    // first utterance, gem, `@New Episode` or `@End`.
     if let Some(warning) = ctx.state.speaker_assignments.review_warning() {
         let comment = crate::chat_ops::Header::Comment {
             content: talkbank_model::model::CommentContent::try_from_text(warning)?,

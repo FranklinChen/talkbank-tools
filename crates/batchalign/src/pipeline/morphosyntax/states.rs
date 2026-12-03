@@ -328,13 +328,9 @@ impl ParsedFile {
 /// Whether morphosyntax declines this document: it declares `@Options: CA`
 /// and the policy honors that.
 fn declines_ca(chat: &ChatFile, policy: crate::options::CaMorphotagPolicy) -> bool {
-    let ca = chat.lines().iter().any(|line| {
-        matches!(line,
-            talkbank_model::model::Line::Header(header_line)
-                if matches!(header_line.header(), Header::Options { options }
-                    if options.iter().any(|flag| *flag == talkbank_model::model::KnownChatOptionFlag::Ca))
-        )
-    });
+    let ca = chat
+        .option_flags()
+        .any(|flag| *flag == talkbank_model::model::KnownChatOptionFlag::Ca);
     match policy {
         crate::options::CaMorphotagPolicy::Honor => ca,
         crate::options::CaMorphotagPolicy::Analyze => false,

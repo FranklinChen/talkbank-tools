@@ -1,6 +1,6 @@
 use talkbank_model::model::{
     DeclaredLanguages, DeclaredLanguagesRef, KnownMediaType, LanguageCode,
-    LanguageDeclarationError, MediaFilename, MediaHeader, StandardRole,
+    LanguageDeclarationError, MediaFilename, MediaHeader, NonEmptyVec, StandardRole,
 };
 
 use crate::asr_postprocess;
@@ -16,12 +16,14 @@ use super::TranscriptBuildError;
 pub struct TranscriptDescription {
     /// The transcript's languages, primary first: never empty.
     pub langs: TranscriptLanguages,
-    /// Participant entries. At least one is required.
-    pub participants: Vec<ParticipantDesc>,
+    /// Participant entries; CHAT requires at least one, and the type holds
+    /// at least one.
+    pub participants: NonEmptyVec<ParticipantDesc>,
     /// The recording `@Media` names, if any: its name and type together.
     pub media: Option<TranscriptMedia>,
-    /// Utterances to include in the transcript.
-    pub utterances: Vec<UtteranceDesc>,
+    /// Utterances to include in the transcript; at least one, so a document
+    /// of headers alone cannot be described.
+    pub utterances: NonEmptyVec<UtteranceDesc>,
     /// Whether to generate `%wor` tiers when word-level timing is available.
     ///
     /// BA2 parity: transcribe omits `%wor` unless explicitly requested via
@@ -93,10 +95,11 @@ impl TranscriptLanguages {
 /// The recording a transcript names in `@Media`.
 ///
 /// The name and the type exist only together, so a type cannot be stated
-/// without a name. The type is CHAT's closed set with no default: the
-/// producer states it, where it once was a string the builder read as
-/// `audio` when absent or unrecognized. There is no status: no producer
-/// states one, and the builder writes none.
+/// without a name. The type is CHAT's closed set, so the builder has no
+/// unrecognized spelling to default; it once read a string as `audio` when
+/// absent or unrecognized. The ASR bridge states `audio` for every
+/// recording until the media probe supplies the type. There is no status:
+/// no producer states one, and the builder writes none.
 #[derive(Debug, Clone)]
 pub struct TranscriptMedia {
     /// The media's name as `@Media` writes it (the file stem), parsed where
