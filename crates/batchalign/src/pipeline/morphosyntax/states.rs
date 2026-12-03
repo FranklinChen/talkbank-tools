@@ -13,7 +13,7 @@ use crate::pipeline::post_validate::{DiagnosedOutput, LocalizedDiagnosis, PostVa
 use crate::stanza_registry::{Admitted as AdmittedLanguage, Morphosyntax, StanzaRegistryLookup};
 use crate::{error::ServerError, pipeline::PipelineServices};
 use batchalign_transform::morphosyntax::{DeclinedUtterance, MatchedMorphosyntaxResponses};
-use talkbank_model::model::{ChatOptionFlag, Header, TranscriptName};
+use talkbank_model::model::{Header, TranscriptName};
 use talkbank_model::validation::ValidChatFile;
 use talkbank_parser::ReplacementTiers;
 use tracing::warn;
@@ -222,7 +222,7 @@ impl ParsedFile {
                 let ca = headers.iter().any(|header| {
                     matches!(header,
                         Header::Options { options } if options.iter().any(|flag|
-                            matches!(flag, ChatOptionFlag::Ca))
+                            *flag == talkbank_model::model::KnownChatOptionFlag::Ca)
                     )
                 });
                 planned = match (policy, ca) {
@@ -332,7 +332,7 @@ fn declines_ca(chat: &ChatFile, policy: crate::options::CaMorphotagPolicy) -> bo
         matches!(line,
             talkbank_model::model::Line::Header(header_line)
                 if matches!(header_line.header(), Header::Options { options }
-                    if options.iter().any(|flag| matches!(flag, ChatOptionFlag::Ca)))
+                    if options.iter().any(|flag| *flag == talkbank_model::model::KnownChatOptionFlag::Ca))
         )
     });
     match policy {

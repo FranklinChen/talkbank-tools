@@ -323,9 +323,12 @@ fn build_named_asr_transcript(
         description: TranscriptDescription {
             langs: languages,
             participants,
-            media_name,
-            media_type: Some("audio".to_string()),
-            media_status: None,
+            // Every recording is stated as audio; taking the type from the
+            // media probe is owed (consumer audit B33).
+            media: media_name.map(|name| super::TranscriptMedia {
+                name,
+                media_type: talkbank_model::model::KnownMediaType::Audio,
+            }),
             utterances: utterance_descs,
             write_wor,
         },
@@ -344,11 +347,13 @@ fn build_asr_participants(utterances: &[NamedAsrUtterance<'_>]) -> Vec<Participa
     seen_speakers
         .into_values()
         .map(|id| {
-            let (_name, role) = role_for_speaker_code(id);
+            // ASR knows nothing of roles. Every production code is
+            // `PAR{n}`, and a role guessed from a code's letters would be a
+            // fabricated fact, so every ASR participant is a Participant.
             ParticipantDesc {
                 id: id.clone(),
                 name: None,
-                role,
+                role: talkbank_model::model::StandardRole::Participant,
                 corpus: String::new(),
             }
         })
@@ -441,18 +446,5 @@ fn validate_asr_word(
             lang: utterance_lang.as_str().to_owned(),
             parse_errors,
         }),
-    }
-}
-
-fn role_for_speaker_code(code: &str) -> (String, String) {
-    match code {
-        "INV" => ("Investigator".into(), "Investigator".into()),
-        "CHI" => ("Target_Child".into(), "Target_Child".into()),
-        "MOT" => ("Mother".into(), "Mother".into()),
-        "FAT" => ("Father".into(), "Father".into()),
-        "EXP" => ("Experimenter".into(), "Experimenter".into()),
-        "OBS" => ("Observer".into(), "Observer".into()),
-        "TEA" => ("Teacher".into(), "Teacher".into()),
-        _ => ("Participant".into(), "Participant".into()),
     }
 }

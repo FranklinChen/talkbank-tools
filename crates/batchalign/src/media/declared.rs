@@ -70,10 +70,14 @@ impl DeclaredMedia {
     /// The media type is not consulted: Chatter 0.35 has no `missing` media
     /// type, and an admitted document cannot hold an unknown one.
     fn from_media(media: &talkbank_model::model::MediaHeader) -> Self {
+        use talkbank_model::model::KnownMediaStatus;
         use talkbank_model::model::header::MediaStatus;
         match media.status.as_ref() {
-            Some(MediaStatus::Missing) => Self::Absent,
-            Some(MediaStatus::Unlinked | MediaStatus::Notrans | MediaStatus::Unsupported(_))
+            Some(MediaStatus::Known(KnownMediaStatus::Missing)) => Self::Absent,
+            Some(
+                MediaStatus::Known(KnownMediaStatus::Unlinked | KnownMediaStatus::Notrans)
+                | MediaStatus::Unsupported(_),
+            )
             | None => Self::Expected,
         }
     }

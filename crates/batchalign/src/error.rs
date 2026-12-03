@@ -853,6 +853,11 @@ pub enum ServerError {
     /// malformed user input and not a reason to repeat model inference.
     #[error("generated header was blank: {0}")]
     GeneratedHeader(#[from] talkbank_model::model::CommentTextError),
+    /// A producer-owned header was refused a place at the end of the opening
+    /// headers. Only a header kind with its own place is refused, and the
+    /// producers insert comments only, so this is a server defect.
+    #[error("generated header has no opening place: {0}")]
+    UnplaceableGeneratedHeader(#[from] talkbank_model::model::UnplaceableHeader),
     /// A producer's `%xbatchalign` note named a line that is not an
     /// utterance. A server defect, like a blank generated header.
     #[error("generated note: {0}")]
@@ -1695,6 +1700,7 @@ impl ServerError {
             Self::MediaTiming(_)
             | Self::OutputParse(_)
             | Self::GeneratedHeader(_)
+            | Self::UnplaceableGeneratedHeader(_)
             | Self::GeneratedNote(_)
             | Self::MorphosyntaxInjection(_)
             | Self::UtterancePartition(_)

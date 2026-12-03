@@ -53,7 +53,8 @@ use batchalign_transform::AdmittedSourceChat;
 use batchalign_transform::media_timing::{MediaTimingState, reconcile_media_timing};
 use talkbank_model::ChatFileEdit;
 use talkbank_model::model::{
-    ChatOptionFlag, Header, MediaStatus, MediaType, TranscriptName, TranscriptTimingEvidence,
+    ChatOptionFlag, Header, KnownChatOptionFlag, KnownMediaStatus, KnownMediaType, MediaStatus,
+    MediaType, TranscriptName, TranscriptTimingEvidence,
 };
 use talkbank_model::validation::ClassifiedFailure;
 use talkbank_model::validation::{
@@ -182,7 +183,7 @@ impl AlignableMedia {
         }
         let declared = || media.filename.as_str().to_owned();
         match &media.media_type {
-            MediaType::Audio | MediaType::Video => {}
+            MediaType::Known(KnownMediaType::Audio | KnownMediaType::Video) => {}
             MediaType::Unsupported(token) => {
                 return Err(AlignmentMediaRefusal::Unsupported {
                     field: "media type",
@@ -192,11 +193,11 @@ impl AlignableMedia {
         }
         let linkage = match &media.status {
             None => DeclaredLinkage::Linked,
-            Some(MediaStatus::Unlinked) => DeclaredLinkage::Unlinked,
-            Some(MediaStatus::Missing) => {
+            Some(MediaStatus::Known(KnownMediaStatus::Unlinked)) => DeclaredLinkage::Unlinked,
+            Some(MediaStatus::Known(KnownMediaStatus::Missing)) => {
                 return Err(AlignmentMediaRefusal::DeclaredMissing { media: declared() });
             }
-            Some(MediaStatus::Notrans) => {
+            Some(MediaStatus::Known(KnownMediaStatus::Notrans)) => {
                 return Err(AlignmentMediaRefusal::NotTranscribed { media: declared() });
             }
             Some(MediaStatus::Unsupported(token)) => {
@@ -817,7 +818,7 @@ pub fn read_fa_source_named(
         let preserve = headers.iter().any(|header| {
             matches!(header,
                 Header::Options { options } if options.iter().any(|flag| match flag {
-                    ChatOptionFlag::Ca | ChatOptionFlag::NoAlign => true,
+                    ChatOptionFlag::Known(KnownChatOptionFlag::Ca | KnownChatOptionFlag::NoAlign) => true,
                     ChatOptionFlag::Unsupported(flag) => flag.as_str() == "dummy",
                 })
             )

@@ -224,6 +224,7 @@ pub fn classify_server_error(error: &ServerError) -> FailureCategory {
         | ServerError::UtterancePartition(_)
         | ServerError::OutputParse(_)
         | ServerError::GeneratedHeader(_)
+        | ServerError::UnplaceableGeneratedHeader(_)
         | ServerError::GeneratedNote(_) => FailureCategory::System,
         ServerError::JobNotFound(_)
         | ServerError::JobConflict { .. }

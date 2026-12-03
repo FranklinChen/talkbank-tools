@@ -106,7 +106,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -117,7 +117,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1110,7 +1110,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1730,7 +1730,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1948,7 +1948,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2505,7 +2505,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3016,6 +3016,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_casemap"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a6f143e9349267b80ae071a6ec25d4797c45756d8b2671a8b24b7b25b81ab94"
+dependencies = [
+ "icu_casemap_data",
+ "icu_collections",
+ "icu_locale_core",
+ "icu_properties",
+ "icu_provider",
+ "potential_utf",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_casemap_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71a5c321208537711696af55bc2ab5dad939e4f6e0aef92dd6a2555deceedf3a"
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3023,6 +3045,7 @@ checksum = "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd"
 dependencies = [
  "displaydoc",
  "potential_utf",
+ "serde",
  "utf8_iter",
  "yoke",
  "zerofrom",
@@ -3074,6 +3097,9 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "smallvec",
+ "utf16_iter",
+ "utf8_iter",
+ "write16",
  "zerovec",
 ]
 
@@ -4247,7 +4273,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5333,7 +5359,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5513,7 +5539,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6143,7 +6169,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6200,7 +6226,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7426,16 +7452,17 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "talkbank-build"
-version = "0.35.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+version = "0.36.0"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
+ "dunce",
  "toml",
 ]
 
 [[package]]
 name = "talkbank-derive"
-version = "0.35.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+version = "0.36.0"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7444,8 +7471,8 @@ dependencies = [
 
 [[package]]
 name = "talkbank-lexer-re2c"
-version = "0.35.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+version = "0.36.0"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
  "serde",
  "strum",
@@ -7455,16 +7482,18 @@ dependencies = [
 
 [[package]]
 name = "talkbank-model"
-version = "0.35.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+version = "0.36.0"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
  "dashmap",
+ "deranged",
+ "dunce",
+ "icu_casemap",
+ "icu_normalizer",
  "indexmap 2.14.2",
  "itertools 0.15.0",
  "miette",
  "parking_lot 0.13.0",
- "phf 0.14.0",
- "phf_codegen 0.14.0",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -7480,8 +7509,8 @@ dependencies = [
 
 [[package]]
 name = "talkbank-parser"
-version = "0.35.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+version = "0.36.0"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
  "indexmap 2.14.2",
  "smallvec",
@@ -7497,8 +7526,8 @@ dependencies = [
 
 [[package]]
 name = "talkbank-parser-re2c"
-version = "0.35.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+version = "0.36.0"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
  "chumsky",
  "indexmap 2.14.2",
@@ -7512,10 +7541,11 @@ dependencies = [
 
 [[package]]
 name = "talkbank-parser-tests"
-version = "0.35.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+version = "0.36.0"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
  "clap",
+ "dunce",
  "insta",
  "proc-macro2",
  "regex",
@@ -7538,8 +7568,9 @@ dependencies = [
 [[package]]
 name = "talkbank-repo"
 version = "0.0.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
+ "dunce",
  "symlink",
  "thiserror 2.0.21",
 ]
@@ -7547,7 +7578,7 @@ dependencies = [
 [[package]]
 name = "talkbank-spec-vocabulary"
 version = "0.0.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
  "serde",
  "talkbank-model",
@@ -7557,9 +7588,11 @@ dependencies = [
 
 [[package]]
 name = "talkbank-transform"
-version = "0.35.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+version = "0.36.0"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
+ "blake3",
+ "dunce",
  "jiff 1.1.0",
  "jsonschema",
  "miette",
@@ -7920,7 +7953,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7952,7 +7985,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8582,7 +8615,7 @@ checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
 [[package]]
 name = "tree-sitter-talkbank"
 version = "0.1.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -8597,7 +8630,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "tsgu-kernel"
 version = "0.0.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
  "vstd",
 ]
@@ -8605,7 +8638,7 @@ dependencies = [
 [[package]]
 name = "tsgu-runtime"
 version = "0.0.0"
-source = "git+https://github.com/TalkBank/chatter?rev=38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61#38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61"
+source = "git+https://github.com/TalkBank/chatter?rev=98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d#98e0b0a582a0bb3458ba50c6d697a704f3f1ac1d"
 dependencies = [
  "tree-sitter",
  "tsgu-kernel",
@@ -8793,6 +8826,15 @@ dependencies = [
  "regex",
  "serde",
  "url",
+]
+
+[[package]]
+name = "utf16_iter"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c7de35d9d8757dbc1f5125dc8b51438c68b4430546a735c3a9b91aaaaf9a18a"
+dependencies = [
+ "utf_types",
 ]
 
 [[package]]
@@ -9446,7 +9488,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9798,7 +9840,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9806,6 +9848,12 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "write16"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1890f4022759daae28ed4fe62859b1236caebfc61ede2f63ed4e695f3f6d936"
 
 [[package]]
 name = "writeable"

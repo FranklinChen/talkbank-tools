@@ -138,21 +138,14 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
 
     // CHAT construction validity is not acoustic speaker accuracy. Retain the
     // producer-derived caveat even when no debug directory was requested.
+    // Chatter places it at the end of the opening headers: before the first
+    // utterance, gem, `@New Episode` or `@End`, so a transcript with no
+    // utterances keeps it before `@End`.
     if let Some(warning) = ctx.state.speaker_assignments.review_warning() {
-        let position = chat_file
-            .lines()
-            .iter()
-            .position(|line| matches!(line, crate::chat_ops::Line::Utterance(_)))
-            .unwrap_or(chat_file.lines().len());
-        chat_file.lines_mut().insert(
-            position,
-            crate::chat_ops::Line::header(
-                talkbank_model::Location::Unlocated,
-                crate::chat_ops::Header::Comment {
-                    content: talkbank_model::model::CommentContent::try_from_text(warning)?,
-                },
-            ),
-        );
+        let comment = crate::chat_ops::Header::Comment {
+            content: talkbank_model::model::CommentContent::try_from_text(warning)?,
+        };
+        chat_file.insert_opening_header(talkbank_model::model::OpeningHeader::try_from(comment)?);
     }
 
     // The generated document is OUR output, so it is judged by the producer

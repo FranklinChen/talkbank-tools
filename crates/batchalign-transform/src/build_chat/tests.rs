@@ -70,12 +70,10 @@ fn a_synthesized_end_is_written_as_a_period_and_reported() {
         participants: vec![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
-            role: "Participant".to_string(),
+            role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
-        media_name: None,
-        media_type: None,
-        media_status: None,
+        media: None,
         utterances: vec![
             utterance(observed("?")),
             // Reduces to nothing, so it is not a written utterance and does
@@ -166,14 +164,13 @@ fn test_build_chat_with_timing() {
         participants: vec![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
-            role: "Participant".to_string(),
+            role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
-        media_name: Some(
-            talkbank_model::model::MediaFilename::parse("test").expect("fixture media name"),
-        ),
-        media_type: Some("audio".to_string()),
-        media_status: None,
+        media: Some(TranscriptMedia {
+            name: talkbank_model::model::MediaFilename::parse("test").expect("fixture media name"),
+            media_type: talkbank_model::model::KnownMediaType::Audio,
+        }),
         utterances: vec![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Words {
@@ -215,14 +212,13 @@ fn word_utterance_main_bullets_are_derived_from_own_word_hulls() {
         participants: vec![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
-            role: "Participant".to_string(),
+            role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
-        media_name: Some(
-            talkbank_model::model::MediaFilename::parse("3039").expect("fixture media name"),
-        ),
-        media_type: Some("audio".to_string()),
-        media_status: None,
+        media: Some(TranscriptMedia {
+            name: talkbank_model::model::MediaFilename::parse("3039").expect("fixture media name"),
+            media_type: talkbank_model::model::KnownMediaType::Audio,
+        }),
         utterances: vec![
             UtteranceDesc {
                 speaker: "PAR".into(),
@@ -282,12 +278,10 @@ fn test_build_chat_text_utterance() {
         participants: vec![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
-            role: "Participant".to_string(),
+            role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
-        media_name: None,
-        media_type: None,
-        media_status: None,
+        media: None,
         utterances: vec![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Text {
@@ -318,14 +312,13 @@ fn test_write_wor_false_suppresses_wor_tier() {
         participants: vec![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
-            role: "Participant".to_string(),
+            role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
-        media_name: Some(
-            talkbank_model::model::MediaFilename::parse("test").expect("fixture media name"),
-        ),
-        media_type: Some("audio".to_string()),
-        media_status: None,
+        media: Some(TranscriptMedia {
+            name: talkbank_model::model::MediaFilename::parse("test").expect("fixture media name"),
+            media_type: talkbank_model::model::KnownMediaType::Audio,
+        }),
         utterances: vec![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Words {
@@ -548,9 +541,7 @@ fn test_empty_participants_error() {
     let desc = TranscriptDescription {
         langs: eng(),
         participants: vec![],
-        media_name: None,
-        media_type: None,
-        media_status: None,
+        media: None,
         utterances: vec![],
         write_wor: false,
     };
@@ -577,12 +568,10 @@ fn build_single_utterance(words: Vec<WordDesc>) -> String {
         participants: vec![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
-            role: "Participant".to_string(),
+            role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
-        media_name: None,
-        media_type: None,
-        media_status: None,
+        media: None,
         utterances: vec![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Words {
@@ -1506,14 +1495,14 @@ fn generated_bullets_come_only_from_positive_intervals() {
         participants: vec![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
-            role: "Participant".to_string(),
+            role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
-        media_name: Some(
-            talkbank_model::model::MediaFilename::parse("sample").expect("fixture media name"),
-        ),
-        media_type: None,
-        media_status: None,
+        media: Some(TranscriptMedia {
+            name: talkbank_model::model::MediaFilename::parse("sample")
+                .expect("fixture media name"),
+            media_type: talkbank_model::model::KnownMediaType::Audio,
+        }),
         utterances: vec![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Words {
@@ -1733,12 +1722,10 @@ fn an_utterance_with_no_positive_word_has_no_bullet() {
         participants: vec![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
-            role: "Participant".to_string(),
+            role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
-        media_name: None,
-        media_type: None,
-        media_status: None,
+        media: None,
         utterances: vec![UtteranceDesc {
             speaker: "PAR".into(),
             body: UtteranceBody::Words {
@@ -1772,12 +1759,10 @@ fn tagged_utterances(langs: &[&str], tags: &[Option<&str>]) -> TranscriptDescrip
         participants: vec![ParticipantDesc {
             id: "PAR".to_string(),
             name: None,
-            role: "Participant".to_string(),
+            role: talkbank_model::model::StandardRole::Participant,
             corpus: String::new(),
         }],
-        media_name: None,
-        media_type: None,
-        media_status: None,
+        media: None,
         utterances: tags
             .iter()
             .map(|tag| UtteranceDesc {

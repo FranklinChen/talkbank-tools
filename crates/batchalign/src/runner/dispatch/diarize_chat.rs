@@ -208,7 +208,7 @@ impl<'source> MappedDiarizeSource<'source> {
                             let (children, invalidated) = split.into_parts();
                             losses.extend(invalidated.into_iter().map(|loss| {
                                 format!(
-                                    "input utterance {ordinal} %{} ({:?})",
+                                    "input utterance {ordinal} %{} ({})",
                                     loss.tier().kind(),
                                     loss.reason(),
                                 )

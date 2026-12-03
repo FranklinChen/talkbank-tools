@@ -1,6 +1,6 @@
 use talkbank_model::model::{
-    DeclaredLanguages, DeclaredLanguagesRef, LanguageCode, LanguageDeclarationError, MediaFilename,
-    MediaStatus,
+    DeclaredLanguages, DeclaredLanguagesRef, KnownMediaType, LanguageCode,
+    LanguageDeclarationError, MediaFilename, MediaHeader, StandardRole,
 };
 
 use crate::asr_postprocess;
@@ -18,17 +18,8 @@ pub struct TranscriptDescription {
     pub langs: TranscriptLanguages,
     /// Participant entries. At least one is required.
     pub participants: Vec<ParticipantDesc>,
-    /// The media's name as `@Media` writes it (the file stem), parsed where
-    /// the name is born, before any recognition is paid for.
-    pub media_name: Option<MediaFilename>,
-    /// Optional media type (`"audio"` or `"video"`). Defaults to `"audio"`.
-    pub media_type: Option<String>,
-    /// Optional relationship between the transcript and its media.
-    ///
-    /// In particular, `Unlinked` records that the media exists while the
-    /// transcript has no timing evidence. Omitting the status asserts that
-    /// the transcript is linked to the media.
-    pub media_status: Option<MediaStatus>,
+    /// The recording `@Media` names, if any: its name and type together.
+    pub media: Option<TranscriptMedia>,
     /// Utterances to include in the transcript.
     pub utterances: Vec<UtteranceDesc>,
     /// Whether to generate `%wor` tiers when word-level timing is available.
@@ -99,6 +90,30 @@ impl TranscriptLanguages {
     }
 }
 
+/// The recording a transcript names in `@Media`.
+///
+/// The name and the type exist only together, so a type cannot be stated
+/// without a name. The type is CHAT's closed set with no default: the
+/// producer states it, where it once was a string the builder read as
+/// `audio` when absent or unrecognized. There is no status: no producer
+/// states one, and the builder writes none.
+#[derive(Debug, Clone)]
+pub struct TranscriptMedia {
+    /// The media's name as `@Media` writes it (the file stem), parsed where
+    /// the name is born, before any recognition is paid for.
+    pub name: MediaFilename,
+    /// `audio` or `video`.
+    pub media_type: KnownMediaType,
+}
+
+impl TranscriptMedia {
+    /// The `@Media` header this recording writes.
+    #[must_use]
+    pub fn header(&self) -> MediaHeader {
+        MediaHeader::new(self.name.clone(), self.media_type.into())
+    }
+}
+
 /// A participant in the transcript.
 #[derive(Debug, Clone)]
 pub struct ParticipantDesc {
@@ -108,9 +123,9 @@ pub struct ParticipantDesc {
     /// field (output: `CODE Role`). `Some(name)` adds it (output: `CODE Name Role`).
     /// The model's one-word name, admitted where the name is first known.
     pub name: Option<talkbank_model::model::ParticipantName>,
-    /// Participant role (e.g. `"Participant"`, `"Investigator"`, `"Target_Child"`).
-    /// The ASR bridge derives it from the speaker code.
-    pub role: String,
+    /// Participant role, from CHAT's closed vocabulary, so the builder cannot
+    /// write a role validation refuses (E532).
+    pub role: StandardRole,
     /// Corpus name for `@ID` header. Empty string if unknown.
     pub corpus: String,
 }

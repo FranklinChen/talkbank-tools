@@ -33,8 +33,8 @@ pub use bridge::{
     TranscriptBuildError, transcript_from_asr_utterances,
 };
 pub use schema::{
-    DescribedTiming, ParticipantDesc, TranscriptDescription, TranscriptLanguages, UtteranceBody,
-    UtteranceDesc, UtteranceSpeaker, WordDesc,
+    DescribedTiming, ParticipantDesc, TranscriptDescription, TranscriptLanguages, TranscriptMedia,
+    UtteranceBody, UtteranceDesc, UtteranceSpeaker, WordDesc,
 };
 pub use utterances::tag_marker_separator;
 
