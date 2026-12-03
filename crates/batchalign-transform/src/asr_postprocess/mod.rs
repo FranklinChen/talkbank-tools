@@ -70,7 +70,7 @@ pub use compounds::merge_compounds;
 pub(crate) use english_caps::{InitialCapital, initial_capital};
 pub use expand::write_word_forms;
 pub use han_script::{AlignedNormalization, HanScriptNormalization, NormalizationChangedLength};
-pub use num2text::expand_number;
+pub use num2text::{NoSpokenReading, expand_number};
 pub use seam::{SeamAmbiguity, UnplacedSeams, WindowOrdinal, place_seam_ambiguities};
 pub use snapshot::AsrPipelineSnapshot;
 pub use timing::{
@@ -758,14 +758,23 @@ mod integration_tests {
     }
 
     /// Completeness of the renderer does not replace CHAT word admission.
+    /// Guards: every Dutch suffix ordinal from 1 to 1000, in all four
+    ///   suffix spellings, has a reading, and that reading passes BA3's
+    ///   per-language word gate for Dutch, so no ordinal reaches a transcript
+    ///   as digits or as a word the gate would flag.
+    /// Kind: contract
+    /// Not a type: Chatter's reading is admitted word text in any language;
+    ///   BA3's Dutch gate is a second, per-language judgement that no type
+    ///   ties to Chatter's tables.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn every_dutch_ordinal_is_admitted_as_a_dutch_chat_word() {
         let language = talkbank_model::model::LanguageCode::new("nld").unwrap();
         for rank in 1..=1000 {
             for suffix in ["e", "de", "ste", "ᵉ"] {
                 let token = format!("{rank}{suffix}");
-                let text = expand_number(&token, "nld");
-                assert_ne!(text, token);
+                let text = expand_number(&token, "nld").unwrap();
                 assert!(
                     ChatWordText::try_from_lang(&text, &language).is_ok(),
                     "{token}: {text}"
@@ -851,6 +860,14 @@ mod integration_tests {
 
     /// A recognized ordinal with no rendering keeps its abbreviation period
     /// and is left unexpanded, so its digits stay visible to validation.
+    /// Guards: through the real preparation stage, `1001.º.` becomes the
+    ///   ordinal token `1001.º` (its abbreviation period kept) and a
+    ///   separate terminating `.`, never a guessed reading.
+    /// Kind: journey
+    /// Not a type: which period of raw ASR text is the ordinal's and which
+    ///   ends the utterance is the tokenizer's decision over bytes.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn portuguese_ordinal_beyond_rendered_range_passes_through_whole() {
         let output = single_element("1001.º.", 0.0, 1.0);
@@ -858,11 +875,18 @@ mod integration_tests {
             .expect("test: ASR post-processing must not refuse this input");
         let prepared: Vec<&str> = prepared.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(prepared, ["1001.º", "."]);
-        assert_eq!(expand_number("1001.º", "por"), "1001.º");
     }
 
     /// Every rendered ordinal word, in both genders and numbers, is a legal
     /// Portuguese CHAT word (no digits, parses as a word).
+    /// Guards: every word BA3's own Portuguese ordinal table writes, for
+    ///   ranks 1 to 1000 in all four indicator forms, has a reading and is
+    ///   admitted by the Portuguese word gate.
+    /// Kind: contract
+    /// Not a type: the table is BA3's static text, read into `String`; its
+    ///   entries are admitted only when this check runs them.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn every_rendered_portuguese_ordinal_is_a_legal_portuguese_chat_word() {
         let lang = talkbank_model::model::LanguageCode::new("por").expect("valid language code");
@@ -871,8 +895,8 @@ mod integration_tests {
         for rank in 1..=1000 {
             for form in ["º", "ª", ".ºs", ".ªs"] {
                 let input = format!("{rank}{form}");
-                let expanded = expand_number(&input, "por");
-                assert_ne!(expanded, input, "{input} must expand");
+                let expanded = expand_number(&input, "por")
+                    .unwrap_or_else(|super::NoSpokenReading| panic!("{input} must expand"));
                 words.extend(expanded.split_whitespace().map(str::to_owned));
             }
         }

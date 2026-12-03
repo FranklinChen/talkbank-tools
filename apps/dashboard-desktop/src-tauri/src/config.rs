@@ -137,6 +137,7 @@ pub fn write_config(config: UserConfig) -> Result<DesktopCommandAck, String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::path::PathBuf;
 

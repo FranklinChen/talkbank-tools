@@ -22,7 +22,6 @@ edition = "2024"
 authors = ["Franklin Chen <franklinchen@franklinchen.com>"]
 license = "BSD-3-Clause"
 repository = "https://github.com/FranklinChen/talkbank-tools"
-homepage = "https://talkbank.org/"
 keywords = ["talkbank", "chat-format", "linguistics", "nlp", "parsing"]
 categories = ["parser-implementations", "text-processing"]
 # CI and releases use current stable Rust. No older-compiler support is promised.
@@ -111,11 +110,11 @@ batchalign-transform = { path = "crates/batchalign-transform" }
 # Keep every CHAT crate on the same revision; never commit path overrides.
 # talkbank-transform is the GENERIC transform;
 # batchalign-transform (above) holds the ML accretion.
-talkbank-transform = { git = "https://github.com/TalkBank/chatter", rev = "92572343b43d56aad86de5fc084c9e95461bed14", default-features = false }
+talkbank-transform = { git = "https://github.com/TalkBank/chatter", rev = "38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61", default-features = false }
 # Stage 1 dedup: talkbank-tools no longer carries its own copies of these.
-talkbank-model = { git = "https://github.com/TalkBank/chatter", rev = "92572343b43d56aad86de5fc084c9e95461bed14" }
-talkbank-parser = { git = "https://github.com/TalkBank/chatter", rev = "92572343b43d56aad86de5fc084c9e95461bed14" }
-talkbank-parser-tests = { git = "https://github.com/TalkBank/chatter", rev = "92572343b43d56aad86de5fc084c9e95461bed14" }
+talkbank-model = { git = "https://github.com/TalkBank/chatter", rev = "38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61" }
+talkbank-parser = { git = "https://github.com/TalkBank/chatter", rev = "38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61" }
+talkbank-parser-tests = { git = "https://github.com/TalkBank/chatter", rev = "38c6e63e2f1e6d311b1d7fae8426ef9f59bcfa61" }
 
 tempfile = "3.27"
 thiserror = "^2.0.21"
@@ -169,8 +168,6 @@ rubato = { version = "5.1", features = ["fft_resampler"] }
 # broke the build. rubato 5.1.0 requires audioadapter-buffers 5.2 (checked
 # with `cargo tree -p rubato` on 2026-11-13).
 audioadapter-buffers = "5.2"
-byteorder = "1.5"
-anyhow = "1"
 
 [profile.dev]
 split-debuginfo = "off"

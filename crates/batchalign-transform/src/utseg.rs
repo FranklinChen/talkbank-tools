@@ -44,8 +44,8 @@ use talkbank_model::alignment::helpers::PositionalDomain;
 #[cfg(test)]
 use talkbank_model::model::Retrace;
 use talkbank_model::model::{
-    ChatFile, ContentStructure, DependentTier, Line, Utterance, UtteranceContent, Word,
-    WordContent, WordText, WordTextRefusal,
+    ChatFile, ContentStructure, DependentTier, Line, Utterance, UtteranceContent, Word, WordText,
+    WordTextRefusal,
 };
 use talkbank_transform::utterance_split::{
     BoundaryTerminator as ChildEnding, EarlierChildEndings, InvalidatedTier, SplitOutcome,
@@ -849,8 +849,8 @@ fn capitalize_content_word(item: &mut UtteranceContent) -> Result<(), WordTextRe
 
 /// Uppercase the first character of a word's leading text element under the
 /// pre-CHAT pass's rule ([`initial_capital`]): a word whose spelling opens with
-/// anything but plain text (a shortening, a prosody mark), or whose capital
-/// CHAT reserves for a mark, is left as it is.
+/// anything but plain text (a shortening, a prosody mark), or that already
+/// starts with something other than a lowercase letter, is left as it is.
 ///
 /// # Errors
 ///
@@ -858,23 +858,19 @@ fn capitalize_content_word(item: &mut UtteranceContent) -> Result<(), WordTextRe
 /// class admits, which leaves the word unchanged; see
 /// [`UtsegApplyRefusal::InitialCapital`].
 fn capitalize_word(word: &mut Word) -> Result<(), WordTextRefusal> {
-    let Some(WordContent::Text(leading)) = word.content().first() else {
+    // A word that does not begin with a text leaf (a shortening, a prosody
+    // mark) keeps its spelling.
+    let Some(leading) = word.leading_text_mut() else {
         return Ok(());
     };
-    let capitalized = match initial_capital(AsRef::<str>::as_ref(leading)) {
+    let capitalized = match initial_capital(AsRef::<str>::as_ref(leading.text())) {
         InitialCapital::Capitalized(capitalized) => capitalized,
-        InitialCapital::AsWritten | InitialCapital::Reserved(_) => return Ok(()),
+        InitialCapital::AsWritten => return Ok(()),
     };
     // Admitted before the word changes, so a refusal leaves it as it was.
-    let mut capitalized = Some(WordText::new(capitalized)?);
-    // The leading element is a text run, so it is the first run `map_runs`
-    // visits and takes the capital; every later run is kept as written.
-    let contents = word.contents().map_runs(
-        |text| capitalized.take().unwrap_or_else(|| text.clone()),
-        Clone::clone,
-        Clone::clone,
-    );
-    word.replace_content(contents);
+    // Replacing the leading text leaf with another cannot break the word's
+    // written form, so Chatter's replacement has nothing to refuse.
+    leading.replace(WordText::new(capitalized)?);
     Ok(())
 }
 

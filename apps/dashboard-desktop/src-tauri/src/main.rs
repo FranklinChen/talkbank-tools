@@ -136,6 +136,7 @@ fn main() -> Result<(), tauri::Error> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;

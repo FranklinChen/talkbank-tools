@@ -105,10 +105,9 @@ impl WrittenForm {
             AsrTextLanguage::One(lang) => lang,
             AsrTextLanguage::CodeSwitched { .. } => return Self::AsRecognized,
         };
-        let expanded = expand_number(token, lang);
-        if expanded != token {
+        if let Ok(text) = expand_number(token, lang) {
             return Self::Rewritten {
-                text: expanded,
+                text,
                 rule: WordFormRule::NumberSpelled,
             };
         }
@@ -154,8 +153,8 @@ fn alphanumeric_linkage(token: &str, lang: &str) -> Option<String> {
             if run.len() != 1 {
                 return None;
             }
-            let spelled = expand_number(run, lang);
-            if spelled == run || !spelled.chars().all(is_latin_letter) {
+            let spelled = expand_number(run, lang).ok()?;
+            if !spelled.chars().all(is_latin_letter) {
                 return None;
             }
             parts.push(spelled);

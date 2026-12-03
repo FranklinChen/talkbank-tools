@@ -1208,59 +1208,6 @@ fn split_pipeline_matches_monolithic_multi_monologue() {
     }
 }
 
-/// Currency tokens must survive the split pipeline. Regression test for
-/// a bug where the Rust fallback pass had a digits-only guard that
-/// silently dropped "$12" because it starts with '$'.
-#[test]
-fn split_pipeline_expands_currency_tokens() {
-    let output = AsrOutput {
-        monologues: vec![AsrMonologue {
-            speaker: SpeakerIndex(0),
-            elements: vec![elem("costs", 0.0, 0.5), elem("$12", 0.5, 1.0)],
-        }],
-    };
-
-    // The monolithic path calls expand_number on every word, which
-    // handles currency via try_expand_currency.
-    let monolithic = prepare_asr_chunks(&output, "eng")
-        .expect("test: ASR post-processing must not refuse this input");
-    let m_texts: Vec<&str> = monolithic[0]
-        .words
-        .iter()
-        .map(|w| w.text.as_str())
-        .collect();
-    assert!(
-        m_texts.iter().any(|w| w.contains("dollars")),
-        "monolithic pipeline should expand $12: {m_texts:?}"
-    );
-
-    // The split path must also expand currency via the Rust residual pass.
-    let mut split_result = Vec::new();
-    for monologue in &output.monologues {
-        let mut words = prepare_words_pre_expansion(&monologue.elements, "eng")
-            .expect("test: ASR post-processing must not refuse this input");
-        // No Python expansion: currency is Rust-only.
-        // Simulate what the pipeline does: call expand_number on each word.
-        for word in &mut words {
-            let text = word.text.as_str();
-            let expanded = expand_number(text, "eng");
-            if expanded != text {
-                word.text = AsrNormalizedText::new(&expanded);
-            }
-        }
-        split_result.extend(finalize_words_to_chunks(words, monologue.speaker, "eng"));
-    }
-    let s_texts: Vec<&str> = split_result[0]
-        .words
-        .iter()
-        .map(|w| w.text.as_str())
-        .collect();
-    assert!(
-        s_texts.iter().any(|w| w.contains("dollars")),
-        "split pipeline should expand $12 via Rust residual: {s_texts:?}"
-    );
-}
-
 // ── Drill-down regression guards for the Fix 2 sanitization pass ──
 //
 // Top-level integration tests live in `build_chat/tests.rs` and

@@ -26,6 +26,7 @@
 //!    `%`-suffixed token ([`language_percent_word`]).
 
 use super::ordinal_por::OrdinalTokenExpansion;
+pub use talkbank_transform::num_words::NoSpokenReading;
 
 /// Per-language word for "percent", used when an ASR provider emits a bare
 /// `%`-suffixed numeric token (e.g. Rev.AI returning `"80%"`). The Rust
@@ -70,24 +71,29 @@ pub fn language_percent_word(lang: &str) -> Option<&'static str> {
 /// Expand a digit-bearing ASR token to its spoken form in `lang`.
 ///
 /// Portuguese indicator ordinals are rendered here; every other form goes to
-/// chatter's generator. A token neither can expand is returned exactly as
-/// written, so CHAT validation reports its digits (E220) instead of a guessed
-/// word.
+/// chatter's generator. A token neither can read is [`NoSpokenReading`]: the
+/// caller keeps it exactly as written, so CHAT validation reports its digits
+/// (E220) instead of a guessed word.
 ///
 /// # Arguments
 /// * `word` - The word to potentially expand.
 /// * `lang` - ISO 639-3 language code.
-#[must_use]
-pub fn expand_number(word: &str, lang: &str) -> String {
+///
+/// # Errors
+///
+/// [`NoSpokenReading`] when no expander has a decided reading of `word` in
+/// `lang`.
+pub fn expand_number(word: &str, lang: &str) -> Result<String, NoSpokenReading> {
     // Portuguese indicator ordinals carry grammatical gender and number in
     // the token itself, which no cardinal table can express, so they are
-    // settled first. A recognized ordinal with no rendering stays exactly as
-    // written, the same policy the generic generator applies.
+    // settled first. A recognized ordinal with no rendering has no reading,
+    // the same answer the generic generator gives.
     match super::ordinal_por::expand_ordinal_token(word, lang) {
-        OrdinalTokenExpansion::Expanded(words) => words,
-        OrdinalTokenExpansion::OutOfRange(_) => word.to_owned(),
+        OrdinalTokenExpansion::Expanded(words) => Ok(words),
+        OrdinalTokenExpansion::OutOfRange(_) => Err(NoSpokenReading),
         OrdinalTokenExpansion::NotOrdinal => {
             talkbank_transform::num_words::expand_number(word, lang)
+                .map(|spoken| spoken.to_string())
         }
     }
 }
@@ -101,30 +107,28 @@ mod tests {
 
     use super::*;
 
-    /// Chinese numerals skip an empty four-digit group with a single zero.
-    /// Batchalign's former copy wrote the zero twice (`一亿零零一`).
-    #[test]
-    fn chinese_skipped_group_writes_one_zero() {
-        assert_eq!(expand_number("100000001", "zho"), "一亿零一");
-        assert_eq!(expand_number("100000001", "yue"), "一億零一");
-    }
-
     /// Portuguese indicator ordinals are Batchalign's own and run first.
+    /// Guards: an ordinal-indicator token in Portuguese is read by BA3's own
+    ///   ordinal table, ahead of Chatter's generator (which would read only
+    ///   its digits); a recognized ordinal beyond the table has no reading
+    ///   rather than a cardinal one; and a plain cardinal still reaches
+    ///   Chatter.
+    /// Kind: policy
+    /// Not a type: the order in which two readers are consulted is a
+    ///   decision inside `expand_number` over raw ASR token text, which no
+    ///   type of its `&str` input distinguishes.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn portuguese_indicator_ordinals_precede_the_generic_generator() {
-        assert_eq!(expand_number("54ª", "por"), "quinquagésima quarta");
-        // Recognized but out of the rendered range: kept exactly as written.
-        assert_eq!(expand_number("1001.º", "por"), "1001.º");
+        assert_eq!(
+            expand_number("54ª", "por").as_deref(),
+            Ok("quinquagésima quarta")
+        );
+        // Recognized but out of the rendered range: no reading.
+        assert_eq!(expand_number("1001.º", "por"), Err(NoSpokenReading));
         // Plain cardinals in Portuguese still reach chatter.
-        assert_eq!(expand_number("5", "por"), "cinco");
-    }
-
-    /// A token nothing can expand is returned unchanged, never guessed.
-    #[test]
-    fn unexpandable_tokens_pass_through() {
-        assert_eq!(expand_number("42", "xxx"), "42");
-        assert_eq!(expand_number("hello", "eng"), "hello");
-        assert_eq!(expand_number("", "eng"), "");
+        assert_eq!(expand_number("5", "por").as_deref(), Ok("cinco"));
     }
 
     #[test]

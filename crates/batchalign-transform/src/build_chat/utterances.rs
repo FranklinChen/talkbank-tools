@@ -3,7 +3,7 @@ use talkbank_model::Location;
 use talkbank_model::model::{
     BracketedContent, BracketedItem, ComTier, CommentContent, DependentTier, Header, LanguageCode,
     Line, NonEmptyVec, Retrace, RetraceContent, RetraceKind, Separator, Utterance,
-    UtteranceContent, Word,
+    UtteranceContent, UtteranceLanguageWrite, Word,
 };
 use talkbank_parser::TreeSitterParser;
 
@@ -31,7 +31,7 @@ pub(super) fn build_utterance_lines(
     let mut synthesized_ends = Vec::new();
     let mut ancestry = EmittedWordAncestry::default();
 
-    for utterance in &desc.utterances {
+    for (described, utterance) in desc.utterances.iter().enumerate() {
         // Every record the utterance carries (lost tokens, kept seam copies),
         // rendered once: it is written on the line, or in the line's place.
         let comments = utterance.comment_texts();
@@ -78,12 +78,25 @@ pub(super) fn build_utterance_lines(
                     &mut sources,
                 );
                 match built {
-                    Some(mut line) => {
-                        apply_utterance_language_override(
-                            &mut line,
-                            utterance.lang.as_ref(),
-                            primary_lang,
-                        );
+                    Some(mut built) => {
+                        if let Some(code) = &utterance.lang {
+                            let language = desc.langs.declared().member(code).ok_or_else(|| {
+                                BuildChatError::UndeclaredUtteranceLanguage {
+                                    utterance: described + 1,
+                                    speaker: utterance.speaker.as_str().to_owned(),
+                                    code: code.clone(),
+                                }
+                            })?;
+                            // Chatter's one writer takes the membership
+                            // proof: another language becomes `[- code]`,
+                            // and the primary gets no precode (E780). Either
+                            // outcome leaves the utterance in that language.
+                            let _written: UtteranceLanguageWrite = built
+                                .edit_tiers()
+                                .main
+                                .content
+                                .set_utterance_language(language);
+                        }
                         if let asr_postprocess::UtteranceEnd::Synthesized(_) = end {
                             // Its position among the lines written, which is
                             // what a reader of the CHAT file counts.
@@ -92,7 +105,7 @@ pub(super) fn build_utterance_lines(
                                 speaker: utterance.speaker.as_str().to_owned(),
                             });
                         }
-                        vec![line]
+                        vec![Line::utterance(built)]
                     }
                     None => Vec::new(),
                 }
@@ -106,23 +119,6 @@ pub(super) fn build_utterance_lines(
         synthesized_ends,
         ancestry,
     })
-}
-
-fn apply_utterance_language_override(
-    line: &mut Line,
-    utterance_lang: Option<&LanguageCode>,
-    primary_lang: &LanguageCode,
-) {
-    if let Some(utterance_lang) = utterance_lang
-        && utterance_lang != primary_lang
-        && let Line::Utterance(utterance) = line
-    {
-        utterance.edit_tiers().main.content.language_code =
-            Some(talkbank_model::model::LanguagePrecode::new(
-                Location::Unlocated,
-                utterance_lang.clone(),
-            ));
-    }
 }
 
 /// If `text` is a tag-marker separator (comma, tag marker, vocative marker),
@@ -282,7 +278,7 @@ fn build_word_utterance(
     write_wor: bool,
     comments: Vec<ComTier>,
     sources: &mut UtteranceWordRecorder<'_>,
-) -> Option<Line> {
+) -> Option<Utterance> {
     let mut content: Vec<UtteranceContent> = Vec::new();
     let mut span = UtteranceSpan::default();
 
@@ -347,7 +343,7 @@ fn build_word_utterance(
             .push(DependentTier::Com(comment).into());
     }
 
-    Some(Line::utterance(utterance))
+    Some(utterance)
 }
 
 /// The comments that stand in for an utterance that kept no word: one

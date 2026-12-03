@@ -1759,3 +1759,82 @@ fn an_utterance_with_no_positive_word_has_no_bullet() {
         "no timed word, no %wor: {output}"
     );
 }
+
+/// Helper: a one-speaker description of word-level utterances, each tagged
+/// with the given language (or none), under the given declaration.
+fn tagged_utterances(langs: &[&str], tags: &[Option<&str>]) -> TranscriptDescription {
+    let code = |raw: &str| talkbank_model::model::LanguageCode::new(raw).expect("test: a code");
+    TranscriptDescription {
+        langs: TranscriptLanguages::parse(
+            &langs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        )
+        .expect("test: declared codes"),
+        participants: vec![ParticipantDesc {
+            id: "PAR".to_string(),
+            name: None,
+            role: "Participant".to_string(),
+            corpus: String::new(),
+        }],
+        media_name: None,
+        media_type: None,
+        media_status: None,
+        utterances: tags
+            .iter()
+            .map(|tag| UtteranceDesc {
+                speaker: "PAR".into(),
+                body: UtteranceBody::Words {
+                    words: vec![wd("hola", None, None)],
+                    end: observed("."),
+                },
+                lang: tag.map(code),
+                dropped_tokens: Vec::new(),
+                seam_ambiguities: Vec::new(),
+            })
+            .collect(),
+        write_wor: false,
+    }
+}
+
+/// Guards: an utterance's language reaches CHAT only through Chatter's
+///   membership proof: a declared secondary language is written as its
+///   `[- code]` precode, the primary as no precode (CHAT refuses a precode
+///   naming it, E780), and a language `@Languages` does not declare is
+///   refused with the utterance and code named, never written as an
+///   undeclared precode (E755).
+/// Kind: boundary
+/// Not a type: `UtteranceDesc::lang` is a parsed code from the recognizer's
+///   per-utterance detection; it cannot carry Chatter's borrowed membership
+///   proof, so membership is decided where the declaration is in scope, at
+///   build, and this pins that the build consults it and writes through it.
+/// State: none; descriptions built in memory.
+/// Concurrency: none.
+#[test]
+fn utterance_languages_are_written_only_through_the_declaration() {
+    let chat = build_chat(tagged_utterances(
+        &["eng", "spa"],
+        &[Some("spa"), Some("eng"), None],
+    ))
+    .expect("test: every tag is declared")
+    .into_file()
+    .unvalidated_text()
+    .into_unvalidated_string();
+    let mains: Vec<&str> = chat
+        .lines()
+        .filter(|line| line.starts_with("*PAR:"))
+        .collect();
+    assert_eq!(mains.len(), 3, "{chat}");
+    assert!(mains[0].contains("[- spa]"), "{chat}");
+    assert!(!mains[1].contains("[-"), "{chat}");
+    assert!(!mains[2].contains("[-"), "{chat}");
+
+    let refused = build_chat(tagged_utterances(&["eng", "spa"], &[None, Some("fra")]))
+        .expect_err("test: fra is not declared");
+    assert!(
+        matches!(
+            &refused,
+            BuildChatError::UndeclaredUtteranceLanguage { utterance: 2, code, .. }
+                if code.as_str() == "fra"
+        ),
+        "{refused}"
+    );
+}

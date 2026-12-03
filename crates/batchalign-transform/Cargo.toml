@@ -24,7 +24,7 @@ toml = { workspace = true }
 smallvec = { workspace = true }
 strsim = { workspace = true }
 talkbank-model = { workspace = true }
-indexmap = "2.14"
+indexmap = { workspace = true }
 talkbank-parser = { workspace = true }
 talkbank-transform = { workspace = true }
 thiserror = { workspace = true } #unified

@@ -641,13 +641,13 @@ fn apply_utterance_initial_capitalization(utterances: &mut [Utterance]) {
                 InitialCapSlot::Owner => {
                     // First real word: capitalize it, then stop: one
                     // capitalization per utterance. A word that already
-                    // starts uppercase, starts with a non-letter, or whose
-                    // capital CHAT reserves for a mark keeps its spelling.
+                    // starts uppercase or starts with a non-letter keeps its
+                    // spelling.
                     match super::initial_capital(word.text.as_str()) {
                         InitialCapital::Capitalized(capitalized) => {
                             word.text = AsrNormalizedText::new(capitalized);
                         }
-                        InitialCapital::AsWritten | InitialCapital::Reserved(_) => {}
+                        InitialCapital::AsWritten => {}
                     }
                     break;
                 }

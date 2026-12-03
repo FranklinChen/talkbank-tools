@@ -333,4 +333,5 @@ pub async fn admit_job_paths(proposal: PathProposal) -> Result<AdmittedPathPlan,
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;

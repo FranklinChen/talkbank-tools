@@ -111,6 +111,22 @@ pub enum BuildChatError {
         /// How many utterances the description carried.
         described: usize,
     },
+
+    /// An utterance's language is not one the transcript declares, so no
+    /// `[- code]` precode can be written for it (CHAT refuses an undeclared
+    /// one). The producer tags only declared languages; this names a
+    /// producer that did not.
+    #[error(
+        "utterance {utterance} ({speaker}) is tagged {code}, which @Languages does not declare"
+    )]
+    UndeclaredUtteranceLanguage {
+        /// The utterance's position among the described ones, from 1.
+        utterance: usize,
+        /// The utterance's speaker.
+        speaker: String,
+        /// The undeclared code.
+        code: talkbank_model::model::LanguageCode,
+    },
 }
 
 /// A built CHAT file, with every utterance whose terminator the description's

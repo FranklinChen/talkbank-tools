@@ -1,4 +1,7 @@
-use talkbank_model::model::{LanguageCode, MediaFilename, MediaStatus};
+use talkbank_model::model::{
+    DeclaredLanguages, DeclaredLanguagesRef, LanguageCode, LanguageDeclarationError, MediaFilename,
+    MediaStatus,
+};
 
 use crate::asr_postprocess;
 
@@ -40,10 +43,7 @@ pub struct TranscriptDescription {
 /// ([`Self::parse`]), so nothing downstream defaults, re-parses or checks
 /// for emptiness.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TranscriptLanguages {
-    primary: LanguageCode,
-    secondary: Vec<LanguageCode>,
-}
+pub struct TranscriptLanguages(DeclaredLanguages);
 
 impl TranscriptLanguages {
     /// Parse raw ISO 639-3 codes, primary first.
@@ -54,34 +54,48 @@ impl TranscriptLanguages {
     /// one that is not a CHAT language code
     /// ([`TranscriptBuildError::InvalidLanguageCode`]).
     pub fn parse(raw: &[String]) -> Result<Self, TranscriptBuildError> {
-        let parse = |code: &String| {
-            LanguageCode::new(code).map_err(|source| TranscriptBuildError::InvalidLanguageCode {
-                lang: code.clone(),
-                source,
+        let codes = raw
+            .iter()
+            .map(|code| {
+                LanguageCode::new(code).map_err(|source| {
+                    TranscriptBuildError::InvalidLanguageCode {
+                        lang: code.clone(),
+                        source,
+                    }
+                })
             })
-        };
-        let (primary, secondary) = raw
-            .split_first()
-            .ok_or(TranscriptBuildError::MissingPrimaryLanguage)?;
-        Ok(Self {
-            primary: parse(primary)?,
-            secondary: secondary.iter().map(parse).collect::<Result<_, _>>()?,
-        })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Chatter's declaration refuses only emptiness for an owned list.
+        DeclaredLanguages::new(codes)
+            .map(Self)
+            .map_err(|refusal| match refusal {
+                LanguageDeclarationError::Empty
+                | LanguageDeclarationError::Absent
+                | LanguageDeclarationError::Rejected
+                | LanguageDeclarationError::Repeated => {
+                    TranscriptBuildError::MissingPrimaryLanguage
+                }
+            })
     }
 
-    /// The primary language: `@ID` headers carry it, and a word-level
-    /// utterance in another language gets a `[- lang]` precode.
+    /// The primary language: `@ID` headers carry it, and it is the language
+    /// in force for an utterance without a precode.
     #[must_use]
-    pub const fn primary(&self) -> &LanguageCode {
-        &self.primary
+    pub fn primary(&self) -> &LanguageCode {
+        self.0.as_ref().primary()
+    }
+
+    /// The declaration as Chatter reads it: the source of the membership
+    /// proof that the one utterance-language writer takes.
+    #[must_use]
+    pub fn declared(&self) -> DeclaredLanguagesRef<'_> {
+        self.0.as_ref()
     }
 
     /// Every language, primary first, as `@Languages` lists them.
     #[must_use]
     pub fn all(&self) -> Vec<LanguageCode> {
-        std::iter::once(self.primary.clone())
-            .chain(self.secondary.iter().cloned())
-            .collect()
+        self.0.iter().cloned().collect()
     }
 }
 
@@ -143,8 +157,9 @@ pub struct UtteranceDesc {
     pub speaker: UtteranceSpeaker,
     /// What the utterance is made of.
     pub body: UtteranceBody,
-    /// Detected language for this utterance, parsed. When set and different
-    /// from the primary language, a `[- lang]` precode is prepended.
+    /// Detected language for this utterance, parsed. It must be declared in
+    /// [`TranscriptDescription::langs`]; a language other than the primary
+    /// is written as a `[- lang]` precode, and the primary needs none.
     pub lang: Option<LanguageCode>,
     /// Recognizer tokens the utterance lost to CHAT legality, each written as
     /// a `%com` tier on its line, or as an `@Comment` in the utterance's

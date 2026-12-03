@@ -47,8 +47,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AsrElement, AsrElementKind, AsrMonologue, AsrOutput, AsrRawText, SpeakerIndex, expand_number,
-    observed, prepare_asr_chunks,
+    AsrElement, AsrElementKind, AsrMonologue, AsrOutput, AsrRawText, NoSpokenReading, SpeakerIndex,
+    expand_number, observed, prepare_asr_chunks,
 };
 
 /// Fixture location relative to the crate manifest directory.
@@ -117,7 +117,9 @@ impl BaselineRow {
         Self {
             lang: lang.to_owned(),
             input: input.to_owned(),
-            expand_number: expand_number(input, lang),
+            // What BA3 writes: the reading, or the token as written.
+            expand_number: expand_number(input, lang)
+                .unwrap_or_else(|NoSpokenReading| input.to_owned()),
             pipeline_tokens,
         }
     }
@@ -170,6 +172,17 @@ fn assert_unique(axis: &str, values: &[String]) {
     );
 }
 
+/// Guards: every (language, token) row of the committed fixture is
+///   reproduced exactly by `expand_number` and by the preparation pipeline,
+///   every fixture language but the passthrough control still reads a
+///   digit, and the fixture's lists hold no duplicates; so a Chatter bump
+///   that changes any reading is seen at that bump.
+/// Kind: measurement
+/// Not a type: the readings are table data in two repositories; the fixture
+///   records what BA3 emits for each, and only a comparison sees a change.
+/// State: the committed fixture `data/number_expansion_baseline.json`,
+///   embedded at compile time; read-only.
+/// Concurrency: none; no file is opened at run time.
 #[test]
 fn number_expansion_matches_frozen_baseline() {
     let baseline = NumberExpansionBaseline::parse(FIXTURE_TEXT);
@@ -185,14 +198,14 @@ fn number_expansion_matches_frozen_baseline() {
     );
     assert_eq!(
         expand_number("7", PASSTHROUGH_CONTROL),
-        "7",
+        Err(NoSpokenReading),
         "the passthrough control language must have no expander"
     );
     let unexpanded: Vec<&str> = baseline
         .languages
         .iter()
         .map(String::as_str)
-        .filter(|lang| *lang != PASSTHROUGH_CONTROL && expand_number("7", lang) == "7")
+        .filter(|lang| *lang != PASSTHROUGH_CONTROL && expand_number("7", lang).is_err())
         .collect();
     assert!(
         unexpanded.is_empty(),
