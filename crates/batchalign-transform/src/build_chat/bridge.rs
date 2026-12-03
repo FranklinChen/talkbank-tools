@@ -373,7 +373,6 @@ fn asr_participant(id: &str) -> ParticipantDesc {
         id: id.to_owned(),
         name: None,
         role: talkbank_model::model::StandardRole::Participant,
-        corpus: String::new(),
     }
 }
 

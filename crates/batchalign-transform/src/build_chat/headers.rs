@@ -8,6 +8,17 @@ use talkbank_model::model::{
 use super::BuildChatError;
 use super::TranscriptDescription;
 
+/// What a fresh transcript writes in the `@ID` corpus field.
+///
+/// Nobody knows, when a recording is transcribed, which corpus the transcript
+/// will end up in; the corpus is assigned when the transcript enters one
+/// (tb-merge does this for IISRP and MichiganChild donors). CHAT has no way
+/// to say "not yet assigned": a blank field is invalid (E514, CHECK error
+/// 63), and an invalid generated file would stop every later stage. So the
+/// field holds this fixed, recognizable name until the transcript is filed.
+/// It names no real corpus and is never a fact about the recording.
+const UNASSIGNED_CORPUS: &str = "corpus_name";
+
 pub(super) fn build_header_lines(
     desc: &TranscriptDescription,
 ) -> Result<Vec<Line>, BuildChatError> {
@@ -64,13 +75,8 @@ fn build_id_headers(desc: &TranscriptDescription) -> Vec<IDHeader> {
     desc.participants
         .iter()
         .map(|participant| {
-            let corpus = if participant.corpus.is_empty() {
-                "corpus_name"
-            } else {
-                participant.corpus.as_str()
-            };
             IDHeader::new(lang_code.clone(), participant.id.as_str(), participant.role)
-                .with_corpus(corpus)
+                .with_corpus(UNASSIGNED_CORPUS)
         })
         .collect()
 }

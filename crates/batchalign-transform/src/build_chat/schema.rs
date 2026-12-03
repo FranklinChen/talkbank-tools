@@ -129,8 +129,6 @@ pub struct ParticipantDesc {
     /// Participant role, from CHAT's closed vocabulary, so the builder cannot
     /// write a role validation refuses (E532).
     pub role: StandardRole,
-    /// Corpus name for `@ID` header. Empty string if unknown.
-    pub corpus: String,
 }
 
 /// A CHAT speaker code with its producer index when selected by the ASR bridge.

@@ -86,7 +86,6 @@ fn a_synthesized_end_is_written_as_a_period_and_reported() {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
-            corpus: String::new(),
         }],
         media: None,
         utterances: nonempty![
@@ -180,7 +179,6 @@ fn test_build_chat_with_timing() {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
-            corpus: String::new(),
         }],
         media: Some(TranscriptMedia {
             name: talkbank_model::model::MediaFilename::parse("test").expect("fixture media name"),
@@ -228,7 +226,6 @@ fn word_utterance_main_bullets_are_derived_from_own_word_hulls() {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
-            corpus: String::new(),
         }],
         media: Some(TranscriptMedia {
             name: talkbank_model::model::MediaFilename::parse("3039").expect("fixture media name"),
@@ -294,7 +291,6 @@ fn test_build_chat_text_utterance() {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
-            corpus: String::new(),
         }],
         media: None,
         utterances: nonempty![UtteranceDesc {
@@ -328,7 +324,6 @@ fn test_write_wor_false_suppresses_wor_tier() {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
-            corpus: String::new(),
         }],
         media: Some(TranscriptMedia {
             name: talkbank_model::model::MediaFilename::parse("test").expect("fixture media name"),
@@ -572,7 +567,6 @@ fn build_single_utterance(words: Vec<WordDesc>) -> String {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
-            corpus: String::new(),
         }],
         media: None,
         utterances: nonempty![UtteranceDesc {
@@ -1504,7 +1498,6 @@ fn generated_bullets_come_only_from_positive_intervals() {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
-            corpus: String::new(),
         }],
         media: Some(TranscriptMedia {
             name: talkbank_model::model::MediaFilename::parse("sample")
@@ -1731,7 +1724,6 @@ fn an_utterance_with_no_positive_word_has_no_bullet() {
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
-            corpus: String::new(),
         }],
         media: None,
         utterances: nonempty![UtteranceDesc {
@@ -1768,7 +1760,6 @@ fn tagged_utterances(langs: &[&str], tags: &[Option<&str>]) -> TranscriptDescrip
             id: "PAR".to_string(),
             name: None,
             role: talkbank_model::model::StandardRole::Participant,
-            corpus: String::new(),
         }],
         media: None,
         utterances: tags
