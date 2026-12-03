@@ -170,7 +170,9 @@ impl EngineSelection {
             // released local model graph, and there is nothing to select
             // between.
             | CommandOptions::SpeakerIdentify(_)
-            | CommandOptions::Convert(_) => {}
+            | CommandOptions::Convert(_)
+            // Keyed by its UTR model plan, as align's UTR requests are.
+            | CommandOptions::CheckPairing(_) => {}
         }
         overrides
     }

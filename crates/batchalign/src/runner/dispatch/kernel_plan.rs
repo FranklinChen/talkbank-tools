@@ -125,6 +125,13 @@ impl CommandKernelPlan {
             uses_host_memory_gate: family.uses_host_memory_gate(),
         }
     }
+
+    /// Files a per-file command runs at once: no more than the pool's
+    /// workers, and no more than this host's policy suggests for the command.
+    #[must_use]
+    pub(crate) fn files_at_once(&self, workers: crate::api::NumWorkers) -> usize {
+        workers.0.max(1).min(self.file_parallelism_hint.max(1))
+    }
 }
 
 fn execution_lane_for(

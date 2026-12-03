@@ -603,6 +603,45 @@ pub(super) const SPEAKER_IDENTIFY_RECIPE: Recipe = Recipe::new(
     ],
 );
 
+/// `check-pairing`: read the transcript, resolve its recording, recognize
+/// it (align's whole-recording UTR request), then write the file's verdict.
+/// The verdict is decided over the whole job (its batch rate), so writing
+/// waits for every file's recognition; that wait is not a separate stage a
+/// file runs, so the recipe does not name one.
+pub(super) const CHECK_PAIRING_RECIPE: Recipe = Recipe::new(
+    ExecutionMode::SequentialPerUnit,
+    &[
+        RecipeStage::new(
+            RecipeStageId::PlanWorkUnits,
+            RecipeStagePresence::Required,
+            StageExecutionKind::PerWorkUnit,
+            FileStage::Reading,
+            &[],
+        ),
+        RecipeStage::new(
+            RecipeStageId::ResolveAudio,
+            RecipeStagePresence::Required,
+            StageExecutionKind::PerWorkUnit,
+            FileStage::ResolvingAudio,
+            &[RecipeStageId::PlanWorkUnits],
+        ),
+        RecipeStage::new(
+            RecipeStageId::AsrInfer,
+            RecipeStagePresence::Required,
+            StageExecutionKind::PerWorkUnit,
+            FileStage::Transcribing,
+            &[RecipeStageId::ResolveAudio],
+        ),
+        RecipeStage::new(
+            RecipeStageId::MaterializeOutputs,
+            RecipeStagePresence::Required,
+            StageExecutionKind::PerWorkUnit,
+            FileStage::Writing,
+            &[RecipeStageId::AsrInfer],
+        ),
+    ],
+);
+
 pub(super) const AVQI_RECIPE: Recipe = Recipe::new(
     ExecutionMode::SequentialPerUnit,
     &[

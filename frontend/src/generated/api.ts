@@ -1862,7 +1862,7 @@ export interface components {
          *     rejected at deserialization boundaries (HTTP 422, DB recovery skip).
          * @enum {string}
          */
-        ReleasedCommand: "align" | "transcribe" | "transcribe_s" | "translate" | "morphotag" | "coref" | "utseg" | "benchmark" | "opensmile" | "compare" | "avqi" | "diarize" | "speaker_identify" | "convert";
+        ReleasedCommand: "align" | "transcribe" | "transcribe_s" | "translate" | "morphotag" | "coref" | "utseg" | "benchmark" | "opensmile" | "compare" | "avqi" | "diarize" | "speaker_identify" | "convert" | "check_pairing";
         /**
          * @description The finalization rules that can remove a word's measured timing, and
          *     nothing else: a closed set, so a removal cannot name an effect that moves

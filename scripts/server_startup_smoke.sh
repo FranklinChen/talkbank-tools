@@ -44,7 +44,9 @@ for second in $(seq 1 "$READY_SECONDS"); do
     echo "error: server exited before becoming healthy" >&2
     exit 1
   fi
-  if curl -sf "http://127.0.0.1:$port/health" | grep -q '"status":"ok"'; then
+  # A here-string, not a pipe: under pipefail, `grep -q` exiting early
+  # races curl's exit status (SC2337).
+  if grep -q '"status":"ok"' <<<"$(curl -sf "http://127.0.0.1:$port/health")"; then
     echo "Server healthy after ${second}s"
     exit 0
   fi

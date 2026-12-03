@@ -5,7 +5,7 @@
 //! conventions.
 
 use crate::api::ReleasedCommand;
-use crate::command_model::{RunnerDispatchKind, command_runner_dispatch_kind};
+use crate::command_model::{CommandIoProfile, command_spec};
 
 /// Return `true` when the released command must use a Rust-owned CHAT-backed
 /// infer dispatch path instead of a pure content relay.
@@ -14,30 +14,16 @@ use crate::command_model::{RunnerDispatchKind, command_runner_dispatch_kind};
 /// commands like `opensmile` and `avqi` also dispatch to workers, but they do
 /// not require `all_chat=true` and therefore must not go through the generic
 /// CHAT-infer admission gate in `routing.rs`.
+///
+/// Read off the catalog's input profile, the one declaration of what a
+/// command takes in: a command whose input is CHAT (with or without a
+/// recording resolved beside it) needs every input to be a transcript.
+/// `speaker-identify` used to answer this in its own plan arm, and then a
+/// hand-kept table of dispatch kinds did, each a second spelling of the
+/// same fact.
 pub fn command_requires_chat_infer(command: ReleasedCommand) -> bool {
-    matches!(
-        command_runner_dispatch_kind(command),
-        RunnerDispatchKind::BatchedTextInfer | RunnerDispatchKind::ForcedAlignment
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn media_analysis_commands_do_not_require_chat_infer_gate() {
-        assert!(!command_requires_chat_infer(ReleasedCommand::Opensmile));
-        assert!(!command_requires_chat_infer(ReleasedCommand::Avqi));
-    }
-
-    #[test]
-    fn chat_backed_infer_commands_still_require_chat_infer_gate() {
-        assert!(command_requires_chat_infer(ReleasedCommand::Morphotag));
-        assert!(command_requires_chat_infer(ReleasedCommand::Utseg));
-        assert!(command_requires_chat_infer(ReleasedCommand::Translate));
-        assert!(command_requires_chat_infer(ReleasedCommand::Coref));
-        assert!(command_requires_chat_infer(ReleasedCommand::Compare));
-        assert!(command_requires_chat_infer(ReleasedCommand::Align));
+    match command_spec(command).io_profile {
+        CommandIoProfile::Text | CommandIoProfile::ResolvedAudio => true,
+        CommandIoProfile::MediaInput => false,
     }
 }

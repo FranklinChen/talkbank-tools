@@ -480,7 +480,8 @@ pub(super) fn order_files_for_command(
         | ReleasedCommand::Avqi
         | ReleasedCommand::Diarize
         | ReleasedCommand::SpeakerIdentify
-        | ReleasedCommand::Convert => return Ok((files, outputs)),
+        | ReleasedCommand::Convert
+        | ReleasedCommand::CheckPairing => return Ok((files, outputs)),
     }
     let parser = batchalign_transform::parse::TreeSitterParser::new()
         .map_err(|e| CliError::InvalidArgument(format!("parser init: {e}")))?;

@@ -317,6 +317,9 @@ pub enum RunnerDispatchKind {
     MediaAnalysisV2,
     /// Speaker identification against enrolled spans, CHAT in, evidence out.
     SpeakerIdentity,
+    /// Transcript/recording pairing check: CHAT in, each recording
+    /// recognized per file, verdicts decided over the whole job.
+    PairingCheck,
 }
 
 /// What one command's inputs are, and therefore what the CLI has to put on

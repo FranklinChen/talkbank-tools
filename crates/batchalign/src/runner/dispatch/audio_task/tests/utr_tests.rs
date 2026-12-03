@@ -43,7 +43,8 @@ impl SystemFailure {
 
 struct ReportedTask {
     route: Route,
-    attempts: usize,
+    /// Shared with the test: the shell consumes the task.
+    attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     recovery: UtrRecovery,
 }
 
@@ -61,8 +62,11 @@ impl AudioFileTask for ReportedTask {
         &mut self,
         _: crate::runner::util::ProgressSender,
     ) -> Result<(), ServerError> {
-        self.attempts += 1;
-        if self.attempts == 1 && self.route != Route::InitialOnly {
+        let attempt = self
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if attempt == 1 && self.route != Route::InitialOnly {
             return Err(ServerError::Worker(WorkerError::Stalled {
                 waited_for: crate::worker::LoadingWait::Ready,
                 stall: crate::worker::LoadingStall::new(crate::api::PositiveSeconds::literal::<1>()),
@@ -89,7 +93,7 @@ impl AudioFileTask for ReportedTask {
         pending.record(Err(error))
     }
 
-    async fn finalize_success(&mut self, _: ()) -> Result<FileOutput, ServerError> {
+    async fn finalize_success(self, _: ()) -> Result<FileOutput, ServerError> {
         let mut document = talkbank_parser_tests::test_error::strict_parse(
             crate::chat_parser().parse_chat_file(CHAT),
         )
@@ -122,7 +126,7 @@ impl AudioFileTask for ReportedTask {
 /// Kind: contract
 /// Not a type: Admitted file inputs cannot determine provider failure policy, cancellation effects or the provenance bytes actually written.
 /// State: An isolated temporary directory exercises actual requested and staged file writes. The shared recording sink replaces registry effects. Typed recovery doubles supply provider and evidence failures without model execution.
-/// Concurrency: The test owns every path and recorder. Awaited writes finish before the temporary directory is dropped.
+/// Concurrency: Each of the five routes gets its own temporary directory, sink and attempt counter, so no route sees another's writes; each counter is read only after its awaited run returns.
 #[tokio::test]
 async fn utr_failures_survive_real_audio_writeback_and_cancellation_stops_retry() {
     for route in [
@@ -143,9 +147,10 @@ async fn utr_failures_survive_real_audio_writeback_and_cancellation_stops_retry(
         let recovery =
             UtrRecovery::from_initial(&crate::options::UtrEngine::RevAi, Err(provider_failure()))
                 .unwrap();
-        let mut task = ReportedTask {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = ReportedTask {
             route,
-            attempts: 0,
+            attempts: attempts.clone(),
             recovery,
         };
         let outcome = run_audio_file_task(
@@ -158,7 +163,7 @@ async fn utr_failures_survive_real_audio_writeback_and_cancellation_stops_retry(
                 running_stage: FileStage::Aligning,
                 command_label: "Alignment",
             },
-            &mut task,
+            task,
         )
         .await;
         assert!(matches!(outcome, FileTaskOutcome::TerminalStateRecorded(_)));
@@ -166,14 +171,22 @@ async fn utr_failures_survive_real_audio_writeback_and_cancellation_stops_retry(
         let errors = sink.errors();
         let path = tmp.path().join("requested/test.cha");
         if route == Route::CancelledFallback {
-            assert_eq!(task.attempts, 1, "cancellation never retries FA");
+            assert_eq!(
+                attempts.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "cancellation never retries FA"
+            );
             assert!(sink.retries().is_empty());
             assert!(diagnosed.is_empty());
             assert!(!path.exists());
             continue;
         }
         if let Route::SystemFailure(failure) = route {
-            assert_eq!(task.attempts, 1, "evidence failure never retries FA");
+            assert_eq!(
+                attempts.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "evidence failure never retries FA"
+            );
             assert!(sink.retries().is_empty());
             assert!(diagnosed.is_empty());
             assert!(!path.exists());

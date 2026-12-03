@@ -3017,7 +3017,8 @@
           "avqi",
           "diarize",
           "speaker_identify",
-          "convert"
+          "convert",
+          "check_pairing"
         ],
         "type": "string"
       },

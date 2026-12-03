@@ -105,6 +105,50 @@ pub(crate) struct FaServices<'a> {
     pub(crate) recording_cache: RecordingCache<'a>,
 }
 
+/// What utterance timing recovery's recognition runs with: the shared pool and
+/// cache, the GPU plan that routes a worker-hosted recognizer, and the cache
+/// as the recording's identity opens it.
+///
+/// A narrower set than [`FaServices`]: recognition never reads the FA engine's
+/// cache namespace, so a caller that only recognizes (the transcript/recording
+/// pairing check) needs no FA engine admission, and so loads no FA model.
+#[derive(Clone, Copy)]
+pub(crate) struct UtrServices<'a> {
+    /// Worker pool and cache shared with every other stage.
+    pub(crate) pipeline: PipelineServices<'a>,
+    /// The GPU model plan a worker-hosted recognizer is routed by.
+    pub(crate) gpu: &'a crate::worker::pool::GpuModelPlan,
+    /// The cache as this recording may use it (see [`FaServices`]).
+    pub(crate) recording_cache: RecordingCache<'a>,
+}
+
+impl<'a> UtrServices<'a> {
+    /// The services for recognizing one recording: the cache is opened only
+    /// as `identity` permits.
+    pub(crate) fn for_recording(
+        pipeline: PipelineServices<'a>,
+        gpu: &'a crate::worker::pool::GpuModelPlan,
+        identity: &crate::chat_ops::fa::RecordingIdentity,
+    ) -> Self {
+        Self {
+            pipeline,
+            gpu,
+            recording_cache: RecordingCache::for_recording(pipeline.cache, identity),
+        }
+    }
+}
+
+impl<'a> FaServices<'a> {
+    /// The part of these services timing recovery's recognition uses.
+    pub(crate) const fn utr(&self) -> UtrServices<'a> {
+        UtrServices {
+            pipeline: self.pipeline,
+            gpu: self.gpu,
+            recording_cache: self.recording_cache,
+        }
+    }
+}
+
 #[cfg(test)]
 impl<'a> FaServices<'a> {
     /// The services a test runs with: no attention capture, and the cache

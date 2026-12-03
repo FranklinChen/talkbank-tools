@@ -1,94 +1,60 @@
-//! A whole-file request owns its response and route; the recording bound
-//! is read once by the pass and handed in.
+//! The whole-recording request: one function, shared by align's full route
+//! and the pairing check, so both key, request and normalize alike.
 
 use super::*;
 
-pub(super) struct FullRecognition<'a> {
-    conversion: UtrTokenConversion,
-    context: UtrPassContext<'a>,
-    route: UtrFullRoute,
-}
-
-struct BoundedRequest<'a> {
-    context: UtrPassContext<'a>,
-    route: UtrFullRoute,
+/// Recognize the whole recording: replay the UTR ASR cache, or infer on a
+/// miss and commit, then convert the response to tokens over the whole
+/// window.
+///
+/// Reads only the recognition. Align's full route and the pairing check
+/// both come through here, so the two share one cache key, one request and
+/// one normalization, and a recording recognized by one is replayed by the
+/// other.
+pub(super) async fn recognize_whole(
+    recognition: UtrRecognition<'_>,
     recording: Recording,
-    window: FaWindow,
-}
-
-impl<'a> BoundedRequest<'a> {
-    const fn admit(context: UtrPassContext<'a>, recording: Recording, route: UtrFullRoute) -> Self {
-        Self {
-            context,
-            route,
-            recording,
-            window: recording.whole_window(),
+) -> Result<UtrTokenConversion, crate::error::ServerError> {
+    let key = crate::chat_ops::fa::utr_asr_cache_key(
+        recognition.audio.audio_identity,
+        recognition.recognizer.engine(),
+        recognition.lang,
+    );
+    let response = match lookup_utr_asr_cache(
+        recognition.services.recording_cache,
+        &key,
+        &utr_cache_eligibility(recognition),
+        recognition.cache_policy.response(),
+    )
+    .await?
+    {
+        UtrAsrCacheLookup::Hit(cached) => {
+            info!(recognition.filename, "UTR ASR cache hit");
+            *cached
         }
-    }
-
-    async fn recognize(self) -> Result<FullRecognition<'a>, crate::error::ServerError> {
-        let context = self.context;
-        let key = crate::chat_ops::fa::utr_asr_cache_key(
-            context.audio.audio_identity,
-            context.recognizer.engine(),
-            context.lang,
-        );
-        let response = match lookup_utr_asr_cache(
-            context.services.recording_cache,
-            &key,
-            &utr_cache_eligibility(context),
-            context.cache_policy.response(),
-        )
-        .await?
-        {
-            UtrAsrCacheLookup::Hit(cached) => {
-                info!(context.filename, "UTR ASR cache hit");
-                *cached
-            }
-            UtrAsrCacheLookup::Miss(miss) => {
-                info!(
-                    context.filename,
-                    engine = context.recognizer.engine().as_wire_name(),
-                    "UTR ASR cache miss, running inference"
-                );
-                let budget = Some(DecodeBudgetSeconds::for_duration_ms(
-                    self.recording.duration().get(),
-                ));
-                match miss.infer_whole(budget, context).await {
-                    Ok(inferred) => inferred.commit(&key, context.filename).await,
-                    Err(error) => {
-                        warn!(context.filename, error = %error, "UTR ASR inference failed");
-                        return Err(error);
-                    }
+        UtrAsrCacheLookup::Miss(miss) => {
+            info!(
+                recognition.filename,
+                engine = recognition.recognizer.engine().as_wire_name(),
+                "UTR ASR cache miss, running inference"
+            );
+            let budget = Some(DecodeBudgetSeconds::for_duration_ms(
+                recording.duration().get(),
+            ));
+            match miss.infer_whole(budget, recognition).await {
+                Ok(inferred) => inferred.commit(&key, recognition.filename).await,
+                Err(error) => {
+                    warn!(recognition.filename, error = %error, "UTR ASR inference failed");
+                    return Err(error);
                 }
             }
-        };
-        let conversion = asr_response_to_utr_tokens(
-            response,
-            self.window,
-            &EngineId::new(context.recognizer.engine().as_wire_name()),
-        );
-        conversion.warn_if_lossy(&context);
-        Ok(FullRecognition {
-            conversion,
-            context,
-            route: self.route,
-        })
-    }
-}
-
-impl<'a> FullRecognition<'a> {
-    pub(super) async fn run(
-        context: UtrPassContext<'a>,
-        recording: Recording,
-        route: UtrFullRoute,
-    ) -> Result<Self, crate::error::ServerError> {
-        BoundedRequest::admit(context, recording, route)
-            .recognize()
-            .await
-    }
-
-    pub(super) fn into_parts(self) -> (UtrTokenConversion, UtrPassContext<'a>, UtrFullRoute) {
-        (self.conversion, self.context, self.route)
-    }
+        }
+    };
+    let conversion = asr_response_to_utr_tokens(
+        response,
+        recording.whole_window(),
+        &EngineId::new(recognition.recognizer.engine().as_wire_name()),
+    );
+    conversion.warn_if_lossy(&recognition);
+    Ok(conversion)
 }

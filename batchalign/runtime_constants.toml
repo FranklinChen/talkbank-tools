@@ -21,6 +21,7 @@ compare = "morphosyntax"
 avqi = "avqi"
 diarize = "speaker"
 speaker_identify = "speaker"
+check_pairing = "asr"
 
 [worker_caps]
 max_gpu_workers = 8
@@ -33,7 +34,7 @@ mb_per_file_mb = 25
 loading_overhead = 1.5
 
 [gpu_heavy_commands]
-commands = ["align", "transcribe", "transcribe_s", "benchmark", "diarize", "speaker_identify"]
+commands = ["align", "transcribe", "transcribe_s", "benchmark", "diarize", "speaker_identify", "check_pairing"]
 
 [process_commands]
 # Commands needing process isolation in every runtime: native-code commands,
@@ -56,6 +57,7 @@ avqi = 1500
 diarize = 2500
 speaker_identify = 1000
 convert = 256
+check_pairing = 1500
 
 # Per-command base memory (MB) in a free-threaded runtime: thread workers
 # sharing models, and process workers for the process-isolated commands.
@@ -74,6 +76,7 @@ avqi = 1500
 diarize = 2500
 speaker_identify = 1000
 convert = 256
+check_pairing = 1500
 
 [known_engine_keys]
 keys = ["asr", "batch_size", "fa", "feature_set", "utr"]

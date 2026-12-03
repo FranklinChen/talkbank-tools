@@ -1,0 +1,74 @@
+# check-pairing
+
+**Status:** Current
+**Last updated:** 2026-12-03 06:39 EST
+
+Check that each transcript in a folder belongs to the recording it is paired
+with, before you align it.
+
+A transcript can end up beside the wrong recording: a file copied over
+another, a recording replaced by one of another session, a truncated upload.
+Forced alignment does not notice; it times the words against whatever audio it
+is given. `check-pairing` recognizes each recording and asks whether the
+transcript's distinctive phrases occur in it, in order, far beyond chance.
+
+**It does not modify the transcript.** It writes one JSON file beside each
+transcript, `<stem>_pairing.json`.
+
+```bash
+batchalign3 check-pairing corpus/ -o checked/ --utr-engine tencent
+```
+
+---
+
+## Run it over a whole folder
+
+A verdict is relative to the run. "Unsupported" means a transcript's phrases
+are missing although the run's own well-matched files show what a correct
+pairing looks like, and a phrase counts as distinctive only when few of the
+run's recordings contain it. A run of one file can therefore never say
+"unsupported"; at least two files must be supported before any file can be.
+Check a folder, not a file.
+
+## The verdicts
+
+| `verdict` | Meaning | What to do |
+| --- | --- | --- |
+| `supported` | The transcript's distinctive phrases occur in the recording, in order. `spread: partial` means they cover only a few tenths of the transcript: an excerpt, or recognition that heard only part. | Align it. For `partial`, check the recording's length. |
+| `unsupported` | They do not, although a correct pairing would have shown ample evidence (`expected_raw`, `expected_discounted`). | Listen to the recording before aligning. The transcript may not match it. |
+| `too_little` | Neither can be said. `reason.kind` is `uncalibrated` (the run has too few supported files) or `below_expectation` (little recognized speech or little distinctive content). | Not a warning. Check by ear if it matters. |
+
+Each file also records the counts the verdict was decided from
+(`measurement`) and what a correct pairing showed across the run (`batch`).
+
+## Engines and the cache
+
+`--utr-engine` takes the engines `align --utr-engine` takes, with the same
+default. Each recording is recognized with exactly the request `align` makes
+for utterance timing recovery, under the same cache key: aligning a checked
+folder afterwards with the same engine replays the recognition instead of
+paying for it again.
+
+Each file is recognized in the language its `@Languages:` header declares
+first; there is no `--lang`. Cantonese is compared in Han characters, so the
+transcript's word breaks do not matter. Space-delimited languages are compared
+in words, ignoring case and punctuation at word edges.
+
+## Options
+
+| Option | Meaning |
+| --- | --- |
+| `--utr-engine` | Engine that recognizes each recording (default as `align`). |
+| `--media-dir PATH` | Directory to search for recordings, as `align --media-dir`. |
+
+The input, output and server options are those every command takes.
+
+## Limits
+
+- The rule was qualified on Cantonese and English recordings. Its exposure
+  gate, which decides whether "unsupported" may be said at all, was
+  qualified on Cantonese only.
+- A recognizer that invents varied text where nobody speaks looks like real
+  speech to these statistics.
+- Details: the developer page
+  [Transcript and recording pairing check](../../developer/transcript-recording-pairing.md).

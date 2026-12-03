@@ -614,6 +614,38 @@ pub struct AvqiOptions {
     pub common: CommonOptions,
 }
 
+/// Options for the `check_pairing` command: does each transcript belong to
+/// its recording?
+///
+/// The check recognizes each recording through `align`'s timing-recovery
+/// request, so the engine is a UTR engine and the recognition is cached
+/// under the key `align` reads: checking a folder and then aligning it pays
+/// for recognition once. There is no `Default`: a check without an engine
+/// has nothing to compare.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckPairingOptions {
+    /// Shared options.
+    #[serde(flatten)]
+    pub common: CommonOptions,
+
+    /// The engine every recording is recognized with.
+    pub utr_engine: UtrEngine,
+
+    /// Explicit media root, searched as `align --media-dir` searches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_dir: Option<MediaRootDeclaration>,
+}
+
+impl CheckPairingOptions {
+    /// The engine that runs: an operator engine override wins over the
+    /// selection, as it does for `align`, so the two commands recognize a
+    /// recording with the same engine and share its cache row.
+    #[must_use]
+    pub fn effective_utr_engine(&self) -> UtrEngine {
+        self.common.engine_overrides.utr_or(&self.utr_engine)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CommandOptions tagged enum
 // ---------------------------------------------------------------------------
@@ -669,6 +701,9 @@ pub enum CommandOptions {
     SpeakerIdentify(SpeakerIdentifyOptions),
     /// `convert`: standalone native audio export.
     Convert(ConvertOptions),
+    /// `check_pairing`: does each transcript belong to its recording?
+    #[serde(rename = "check_pairing")]
+    CheckPairing(CheckPairingOptions),
 }
 
 impl CommandOptions {
@@ -689,6 +724,7 @@ impl CommandOptions {
             Self::Diarize(o) => &o.common,
             Self::SpeakerIdentify(o) => &o.common,
             Self::Convert(o) => &o.common,
+            Self::CheckPairing(o) => &o.common,
         }
     }
 
@@ -708,6 +744,7 @@ impl CommandOptions {
             Self::Diarize(o) => &mut o.common,
             Self::SpeakerIdentify(o) => &mut o.common,
             Self::Convert(o) => &mut o.common,
+            Self::CheckPairing(o) => &mut o.common,
         }
     }
 
@@ -762,6 +799,7 @@ impl CommandOptions {
             Self::Diarize(_) => Command::Diarize,
             Self::SpeakerIdentify(_) => Command::SpeakerIdentify,
             Self::Convert(_) => Command::Convert,
+            Self::CheckPairing(_) => Command::CheckPairing,
         }
     }
 }

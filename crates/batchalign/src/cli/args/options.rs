@@ -197,17 +197,15 @@ fn build_typed_options_with_cwd(
             common,
             format: a.format,
         })),
+        Commands::CheckPairing(a) => Some(CommandOptions::CheckPairing(
+            crate::options::CheckPairingOptions {
+                common,
+                utr_engine: a.utr_engine.clone(),
+                media_dir: cli_media_root(a.media_dir.as_deref(), cwd)?,
+            },
+        )),
         Commands::Align(a) => {
-            let media_dir = match a.media_dir.as_deref() {
-                None => None,
-                Some(root) if root.is_empty() || std::path::Path::new(root).is_absolute() => {
-                    Some(AbsoluteMediaRoot::admit(root)?.into())
-                }
-                Some(root) => {
-                    let base = cwd().map_err(InvalidCommandOptions::WorkingDirectory)?;
-                    Some(AbsoluteMediaRoot::resolve_cli(std::path::Path::new(root), &base)?.into())
-                }
-            };
+            let media_dir = cli_media_root(a.media_dir.as_deref(), cwd)?;
             // Resolution lives on `AlignArgs`, with the flags whose invariants
             // it depends on, and is infallible. It used to live here as two
             // inline ladders ending in `from_wire_name(..).ok()?`, which turned
@@ -381,6 +379,26 @@ fn build_typed_options_with_cwd(
     })
 }
 
+/// A `--media-dir` as typed: absolute (or empty) is admitted as is, relative
+/// is resolved against the working directory. One reading for every command
+/// that searches a media root, so `align` and `check-pairing` cannot look in
+/// different places for the same flag.
+fn cli_media_root(
+    root: Option<&str>,
+    cwd: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+) -> Result<Option<crate::options::MediaRootDeclaration>, InvalidCommandOptions> {
+    Ok(match root {
+        None => None,
+        Some(root) if root.is_empty() || std::path::Path::new(root).is_absolute() => {
+            Some(AbsoluteMediaRoot::admit(root)?.into())
+        }
+        Some(root) => {
+            let base = cwd().map_err(InvalidCommandOptions::WorkingDirectory)?;
+            Some(AbsoluteMediaRoot::resolve_cli(std::path::Path::new(root), &base)?.into())
+        }
+    })
+}
+
 /// Extract `CommonOpts` from a processing command, if present.
 #[must_use]
 pub const fn common_opts(cmd: &Commands) -> Option<&CommonOpts> {
@@ -396,6 +414,7 @@ pub const fn common_opts(cmd: &Commands) -> Option<&CommonOpts> {
         Commands::Compare(a) => Some(&a.common),
         Commands::Diarize(a) => Some(&a.common),
         Commands::SpeakerIdentify(a) => Some(&a.common),
+        Commands::CheckPairing(a) => Some(&a.common),
         _ => None,
     }
 }

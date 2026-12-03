@@ -207,10 +207,10 @@ impl AudioFileTask for TranscribeAudioTask<'_> {
     }
 
     async fn finalize_success(
-        &mut self,
+        self,
         output: Self::AttemptOutput,
     ) -> Result<FileOutput, crate::error::ServerError> {
-        match self.donor.take() {
+        match self.donor {
             Some(RetainedDonorInput {
                 recording,
                 debug_dir,
@@ -313,7 +313,7 @@ async fn process_one_transcribe_file(
     );
 
     let shell_sink = sink.clone();
-    let mut task = TranscribeAudioTask {
+    let task = TranscribeAudioTask {
         audio_path,
         services,
         opts: opts.clone(),
@@ -330,7 +330,7 @@ async fn process_one_transcribe_file(
             running_stage: FileStage::Transcribing,
             command_label: "Transcription",
         },
-        &mut task,
+        task,
     )
     .await
 }

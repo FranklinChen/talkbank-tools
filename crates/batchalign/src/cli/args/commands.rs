@@ -908,6 +908,29 @@ fn parse_threshold(
     )?)
 }
 
+/// Arguments for the `check-pairing` command.
+#[derive(Args, Debug, Clone)]
+pub struct CheckPairingArgs {
+    /// Shared file-I/O options (input transcripts, output directory).
+    #[command(flatten)]
+    pub common: CommonOpts,
+
+    /// Engine that recognizes each recording: the engine `align` would use
+    /// for timing recovery, so a later `align` replays the recognition from
+    /// the cache instead of paying for it again.
+    #[arg(
+        long,
+        default_value = AppUtrEngine::DEFAULT.selection_name(),
+        value_parser = engine_selection_parser::<AppUtrEngine>(),
+    )]
+    pub utr_engine: AppUtrEngine,
+
+    /// Directory containing the recordings, searched as `align --media-dir`
+    /// searches it (file.cha looks for file.mp3/mp4/wav).
+    #[arg(long, value_name = "PATH")]
+    pub media_dir: Option<String>,
+}
+
 /// Arguments for the `speaker-identify` command.
 #[derive(Args, Debug, Clone)]
 pub struct SpeakerIdentifyArgs {

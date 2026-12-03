@@ -36,9 +36,11 @@ use super::context::{
 };
 use super::dispatch::{
     BenchmarkDispatchPlan, BenchmarkDispatchRuntime, FaDispatchPlan, FaDispatchRuntime,
-    MediaAnalysisDispatchPlan, MediaAnalysisDispatchRuntime, MediaAnalysisRequest, PlanRequest,
-    TranscribeDispatchPlan, TranscribeDispatchRuntime, dispatch_benchmark_infer, dispatch_fa_infer,
-    dispatch_media_analysis_v2, dispatch_transcribe_infer, pre_scale_workers, probe_command_worker,
+    MediaAnalysisDispatchPlan, MediaAnalysisDispatchRuntime, MediaAnalysisRequest,
+    PairingCheckPlan, PairingCheckRuntime, PlanRequest, TranscribeDispatchPlan,
+    TranscribeDispatchRuntime, dispatch_benchmark_infer, dispatch_fa_infer,
+    dispatch_media_analysis_v2, dispatch_pairing_check, dispatch_transcribe_infer,
+    pre_scale_workers, probe_command_worker,
 };
 use super::policy::command_requires_chat_infer;
 use super::test_echo::dispatch_test_echo_files;
@@ -95,20 +97,13 @@ pub(super) async fn dispatch_job_with_execution_context(
     // align job an FA-only worker beside the one its UTR requests needed. A
     // refused plan also fails the job before a model is loaded for it.
     let runner_dispatch_kind = command_runner_dispatch_kind(command);
-    let family = match FamilyPlan::build(
-        job,
-        host,
-        runner_dispatch_kind,
-        all_chat,
-        pool.tencent_engine(),
-    )
-    .await
-    {
-        Ok(family) => family,
-        // Each file already recorded its own refusal; the run finishes them.
-        Err(PlanStop::FilesRefused) => return Ok(DispatchEnd::Dispatched),
-        Err(PlanStop::JobRefused(refusal)) => return Ok(DispatchEnd::Refused(refusal)),
-    };
+    let family =
+        match FamilyPlan::build(job, host, runner_dispatch_kind, pool.tencent_engine()).await {
+            Ok(family) => family,
+            // Each file already recorded its own refusal; the run finishes them.
+            Err(PlanStop::FilesRefused) => return Ok(DispatchEnd::Dispatched),
+            Err(PlanStop::JobRefused(refusal)) => return Ok(DispatchEnd::Refused(refusal)),
+        };
 
     info!(
         job_id = %job.identity.job_id,
@@ -128,6 +123,22 @@ pub(super) async fn dispatch_job_with_execution_context(
                 job,
                 host,
                 FaDispatchRuntime {
+                    pool: pool.clone(),
+                    cache: cache.clone(),
+                    num_workers,
+                },
+                plan,
+            )
+            .await;
+            return Ok(DispatchEnd::Dispatched);
+        }
+        // Each file is recognized in the language it declares, as align's
+        // timing recovery recognizes it; no job-level worker exists to probe.
+        FamilyPlan::PerFilePairing(plan) => {
+            dispatch_pairing_check(
+                job,
+                host,
+                PairingCheckRuntime {
                     pool: pool.clone(),
                     cache: cache.clone(),
                     num_workers,
@@ -249,8 +260,8 @@ pub(super) async fn dispatch_job_with_execution_context(
                 .await,
             );
         }
-        JobLevelFamily::BatchedText => {
-            return dispatch_batched_text_command(inputs, execution, num_workers).await;
+        JobLevelFamily::BatchedText(text) => {
+            return dispatch_batched_text_command(inputs, execution, num_workers, text).await;
         }
     }
 
@@ -274,22 +285,16 @@ pub fn refuse(job: &RunnerJobSnapshot, message: String) -> JobRefusal {
 
 /// Run one batched-text command on the recipe-owned execution path.
 ///
-/// Matched on the (language shape, command) pair. The five batched-text
-/// commands each name their arm; every other pairing falls to one arm that
-/// FAILS the job.
-///
-/// That last arm IS a catch-all, and it has to be: the compiler cannot prove
-/// that the five arms above cover every reachable pairing, because the pairing
-/// is decided at runtime by `dispatch_language::language_source`. An earlier
-/// version of this doc claimed there was no catch-all and that a new command
-/// therefore could not compile without stating its side. That is not true, so
-/// the guarantee is provided by a test instead:
-/// `every_batched_text_command_has_a_named_arm` below fails if a command whose
-/// catalog entry declares `BatchedTextInfer` has no arm here.
+/// Matched on [`BatchedTextCommand`], with no catch-all: every command this
+/// path runs has its arm, and the plan cannot name a command it lacks. Each arm
+/// demands the language shape its pipeline takes; a shape that disagrees is a
+/// programming error in `dispatch_language::language_source`, and the job is
+/// refused with both halves named rather than dispatched.
 async fn dispatch_batched_text_command(
     inputs: super::preflight::DispatchInputs,
     execution: &RunnerExecutionContext,
     num_workers: NumWorkers,
+    text: BatchedTextCommand,
 ) -> Result<DispatchEnd, crate::error::ServerError> {
     let job = inputs.job();
     let host = inputs.host();
@@ -313,9 +318,29 @@ async fn dispatch_batched_text_command(
             )));
         }
     };
+    // The refusal for an arm whose language shape disagrees with
+    // `language_source`. It REFUSES the job: the run fails with this reason.
+    let shape_refusal = |language: &DispatchLanguage| {
+        let shape = match language {
+            DispatchLanguage::PerFile => "per-file",
+            DispatchLanguage::Fixed(_) => "fixed",
+            DispatchLanguage::Job(_) => "job-level",
+        };
+        Ok(DispatchEnd::Refused(refuse(
+            job,
+            format!(
+                "'{command}' resolved a {shape} language shape, which its batched-text \
+                 pipeline does not take: dispatch_language::language_source disagrees \
+                 with runner::routing."
+            ),
+        )))
+    };
 
-    let dispatched = match (dispatch_language, command) {
-        (DispatchLanguage::PerFile, ReleasedCommand::Morphotag) => {
+    let dispatched = match text {
+        BatchedTextCommand::Morphotag => {
+            let DispatchLanguage::PerFile = dispatch_language else {
+                return shape_refusal(&dispatch_language);
+            };
             dispatch_morphotag_job(
                 crate::execution::text_io::PreparedTextJob::<MorphotagRuntimeOptions>::prepare(
                     inputs.into_chat()?,
@@ -327,10 +352,16 @@ async fn dispatch_batched_text_command(
         }
         // Compare takes no language either: its internal morphotag of each
         // main transcript reads that file's `@Languages:` header.
-        (DispatchLanguage::PerFile, ReleasedCommand::Compare) => {
+        BatchedTextCommand::Compare => {
+            let DispatchLanguage::PerFile = dispatch_language else {
+                return shape_refusal(&dispatch_language);
+            };
             dispatch_compare_job(job, host, &gateway, &job.dispatch.options.common().mwt).await
         }
-        (DispatchLanguage::Job(job_language), ReleasedCommand::Utseg) => {
+        BatchedTextCommand::Utseg => {
+            let DispatchLanguage::Job(job_language) = &dispatch_language else {
+                return shape_refusal(&dispatch_language);
+            };
             // Refuse a language with no segmenter before dispatching, for the
             // same reason the transcribe plan does: whether utterance
             // segmentation can run is a property of the language and the
@@ -370,7 +401,10 @@ async fn dispatch_batched_text_command(
         // they apply, so nothing about the worker's report travels with them.
         // Neither takes a language: translate resolves one per file from that
         // file's `@Languages:` header, and coref is English-only.
-        (DispatchLanguage::PerFile, ReleasedCommand::Translate) => {
+        BatchedTextCommand::Translate => {
+            let DispatchLanguage::PerFile = dispatch_language else {
+                return shape_refusal(&dispatch_language);
+            };
             dispatch_translate_job(
                 crate::execution::text_io::PreparedTextJob::prepare(
                     inputs.into_chat()?,
@@ -382,7 +416,10 @@ async fn dispatch_batched_text_command(
         }
         // Its English requests reach the English worker the probe prepared
         // (`dispatch_language::probe_language`).
-        (DispatchLanguage::Fixed(_), ReleasedCommand::Coref) => {
+        BatchedTextCommand::Coref => {
+            let DispatchLanguage::Fixed(_) = dispatch_language else {
+                return shape_refusal(&dispatch_language);
+            };
             dispatch_coref_job(
                 crate::execution::text_io::PreparedTextJob::prepare(
                     inputs.into_chat()?,
@@ -391,35 +428,6 @@ async fn dispatch_batched_text_command(
                 &gateway,
             )
             .await
-        }
-        // A programming error, not a user error, in one of two ways: a command
-        // whose catalog entry declares `BatchedTextInfer` has no arm above, or
-        // its declared shape in `dispatch_language::language_source` disagrees
-        // with the arm written for it. Changing one without the other is the
-        // drift that made coref undispatchable, so both halves are named.
-        //
-        // It REFUSES the job: the run fails with this reason. Treating it as
-        // dispatched would end the job with no reason recorded.
-        //
-        // This replaced two adjacent arms, an eight-command enumeration and a
-        // shape-mismatch arm, which reported the same thing twice: the
-        // enumeration was absorbed by the arm that followed it, so it was
-        // ceremony rather than the exhaustiveness guarantee it looked like.
-        (language, command) => {
-            let shape = match language {
-                DispatchLanguage::PerFile => "per-file",
-                DispatchLanguage::Fixed(_) => "fixed",
-                DispatchLanguage::Job(_) => "job-level",
-            };
-            return Ok(DispatchEnd::Refused(refuse(
-                job,
-                format!(
-                    "No dispatch arm handled command '{command}' with a {shape} language shape \
-                     on the batched-text path. Either its catalog entry declares \
-                     BatchedTextInfer without a text arm in runner::routing, or its declared \
-                     shape in dispatch_language disagrees with that arm."
-                ),
-            )));
         }
     };
     dispatched.map(|()| DispatchEnd::Dispatched)
@@ -521,6 +529,9 @@ enum FamilyPlan {
     /// is probed by the language that file declares, inside its dispatch
     /// ([`super::dispatch::FaWorkerAdmission`]).
     PerFileAudio(FaDispatchPlan),
+    /// The pairing check: per-file in its language as align is, and its
+    /// recognition requests are routed by the plan's UTR backend alone.
+    PerFilePairing(PairingCheckPlan),
     /// Every other family: one worker probed before any file is dispatched,
     /// keyed by the job's language, or by the `per-file` sentinel for the
     /// batched text commands that resolve their language per file (their
@@ -538,7 +549,48 @@ enum JobLevelFamily {
     Benchmark(BenchmarkDispatchPlan),
     MediaAnalysis(MediaAnalysisDispatchPlan),
     SpeakerIdentity,
-    BatchedText,
+    BatchedText(BatchedTextCommand),
+}
+
+/// The commands the batched-text path runs, and nothing else.
+///
+/// The router matches on this, not on `ReleasedCommand`, so every arm it
+/// needs is one the compiler checks: the catch-all over commands it used to
+/// carry is gone. The one place a released command becomes one of these is
+/// [`BatchedTextCommand::of`], called when the job's plan is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchedTextCommand {
+    Morphotag,
+    Utseg,
+    Translate,
+    Coref,
+    Compare,
+}
+
+impl BatchedTextCommand {
+    /// The batched-text command `command` is, if it is one.
+    ///
+    /// Matched with no catch-all, so a new released command cannot compile
+    /// without saying whether the batched-text path runs it.
+    const fn of(command: ReleasedCommand) -> Option<Self> {
+        match command {
+            ReleasedCommand::Morphotag => Some(Self::Morphotag),
+            ReleasedCommand::Utseg => Some(Self::Utseg),
+            ReleasedCommand::Translate => Some(Self::Translate),
+            ReleasedCommand::Coref => Some(Self::Coref),
+            ReleasedCommand::Compare => Some(Self::Compare),
+            ReleasedCommand::Transcribe
+            | ReleasedCommand::TranscribeS
+            | ReleasedCommand::Benchmark
+            | ReleasedCommand::Opensmile
+            | ReleasedCommand::Avqi
+            | ReleasedCommand::Diarize
+            | ReleasedCommand::SpeakerIdentify
+            | ReleasedCommand::Align
+            | ReleasedCommand::Convert
+            | ReleasedCommand::CheckPairing => None,
+        }
+    }
 }
 
 impl FamilyPlan {
@@ -549,7 +601,6 @@ impl FamilyPlan {
         job: &RunnerJobSnapshot,
         host: &DispatchHostContext,
         kind: RunnerDispatchKind,
-        all_chat: bool,
         tencent: &crate::model_manifest::TencentEngineSetting,
     ) -> Result<Self, PlanStop> {
         Ok(match kind {
@@ -588,19 +639,17 @@ impl FamilyPlan {
                 })
                 .await?,
             )),
-            RunnerDispatchKind::SpeakerIdentity if all_chat => {
-                Self::JobLevel(JobLevelFamily::SpeakerIdentity)
-            }
-            RunnerDispatchKind::SpeakerIdentity => {
-                return Err(PlanStop::JobRefused(refuse(
-                    job,
-                    format!(
-                        "No released dispatch path remains for command '{}' without CHAT \
-                         input for every file. Legacy process-path fallback is retired.",
-                        job.dispatch.command
-                    ),
-                )));
-            }
+            // Every input is a transcript: `command_requires_chat_infer`
+            // refused the job before planning otherwise.
+            RunnerDispatchKind::SpeakerIdentity => Self::JobLevel(JobLevelFamily::SpeakerIdentity),
+            RunnerDispatchKind::PairingCheck => Self::PerFilePairing(
+                plan_or_fail_files(job, host, |job, policy| {
+                    let request =
+                        PlanRequest::from_dispatch(&job.dispatch, job.pending_files.len())?;
+                    PairingCheckPlan::from_request(request, policy)
+                })
+                .await?,
+            ),
             RunnerDispatchKind::ForcedAlignment => Self::PerFileAudio(
                 plan_or_fail_files(job, host, |job, policy| {
                     let request =
@@ -609,7 +658,24 @@ impl FamilyPlan {
                 })
                 .await?,
             ),
-            RunnerDispatchKind::BatchedTextInfer => Self::JobLevel(JobLevelFamily::BatchedText),
+            // The catalog's declared kind and the router's own list are two
+            // facts; a command declared batched-text with no pipeline here is
+            // refused before any worker is probed.
+            RunnerDispatchKind::BatchedTextInfer => {
+                match BatchedTextCommand::of(job.dispatch.command) {
+                    Some(text) => Self::JobLevel(JobLevelFamily::BatchedText(text)),
+                    None => {
+                        return Err(PlanStop::JobRefused(refuse(
+                            job,
+                            format!(
+                                "'{}' is declared BatchedTextInfer in the command catalog, but the \
+                             batched-text path has no pipeline for it.",
+                                job.dispatch.command
+                            ),
+                        )));
+                    }
+                }
+            }
         })
     }
 }
@@ -624,14 +690,14 @@ impl JobLevelFamily {
             Self::Benchmark(plan) => plan.gpu_models(),
             Self::MediaAnalysis(plan) => plan.gpu_models(),
             Self::SpeakerIdentity => GpuModelPlan::speaker_identity(),
-            Self::BatchedText => GpuModelPlan::without_engines(),
+            Self::BatchedText(_) => GpuModelPlan::without_engines(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::record_plan_refusal_for_file;
+    use super::{BatchedTextCommand, record_plan_refusal_for_file};
     use crate::ReleasedCommand;
     use crate::command_model::{RunnerDispatchKind, command_runner_dispatch_kind};
     use crate::runner::util::test_sink::RecordingSink;
@@ -670,47 +736,23 @@ mod tests {
         );
     }
 
-    /// `dispatch_batched_text_command` gives each batched-text command a
-    /// named arm and lists every other command as having none. This test is
-    /// the other half of that agreement: every command the CATALOG declares
-    /// as `BatchedTextInfer` must be one of the commands with an arm, because
-    /// the two are separate facts (the catalog's declared kinds, and the set
-    /// of names the router matches) that nothing else checks against each
-    /// other.
-    ///
-    /// If it fails because a new command declares `BatchedTextInfer`, give
-    /// that command an arm on the recipe-owned path. Nothing silent happens if
-    /// you forget: the router fails the job with a message naming the
-    /// declared dispatch kind. This test finds it at `cargo test` time instead
-    /// of by a user whose job failed.
+    /// Guards: Every command the catalog declares `BatchedTextInfer` is one
+    /// `BatchedTextCommand::of` admits, so no such job is refused at planning.
+    /// Kind: policy
+    /// Not a type: The dispatch kind is a value in the const command catalog;
+    /// the compiler cannot relate a table entry to the `of` match, and folding
+    /// the catalog's kinds into typed families is recorded as owed.
+    /// State: Pure reads of the static catalog and the conversion.
+    /// Concurrency: No shared state; one synchronous loop.
     #[test]
     fn every_batched_text_command_has_a_named_arm() {
-        // Matched on the enum with no catch-all, so a new released command
-        // cannot be added without stating which side of this it falls on.
         for command in ReleasedCommand::ALL {
-            let has_text_arm = match command {
-                ReleasedCommand::Morphotag
-                | ReleasedCommand::Utseg
-                | ReleasedCommand::Translate
-                | ReleasedCommand::Coref
-                | ReleasedCommand::Compare => true,
-                ReleasedCommand::Transcribe
-                | ReleasedCommand::TranscribeS
-                | ReleasedCommand::Benchmark
-                | ReleasedCommand::Opensmile
-                | ReleasedCommand::Avqi
-                | ReleasedCommand::Diarize
-                | ReleasedCommand::SpeakerIdentify
-                | ReleasedCommand::Align
-                | ReleasedCommand::Convert => false,
-            };
-
             if command_runner_dispatch_kind(command) == RunnerDispatchKind::BatchedTextInfer {
                 assert!(
-                    has_text_arm,
-                    "{command} declares BatchedTextInfer but the router has no text arm for \
-                     it, so every job for it would fail. Give it an arm on the recipe-owned \
-                     execution path."
+                    BatchedTextCommand::of(command).is_some(),
+                    "{command} declares BatchedTextInfer but the batched-text path has no \
+                     pipeline for it, so every job for it would be refused. Add it to \
+                     BatchedTextCommand."
                 );
             }
         }

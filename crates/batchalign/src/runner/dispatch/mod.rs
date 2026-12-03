@@ -61,9 +61,11 @@ mod kernel_plan;
 mod media_analysis_v2;
 mod media_search;
 mod options;
+mod pairing_check;
 mod plan;
 pub mod speaker_identity_pipeline;
 mod transcribe_pipeline;
+mod transcript_input;
 mod utr;
 pub use utr::{
     AbandonedPartialAttempt, CompletedRecognition, UtrRecognitionRoute, UtrTokenConversion,
@@ -154,6 +156,7 @@ pub async fn probe_command_worker(
 }
 pub(crate) use fa_pipeline::*;
 pub use media_analysis_v2::{MediaAnalysisDispatchRuntime, dispatch_media_analysis_v2};
+pub(crate) use pairing_check::{PairingCheckRuntime, dispatch_pairing_check};
 pub(crate) use plan::*;
 pub use transcribe_pipeline::{TranscribeDispatchRuntime, dispatch_transcribe_infer};
 

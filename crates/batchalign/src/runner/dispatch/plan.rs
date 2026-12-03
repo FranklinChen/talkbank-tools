@@ -9,7 +9,9 @@ use crate::chat_ops::morphosyntax_ops::MwtDict;
 
 use crate::chat_ops::CacheTaskName;
 use crate::host_policy::HostExecutionPolicy;
-use crate::options::{AlignOptions, BenchmarkOptions, TranscribeOptions as TranscribeCommand};
+use crate::options::{
+    AlignOptions, BenchmarkOptions, CheckPairingOptions, TranscribeOptions as TranscribeCommand,
+};
 use crate::params::{CacheOverrides, CachePolicy};
 use crate::runner::dispatch::kernel_plan::CommandKernelPlan;
 
@@ -81,6 +83,48 @@ impl FaDispatchPlan {
             self.options.fa_params.engine,
             self.options.utr_engine.as_ref().map(AsrBackend::from),
         )
+    }
+}
+
+/// Typed plan for a `check-pairing` job: the engine that recognizes every
+/// recording, its cache policy and the media root, with the resource plan
+/// that bounds how many files are worked on at once.
+pub(crate) struct PairingCheckPlan {
+    /// Resource-aware execution profile for the job's workload.
+    pub kernel_plan: CommandKernelPlan,
+    /// The engine every recording is recognized with.
+    pub engine: crate::options::UtrEngine,
+    /// Cache policy for the recognition, the one align's UTR pass reads.
+    pub cache_policy: crate::params::UtrCachePolicies,
+    /// Producer-admitted root; historical request declarations cannot enter I/O.
+    pub media_dir: Option<crate::options::AbsoluteMediaRoot>,
+}
+
+impl PairingCheckPlan {
+    /// Consume a selected check request into its executable plan.
+    pub(crate) fn from_request(
+        request: PlanRequest<'_, CheckPairingOptions>,
+        host_policy: &HostExecutionPolicy,
+    ) -> Result<Self, DispatchPlanRefusal> {
+        let options = request.options();
+        let overrides = CacheOverrides::from_common(&options.common)?;
+        let media_dir = options
+            .media_dir
+            .as_ref()
+            .map(crate::options::MediaRootDeclaration::admit_absolute)
+            .transpose()?;
+        Ok(Self {
+            kernel_plan: request.context().kernel_plan(host_policy),
+            engine: options.effective_utr_engine(),
+            cache_policy: crate::params::UtrCachePolicies::from_overrides(&overrides),
+            media_dir,
+        })
+    }
+
+    /// The GPU-profile engines the job's recognition requests name: its UTR
+    /// backend when a worker hosts it, and nothing else.
+    pub(crate) fn gpu_models(&self) -> crate::worker::pool::GpuModelPlan {
+        crate::worker::pool::GpuModelPlan::utr_recognition(AsrBackend::from(&self.engine))
     }
 }
 

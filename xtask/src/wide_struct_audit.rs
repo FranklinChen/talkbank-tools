@@ -187,16 +187,6 @@ const WIDE_STRUCT_ALLOWANCES: &[WideStructAllowance] = &[
                  transcription plan; this is not an executable ASR request or admitted evidence",
     },
     WideStructAllowance {
-        path: "crates/batchalign/src/runner/dispatch/utr.rs",
-        struct_name: "UtrPassContext",
-        max_fields: 12,
-        max_bool_fields: 0,
-        disposition: WideStructDisposition::RefactorTarget,
-        reason: "immutable UTR inputs include a closed initial/fallback pass identity and \
-                 retain audio path, identity and optional duration separately; a bound audio owner \
-                 should replace the independently supplied recording facts",
-    },
-    WideStructAllowance {
         path: "crates/batchalign/src/chat_ops/speaker_identity/evidence.rs",
         struct_name: "SpeakerIdentityProvenance",
         max_fields: 14,

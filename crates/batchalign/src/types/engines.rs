@@ -1819,6 +1819,15 @@ pub struct EngineOverrides {
 }
 
 impl EngineOverrides {
+    /// The UTR engine that runs when `selected` was asked for: an operator
+    /// override wins. The one rule every UTR-recognizing command applies, so
+    /// two commands that select the same engine recognize with the same one
+    /// and share its cache row.
+    #[must_use]
+    pub fn utr_or(&self, selected: &UtrEngine) -> UtrEngine {
+        self.utr.clone().unwrap_or_else(|| selected.clone())
+    }
+
     /// Return `true` when no overrides are set.
     #[must_use]
     pub fn is_empty(&self) -> bool {

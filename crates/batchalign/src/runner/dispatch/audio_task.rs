@@ -44,10 +44,12 @@ pub trait AudioFileTask {
     ///
     /// The task states the KIND of document, because it is the only thing that
     /// knows. The shell then has one writeback path and no flag to get wrong.
-    async fn finalize_success(
-        &mut self,
-        output: Self::AttemptOutput,
-    ) -> Result<FileOutput, ServerError>;
+    ///
+    /// Consumes the task: a file finishes once, so whatever the task gives
+    /// up on finishing (a report it sends, a permit it holds) is moved out,
+    /// never guarded against a second call.
+    async fn finalize_success(self, output: Self::AttemptOutput)
+    -> Result<FileOutput, ServerError>;
 
     /// Optional command-owned recovery step before the shell records a retry.
     /// Unavailable analysis is an output shortfall. Cancellation or a typed
@@ -85,7 +87,7 @@ pub async fn run_audio_file_task<Task>(
     file: &PendingJobFile,
     lifecycle: &FileRunTracker<'_>,
     reporting: AudioTaskReporting,
-    task: &mut Task,
+    mut task: Task,
 ) -> FileTaskOutcome
 where
     Task: AudioFileTask + Send,
@@ -349,7 +351,7 @@ mod tests {
         }
 
         async fn finalize_success(
-            &mut self,
+            self,
             output: Self::AttemptOutput,
         ) -> Result<FileOutput, ServerError> {
             Ok(FileOutput::Chat(ChatOutput {
@@ -453,7 +455,7 @@ mod tests {
     /// Kind: contract
     /// Not a type: Owned input paths cannot determine how external attempt failures drive retry policy or actual output publication.
     /// State: The real output gate diagnoses a generated CHAT model. The requested and staged artifacts use test-owned paths. The recording sink observes the terminal status.
-    /// Concurrency: The test owns every path and recorder. Awaited writes finish before the temporary directory is dropped.
+    /// Concurrency: The attempt and recovery counters are atomics shared only with the one fake task, which the shell runs one attempt at a time; they are read after the awaited run returns, and the temporary directory outlives the write.
     #[tokio::test]
     async fn audio_shell_retries_retryable_worker_failures_then_writes_output() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -467,7 +469,7 @@ mod tests {
 
         let attempts = Arc::new(AtomicUsize::new(0));
         let recoveries = Arc::new(AtomicUsize::new(0));
-        let mut task = FakeAudioTask {
+        let task = FakeAudioTask {
             attempts: attempts.clone(),
             recoveries: recoveries.clone(),
         };
@@ -481,7 +483,7 @@ mod tests {
                 running_stage: FileStage::Transcribing,
                 command_label: "Transcription",
             },
-            &mut task,
+            task,
         )
         .await;
 

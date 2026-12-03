@@ -344,12 +344,27 @@ mod tests {
         );
     }
 
+    /// Guards: An ASR-only worker advertises exactly the ASR-backed and
+    /// native commands, each once, direct inference before server-composed
+    /// before native.
+    /// Kind: wire
+    /// Not a type: The advertised list comes from three ordered passes over
+    /// the const catalog, filtered by the admitted report; table entries and
+    /// their order are values the compiler does not check.
+    /// State: One admitted in-memory engine report and the static catalog.
+    /// Concurrency: No shared state; one synchronous derivation.
     #[test]
     fn server_owned_asr_commands_are_synthesized_after_direct_ones() {
         let snapshot = WorkerCapabilitySnapshot::detected(&reports(&[(InferTask::Asr, None)]));
         assert_eq!(
             commands(&snapshot),
-            vec!["transcribe", "transcribe_s", "benchmark", "convert"]
+            vec![
+                "check_pairing",
+                "transcribe",
+                "transcribe_s",
+                "benchmark",
+                "convert"
+            ]
         );
     }
 

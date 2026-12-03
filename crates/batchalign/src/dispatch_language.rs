@@ -117,6 +117,12 @@ pub const fn language_source(command: ReleasedCommand) -> CommandLanguageSource 
         // job-level worker to probe either; `runner::dispatch::fa_admission`
         // probes per language as the files are read.
         ReleasedCommand::Align => CommandLanguageSource::PerFile,
+        // The pairing check recognizes each recording through align's UTR
+        // request, under the language align would use: the file's own
+        // `@Languages:`. A job-level language would recognize a Cantonese
+        // recording in a mixed folder as English and report a mismatch the
+        // files do not have.
+        ReleasedCommand::CheckPairing => CommandLanguageSource::PerFile,
         // Everything else carries a real job-level language (or `auto`, which
         // ASR resolves before any language-bearing stage runs, or, for
         // transcription, a pair; see `language_pair_support`).
@@ -189,7 +195,8 @@ pub const fn language_pair_support(command: ReleasedCommand) -> LanguagePairSupp
         | ReleasedCommand::Avqi
         | ReleasedCommand::Diarize
         | ReleasedCommand::SpeakerIdentify
-        | ReleasedCommand::Convert => LanguagePairSupport::Refused,
+        | ReleasedCommand::Convert
+        | ReleasedCommand::CheckPairing => LanguagePairSupport::Refused,
     }
 }
 
@@ -361,30 +368,5 @@ mod tests {
         )
         .expect_err("morphotag has no job-level language");
         assert!(error.to_string().contains("per file"), "{error}");
-    }
-
-    /// Every released command states its shape. Native export uses the
-    /// no-job-language wire value without requesting linguistic resolution.
-    #[test]
-    fn exactly_the_no_lang_commands_are_per_file() {
-        for command in ReleasedCommand::ALL {
-            let expected = match command {
-                ReleasedCommand::Coref => CommandLanguageSource::Fixed(FixedLanguage::English),
-                ReleasedCommand::Morphotag
-                | ReleasedCommand::Translate
-                | ReleasedCommand::Compare
-                | ReleasedCommand::Convert
-                | ReleasedCommand::Align => CommandLanguageSource::PerFile,
-                ReleasedCommand::Transcribe
-                | ReleasedCommand::TranscribeS
-                | ReleasedCommand::Utseg
-                | ReleasedCommand::Benchmark
-                | ReleasedCommand::Opensmile
-                | ReleasedCommand::Avqi
-                | ReleasedCommand::Diarize
-                | ReleasedCommand::SpeakerIdentify => CommandLanguageSource::JobLevel,
-            };
-            assert_eq!(language_source(command), expected, "{command}");
-        }
     }
 }

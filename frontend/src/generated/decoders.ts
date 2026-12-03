@@ -10,8 +10,8 @@ export type NodeId = string;
 export const NodeId: Schema.Codec<NodeId> = Schema.String.annotate({
   "identifier": "NodeId"
 });
-export type ReleasedCommand = "align" | "transcribe" | "transcribe_s" | "translate" | "morphotag" | "coref" | "utseg" | "benchmark" | "opensmile" | "compare" | "avqi" | "diarize" | "speaker_identify" | "convert";
-export const ReleasedCommand: Schema.Codec<ReleasedCommand> = Schema.Literals(["align", "transcribe", "transcribe_s", "translate", "morphotag", "coref", "utseg", "benchmark", "opensmile", "compare", "avqi", "diarize", "speaker_identify", "convert"]).annotate({
+export type ReleasedCommand = "align" | "transcribe" | "transcribe_s" | "translate" | "morphotag" | "coref" | "utseg" | "benchmark" | "opensmile" | "compare" | "avqi" | "diarize" | "speaker_identify" | "convert" | "check_pairing";
+export const ReleasedCommand: Schema.Codec<ReleasedCommand> = Schema.Literals(["align", "transcribe", "transcribe_s", "translate", "morphotag", "coref", "utseg", "benchmark", "opensmile", "compare", "avqi", "diarize", "speaker_identify", "convert", "check_pairing"]).annotate({
   "identifier": "ReleasedCommand"
 });
 export type JobControlPlaneBackendKind = "local";

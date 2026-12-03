@@ -13,9 +13,10 @@ use super::command_spec::{
 };
 use super::materialize::{FileNamingPolicy, OutputDeclaration, OutputPolicy, StemRewrite};
 use super::recipes::{
-    ALIGN_RECIPE, AVQI_RECIPE, BENCHMARK_RECIPE, COMPARE_RECIPE, CONVERT_RECIPE, COREF_RECIPE,
-    DIARIZE_RECIPE, MORPHOTAG_RECIPE, OPENSMILE_RECIPE, SPEAKER_IDENTIFY_RECIPE, TRANSCRIBE_RECIPE,
-    TRANSCRIBE_S_RECIPE, TRANSLATE_RECIPE, UTSEG_RECIPE,
+    ALIGN_RECIPE, AVQI_RECIPE, BENCHMARK_RECIPE, CHECK_PAIRING_RECIPE, COMPARE_RECIPE,
+    CONVERT_RECIPE, COREF_RECIPE, DIARIZE_RECIPE, MORPHOTAG_RECIPE, OPENSMILE_RECIPE,
+    SPEAKER_IDENTIFY_RECIPE, TRANSCRIBE_RECIPE, TRANSCRIBE_S_RECIPE, TRANSLATE_RECIPE,
+    UTSEG_RECIPE,
 };
 
 /// Every released command, declared once.
@@ -237,6 +238,28 @@ const COMMAND_SPECS: &[CatalogEntry] = &[
             primary_content_type: ContentType::Json,
         }),
         recipe: &SPEAKER_IDENTIFY_RECIPE,
+    },
+    CatalogEntry {
+        command: ReleasedCommand::CheckPairing,
+        // `align`'s shape: a CHAT transcript comes in and its recording is
+        // resolved beside it.
+        family: CommandFamily::AudioSequential,
+        planner: PlannerKind::AudioInputs,
+        capability_kind: CommandCapabilityKind::DirectInfer,
+        io_profile: CommandIoProfile::ResolvedAudio,
+        runner_dispatch_kind: RunnerDispatchKind::PairingCheck,
+        capabilities: CapabilityPlan::inference(InferTask::Asr, CapabilitySurface::RecipeOwned),
+        output_policy: OutputDeclaration::Source(OutputPolicy::Fixed {
+            // `session.cha` -> `session_pairing.json`, beside the transcript:
+            // a check never rewrites what it checks.
+            primary: FileNamingPolicy::RewriteStem(StemRewrite {
+                strip_suffix: None,
+                append_suffix: "_pairing",
+                extension: "json",
+            }),
+            primary_content_type: ContentType::Json,
+        }),
+        recipe: &CHECK_PAIRING_RECIPE,
     },
     CatalogEntry {
         command: ReleasedCommand::Convert,

@@ -47,6 +47,7 @@
   - [avqi](batchalign/user-guide/commands/avqi.md)
   - [diarize](batchalign/user-guide/commands/diarize.md)
   - [speaker-identify](batchalign/user-guide/commands/speaker-identify.md)
+  - [check-pairing](batchalign/user-guide/commands/check-pairing.md)
   - [eval](batchalign/user-guide/commands/eval.md)
   - [merge-verify](batchalign/user-guide/commands/merge-verify.md)
 - [Python API](batchalign/user-guide/python-api.md)

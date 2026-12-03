@@ -35,6 +35,13 @@ pub fn test_options(command: ReleasedCommand) -> crate::options::CommandOptions 
                 permutation: documented_permutation_plan(),
             })
         }
+        ReleasedCommand::CheckPairing => {
+            CommandOptions::CheckPairing(crate::options::CheckPairingOptions {
+                common: CommonOptions::default(),
+                utr_engine: crate::options::UtrEngine::RevAi,
+                media_dir: None,
+            })
+        }
         _ => serde_json::from_value(serde_json::json!({"command": command.as_str()})).unwrap(),
     }
 }

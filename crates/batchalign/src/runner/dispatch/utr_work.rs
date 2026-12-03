@@ -31,20 +31,8 @@ pub struct CompletedRecognition {
 }
 
 impl PreparedRecognition {
-    pub(super) fn full(recognition: super::full::FullRecognition<'_>) -> Result<Self, ServerError> {
-        let (conversion, context, route) = recognition.into_parts();
-        Self::prepare(
-            conversion,
-            Vec::new(),
-            context.recognizer.engine(),
-            context.lang,
-            RecognitionOrder::Provider,
-            route.into(),
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn full_for_test(
+    /// The whole recording's recognition, in the order the provider gave it.
+    pub(super) fn full(
         conversion: super::UtrTokenConversion,
         engine: &crate::options::UtrEngine,
         language: &crate::api::LanguageCode3,
@@ -67,8 +55,8 @@ impl PreparedRecognition {
         Self::prepare(
             first,
             remaining,
-            context.recognizer.engine(),
-            context.lang,
+            context.recognition.recognizer.engine(),
+            context.recognition.lang,
             RecognitionOrder::Timeline,
             super::UtrRecognitionRoute::Partial,
         )

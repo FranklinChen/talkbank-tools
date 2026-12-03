@@ -131,34 +131,49 @@ impl serde::Serialize for UtrWindowBounds {
     }
 }
 
-/// Immutable runtime inputs for one UTR execution.
+/// What one recognition of the recording needs: the engine and its input,
+/// the language, the services that route and cache the request, the measured
+/// recording, the cache policy, the name to log under and the debug writer.
+///
+/// Split from [`UtrPassContext`] because a whole-recording recognition reads
+/// nothing else: the recovery strategy, the FA aggregation preference and the
+/// pass label belong to injecting timing into a
+/// transcript. The transcript/recording pairing check recognizes without
+/// recovering, so it builds this alone and never has to invent the others.
 #[derive(Clone, Copy)]
-pub(in crate::runner) struct UtrPassContext<'a> {
-    /// Which source recovery transition owns this attempt.
-    pub pass: crate::api::UtrPass,
+pub(in crate::runner) struct UtrRecognition<'a> {
     /// The engine and the input it reads, derived together.
     pub recognizer: UtrRecognizer<'a>,
     /// CHAT language for ASR/UTR normalization.
     pub lang: &'a LanguageCode3,
-    /// The align job's services: worker pool and cache, plus the job's GPU
-    /// model plan, by which worker-hosted UTR requests are routed to the
-    /// worker the job's FA requests also reach.
-    pub services: crate::fa::FaServices<'a>,
+    /// Worker pool and cache, plus the job's GPU model plan, by which
+    /// worker-hosted UTR requests are routed.
+    pub services: crate::fa::UtrServices<'a>,
     /// The measured alignment timeline and its cache identity. A provider may
     /// read the original encoding through the separate inference path.
     pub audio: crate::params::AudioContext<'a>,
     /// Cache policy selected for the current job.
     pub cache_policy: crate::params::UtrCachePolicies,
+    /// Display filename for logging.
+    pub filename: &'a str,
+    /// Debug artifact writer: raw provider evidence is retained through it.
+    pub dumper: &'a DebugDumper,
+}
+
+/// Immutable runtime inputs for one UTR execution: a recognition, and what
+/// injecting its timing into the transcript needs besides.
+#[derive(Clone, Copy)]
+pub(in crate::runner) struct UtrPassContext<'a> {
+    /// Which source recovery transition owns this attempt.
+    pub pass: crate::api::UtrPass,
+    /// The recognition this pass requests.
+    pub recognition: UtrRecognition<'a>,
     /// FA aggregation preference. Used by the two-pass UTR
     /// strategy to compare FA grouping outcomes and detect the wider-window
     /// regression on non-English files.
     pub aggregation_target: Option<crate::types::engines::FaAggregationTarget>,
-    /// Display filename for logging.
-    pub filename: &'a str,
     /// Resolved strategy and its submitted tuning, shared by both recovery paths.
     pub strategy: &'a ResolvedUtrStrategy,
-    /// Debug artifact writer for offline replay.
-    pub dumper: &'a DebugDumper,
 }
 
 /// A UTR engine together with what it reads, derived from the engine once.
@@ -203,7 +218,7 @@ impl<'a> UtrRecognizer<'a> {
     }
 }
 
-impl<'a> UtrPassContext<'a> {
+impl UtrRecognition<'_> {
     /// The language UTR requests its recognition in: the one value both the
     /// worker route (and so the decode decision a stock Whisper worker is
     /// spawned with) and the UTR cache namespace are derived from.
@@ -262,17 +277,20 @@ pub(in crate::runner) async fn run_utr_pass(
     let total_utts = timed + untimed;
 
     if untimed == 0 {
-        info!(context.filename, "UTR pass: no untimed utterances");
+        info!(
+            context.recognition.filename,
+            "UTR pass: no untimed utterances"
+        );
         return Ok(UtrPassOutcome::NothingUntimed(
             crate::chat_ops::fa::utr::UtrResult::not_run_no_untimed(timed),
         ));
     }
 
     info!(
-        context.filename,
+        context.recognition.filename,
         timed,
         untimed,
-        engine = context.recognizer.engine().as_wire_name(),
+        engine = context.recognition.recognizer.engine().as_wire_name(),
         "UTR pass: running timing recovery"
     );
 
@@ -280,7 +298,7 @@ pub(in crate::runner) async fn run_utr_pass(
     // refusal stops the pass before any cache lookup or provider request,
     // instead of being dropped by the partial route and asked again by the
     // full one.
-    let recording = context.audio.recording()?;
+    let recording = context.recognition.audio.recording()?;
 
     // Partial-window UTR is useful for worker-hosted ASR because it can avoid
     // sending already-timed regions through local model inference. For the
@@ -293,7 +311,7 @@ pub(in crate::runner) async fn run_utr_pass(
     };
     // Only a worker-hosted engine recognizes windows, and the route carries
     // its backend, proven not to be Rev.AI, so no segment can reach Rev.AI.
-    let partial_backend = match context.recognizer.input {
+    let partial_backend = match context.recognition.recognizer.input {
         UtrInput::Worker(backend) if untimed_ratio < 0.5 && recording.duration().get() > 60_000 => {
             Some(backend)
         }
@@ -305,7 +323,7 @@ pub(in crate::runner) async fn run_utr_pass(
             Ok(windows) => windows,
             Err(why) => {
                 warn!(
-                    context.filename,
+                    context.recognition.filename,
                     error = %why,
                     "Partial UTR window is not inside the recording, falling back to full-file recovery"
                 );
@@ -325,7 +343,7 @@ pub(in crate::runner) async fn run_utr_pass(
             Ok(pending) => pending,
             Err(route) => {
                 info!(
-                    context.filename,
+                    context.recognition.filename,
                     "Partial UTR: no windows found, falling back to full-file recovery"
                 );
                 if let Some(tx) = progress {
@@ -340,7 +358,7 @@ pub(in crate::runner) async fn run_utr_pass(
             }
         };
         info!(
-            context.filename,
+            context.recognition.filename,
             windows = total_windows,
             "Partial UTR: running ASR on untimed windows only"
         );
@@ -369,30 +387,35 @@ pub(in crate::runner) async fn run_utr_pass(
         };
         let prepared = work::PreparedRecognition::partial(completed)?;
 
-        if context.dumper.is_enabled() {
+        if context.recognition.dumper.is_enabled() {
             let text = chat_file.unvalidated_text().into_unvalidated_string();
-            context.dumper.dump_utr_input(context.filename, &text);
+            context
+                .recognition
+                .dumper
+                .dump_utr_input(context.recognition.filename, &text);
         }
         context
+            .recognition
             .dumper
-            .dump_utr_tokens(context.filename, prepared.tokens().tokens());
+            .dump_utr_tokens(context.recognition.filename, prepared.tokens().tokens());
 
         let strategy = resolve_strategy(&context, recording);
         let completed = prepared.run(source, strategy, progress).await?;
         let utr_result = completed.observation().result();
 
         info!(
-            context.filename,
+            context.recognition.filename,
             candidate_injected = utr_result.injected(),
             skipped = utr_result.skipped(),
             unmatched = utr_result.unmatched(),
             "UTR partial observation complete"
         );
 
-        if context.dumper.is_enabled() {
+        if context.recognition.dumper.is_enabled() {
             context
+                .recognition
                 .dumper
-                .dump_utr_observation(context.filename, utr_result);
+                .dump_utr_observation(context.recognition.filename, utr_result);
         }
         return Ok(UtrPassOutcome::Recovered(completed));
     }
@@ -410,6 +433,24 @@ pub(in crate::runner) async fn run_utr_pass(
     run_utr_pass_full(source, context, recording, progress, UtrFullRoute::Direct).await
 }
 
+/// The whole recording as timing recovery recognizes it, prepared for the
+/// transcript language of `recognition`.
+///
+/// The same request, cache key and normalization as `align`'s full-file
+/// route ([`full::recognize_whole`]), so recognizing a recording here and
+/// aligning it later pays for the recognition once. Nothing is recovered and
+/// no transcript is read: the transcript/recording pairing check compares
+/// these tokens with the transcript itself.
+pub(in crate::runner) async fn recognize_whole_recording(
+    recognition: UtrRecognition<'_>,
+) -> Result<crate::chat_ops::fa::utr::PreparedUtrTokens, crate::error::ServerError> {
+    let recording = recognition.audio.recording()?;
+    let (tokens, _evidence) = full::recognize_whole(recognition, recording)
+        .await?
+        .into_evidence();
+    normalize_utr_tokens(tokens, recognition.lang)
+}
+
 /// Run the full-file UTR path with cache reuse.
 async fn run_utr_pass_full(
     source: &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
@@ -421,10 +462,10 @@ async fn run_utr_pass_full(
     let result = run_utr_pass_full_inner(source, context, recording, progress, route.clone()).await;
     match (result, route) {
         (Err(cause), UtrFullRoute::AfterPartial(abandoned)) => {
-            match context.dumper.dump_utr_failed_fallback(
-                context.filename,
+            match context.recognition.dumper.dump_utr_failed_fallback(
+                context.recognition.filename,
                 context.pass,
-                context.recognizer.engine(),
+                context.recognition.recognizer.engine(),
                 &abandoned,
                 &cause,
             ) {
@@ -448,33 +489,43 @@ async fn run_utr_pass_full_inner(
     route: UtrFullRoute,
 ) -> Result<UtrPassOutcome, crate::error::ServerError> {
     let chat_file = source.document();
-    let recognition = full::FullRecognition::run(context, recording, route).await?;
-    let prepared = work::PreparedRecognition::full(recognition)?;
+    let conversion = full::recognize_whole(context.recognition, recording).await?;
+    let prepared = work::PreparedRecognition::full(
+        conversion,
+        context.recognition.recognizer.engine(),
+        context.recognition.lang,
+        route,
+    )?;
 
-    if context.dumper.is_enabled() {
+    if context.recognition.dumper.is_enabled() {
         let text = chat_file.unvalidated_text().into_unvalidated_string();
-        context.dumper.dump_utr_input(context.filename, &text);
+        context
+            .recognition
+            .dumper
+            .dump_utr_input(context.recognition.filename, &text);
     }
     context
+        .recognition
         .dumper
-        .dump_utr_tokens(context.filename, prepared.tokens().tokens());
+        .dump_utr_tokens(context.recognition.filename, prepared.tokens().tokens());
 
     let strategy = resolve_strategy(&context, recording);
     let completed = prepared.run(source, strategy, progress).await?;
     let utr_result = completed.observation().result();
 
     info!(
-        context.filename,
+        context.recognition.filename,
         candidate_injected = utr_result.injected(),
         skipped = utr_result.skipped(),
         unmatched = utr_result.unmatched(),
         "UTR observation complete"
     );
 
-    if context.dumper.is_enabled() {
+    if context.recognition.dumper.is_enabled() {
         context
+            .recognition
             .dumper
-            .dump_utr_observation(context.filename, utr_result);
+            .dump_utr_observation(context.recognition.filename, utr_result);
     }
     Ok(UtrPassOutcome::Recovered(completed))
 }
@@ -484,17 +535,17 @@ async fn run_utr_pass_full_inner(
 /// engine the prepared WAV.
 fn infer_whole_recording<'run>(
     decode_budget: Option<DecodeBudgetSeconds>,
-    context: UtrPassContext<'run>,
+    recognition: UtrRecognition<'run>,
 ) -> futures::future::BoxFuture<
     'run,
     Result<crate::transcribe::AsrResponse, crate::error::ServerError>,
 > {
     Box::pin(async move {
-        match context.recognizer.input {
+        match recognition.recognizer.input {
             UtrInput::RevAi(original) => {
                 let audio_path = original.path();
                 let lang = crate::types::revai_language::RevLanguage::admit(
-                    &crate::api::AsrLanguageRequest::One(context.lang.clone()),
+                    &crate::api::AsrLanguageRequest::One(recognition.lang.clone()),
                 )
                 .map_err(|refusal| crate::error::ServerError::Validation(refusal.to_string()))?;
                 let provider_media =
@@ -514,19 +565,25 @@ fn infer_whole_recording<'run>(
                 .map_err(|error| crate::error::ServerError::Persistence(error.to_string()))?;
                 let service = crate::revai::RevAsrService::new();
                 let evidence_identity =
-                    rev_utr_evidence_identity(context.filename, request.cache_key());
+                    rev_utr_evidence_identity(recognition.filename, request.cache_key());
                 resolve_rev_utr_asr_response(
                     &request,
-                    context.services.pipeline.cache,
-                    context.cache_policy.rev_evidence(),
+                    recognition.services.pipeline.cache,
+                    recognition.cache_policy.rev_evidence(),
                     &service,
-                    context.dumper,
+                    recognition.dumper,
                     &evidence_identity,
                 )
                 .await
             }
             UtrInput::Worker(backend) => {
-                infer_worker_utr(backend, context.audio.audio_path(), decode_budget, context).await
+                infer_worker_utr(
+                    backend,
+                    recognition.audio.audio_path(),
+                    decode_budget,
+                    recognition,
+                )
+                .await
             }
         }
     })
@@ -539,7 +596,7 @@ fn infer_worker_utr<'run>(
     backend: crate::transcribe::NonRevAsrBackend,
     audio_path: &'run Path,
     decode_budget: Option<DecodeBudgetSeconds>,
-    context: UtrPassContext<'run>,
+    recognition: UtrRecognition<'run>,
 ) -> futures::future::BoxFuture<
     'run,
     Result<crate::transcribe::AsrResponse, crate::error::ServerError>,
@@ -550,16 +607,16 @@ fn infer_worker_utr<'run>(
         // refuses a UTR request whose extras differ from the plan's.
         let no_extras = std::collections::BTreeMap::new();
         crate::transcribe::infer_asr(
-            context.services.pipeline.pool,
+            recognition.services.pipeline.pool,
             &crate::transcribe::AsrInferParams {
                 backend,
                 audio_path,
-                lang: &context.asr_language(),
+                lang: &recognition.asr_language(),
                 // UTR never asks a provider to separate speakers: the
                 // count of one it used to pass meant exactly this.
                 diarization: crate::types::worker_v2::ProviderDiarizationV2::NotRequested,
                 extras: &no_extras,
-                gpu: context.services.gpu,
+                gpu: recognition.services.gpu,
                 decode_budget,
                 audio_evidence: crate::transcribe::donor::AudioEvidencePolicy::Skip,
             },
@@ -574,9 +631,12 @@ fn infer_worker_utr<'run>(
 /// the separately retained raw transcript, whose own required-cache gate
 /// still refuses a provider call on a raw miss.
 fn refuse_required_worker_inference(
-    context: UtrPassContext<'_>,
+    recognition: UtrRecognition<'_>,
 ) -> Result<(), crate::error::ServerError> {
-    match (context.cache_policy.response(), context.recognizer.input) {
+    match (
+        recognition.cache_policy.response(),
+        recognition.recognizer.input,
+    ) {
         (CachePolicy::RequireCache, UtrInput::Worker(_)) => {
             Err(crate::error::ServerError::Persistence(
                 "required UTR ASR evidence is missing for the selected ASR backend".to_owned(),
@@ -651,10 +711,10 @@ impl<'c> UtrAsrCacheMiss<'c> {
     async fn infer_whole(
         self,
         decode_budget: Option<DecodeBudgetSeconds>,
-        context: UtrPassContext<'_>,
+        recognition: UtrRecognition<'_>,
     ) -> Result<UtrAsrInferred<'c>, crate::error::ServerError> {
-        refuse_required_worker_inference(context)?;
-        self.run(infer_whole_recording(decode_budget, context))
+        refuse_required_worker_inference(recognition)?;
+        self.run(infer_whole_recording(decode_budget, recognition))
             .await
     }
 
@@ -665,11 +725,16 @@ impl<'c> UtrAsrCacheMiss<'c> {
         backend: crate::transcribe::NonRevAsrBackend,
         segment: &Path,
         decode_budget: Option<DecodeBudgetSeconds>,
-        context: UtrPassContext<'_>,
+        recognition: UtrRecognition<'_>,
     ) -> Result<UtrAsrInferred<'c>, crate::error::ServerError> {
-        refuse_required_worker_inference(context)?;
-        self.run(infer_worker_utr(backend, segment, decode_budget, context))
-            .await
+        refuse_required_worker_inference(recognition)?;
+        self.run(infer_worker_utr(
+            backend,
+            segment,
+            decode_budget,
+            recognition,
+        ))
+        .await
     }
 
     /// Run one inference under this miss's authority.
@@ -747,17 +812,17 @@ impl UtrAsrInferred<'_> {
 /// job failure: recovery is an optimisation, and when the models cannot be
 /// named the safe direction is to recompute, never to reuse rows that may have
 /// come from other weights.
-fn utr_cache_eligibility(context: UtrPassContext<'_>) -> UtrAsrCacheEligibility {
+fn utr_cache_eligibility(recognition: UtrRecognition<'_>) -> UtrAsrCacheEligibility {
     let models = match crate::model_manifest::utr_pinned_models(
-        context.recognizer.engine(),
-        context.lang,
-        context.services.pipeline.pool.tencent_engine(),
+        recognition.recognizer.engine(),
+        recognition.lang,
+        recognition.services.pipeline.pool.tencent_engine(),
     ) {
         Ok(models) => models,
         Err(error) => {
             warn!(
-                context.filename,
-                engine = context.recognizer.engine().as_wire_name(),
+                recognition.filename,
+                engine = recognition.recognizer.engine().as_wire_name(),
                 %error,
                 "UTR ASR models could not be resolved; running without cache reuse"
             );
@@ -765,15 +830,15 @@ fn utr_cache_eligibility(context: UtrPassContext<'_>) -> UtrAsrCacheEligibility 
         }
     };
     match UtrAsrCacheNamespace::for_pinned_plan(
-        context.recognizer.engine(),
+        recognition.recognizer.engine(),
         &models,
-        &context.asr_language(),
+        &recognition.asr_language(),
     ) {
         Ok(eligibility) => eligibility,
         Err(error) => {
             warn!(
-                context.filename,
-                engine = context.recognizer.engine().as_wire_name(),
+                recognition.filename,
+                engine = recognition.recognizer.engine().as_wire_name(),
                 %error,
                 "UTR ASR producer could not be named; running without cache reuse"
             );
@@ -957,7 +1022,7 @@ impl UtrTokenConversion {
     }
 
     /// Log at most one line describing what was discarded.
-    fn warn_if_lossy(&self, context: &UtrPassContext<'_>) {
+    fn warn_if_lossy(&self, recognition: &UtrRecognition<'_>) {
         // Nothing discarded is the common case and deserves no log line.
         // Written as a total over the three counts rather than a three-way
         // pattern: the question is "was anything lost", and summing says that
@@ -970,8 +1035,8 @@ impl UtrTokenConversion {
         // Field names match the FA path's line, so "how many out-of-window
         // rejections did this file have" is one query rather than two.
         tracing::warn!(
-            filename = context.filename,
-            engine = context.recognizer.engine().as_wire_name(),
+            filename = recognition.filename,
+            engine = recognition.recognizer.engine().as_wire_name(),
             total = self.tokens.len() + discarded,
             dropped_untimed,
             no_extent = rejected.no_extent,
@@ -1134,12 +1199,7 @@ pub fn prepare_after_partial_failure_for_test(
     full: UtrTokenConversion,
 ) -> Result<work::PreparedRecognition, crate::error::ServerError> {
     let route = partial::abandon_for_test(windows, completed, failed_window);
-    work::PreparedRecognition::full_for_test(
-        full,
-        &UtrEngine::Whisper,
-        &LanguageCode3::eng(),
-        route,
-    )
+    work::PreparedRecognition::full(full, &UtrEngine::Whisper, &LanguageCode3::eng(), route)
 }
 
 /// Prepare recovered tokens for the job's language: its script, once over
@@ -1571,22 +1631,25 @@ mod utr_evidence_cache_tests {
         };
         let context = UtrPassContext {
             pass: crate::api::UtrPass::Initial,
-            recognizer: UtrRecognizer::new(
-                &engine,
-                super::super::fa_pipeline::OriginalRecording::for_tests(&audio_path),
-            ),
-            lang: &language,
-            services: crate::fa::FaServices::for_tests(
-                PipelineServices::new(&pool, &cache),
-                &fa_namespace,
-                &gpu,
-            ),
-            audio: crate::params::AudioContext::new(prepared, &identity),
-            cache_policy: crate::params::UtrCachePolicies::from_overrides(&overrides),
+            recognition: UtrRecognition {
+                recognizer: UtrRecognizer::new(
+                    &engine,
+                    super::super::fa_pipeline::OriginalRecording::for_tests(&audio_path),
+                ),
+                lang: &language,
+                services: crate::fa::FaServices::for_tests(
+                    PipelineServices::new(&pool, &cache),
+                    &fa_namespace,
+                    &gpu,
+                )
+                .utr(),
+                audio: crate::params::AudioContext::new(prepared, &identity),
+                cache_policy: crate::params::UtrCachePolicies::from_overrides(&overrides),
+                filename: "sample.cha",
+                dumper: &dumper,
+            },
             aggregation_target: None,
-            filename: "sample.cha",
             strategy: &strategy,
-            dumper: &dumper,
         };
         if matches!(case, FullFallbackCase::DirectSuccess) {
             chat = TreeSitterParser::new()

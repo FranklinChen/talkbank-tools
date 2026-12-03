@@ -59,6 +59,7 @@ mod interior;
 pub mod interleaving;
 mod lexical;
 pub mod overlap_markers;
+mod pairing_sides;
 #[cfg(test)]
 pub(crate) mod region_tests;
 mod regions;
@@ -67,6 +68,7 @@ pub(in crate::chat_ops::fa) use self::search::{CorridorCeiling, CorridorFloor, S
 mod token_text;
 mod two_pass;
 
+pub use pairing_sides::{ProjectedPairing, ProjectionMismatch, RecognitionSide, TranscriptSide};
 pub use token_text::{PreparedUtrTokens, UtrLexicalUnits};
 
 pub use anchors::{

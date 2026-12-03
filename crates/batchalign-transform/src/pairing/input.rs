@@ -78,12 +78,17 @@ impl<Side, R> Words<Side, R> {
     pub fn recording(&self) -> &R {
         &self.recording
     }
+
+    /// The side's units, in order.
+    pub fn units(&self) -> &[LexicalUnit] {
+        &self.units
+    }
 }
 
 /// A transcript and the recognition of the recording it is paired with.
 ///
-/// [`Self::bind`] is the only constructor and refuses two sides labelled
-/// with different recordings. The label is only as good as where the caller
+/// [`Self::bind`], the only constructor, refuses two sides labelled with
+/// different recordings. The label is only as good as where the caller
 /// builds each side: the guarantee is strongest when the recognition side is
 /// built where the recognition is produced.
 #[derive(Debug, Clone)]
@@ -134,10 +139,12 @@ impl<R> PairingEvidence<R> {
         &self.recording
     }
 
+    /// The transcript's units, in order.
     pub(super) fn transcript(&self) -> &[LexicalUnit] {
         &self.transcript
     }
 
+    /// The recognition's units, in order.
     pub(super) fn recognition(&self) -> &[LexicalUnit] {
         &self.recognition
     }

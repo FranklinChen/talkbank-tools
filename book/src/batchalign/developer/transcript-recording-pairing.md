@@ -1,6 +1,6 @@
 # Transcript and recording pairing check
 
-**Status:** Scorer implemented in `batchalign-transform` (`pairing` module); not yet wired into `align` or any command.
+**Status:** Scorer implemented in `batchalign-transform` (`pairing` module) and run by the `check-pairing` command; not yet wired into `align`.
 **Last modified:** {{git-dates:page}}
 
 `align` aligns whatever transcript and recording it is given. When the
@@ -135,7 +135,7 @@ flowchart LR
 | --- | --- |
 | `LexicalUnit` | an empty or differently cased unit on one side |
 | `Words<Side, R>` | a transcript passed where a recognition belongs: the side is a type parameter |
-| `PairingEvidence<R>` | a pair whose two sides are labelled with different recordings: `bind` is the only constructor and refuses them. The label is the caller's; the guarantee is as strong as where each side is built |
+| `PairingEvidence<R>` | a pair whose two sides are labelled with different recordings: `bind`, the only constructor, refuses them. The label is the caller's; the guarantee is as strong as where each side is built |
 | `PairingOutcome::Unsupported(SufficientExposure)` | a warning without enough evidence: `SufficientExposure` wraps `Expectations` privately and only `BatchRate::judge` builds it, after the joint gate |
 | `BatchRate` | a calibrated expectation from too few pairs or another job: built only inside `PairingJob::assess` from that job's supported pairs, and a compile-time assertion keeps `min_supported` at least 2, so a job of one file has none |
 | `Shortfall` | an abstention without its reason: `Uncalibrated` or `BelowExpectation` with both expectations |
@@ -145,10 +145,10 @@ flowchart LR
 | count newtypes (`TestablePhrases`, `SharedAnchors`, `OrderedAnchors`, `RawExposure`, `DistinctiveExposure`, `DiscountedExposure`, `ExpectedAnchors`, ...) | one count passed for another; each rate's `expect` takes only its own kind of count |
 
 `R` is the caller's recording identity and `F` the caller's file key, so
-results are returned per file rather than by position. Which identity
-`align` uses is decided in the step that wires the check in: its recording
-identity can be unreadable (no stable metadata), and such a recording needs
-either a job-local key or a "not checked" outcome.
+results are returned per file rather than by position. The `check-pairing`
+command uses the recording's resolved path as `R` (a job-local key: two
+transcripts resolved to one recording count it once), so a recording whose
+cache identity is unreadable is still checked, only without the cache.
 
 ## Qualification
 
@@ -209,18 +209,77 @@ outcome on the fixture:
   of one file has no rate.
 - **Diverse invented text passes every gate.** A recognizer that
   hallucinates varied text looks like real speech to these statistics.
-- **Nothing enforces one projection per job.** A job mixing word units
-  with Han-character units, or a transcript cut one way beside a
-  recognition cut the other, would get near-zero anchors with high
-  expectations: a false warning. UTR already chooses one projection per
-  transcript language; the wiring step should make the projection a type
-  that builds both sides, so a mixed job cannot be assembled.
-- **Transcripts with times skip UTR**, so `align` has no recognition to
-  score; they will be "not checked" until a sampled-window scheme is
-  qualified.
+- **Inside `align`, transcripts with times skip UTR**, so align has no
+  recognition to score. The `check-pairing` command recognizes every
+  recording whatever its timing, at the cost of one whole-recording
+  recognition each (cached for a later `align`).
+
+## The `check-pairing` command
+
+One projection per pair is enforced by construction, not by convention
+(`chat_ops/fa/utr/pairing_sides.rs`). `TranscriptSide::cut` decides the
+projection from the transcript's language with `UtrLexicalUnits::for_language`,
+the decision UTR's token preparation makes, and cuts UTR's own census of
+alignable words in it. `TranscriptSide::recognized` cuts a recognition only
+if its `PreparedUtrTokens::units()` is that same projection, and
+`TranscriptSide::join` binds the two through `PairingEvidence::bind`. The
+dispatcher (`runner/dispatch/pairing_check.rs`) scores the job once per
+projection with an exhaustive match, so words and Han characters are never
+mixed in one `PairingJob`.
+
+```mermaid
+flowchart TD
+    cha[".cha files of one job"] --> permit["take a permit (files at once, as align)"]
+    permit --> admit["read and admit; @Languages primary; align's media search"]
+    admit --> tside["TranscriptSide::cut; the parsed transcript is dropped"]
+    tside --> rec["recognize_whole_recording: align's full UTR request and cache key"]
+    rec --> rside["TranscriptSide::recognized; the tokens are dropped"]
+    rside --> report["join; report, giving up permit and sender; wait"]
+    report --> group["all tasks reported or ended: group by projection"]
+    group --> assess["PairingJob::assess per projection"]
+    assess --> out["each file writes <stem>_pairing.json"]
+```
+
+Tricky parts a newcomer should know:
+
+- **A file waits for the job.** Its verdict depends on the job's batch rate,
+  so every file task is spawned at once and, once its recognition succeeds
+  inside the shared audio-task shell (retries and lifecycle as align), sends
+  its pairing to one assessment task and waits for its document. The
+  assessment ends when the report channel closes: every task owns one
+  sender and moves it into its report (`AudioFileTask::finalize_success`
+  consumes the task, so a file reports at most once), and a task that fails
+  or is cancelled drops it. Nothing counts files.
+- **A permit bounds the work, not the wait.** The job's resource plan sizes
+  a semaphore as align sizes its files (`CommandKernelPlan::files_at_once`).
+  A task takes a permit before reading its file and gives it up when it
+  reports, so reading, media conversion and recognition are bounded, and a
+  file waiting for its verdict cannot keep another from being recognized.
+- **A waiting file holds little.** The parsed transcript is dropped once its
+  side is cut, the recognition's tokens once theirs is. What waits is two
+  unit sequences and the document's facts.
+- **Recordings are counted by what was recognized.** Both sides are labelled
+  with the recording's cache identity (`AudioIdentity`, the key the
+  recognition was requested and cached under), so two transcripts of one
+  recording count it once among the recordings that contain a phrase.
+- **Each answer travels with its pair.** A file's facts and reply channel
+  are the scorer's file key; `JobAssessment::into_pairs` hands each back
+  with its pair, so no answer is matched to a pair by position.
+- **No FA model.** Recognition reads `UtrRecognition` (engine and input,
+  language, `UtrServices`, audio, cache policy, filename, debug writer), the
+  part of align's `UtrPassContext` a whole-recording recognition uses. The
+  check's GPU plan is `GpuModelPlan::utr_recognition`: the UTR backend and no
+  FA engine.
+- **Units.** Han-character projection keeps only ideographs on both sides
+  (the exposure gate's qualification saw nothing else). Words lose
+  punctuation at their edges on both sides, because providers attach it
+  (`there,`) and transcript words carry none. This differs from timing
+  recovery on purpose: timing recovery matches a provider word to a
+  transcript word through a tolerant relation, while the scorer counts only
+  equal units, so both sides are folded alike.
 
 ## Not yet built
 
 Wiring into `align`'s UTR stage (outcome in the job result and the file's
-evidence, a warning for `Unsupported`), and a command that checks a folder
-of transcripts against recognitions.
+evidence, a warning for `Unsupported`), on the same sides and job
+assessment.

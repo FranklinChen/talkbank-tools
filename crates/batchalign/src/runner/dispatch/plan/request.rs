@@ -1,7 +1,9 @@
 //! Option-family admission for consuming dispatch planning.
 
 use crate::api::{LanguageSpec, NumSpeakers, ReleasedCommand};
-use crate::options::{AlignOptions, BenchmarkOptions, CommandOptions, TranscribeOptions};
+use crate::options::{
+    AlignOptions, BenchmarkOptions, CheckPairingOptions, CommandOptions, TranscribeOptions,
+};
 use crate::store::RunnerDispatchConfig;
 
 use super::{CommandKernelPlan, DispatchPlanRefusal, HostExecutionPolicy};
@@ -56,6 +58,15 @@ impl PlanOptions for AlignOptions {
     fn select(command: ReleasedCommand, options: &CommandOptions) -> Option<&Self> {
         match (command, options) {
             (ReleasedCommand::Align, CommandOptions::Align(options)) => Some(options),
+            _ => None,
+        }
+    }
+}
+
+impl PlanOptions for CheckPairingOptions {
+    fn select(command: ReleasedCommand, options: &CommandOptions) -> Option<&Self> {
+        match (command, options) {
+            (ReleasedCommand::CheckPairing, CommandOptions::CheckPairing(options)) => Some(options),
             _ => None,
         }
     }

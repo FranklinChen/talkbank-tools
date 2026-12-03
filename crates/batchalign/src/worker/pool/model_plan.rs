@@ -204,10 +204,29 @@ impl GpuModelPlan {
     /// builder to that.
     pub(crate) fn alignment(fa: FaEngineName, utr: Option<AsrBackend>) -> Self {
         Self {
-            asr: utr.and_then(|backend| PlannedWorkerAsr::worker_hosted(backend, BTreeMap::new())),
+            asr: utr.and_then(Self::utr_asr),
             fa: Some(fa),
             speaker: None,
         }
+    }
+
+    /// A transcript/recording pairing check: the backend that recognizes
+    /// each recording, planned as [`Self::alignment`] plans its UTR pass, and
+    /// no FA engine, because a check aligns nothing. A remote engine
+    /// (Rev.AI, Tencent) plans no worker model at all.
+    pub(crate) fn utr_recognition(utr: AsrBackend) -> Self {
+        Self {
+            asr: Self::utr_asr(utr),
+            fa: None,
+            speaker: None,
+        }
+    }
+
+    /// The worker model a UTR pass of `backend` needs, if a worker hosts it:
+    /// each engine's default configuration, so no engine extras. The one
+    /// planning of UTR recognition, shared by align and the pairing check.
+    fn utr_asr(backend: AsrBackend) -> Option<PlannedWorkerAsr> {
+        PlannedWorkerAsr::worker_hosted(backend, BTreeMap::new())
     }
 
     /// A plan for exercising the shared GPU worker from integration tests:

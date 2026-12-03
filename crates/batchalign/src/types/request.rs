@@ -717,7 +717,8 @@ impl JobSubmission {
             | CommandOptions::Avqi(_)
             | CommandOptions::Diarize(_)
             | CommandOptions::SpeakerIdentify(_)
-            | CommandOptions::Convert(_) => Ok(None),
+            | CommandOptions::Convert(_)
+            | CommandOptions::CheckPairing(_) => Ok(None),
         }
     }
 
@@ -973,7 +974,58 @@ pub(crate) enum HeaderLanguageError {
     NoHeader,
 }
 
+/// Why a document yields no language declaration: its header is unusable,
+/// or it yields no primary.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum DocumentLanguageError {
+    /// The header is present but unusable (malformed, empty or repeated).
+    /// Never [`talkbank_model::LanguageDeclarationError::Absent`]: an absent
+    /// header is [`HeaderLanguageError::NoHeader`].
+    #[error("unusable @Languages declaration: {0}")]
+    Unusable(talkbank_model::LanguageDeclarationError),
+    /// The header yields no primary.
+    #[error("{0}")]
+    Header(HeaderLanguageError),
+}
+
+impl std::fmt::Display for HeaderLanguageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnreadablePrimary { raw } => {
+                write!(f, "`@Languages: {raw}` is not a parseable ISO 639-3 code")
+            }
+            Self::NoHeader => f.write_str("there is no `@Languages:` header"),
+        }
+    }
+}
+
+impl std::error::Error for HeaderLanguageError {}
+
 impl DeclaredLanguages {
+    /// Read the declaration of `document`'s `@Languages:` header: the one
+    /// reading every per-file command shares, so a file's language is
+    /// decided the same way whichever command reads it.
+    pub(crate) fn from_document(
+        document: &talkbank_model::model::ChatFile,
+    ) -> Result<Self, DocumentLanguageError> {
+        let header = match document.language_declaration() {
+            Ok(languages) => Some(languages),
+            Err(talkbank_model::LanguageDeclarationError::Absent) => None,
+            Err(
+                error @ (talkbank_model::LanguageDeclarationError::Empty
+                | talkbank_model::LanguageDeclarationError::Rejected
+                | talkbank_model::LanguageDeclarationError::Repeated),
+            ) => return Err(DocumentLanguageError::Unusable(error)),
+        };
+        Self::from_header(
+            header
+                .into_iter()
+                .flat_map(|languages| languages.iter())
+                .map(|code| code.as_str()),
+        )
+        .map_err(DocumentLanguageError::Header)
+    }
+
     /// Read a whole `@Languages:` header.
     ///
     /// THE only constructor, and it owns the resolution the align dispatch

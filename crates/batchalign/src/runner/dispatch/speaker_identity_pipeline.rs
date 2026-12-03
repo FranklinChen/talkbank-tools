@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use talkbank_model::model::TranscriptName;
 use talkbank_model::validation::ValidChatFile;
 use tracing::warn;
 
@@ -32,12 +31,13 @@ use crate::worker::speaker_embedding_request_v2::{
 };
 
 use super::super::util::{
-    FileRunTracker, FileStage, FileTaskOutcome, RunnerEventSink, classify_server_error,
-    drain_supervised_file_tasks, spawn_supervised_file_task,
+    FileRunTracker, FileStage, FileTaskOutcome, RunnerEventSink, drain_supervised_file_tasks,
+    spawn_supervised_file_task,
 };
 use super::audio_output::FileOutput;
 use super::audio_task::{AudioFileTask, AudioTaskReporting, run_audio_file_task};
 use super::media_search::resolve_transcript_media;
+use super::transcript_input::{StagedTranscript, read_retained_transcript};
 
 /// The worker-backed embedding capability, as the pipeline sees it.
 ///
@@ -84,24 +84,10 @@ struct SpeakerIdentityTask {
     options: crate::options::SpeakerIdentifyOptions,
 }
 
-/// Retained transcript content has no generated-tier exemption. The producer
-/// admits the named source once; attempts only borrow its immutable proof.
-fn admit_speaker_transcript(
-    source: &str,
-    path: &std::path::Path,
-) -> Result<ValidChatFile, ServerError> {
-    crate::pipeline::text_infer::admit_retained_text(
-        &crate::chat_parser(),
-        source,
-        TranscriptName::for_path(path),
-    )
-    .map(|source| source.into_valid_file())
-}
-
 #[async_trait]
 impl AudioFileTask for SpeakerIdentityTask {
     /// The serialized evidence document.
-    type AttemptOutput = String;
+    type AttemptOutput = FileOutput;
 
     async fn run_attempt(
         &mut self,
@@ -150,25 +136,15 @@ impl AudioFileTask for SpeakerIdentityTask {
         )
         .await?;
 
-        serde_json::to_string_pretty(&evidence)
-            .map(|mut json| {
-                json.push('\n');
-                json
-            })
-            .map_err(|error| {
-                ServerError::Persistence(format!(
-                    "could not serialize speaker-identity evidence for {}: {error}",
-                    self.filename
-                ))
-            })
+        // Evidence, not CHAT: the transcript is not rewritten by this command.
+        FileOutput::evidence_json(&evidence, "speaker-identity evidence", &self.filename)
     }
 
     async fn finalize_success(
-        &mut self,
+        self,
         output: Self::AttemptOutput,
     ) -> Result<FileOutput, ServerError> {
-        // Evidence, not CHAT: the transcript is not rewritten by this command.
-        Ok(FileOutput::Evidence { body: output })
+        Ok(output)
     }
 }
 
@@ -269,30 +245,12 @@ async fn process_one_file(
         .begin_first_attempt(WorkUnitKind::FileInfer, FileStage::Reading)
         .await;
 
-    let read_path = file.input_path(&job.filesystem.staging_dir);
-
-    let chat_text = match tokio::fs::read_to_string(&read_path).await {
-        Ok(content) => content,
-        Err(error) => {
-            return lifecycle
-                .fail(
-                    &format!("Failed to read input: {error}"),
-                    FailureCategory::InputMissing,
-                )
-                .await
-                .into();
-        }
-    };
-
-    lifecycle.stage(FileStage::Parsing).await;
-    let transcript = match admit_speaker_transcript(&chat_text, read_path.as_path()) {
-        Ok(transcript) => transcript,
-        Err(error) => {
-            return lifecycle
-                .fail(&error.to_string(), classify_server_error(&error))
-                .await
-                .into();
-        }
+    let StagedTranscript {
+        transcript,
+        read_path,
+    } = match read_retained_transcript(job, file, &lifecycle).await {
+        Ok(staged) => staged,
+        Err(outcome) => return outcome,
     };
 
     lifecycle.stage(FileStage::ResolvingAudio).await;
@@ -329,7 +287,7 @@ async fn process_one_file(
     };
 
     let media_display = original_audio_path.to_string_lossy().to_string();
-    let mut task = SpeakerIdentityTask {
+    let task = SpeakerIdentityTask {
         filename: filename.to_owned(),
         transcript,
         audio_path,
@@ -349,62 +307,7 @@ async fn process_one_file(
             running_stage: FileStage::Processing,
             command_label: "Speaker identification",
         },
-        &mut task,
+        task,
     )
     .await
-}
-
-#[cfg(test)]
-mod admission_tests {
-    use super::*;
-
-    const SOURCE: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
-        @Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n\
-        @Media:\tsample, audio\n*PAR:\thello . \u{15}0_1000\u{15}\n@End\n";
-
-    /// Guards: Valid speaker input keeps named recording information and timed utterances in one admitted owner.
-    /// Kind: transcript
-    /// Not a type: CHAT content can parse but still lose fields during named complete admission.
-    /// State: One valid named source goes through the actual speaker input adapter.
-    /// Concurrency: The transcript remains immutable throughout observation.
-    #[test]
-    fn complete_named_source_is_the_task_input() {
-        let admitted = admit_speaker_transcript(SOURCE, std::path::Path::new("sample.cha"))
-            .expect("complete source");
-        let utterances = read_utterances(admitted.document(), &TierSelection::AllTiers);
-        assert_eq!(utterances.len(), 1);
-        assert!(matches!(
-            utterances[0].timing,
-            crate::chat_ops::speaker_identity::UtteranceTiming::Window(_)
-        ));
-        assert!(matches!(
-            crate::media::DeclaredMedia::from_document(admitted.document()),
-            crate::media::DeclaredMedia::Expected
-        ));
-    }
-
-    /// Guards: Complete speaker admission rejects missing headers, corrupt
-    /// retained tiers, mismatched filenames and inverted main timing.
-    /// Kind: transcript
-    /// Not a type: The raw transcript and the filename supply independent bytes
-    /// until the named complete CHAT boundary accepts them.
-    /// State: One source recipe makes four distinct invalid inputs in memory.
-    /// Concurrency: Each input owns its mutated bytes.
-    #[test]
-    fn filename_and_main_interval_are_part_of_complete_admission() {
-        for (source, path) in [
-            (SOURCE.to_owned(), "other.cha"),
-            (SOURCE.replace("0_1000", "1000_0"), "sample.cha"),
-            (SOURCE.replace("@Languages:\teng\n", ""), "sample.cha"),
-            (
-                SOURCE.replace("@End\n", "%wor:\thello \u{15}invalid\u{15} .\n@End\n"),
-                "sample.cha",
-            ),
-        ] {
-            let error = admit_speaker_transcript(&source, std::path::Path::new(path))
-                .expect_err("named structure must be valid before resolving media");
-            assert!(matches!(error, ServerError::ChatAdmission(_)));
-            assert_eq!(classify_server_error(&error), FailureCategory::Validation);
-        }
-    }
 }

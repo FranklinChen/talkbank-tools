@@ -311,6 +311,21 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         base_mb_process: MemoryMb(256),
         loading_overhead: LoadingOverhead::new_unchecked(1.5),
     },
+    CommandSpec {
+        name: ReleasedCommand::CheckPairing,
+        // The check recognizes each whole recording through align's UTR
+        // request, which is an ASR task; no FA or text model is loaded.
+        tasks: &[InferTask::Asr],
+        task_label: "asr",
+        profile: Some(WorkerProfile::Gpu),
+        // Sized as `transcribe`: a worker-hosted UTR engine loads the same
+        // ASR model; remote engines (Rev.AI, Tencent) load none.
+        gil_process_need: GilProcessNeed::Never {
+            threaded_base_mb: MemoryMb(1_500),
+        },
+        base_mb_process: MemoryMb(1_500),
+        loading_overhead: LoadingOverhead::new_unchecked(1.5),
+    },
 ];
 
 // ---------------------------------------------------------------------------

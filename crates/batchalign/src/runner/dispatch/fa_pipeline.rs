@@ -20,8 +20,8 @@ use tracing::{info, warn};
 
 use crate::store::RunnerJobSnapshot;
 use crate::types::request::{
-    AdmittedFaParams, DeclaredLanguages, HeaderLanguageError, validate_fa_language_support,
-    validate_utr_language_support,
+    AdmittedFaParams, DeclaredLanguages, DocumentLanguageError, HeaderLanguageError,
+    validate_fa_language_support, validate_utr_language_support,
 };
 
 use super::super::util::{
@@ -33,7 +33,7 @@ use super::audio_task::{
     AudioFileTask, AudioTaskReporting, run_audio_file_once, run_audio_file_task,
 };
 use super::fa_admission::FaWorkerRefusal;
-use super::utr::{UtrPassContext, UtrRecognizer, run_utr_pass};
+use super::utr::{UtrPassContext, UtrRecognition, UtrRecognizer, run_utr_pass};
 use super::{FaDispatchPlan, FaWorkerAdmission};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,7 +258,7 @@ pub(super) struct ResolvedMedia {
 
 /// Why a file's recording could not be made ready, naming the file.
 #[derive(Debug, thiserror::Error)]
-enum MediaUnavailable {
+pub(super) enum MediaUnavailable {
     /// The six-rung search found no recording; its message names every place
     /// it looked.
     #[error("{}", .0.message)]
@@ -275,7 +275,7 @@ enum MediaUnavailable {
 
 impl ResolvedMedia {
     /// Find, convert, identify and measure the recording for one transcript.
-    async fn resolve(
+    pub(super) async fn resolve(
         job: &RunnerJobSnapshot,
         host: &DispatchHostContext,
         filename: &str,
@@ -330,12 +330,17 @@ impl ResolvedMedia {
     }
 
     /// The recording as FA and worker-hosted UTR engines read it.
-    const fn context(&self) -> AudioContext<'_> {
+    pub(super) const fn context(&self) -> AudioContext<'_> {
         AudioContext::new(&self.prepared, self.identity.keying())
     }
 
+    /// The prepared recording's cache identity, or why it has none.
+    pub(super) const fn identity(&self) -> &RecordingIdentity {
+        &self.identity
+    }
+
     /// The recording as found, for the UTR engines that upload it.
-    fn original_recording(&self) -> OriginalRecording<'_> {
+    pub(super) fn original_recording(&self) -> OriginalRecording<'_> {
         OriginalRecording(&self.original)
     }
 }
@@ -427,7 +432,7 @@ impl AudioFileTask for AlignAudioTask<'_> {
     }
 
     async fn finalize_success(
-        &mut self,
+        self,
         fa_result: Self::AttemptOutput,
     ) -> Result<FileOutput, crate::error::ServerError> {
         finalize_fa_output(
@@ -459,15 +464,17 @@ impl AudioFileTask for AlignAudioTask<'_> {
                         file,
                         UtrPassContext {
                             pass: crate::api::UtrPass::Fallback,
-                            recognizer: UtrRecognizer::new(engine, media.original_recording()),
-                            lang: self.admitted.primary_language(),
-                            services: self.services,
-                            audio: media.context(),
-                            cache_policy: self.utr_cache_policy,
+                            recognition: UtrRecognition {
+                                recognizer: UtrRecognizer::new(engine, media.original_recording()),
+                                lang: self.admitted.primary_language(),
+                                services: self.services.utr(),
+                                audio: media.context(),
+                                cache_policy: self.utr_cache_policy,
+                                filename: &self.destination.filename,
+                                dumper: self.destination.dumper,
+                            },
                             aggregation_target: Some(self.admitted.params().aggregation_target()),
-                            filename: &self.destination.filename,
                             strategy: &self.utr_strategy,
-                            dumper: self.destination.dumper,
                         },
                         None,
                     )
@@ -599,11 +606,7 @@ pub(crate) async fn dispatch_fa_infer(
     let utr_engine = plan.options.utr_engine;
     let utr_strategy = plan.options.utr_strategy;
     let media_dir = plan.media_dir;
-    let file_parallelism = runtime
-        .num_workers
-        .0
-        .max(1)
-        .min(plan.kernel_plan.file_parallelism_hint.max(1));
+    let file_parallelism = plan.kernel_plan.files_at_once(runtime.num_workers);
 
     // Process files concurrently, bounded by available workers.
     let file_sem = Arc::new(tokio::sync::Semaphore::new(file_parallelism));
@@ -756,14 +759,9 @@ async fn process_one_fa_file(
     // The whole header, not `first()`: a secondary language reaches words
     // through `[- deu]` precodes and `word@s:deu` markers, and those words
     // travel to the aligner in the same groups as the primary language's.
-    let header_languages = match model.document().language_declaration() {
-        Ok(languages) => Some(languages),
-        Err(talkbank_model::LanguageDeclarationError::Absent) => None,
-        Err(
-            error @ (talkbank_model::LanguageDeclarationError::Empty
-            | talkbank_model::LanguageDeclarationError::Rejected
-            | talkbank_model::LanguageDeclarationError::Repeated),
-        ) => {
+    let declared_languages = match DeclaredLanguages::from_document(model.document()) {
+        Ok(declared) => declared,
+        Err(DocumentLanguageError::Unusable(error)) => {
             return lifecycle
                 .fail(
                     &format!(
@@ -774,15 +772,7 @@ async fn process_one_fa_file(
                 .await
                 .into();
         }
-    };
-    let declared_languages = match DeclaredLanguages::from_header(
-        header_languages
-            .into_iter()
-            .flat_map(|languages| languages.iter())
-            .map(|code| code.as_str()),
-    ) {
-        Ok(declared) => declared,
-        Err(HeaderLanguageError::UnreadablePrimary { raw }) => {
+        Err(DocumentLanguageError::Header(HeaderLanguageError::UnreadablePrimary { raw })) => {
             let msg = format!(
                 "align: file '{filename}' declares `@Languages: {raw}`, which is not a \
                  parseable ISO 639-3 code. Align reads each file's language from its own \
@@ -793,7 +783,7 @@ async fn process_one_fa_file(
                 .await
                 .into();
         }
-        Err(HeaderLanguageError::NoHeader) => {
+        Err(DocumentLanguageError::Header(HeaderLanguageError::NoHeader)) => {
             let msg = format!(
                 "align: file '{filename}' has no `@Languages:` header. Align reads each \
                  file's language from its own header and has no `--lang` to stand in for \
@@ -978,15 +968,20 @@ async fn process_one_fa_file(
                         file,
                         UtrPassContext {
                             pass: crate::api::UtrPass::Initial,
-                            recognizer: UtrRecognizer::new(utr_engine, media.original_recording()),
-                            lang: &file_lang,
-                            services,
-                            audio: media.context(),
-                            cache_policy: utr_cache_policy,
+                            recognition: UtrRecognition {
+                                recognizer: UtrRecognizer::new(
+                                    utr_engine,
+                                    media.original_recording(),
+                                ),
+                                lang: &file_lang,
+                                services: services.utr(),
+                                audio: media.context(),
+                                cache_policy: utr_cache_policy,
+                                filename,
+                                dumper,
+                            },
                             aggregation_target: Some(admitted.params().aggregation_target()),
-                            filename,
                             strategy: &context.utr_strategy,
-                            dumper,
                         },
                         Some(&utr_progress),
                     )
@@ -1032,7 +1027,7 @@ async fn process_one_fa_file(
         }
     };
 
-    let mut task = AlignAudioTask {
+    let task = AlignAudioTask {
         destination,
         services,
         admitted,
@@ -1042,7 +1037,7 @@ async fn process_one_fa_file(
         utr_strategy: context.utr_strategy.clone(),
     };
 
-    run_audio_file_task(job, sink.clone(), file, &lifecycle, reporting, &mut task).await
+    run_audio_file_task(job, sink.clone(), file, &lifecycle, reporting, task).await
 }
 
 #[cfg(test)]

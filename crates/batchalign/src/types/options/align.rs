@@ -82,12 +82,6 @@ impl AlignOptions {
     #[must_use]
     pub fn effective_utr_engine(&self) -> Option<UtrEngine> {
         let requested = self.utr.engine.as_ref()?;
-        Some(
-            self.common
-                .engine_overrides
-                .utr
-                .clone()
-                .unwrap_or_else(|| requested.clone()),
-        )
+        Some(self.common.engine_overrides.utr_or(requested))
     }
 }

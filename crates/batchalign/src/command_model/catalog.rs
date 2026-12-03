@@ -131,6 +131,13 @@ mod tests {
                     append_suffix: "_speaker_identity",
                     extension: "json",
                 }),
+                // Beside the transcript, for the same reason: a check never
+                // rewrites what it checks.
+                ReleasedCommand::CheckPairing => FileNamingPolicy::RewriteStem(StemRewrite {
+                    strip_suffix: None,
+                    append_suffix: "_pairing",
+                    extension: "json",
+                }),
                 // The CHAT transforms all rewrite their input in place.
                 ReleasedCommand::Morphotag
                 | ReleasedCommand::Utseg
@@ -293,6 +300,14 @@ mod tests {
                     io_profile: CommandIoProfile::ResolvedAudio,
                     runner_dispatch_kind: RunnerDispatchKind::SpeakerIdentity,
                     primary_infer_task: Some(InferTask::Speaker),
+                },
+                ReleasedCommand::CheckPairing => CommandMetadataPin {
+                    command,
+                    family: CommandFamily::AudioSequential,
+                    capability_kind: CommandCapabilityKind::DirectInfer,
+                    io_profile: CommandIoProfile::ResolvedAudio,
+                    runner_dispatch_kind: RunnerDispatchKind::PairingCheck,
+                    primary_infer_task: Some(InferTask::Asr),
                 },
             })
             .collect()

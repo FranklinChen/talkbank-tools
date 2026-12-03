@@ -50,6 +50,9 @@ pub enum ReleasedCommand {
     SpeakerIdentify,
     /// Standalone native WAV/MP3 export.
     Convert,
+    /// Check that each transcript of a folder belongs to its recording, by
+    /// recognizing the recording and scoring shared distinctive phrases.
+    CheckPairing,
 }
 
 /// Error returned when one string is not a released command name.
@@ -59,7 +62,7 @@ pub struct InvalidReleasedCommand(pub String);
 
 impl ReleasedCommand {
     /// All released commands in a stable contributor-facing order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Align,
         Self::Transcribe,
         Self::TranscribeS,
@@ -74,6 +77,7 @@ impl ReleasedCommand {
         Self::Diarize,
         Self::SpeakerIdentify,
         Self::Convert,
+        Self::CheckPairing,
     ];
 
     /// Parse one untrusted released-command token.
@@ -99,6 +103,7 @@ impl ReleasedCommand {
             Self::Diarize => "diarize",
             Self::SpeakerIdentify => "speaker_identify",
             Self::Convert => "convert",
+            Self::CheckPairing => "check_pairing",
         }
     }
 
@@ -146,6 +151,7 @@ impl TryFrom<&str> for ReleasedCommand {
             "diarize" => Ok(Self::Diarize),
             "speaker_identify" => Ok(Self::SpeakerIdentify),
             "convert" => Ok(Self::Convert),
+            "check_pairing" => Ok(Self::CheckPairing),
             other => Err(InvalidReleasedCommand(other.to_owned())),
         }
     }

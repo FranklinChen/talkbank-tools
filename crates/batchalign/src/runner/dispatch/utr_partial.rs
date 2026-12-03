@@ -89,27 +89,30 @@ impl<'a> PendingWindow<'a> {
         let window = self.window;
         let (start_ms, end_ms) = (window.audio_start().get(), window.end().get());
         let key = crate::chat_ops::fa::utr_asr_segment_cache_key(
-            context.audio.audio_identity,
-            context.recognizer.engine(),
+            context.recognition.audio.audio_identity,
+            context.recognition.recognizer.engine(),
             start_ms,
             end_ms,
-            context.lang,
+            context.recognition.lang,
         );
         let cached = lookup_utr_asr_cache(
-            context.services.recording_cache,
+            context.recognition.services.recording_cache,
             &key,
-            &utr_cache_eligibility(context),
-            context.cache_policy.response(),
+            &utr_cache_eligibility(context.recognition),
+            context.recognition.cache_policy.response(),
         )
         .await?;
         let response = match cached {
             UtrAsrCacheLookup::Hit(cached) => {
-                info!(context.filename, start_ms, end_ms, "UTR segment cache hit");
+                info!(
+                    context.recognition.filename,
+                    start_ms, end_ms, "UTR segment cache hit"
+                );
                 *cached
             }
             UtrAsrCacheLookup::Miss(miss) => {
                 let path = match crate::ensure_wav::extract_audio_segment(
-                    context.audio.audio_path(),
+                    context.recognition.audio.audio_path(),
                     window,
                 )
                 .await
@@ -117,7 +120,7 @@ impl<'a> PendingWindow<'a> {
                     Ok(path) => path,
                     Err(error) => {
                         warn!(
-                            context.filename, error = %error, start_ms, end_ms,
+                            context.recognition.filename, error = %error, start_ms, end_ms,
                             "Failed to extract audio segment, falling back to full UTR"
                         );
                         drop(miss);
@@ -131,13 +134,13 @@ impl<'a> PendingWindow<'a> {
                 };
                 let budget = Some(DecodeBudgetSeconds::for_duration_ms(window.len().0));
                 match miss
-                    .infer_segment(self.backend, &path, budget, context)
+                    .infer_segment(self.backend, &path, budget, context.recognition)
                     .await
                 {
-                    Ok(inferred) => inferred.commit(&key, context.filename).await,
+                    Ok(inferred) => inferred.commit(&key, context.recognition.filename).await,
                     Err(error) => {
                         warn!(
-                            context.filename, error = %error,
+                            context.recognition.filename, error = %error,
                             "UTR segment ASR failed, falling back to full-file recovery"
                         );
                         return Ok(WindowResult::Abandoned(self.attempt.abandon(
@@ -159,9 +162,9 @@ impl<'a> PendingWindow<'a> {
         let conversion = asr_response_to_utr_tokens(
             response,
             self.window,
-            &EngineId::new(self.context.recognizer.engine().as_wire_name()),
+            &EngineId::new(self.context.recognition.recognizer.engine().as_wire_name()),
         );
-        conversion.warn_if_lossy(&self.context);
+        conversion.warn_if_lossy(&self.context.recognition);
         let mut attempt = self.attempt;
         let completed = match attempt.completed.take() {
             Some(mut completed) => {

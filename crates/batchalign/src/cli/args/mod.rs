@@ -123,6 +123,16 @@ pub enum Commands {
     /// transcript. The transcript itself is NOT modified: a consumer maps the
     /// verdicts onto speaker codes.
     SpeakerIdentify(SpeakerIdentifyArgs),
+    /// Check that each transcript belongs to its recording.
+    ///
+    /// Recognizes each recording (the request `align` makes for timing
+    /// recovery, cached under the same key) and scores the transcript's
+    /// distinctive phrases against it, relative to the other files of the
+    /// same run. Writes one `<stem>_pairing.json` per transcript with a
+    /// verdict of `supported`, `unsupported` (the transcript may not match
+    /// its recording) or `too_little`. Transcripts are not modified. Run it
+    /// over a whole folder: a single file has nothing to be judged against.
+    CheckPairing(CheckPairingArgs),
     /// Tier flagged merge placements from engine verdicts: promote
     /// verified lines to provenance notes, queue the rest for review.
     ///
@@ -335,6 +345,13 @@ impl CommonOpts {
                 lang: LanguageSpec::from(&a.lang),
                 num_speakers: 1,
                 input_kind: InputKind::Media,
+            },
+            // Each file is recognized in the language it declares, as align
+            // recognizes it; there is no `--lang`.
+            Commands::CheckPairing(_) => CommandProfile {
+                lang: LanguageSpec::PerFile,
+                num_speakers: 1,
+                input_kind: InputKind::Chat,
             },
             Commands::SpeakerIdentify(a) => CommandProfile {
                 lang: LanguageSpec::from(&a.lang),

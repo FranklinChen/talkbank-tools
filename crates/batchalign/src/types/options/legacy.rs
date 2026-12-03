@@ -53,7 +53,8 @@ const fn has_merge_abbrev(options: &CommandOptions) -> bool {
         | CommandOptions::Avqi(_)
         | CommandOptions::Diarize(_)
         | CommandOptions::SpeakerIdentify(_)
-        | CommandOptions::Convert(_) => false,
+        | CommandOptions::Convert(_)
+        | CommandOptions::CheckPairing(_) => false,
     }
 }
 

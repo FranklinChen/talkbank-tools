@@ -121,7 +121,7 @@ echo ""
 echo "=== Test 2: Verify release assets ==="
 ASSETS="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')"
 echo "Assets: $ASSETS"
-if ! echo "$ASSETS" | grep -q "\.whl$"; then
+if ! grep -q "\.whl$" <<<"$ASSETS"; then
     echo "FAIL: No .whl asset found in release"
     exit 1
 fi

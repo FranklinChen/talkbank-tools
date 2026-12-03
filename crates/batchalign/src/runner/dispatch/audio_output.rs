@@ -70,6 +70,25 @@ pub enum FileOutput {
     },
 }
 
+impl FileOutput {
+    /// A JSON evidence document, as every JSON evidence command writes one:
+    /// pretty-printed and newline-terminated. `what` and `transcript` name
+    /// the document in the error, should it not serialize.
+    pub fn evidence_json(
+        document: &impl serde::Serialize,
+        what: &str,
+        transcript: &str,
+    ) -> Result<Self, crate::error::ServerError> {
+        let mut body = serde_json::to_string_pretty(document).map_err(|error| {
+            crate::error::ServerError::Persistence(format!(
+                "could not serialize {what} for {transcript}: {error}"
+            ))
+        })?;
+        body.push('\n');
+        Ok(Self::Evidence { body })
+    }
+}
+
 /// Why a command's primary output could not be persisted.
 ///
 /// Two different facts, and they call for two different operator actions: a

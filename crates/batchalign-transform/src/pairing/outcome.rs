@@ -317,6 +317,11 @@ impl<F, R> AssessedPair<F, R> {
     pub fn outcome(&self) -> PairingOutcome {
         self.outcome
     }
+
+    /// The caller's file key, given back once the pair has been read.
+    pub fn into_file(self) -> F {
+        self.file
+    }
 }
 
 /// Every pair of a job assessed, in the order given, with the job's
@@ -336,6 +341,13 @@ impl<F, R> JobAssessment<F, R> {
     /// Whether the job had a batch rate.
     pub fn calibration(&self) -> Calibration {
         self.calibration
+    }
+
+    /// The assessed pairs, owned, in the order the job was given: a caller
+    /// whose file key carries what each file is answered with takes them
+    /// here instead of matching pairs to answers by position.
+    pub fn into_pairs(self) -> impl ExactSizeIterator<Item = AssessedPair<F, R>> {
+        self.pairs.into_iter()
     }
 }
 
