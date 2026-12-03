@@ -110,6 +110,13 @@ pub enum PartialExecutionStop {
         window: UtrWindowBounds,
         error: String,
     },
+    /// A required media cache had no recognition for the window, and the
+    /// engine may not recognize it: the full-recording route may still
+    /// replay a whole-recording row.
+    RequiredCacheMiss {
+        window: UtrWindowBounds,
+        missing: crate::error::MissingUtrAsrEvidence,
+    },
 }
 
 #[derive(Debug)]
@@ -626,36 +633,58 @@ fn infer_worker_utr<'run>(
     })
 }
 
-/// Under a required cache, a worker-hosted engine may not infer on a miss.
-/// Rev.AI may: its normalized entry is derived, and it can be rebuilt from
-/// the separately retained raw transcript, whose own required-cache gate
-/// still refuses a provider call on a raw miss.
-fn refuse_required_worker_inference(
-    recognition: UtrRecognition<'_>,
-) -> Result<(), crate::error::ServerError> {
-    match (
-        recognition.cache_policy.response(),
-        recognition.recognizer.input,
-    ) {
-        (CachePolicy::RequireCache, UtrInput::Worker(_)) => {
-            Err(crate::error::ServerError::Persistence(
-                "required UTR ASR evidence is missing for the selected ASR backend".to_owned(),
-            ))
+/// What one UTR cache lookup may lead to, decided once from the pass's
+/// cache policy and its engine.
+///
+/// A closed set rather than the policy alone: a required cache means
+/// different things for the two kinds of engine, and the lookup is the one
+/// place that must know which, before it takes a lease or cuts a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UtrCacheAccess {
+    /// Replay a stored row, or infer on a miss.
+    Use,
+    /// Infer even when a row is stored (a forced refresh), except that a
+    /// result another request committed while this one waited is replayed.
+    Refresh,
+    /// Replay a stored row; a miss is refused, never inferred. A required
+    /// cache with a worker-hosted engine.
+    ReplayOnly,
+}
+
+impl UtrCacheAccess {
+    /// Rev.AI under a required cache is `Use`: its normalized row is derived,
+    /// and is rebuilt from the separately retained raw transcript, whose own
+    /// required-cache gate still refuses a provider call on a raw miss.
+    fn of(policy: CachePolicy, input: UtrInput<'_>) -> Self {
+        match (policy, input) {
+            (CachePolicy::UseCache, _) | (CachePolicy::RequireCache, UtrInput::RevAi(_)) => {
+                Self::Use
+            }
+            (CachePolicy::SkipCache, _) => Self::Refresh,
+            (CachePolicy::RequireCache, UtrInput::Worker(_)) => Self::ReplayOnly,
         }
-        (CachePolicy::RequireCache, UtrInput::RevAi(_))
-        | (CachePolicy::UseCache | CachePolicy::SkipCache, _) => Ok(()),
+    }
+
+    fn for_recognition(recognition: UtrRecognition<'_>) -> Self {
+        Self::of(
+            recognition.cache_policy.response(),
+            recognition.recognizer.input,
+        )
     }
 }
 
-/// A normalized UTR cache read has exactly two safe outcomes: replay a valid
-/// response, or authorize inference. Storage errors and malformed values are
-/// neither, so they fail closed instead of silently becoming paid work.
+/// A normalized UTR cache read has three safe outcomes: replay a valid
+/// response, authorize inference, or (under [`UtrCacheAccess::ReplayOnly`])
+/// refuse with the missing evidence. Storage errors and malformed values are
+/// none of these, so they fail closed instead of silently becoming paid work.
 #[derive(Debug)]
 enum UtrAsrCacheLookup<'c> {
     /// Boxed: a stored response dwarfs the miss arm, so an unboxed enum would
     /// make every cache miss pay the size of a hit it did not get.
     Hit(Box<crate::transcribe::AsrResponse>),
     Miss(UtrAsrCacheMiss<'c>),
+    /// No row, and the access forbids inference. No lease was taken.
+    Refused(crate::error::MissingUtrAsrEvidence),
 }
 
 /// Proof that the normalized UTR cache was safely absent or explicitly
@@ -663,6 +692,10 @@ enum UtrAsrCacheLookup<'c> {
 /// only route to [`UtrAsrInferred`], whose commit is the only write.
 #[derive(Debug)]
 struct UtrAsrCacheMiss<'c> {
+    /// The key the lookup missed. The miss carries it to the inferred
+    /// response, whose commit stores under it, so the row cannot be written
+    /// under a key other than the one that was read.
+    key: CacheKey,
     /// Whether, and how, the result may be stored and shared.
     authority: UtrAsrWriteAuthority<'c>,
 }
@@ -713,7 +746,6 @@ impl<'c> UtrAsrCacheMiss<'c> {
         decode_budget: Option<DecodeBudgetSeconds>,
         recognition: UtrRecognition<'_>,
     ) -> Result<UtrAsrInferred<'c>, crate::error::ServerError> {
-        refuse_required_worker_inference(recognition)?;
         self.run(infer_whole_recording(decode_budget, recognition))
             .await
     }
@@ -727,7 +759,6 @@ impl<'c> UtrAsrCacheMiss<'c> {
         decode_budget: Option<DecodeBudgetSeconds>,
         recognition: UtrRecognition<'_>,
     ) -> Result<UtrAsrInferred<'c>, crate::error::ServerError> {
-        refuse_required_worker_inference(recognition)?;
         self.run(infer_worker_utr(
             backend,
             segment,
@@ -750,6 +781,7 @@ impl<'c> UtrAsrCacheMiss<'c> {
         let response = inference.await?;
         Ok(UtrAsrInferred {
             response,
+            key: self.key,
             authority: self.authority,
         })
     }
@@ -759,6 +791,8 @@ impl<'c> UtrAsrCacheMiss<'c> {
 #[derive(Debug)]
 struct UtrAsrInferred<'c> {
     response: crate::transcribe::AsrResponse,
+    /// The key the miss was looked up under; the only key the commit uses.
+    key: CacheKey,
     authority: UtrAsrWriteAuthority<'c>,
 }
 
@@ -769,7 +803,7 @@ impl UtrAsrInferred<'_> {
     /// that does not serialize) is logged and otherwise ignored: the response
     /// is still used for this run, and a later run recomputes what was not
     /// stored.
-    async fn commit(self, cache_key: &CacheKey, filename: &str) -> crate::transcribe::AsrResponse {
+    async fn commit(self, filename: &str) -> crate::transcribe::AsrResponse {
         match self.authority {
             // Nothing is written for a floating plan or an unidentified
             // recording: no later run could prove the row came from the same
@@ -782,7 +816,7 @@ impl UtrAsrInferred<'_> {
             } => {
                 let stored = match serde_json::to_value(&self.response) {
                     Ok(value) => cache
-                        .put(cache_key.as_str(), tasks::UTR_ASR, &namespace, &value)
+                        .put(self.key.as_str(), tasks::UTR_ASR, &namespace, &value)
                         .await
                         .map_err(|error| error.to_string()),
                     Err(error) => Err(error.to_string()),
@@ -859,52 +893,69 @@ fn utr_cache_eligibility(recognition: UtrRecognition<'_>) -> UtrAsrCacheEligibil
 /// match an earlier version of the file, so nothing is read or stored.
 async fn lookup_utr_asr_cache<'c>(
     recording_cache: crate::fa::RecordingCache<'c>,
-    cache_key: &CacheKey,
+    cache_key: CacheKey,
     eligibility: &UtrAsrCacheEligibility,
-    policy: CachePolicy,
+    access: UtrCacheAccess,
 ) -> Result<UtrAsrCacheLookup<'c>, crate::error::ServerError> {
-    let unshared = || {
-        Ok(UtrAsrCacheLookup::Miss(UtrAsrCacheMiss {
+    // Nothing can be read, and a miss could store nothing.
+    let unshared = |key: CacheKey| match access {
+        UtrCacheAccess::ReplayOnly => UtrAsrCacheLookup::Refused(
+            crate::error::MissingUtrAsrEvidence::new(key, crate::error::UtrAsrAbsence::Uncacheable),
+        ),
+        UtrCacheAccess::Use | UtrCacheAccess::Refresh => UtrAsrCacheLookup::Miss(UtrAsrCacheMiss {
+            key,
             authority: UtrAsrWriteAuthority::Unshared,
-        }))
+        }),
     };
     let Some(cache) = recording_cache.keyed() else {
-        return unshared();
+        return Ok(unshared(cache_key));
     };
     let namespace = match eligibility {
         // A floating plan cannot promise a stored row came from the same
         // weights, so there is nothing safe to read and nothing to share.
-        UtrAsrCacheEligibility::Floating => return unshared(),
+        UtrAsrCacheEligibility::Floating => return Ok(unshared(cache_key)),
         UtrAsrCacheEligibility::Pinned(namespace) => namespace.clone(),
     };
-    // A warm row needs no lease: hits stay lock-free, and only a miss pays
-    // for single flight (then reads again under the lease, below).
-    match policy {
-        CachePolicy::UseCache | CachePolicy::RequireCache => {
-            if let Some(response) = read_utr_asr_cache(cache, cache_key, &namespace).await? {
+    // A warm row needs no lease: hits stay lock-free, and only a miss that
+    // may infer pays for single flight (then reads again under the lease).
+    match access {
+        UtrCacheAccess::Use | UtrCacheAccess::ReplayOnly => {
+            if let Some(response) = read_utr_asr_cache(cache, &cache_key, &namespace).await? {
                 return Ok(UtrAsrCacheLookup::Hit(Box::new(response)));
             }
         }
-        CachePolicy::SkipCache => {}
+        UtrCacheAccess::Refresh => {}
     }
-    let lease = InferenceLease::acquire(cache_key, cache).await;
-    match policy {
-        // A forced refresh still replays a result another request committed
-        // while this one waited: that result is exactly as fresh.
-        CachePolicy::SkipCache if !lease.observed_commit_while_waiting() => {
-            return Ok(UtrAsrCacheLookup::Miss(UtrAsrCacheMiss {
-                authority: UtrAsrWriteAuthority::Shared {
-                    cache,
-                    namespace,
-                    lease,
-                },
-            }));
+    match access {
+        // Replay only: what is stored now is the answer. No lease, no second
+        // read, and no window is cut for an inference that may not run.
+        UtrCacheAccess::ReplayOnly => {
+            return Ok(UtrAsrCacheLookup::Refused(
+                crate::error::MissingUtrAsrEvidence::new(
+                    cache_key,
+                    crate::error::UtrAsrAbsence::NotStored,
+                ),
+            ));
         }
-        CachePolicy::UseCache | CachePolicy::RequireCache | CachePolicy::SkipCache => {}
+        UtrCacheAccess::Use | UtrCacheAccess::Refresh => {}
     }
-    match read_utr_asr_cache(cache, cache_key, &namespace).await? {
+    let lease = InferenceLease::acquire(&cache_key, cache).await;
+    // A forced refresh still replays a result another request committed
+    // while this one waited: that result is exactly as fresh.
+    if access == UtrCacheAccess::Refresh && !lease.observed_commit_while_waiting() {
+        return Ok(UtrAsrCacheLookup::Miss(UtrAsrCacheMiss {
+            key: cache_key,
+            authority: UtrAsrWriteAuthority::Shared {
+                cache,
+                namespace,
+                lease,
+            },
+        }));
+    }
+    match read_utr_asr_cache(cache, &cache_key, &namespace).await? {
         Some(response) => Ok(UtrAsrCacheLookup::Hit(Box::new(response))),
         None => Ok(UtrAsrCacheLookup::Miss(UtrAsrCacheMiss {
+            key: cache_key,
             authority: UtrAsrWriteAuthority::Shared {
                 cache,
                 namespace,
@@ -1615,9 +1666,13 @@ mod utr_evidence_cache_tests {
         }
         let dumper = DebugDumper::new(Some(&debug_path));
         let strategy = ResolvedUtrStrategy::Global;
+        // Under a required cache a window miss is refused at the lookup,
+        // before any window is cut, so the extraction-failure journey exists
+        // only when the cache may be missed; the miss cases keep it required
+        // so a full-route miss refuses instead of reaching a worker.
         let overrides =
             crate::params::CacheOverrides::from_common(&crate::options::CommonOptions {
-                require_media_cache: true,
+                require_media_cache: !matches!(case, FullFallbackCase::CachedSuccess),
                 ..Default::default()
             })
             .unwrap();
@@ -1681,23 +1736,32 @@ mod utr_evidence_cache_tests {
                 panic!("requested evidence failure must be fatal")
             };
             let text = failure.to_string();
-            assert!(text.contains("required UTR ASR evidence is missing"));
+            assert!(text.contains("no cached recognition of this recording"));
             assert!(text.contains("could not retain failed UTR evidence"));
             return;
         }
         if matches!(case, FullFallbackCase::CacheMiss) {
-            let Err(ServerError::Persistence(cause)) = result else {
+            let Err(ServerError::RequiredEvidenceUnavailable(
+                crate::error::MissingRequiredEvidence::UtrAsr(missing),
+            )) = result
+            else {
                 panic!("expected original cache-only failure")
             };
-            assert!(cause.contains("required UTR ASR evidence is missing"));
+            // The refusal names the whole-recording key the full route looked
+            // up, not the window key the abandoned partial pass missed.
+            assert_eq!(missing.cache_key(), &full_key);
+            assert_eq!(missing.absence(), crate::error::UtrAsrAbsence::NotStored);
+            let cause = missing.to_string();
             let artifact: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(debug_path.join("sample_utr_initial_failed_evidence.json")).unwrap(),
             )
             .unwrap();
-            assert_eq!(artifact["failure_category"], "system");
+            assert_eq!(artifact["failure_category"], "evidence_unavailable");
             assert!(artifact["failure"].as_str().unwrap().contains(&cause));
             let partial = &artifact["abandoned_partial"];
-            assert_eq!(partial["reason"]["kind"], "segment_extraction");
+            // Refused at the lookup, before any window is cut.
+            assert_eq!(partial["reason"]["kind"], "required_cache_miss");
+            assert_eq!(partial["reason"]["missing"]["absence"], "not_stored");
             let evidence = &partial["completed_windows"][0]["evidence"];
             assert_eq!(evidence["response"]["tokens"][1]["text"], "untimed");
             assert_eq!(evidence["rejections"][0]["index"], 1);
@@ -1796,7 +1860,7 @@ mod utr_evidence_cache_tests {
     /// Guards: Failed second extraction retains earlier recognition evidence through the successful full fallback.
     /// Kind: journey
     /// Not a type: A live extraction failure can occur after some cache-backed windows already completed.
-    /// State: One removed recorded source, a partial hit and full cached response.
+    /// State: One removed recorded source, a partial hit and full cached response, under a cache that may be missed (a required cache refuses before any window is cut).
     /// Concurrency: Case-owned paths stage the failure before fallback.
     #[tokio::test]
     async fn partial_cache_hit_then_extraction_failure_retains_the_attempt() {
@@ -2146,9 +2210,14 @@ mod utr_evidence_cache_tests {
             .await
             .expect("seed corrupt cache value");
 
-        let error = lookup_utr_asr_cache(stable(&cache), &key, &eligibility, CachePolicy::UseCache)
-            .await
-            .expect_err("corrupt cache must not become an inference-authorizing miss");
+        let error = lookup_utr_asr_cache(
+            stable(&cache),
+            key.clone(),
+            &eligibility,
+            UtrCacheAccess::Use,
+        )
+        .await
+        .expect_err("corrupt cache must not become an inference-authorizing miss");
         assert!(matches!(error, ServerError::Persistence(_)));
     }
 
@@ -2178,10 +2247,14 @@ mod utr_evidence_cache_tests {
         let key = CacheKey::from_content("single-flight UTR ASR lookup");
         let eligibility = std::sync::Arc::new(test_eligibility(&UtrEngine::Whisper));
 
-        let leader =
-            lookup_utr_asr_cache(stable(&cache), &key, &eligibility, CachePolicy::UseCache)
-                .await
-                .expect("cold lookup");
+        let leader = lookup_utr_asr_cache(
+            stable(&cache),
+            key.clone(),
+            &eligibility,
+            UtrCacheAccess::Use,
+        )
+        .await
+        .expect("cold lookup");
         let UtrAsrCacheLookup::Miss(leader) = leader else {
             panic!("an empty cache must authorize the first inference")
         };
@@ -2191,11 +2264,12 @@ mod utr_evidence_cache_tests {
             // The lookup borrows the task's own cache handle, so the task
             // returns only what it replayed: the response on a hit.
             tokio::spawn(async move {
-                lookup_utr_asr_cache(stable(&cache), &key, &eligibility, CachePolicy::UseCache)
+                lookup_utr_asr_cache(stable(&cache), key, &eligibility, UtrCacheAccess::Use)
                     .await
                     .map(|lookup| match lookup {
                         UtrAsrCacheLookup::Hit(response) => Some(*response),
-                        UtrAsrCacheLookup::Miss(_) => None,
+                        // `Use` never refuses; either arm is "not replayed".
+                        UtrAsrCacheLookup::Miss(_) | UtrAsrCacheLookup::Refused(_) => None,
                     })
             })
         };
@@ -2223,7 +2297,7 @@ mod utr_evidence_cache_tests {
             .run(async { Ok(response.clone()) })
             .await
             .expect("leader inference")
-            .commit(&key, "leader.cha")
+            .commit("leader.cha")
             .await;
         assert_eq!(
             serde_json::to_value(&stored).expect("stored JSON"),
@@ -2251,13 +2325,14 @@ mod utr_evidence_cache_tests {
             ))
             .await,
         );
-        let lookup = lookup_utr_asr_cache(withheld, &key, &eligibility, CachePolicy::UseCache)
+        let lookup = lookup_utr_asr_cache(withheld, key.clone(), &eligibility, UtrCacheAccess::Use)
             .await
             .expect("withheld lookup");
         assert!(matches!(
             lookup,
             UtrAsrCacheLookup::Miss(UtrAsrCacheMiss {
-                authority: UtrAsrWriteAuthority::Unshared
+                authority: UtrAsrWriteAuthority::Unshared,
+                ..
             })
         ));
     }
@@ -2276,14 +2351,16 @@ mod utr_evidence_cache_tests {
         let key = CacheKey::from_content("required UTR cache test");
         let eligibility = test_eligibility(&UtrEngine::RevAi);
 
-        let lookup = lookup_utr_asr_cache(
-            stable(&cache),
-            &key,
-            &eligibility,
+        let recording = tempdir.path().join("recording.wav");
+        let access = UtrCacheAccess::of(
             CachePolicy::RequireCache,
-        )
-        .await
-        .expect("a derived miss must remain distinguishable from a raw evidence miss");
+            UtrInput::RevAi(super::super::fa_pipeline::OriginalRecording::for_tests(
+                &recording,
+            )),
+        );
+        let lookup = lookup_utr_asr_cache(stable(&cache), key, &eligibility, access)
+            .await
+            .expect("a derived miss must remain distinguishable from a raw evidence miss");
 
         assert!(matches!(lookup, UtrAsrCacheLookup::Miss(_)));
     }

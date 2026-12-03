@@ -22,15 +22,20 @@ pub(super) async fn recognize_whole(
     );
     let response = match lookup_utr_asr_cache(
         recognition.services.recording_cache,
-        &key,
+        key,
         &utr_cache_eligibility(recognition),
-        recognition.cache_policy.response(),
+        UtrCacheAccess::for_recognition(recognition),
     )
     .await?
     {
         UtrAsrCacheLookup::Hit(cached) => {
             info!(recognition.filename, "UTR ASR cache hit");
             *cached
+        }
+        UtrAsrCacheLookup::Refused(missing) => {
+            return Err(crate::error::ServerError::RequiredEvidenceUnavailable(
+                crate::error::MissingRequiredEvidence::UtrAsr(missing),
+            ));
         }
         UtrAsrCacheLookup::Miss(miss) => {
             info!(
@@ -42,7 +47,7 @@ pub(super) async fn recognize_whole(
                 recording.duration().get(),
             ));
             match miss.infer_whole(budget, recognition).await {
-                Ok(inferred) => inferred.commit(&key, recognition.filename).await,
+                Ok(inferred) => inferred.commit(recognition.filename).await,
                 Err(error) => {
                     warn!(recognition.filename, error = %error, "UTR ASR inference failed");
                     return Err(error);

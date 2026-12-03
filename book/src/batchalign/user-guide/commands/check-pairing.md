@@ -49,6 +49,17 @@ for utterance timing recovery, under the same cache key: aligning a checked
 folder afterwards with the same engine replays the recognition instead of
 paying for it again.
 
+To see first what is already recognized, run once with
+`--require-media-cache-tasks utr_asr`: nothing new is recognized, and files
+whose recognition is stored get verdicts. With a worker-hosted engine
+(`--utr-engine tencent` or `whisper`), each file without one fails with "no
+cached recognition of this recording for the selected engine" and its cache
+key; with Rev.AI (the default), with "required Rev.AI evidence is
+unavailable". Those files are what a full run would pay to recognize. Files
+can still fail for their own reasons (an invalid transcript, a missing
+recording). A cache-only run assesses only the files it has, so run the full
+check before trusting verdicts.
+
 Each file is recognized in the language its `@Languages:` header declares
 first; there is no `--lang`. Cantonese is compared in Han characters, so the
 transcript's word breaks do not matter. Space-delimited languages are compared

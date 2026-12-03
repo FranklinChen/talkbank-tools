@@ -97,9 +97,9 @@ impl<'a> PendingWindow<'a> {
         );
         let cached = lookup_utr_asr_cache(
             context.recognition.services.recording_cache,
-            &key,
+            key,
             &utr_cache_eligibility(context.recognition),
-            context.recognition.cache_policy.response(),
+            UtrCacheAccess::for_recognition(context.recognition),
         )
         .await?;
         let response = match cached {
@@ -109,6 +109,15 @@ impl<'a> PendingWindow<'a> {
                     start_ms, end_ms, "UTR segment cache hit"
                 );
                 *cached
+            }
+            // The full-recording route may still replay a whole-recording row.
+            UtrAsrCacheLookup::Refused(missing) => {
+                return Ok(WindowResult::Abandoned(self.attempt.abandon(
+                    PartialExecutionStop::RequiredCacheMiss {
+                        window: window.into(),
+                        missing,
+                    },
+                )));
             }
             UtrAsrCacheLookup::Miss(miss) => {
                 let path = match crate::ensure_wav::extract_audio_segment(
@@ -137,7 +146,7 @@ impl<'a> PendingWindow<'a> {
                     .infer_segment(self.backend, &path, budget, context.recognition)
                     .await
                 {
-                    Ok(inferred) => inferred.commit(&key, context.recognition.filename).await,
+                    Ok(inferred) => inferred.commit(context.recognition.filename).await,
                     Err(error) => {
                         warn!(
                             context.recognition.filename, error = %error,

@@ -133,6 +133,70 @@ impl std::fmt::Display for MissingRevAsrEvidence {
     }
 }
 
+/// Why a worker-hosted engine's UTR recognition could not be replayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UtrAsrAbsence {
+    /// The lookup ran and no recognition is stored: a run that may recognize
+    /// would pay for it once, and a later cache-only run would replay it.
+    NotStored,
+    /// Nothing was read because nothing could ever be stored: the
+    /// recording's identity could not be read, or the engine's models are
+    /// not pinned. A run that may recognize would still store nothing.
+    Uncacheable,
+}
+
+/// One UTR recognition a required media cache could not replay, for an
+/// engine whose recognition only a worker can produce (Tencent, Whisper and
+/// the other worker-hosted backends; Rev.AI's raw evidence has its own entry).
+///
+/// Carries the key the lookup used and why it came up empty, so a cache-only
+/// run (the pairing check's free first pass above all) says which
+/// recognitions are absent, rather than reporting an internal error.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MissingUtrAsrEvidence {
+    cache_key: CacheKey,
+    absence: UtrAsrAbsence,
+}
+
+impl MissingUtrAsrEvidence {
+    pub(crate) const fn new(cache_key: CacheKey, absence: UtrAsrAbsence) -> Self {
+        Self { cache_key, absence }
+    }
+
+    /// Content identity whose UTR recognition was absent.
+    #[must_use]
+    pub const fn cache_key(&self) -> &CacheKey {
+        &self.cache_key
+    }
+
+    /// Why the lookup came up empty.
+    #[must_use]
+    pub const fn absence(&self) -> UtrAsrAbsence {
+        self.absence
+    }
+}
+
+impl std::fmt::Display for MissingUtrAsrEvidence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.absence {
+            UtrAsrAbsence::NotStored => write!(
+                formatter,
+                "no cached recognition of this recording for the selected engine \
+                 (cache key {}); the required media cache prevented new recognition",
+                self.cache_key
+            ),
+            UtrAsrAbsence::Uncacheable => write!(
+                formatter,
+                "this recording's recognition is never cached (its file identity \
+                 could not be read, or the engine's models are not pinned), so the \
+                 required media cache cannot replay it (cache key {})",
+                self.cache_key
+            ),
+        }
+    }
+}
+
 impl MissingSpeakerEvidence {
     pub(crate) const fn new(cache_key: CacheKey) -> Self {
         Self { cache_key }
@@ -713,6 +777,8 @@ pub enum MissingRequiredEvidence {
     Speaker(MissingSpeakerEvidence),
     /// Raw Rev.AI transcript evidence for one provider request was absent.
     RevAsr(MissingRevAsrEvidence),
+    /// A worker-hosted engine's UTR recognition was absent.
+    UtrAsr(MissingUtrAsrEvidence),
     /// Source timing was discarded and its regeneration remains unfulfilled.
     TimingRegeneration(MissingTimingRegenerationEvidence),
 }
@@ -723,6 +789,7 @@ impl std::fmt::Display for MissingRequiredEvidence {
             Self::ForcedAlignment(missing) => missing.fmt(formatter),
             Self::Speaker(missing) => missing.fmt(formatter),
             Self::RevAsr(missing) => missing.fmt(formatter),
+            Self::UtrAsr(missing) => missing.fmt(formatter),
             Self::TimingRegeneration(missing) => missing.fmt(formatter),
         }
     }
