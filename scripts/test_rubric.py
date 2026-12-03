@@ -466,9 +466,15 @@ def rubric_problems(doc: str, declarations: Declarations) -> list[Problem]:
 
 
 def tracked_files(repo: Path) -> list[str]:
+    """Every Rust and Python file the next commit can carry.
+
+    Untracked, not-ignored files are included: a new test file is untracked
+    until it is committed, and listing only the index let one pass the local
+    gate and fail CI (talkbank-tools 036e83122, 2026-12-03).
+    """
     try:
         listed = subprocess.run(
-            ["git", "ls-files", "*.rs", "*.py"],
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "*.rs", "*.py"],
             cwd=repo,
             capture_output=True,
             text=True,

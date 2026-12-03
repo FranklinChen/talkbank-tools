@@ -243,7 +243,8 @@ mod tests {
     /// projection that erases it is the code under test, and its output is
     /// a sequence of strings no type can compare to the other side's.
     /// State: Two synthetic transcripts and two synthetic recognitions in memory.
-    /// Concurrency: Each value is owned by the test.
+    /// Concurrency: Pure projection over values this test builds; no file,
+    /// cache or worker, so nothing is shared with any other test.
     #[test]
     fn cantonese_sides_meet_in_characters_whatever_the_segmentation() {
         let yue = LanguageCode3::yue();
@@ -269,7 +270,8 @@ mod tests {
     /// Not a type: Case and punctuation are bytes inside provider and
     /// transcript text; folding them is the projection's job.
     /// State: One synthetic transcript and one synthetic recognition in memory.
-    /// Concurrency: Each value is owned by the test.
+    /// Concurrency: One synchronous projection of in-memory values; it
+    /// touches no global state, so it runs beside any other test.
     #[test]
     fn english_sides_meet_in_words_without_case() {
         let eng = LanguageCode3::eng();
