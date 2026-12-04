@@ -1,6 +1,7 @@
 /** Compile the Rust-produced OpenAPI schemas into reusable Effect decoders. */
 import { readFileSync, writeFileSync } from "node:fs";
 import { transformSync } from "@babel/core";
+import * as Codegen from "effect/Codegen";
 import * as JsonSchema from "effect/JsonSchema";
 import * as Representation from "effect/SchemaRepresentation";
 import * as Schema from "effect/Schema";
@@ -49,32 +50,31 @@ const imported = Representation.fromJsonSchemaDocument(
     }) => schema,
   },
 );
-const code = Representation.toCodeDocument(
-  Representation.toMultiDocument(Representation.toRepresentation(imported.ast)),
+// `addSchemas` emits one exported type and runtime schema for every entry of
+// `references`, under the component's own name. Passing each name back as a
+// same-named `Reference` root only returns that definition's binding, which
+// the checks below need.
+const representation = Representation.toRepresentation(imported.ast);
+const module = new Codegen.Module();
+const bindings = module.addSchemas(
+  Object.fromEntries(
+    Object.keys(representation.references).map((name) => [
+      name,
+      { _tag: "Reference", $ref: name } satisfies Representation.Reference,
+    ]),
+  ),
+  { references: representation.references },
 );
-const references = [
-  ...code.references.nonRecursives.map((ref) => [ref.$ref, ref.code] as const),
-  ...Object.entries(code.references.recursives),
-];
-const declarations = references.map(
-  ([name, value]) =>
-    `export type ${name} = ${value.Type};\nexport const ${name}: Schema.Codec<${name}> = ${value.runtime};`,
-);
-const artifacts = code.artifacts.map((artifact) => {
-  switch (artifact._tag) {
-    case "Import":
-      return artifact.importDeclaration;
-    case "Symbol":
-      return `const ${artifact.identifier} = ${artifact.code.runtime};`;
-    case "Enum":
-      return artifact.code.runtime;
-  }
-});
+// The compiler checks that each runtime schema is a `Schema.Codec` of its
+// exported type. effect 4.2 no longer annotates the constant with
+// `Schema.Codec<Name>`, so the module states the check once per definition.
+const schemaNamespace = Codegen.importNamespace("effect/Schema", "Schema");
+for (const binding of bindings.values()) {
+  module.add(Codegen.code`${binding} satisfies ${schemaNamespace}.Codec<${binding}>;`);
+}
 const source = [
   "/** Generated from openapi.json. Regenerate through npm run generate:decoders. */",
-  'import * as Schema from "effect/Schema";',
-  ...artifacts,
-  ...declarations,
+  module.print(),
 ].join("\n\n");
 // The existing Babel toolchain prints readable TypeScript without stripping it.
 const formatted = Schema.decodeUnknownSync(Schema.Struct({ code: Schema.String }))(

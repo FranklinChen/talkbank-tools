@@ -50,7 +50,9 @@ if TYPE_CHECKING:
     from batchalign.worker._loads import FaPreparer
 
 
-_QUALIFIED_GRAPH = "304c26a2bc035927780dd0cf0e485c8a8f50432be5f01d6bcdf69cd0d38d2a27"
+# Qualified against transformers 5.26.0; the commit that changes this hash
+# records the upstream source review.
+_QUALIFIED_GRAPH = "45ad7f2917009af4f35801ec8ad6f160fffdade481d747968195386a5f139c27"
 
 
 @dataclass(frozen=True, slots=True, init=False)
