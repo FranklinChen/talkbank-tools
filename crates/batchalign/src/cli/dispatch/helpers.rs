@@ -38,6 +38,42 @@ impl FileErrorDetail {
     }
 }
 
+/// Whether this run's paid-work notice has been printed.
+///
+/// The server writes the notice before any file starts, so showing it on
+/// the snapshot that first carries it puts it above every file's line. Once
+/// printed it is never printed again, however many snapshots repeat it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum PaidWorkShown {
+    /// Nothing printed yet: show counting progress, then the counted notes.
+    #[default]
+    NotYet,
+    /// The counted notes are printed.
+    Printed,
+}
+
+impl PaidWorkShown {
+    /// Show what this snapshot says about paid work, printing the counted
+    /// notes at most once.
+    pub(super) fn observe(
+        &mut self,
+        progress: &dyn ProgressDisplay,
+        notice: Option<&crate::api::PaidWorkNotice>,
+    ) {
+        use crate::api::PaidWorkNotice;
+        match (&*self, notice) {
+            (Self::Printed, _) | (Self::NotYet, None) => {}
+            (Self::NotYet, Some(PaidWorkNotice::Counting(counting))) => {
+                progress.show_paid_work_counting(*counting);
+            }
+            (Self::NotYet, Some(PaidWorkNotice::Counted { stages })) => {
+                progress.log_paid_work(stages);
+                *self = Self::Printed;
+            }
+        }
+    }
+}
+
 /// Progress/log tracker for direct local jobs observed through repeated snapshots.
 ///
 /// Direct mode already writes outputs locally, so the CLI only needs to:
@@ -46,11 +82,14 @@ impl FileErrorDetail {
 #[derive(Default)]
 pub(super) struct DirectProgressTracker {
     seen_terminal_files: HashSet<String>,
+    paid_work: PaidWorkShown,
 }
 
 impl DirectProgressTracker {
     /// Project one job snapshot into the CLI progress sink.
     pub(super) fn observe(&mut self, progress: &dyn ProgressDisplay, info: &JobInfo) {
+        // Before any file's line: the notice precedes every file's work.
+        self.paid_work.observe(progress, info.paid_work.as_ref());
         progress.update(info.completed_files.max(0) as u64, &info.file_statuses);
 
         for entry in &info.file_statuses {
@@ -126,11 +165,14 @@ pub(super) async fn poll_and_write_incrementally(
         .checked_sub(std::time::Duration::from_secs(10))
         .unwrap_or_else(std::time::Instant::now);
     let mut last_execution_stage: Option<String> = None;
+    let mut paid_work = PaidWorkShown::NotYet;
 
     loop {
         match client.get_job(server_url, job_id).await {
             Ok(info) => {
                 consecutive_failures = 0;
+                // Before any file's line: the notice precedes every file's work.
+                paid_work.observe(progress, info.paid_work.as_ref());
 
                 // Show execution plan stage transitions for staged remote jobs.
                 if let Some(plan) = &info.execution_plan {
@@ -805,6 +847,7 @@ mod tests {
             completed_files: 0,
             current_file: None,
             error: error.map(str::to_string),
+            paid_work: None,
             file_statuses: vec![FileStatusEntry {
                 filename: "clip.cha".into(),
                 status: FileStatusKind::Error,
@@ -847,6 +890,8 @@ mod tests {
         errors: Mutex<Vec<(String, String)>>,
         diagnosed: Mutex<Vec<String>>,
         finished: Mutex<u32>,
+        /// Paid-work output and file lines, in the order they were shown.
+        shown: Mutex<Vec<String>>,
     }
 
     impl ProgressDisplay for RecordingProgressSink {
@@ -859,6 +904,10 @@ mod tests {
                 .lock()
                 .expect("done lock")
                 .push(filename.to_string());
+            self.shown
+                .lock()
+                .expect("shown lock")
+                .push(format!("done {filename}"));
         }
 
         fn log_error(&self, filename: &str, msg: &str) {
@@ -882,6 +931,18 @@ mod tests {
 
         fn finish(&self) {
             *self.finished.lock().expect("finished lock") += 1;
+        }
+
+        fn show_paid_work_counting(&self, progress: crate::api::CountingProgress) {
+            self.shown
+                .lock()
+                .expect("shown lock")
+                .push(progress.to_string());
+        }
+
+        fn log_paid_work(&self, notes: &crate::api::PaidStageNotes) {
+            let mut shown = self.shown.lock().expect("shown lock");
+            shown.extend(notes.iter().map(ToString::to_string));
         }
     }
 
@@ -1291,6 +1352,67 @@ mod tests {
             }
             other => panic!("expected JobFailed, got {other:?}"),
         }
+    }
+
+    /// Guards: The CLI prints the counted paid-work notice exactly once, before the first file's line, in the words the owner approved, after showing counting progress.
+    /// Kind: transcript
+    /// Not a type: The order of terminal lines across repeated job snapshots is runtime behaviour of the polling loop; `PaidWorkShown` makes a second print unreachable but the placement and the rendered sentence are observable output.
+    /// State: An in-memory recording display and hand-built job snapshots; no server.
+    /// Concurrency: None; the display's mutexes are uncontended.
+    #[test]
+    fn paid_work_notice_prints_once_before_the_first_file() {
+        use crate::api::{
+            AudioLength, AudioService, CountingProgress, DurationMs, PaidStageNote, PaidStageNotes,
+            PaidWorkNotice, RecordingBilling, RecordingsNote, TencentPack,
+        };
+        let sink = RecordingProgressSink::default();
+        let mut tracker = DirectProgressTracker::default();
+        let mut info = test_job_info(JobStatus::Running, None);
+        info.file_statuses = vec![status_entry("a.cha", FileStatusKind::Queued)];
+        info.paid_work = Some(PaidWorkNotice::Counting(CountingProgress {
+            examined: 1,
+            files: 461,
+        }));
+        tracker.observe(&sink, &info);
+
+        info.paid_work = Some(PaidWorkNotice::Counted {
+            stages: PaidStageNotes::one(PaidStageNote::Audio {
+                service: AudioService::Tencent {
+                    pack: TencentPack::Engine {
+                        engine: crate::model_manifest::TencentEngine::ZhEn2_0,
+                    },
+                },
+                recordings: RecordingsNote {
+                    billing: RecordingBilling::Checked {
+                        whole: 330,
+                        in_part: 0,
+                        saved: 131,
+                        // 150.7 hours.
+                        sent_audio: AudioLength {
+                            measured_ms: DurationMs(542_520_000),
+                            unmeasured: 0,
+                        },
+                    },
+                    unavailable: 0,
+                },
+            }),
+        });
+        info.file_statuses = vec![status_entry("a.cha", FileStatusKind::Done)];
+        info.completed_files = 1;
+        tracker.observe(&sink, &info);
+        // A later snapshot repeats the notice; it is not printed again.
+        tracker.observe(&sink, &info);
+
+        assert_eq!(
+            *sink.shown.lock().expect("shown lock"),
+            vec![
+                "counting paid work 1/461".to_owned(),
+                "Paid: Tencent recognition (pack: 16k_zh_en_2.0 (Large Model 2.0)) for 330 of \
+                 461 recordings, 150.7 hours of audio. 131 are already saved and cost nothing."
+                    .to_owned(),
+                "done a.cha".to_owned(),
+            ]
+        );
     }
 
     #[test]

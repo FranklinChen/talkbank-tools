@@ -18,6 +18,10 @@ pub(super) struct NoopBackend;
 
 #[async_trait::async_trait]
 impl CacheBackend for NoopBackend {
+    fn stored_rows(&self) -> super::backend::StoredRows {
+        super::backend::StoredRows::NotStored
+    }
+
     async fn get(
         &self,
         _key: &str,

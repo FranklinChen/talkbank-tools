@@ -425,6 +425,7 @@ mod tests {
                 file_statuses,
                 results: Vec::new(),
                 error: None,
+                paid_work: None,
             },
             schedule: JobScheduleState {
                 submitted_at: crate::unix_time(1.0),

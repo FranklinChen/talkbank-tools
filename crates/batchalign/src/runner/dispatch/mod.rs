@@ -61,6 +61,7 @@ mod kernel_plan;
 mod media_analysis_v2;
 mod media_search;
 mod options;
+mod paid_work;
 mod pairing_check;
 mod plan;
 pub mod speaker_identity_pipeline;
@@ -75,6 +76,7 @@ pub use utr::{PreparedRecognition, convert_utr_for_test, prepare_after_partial_f
 
 pub use benchmark_pipeline::{BenchmarkDispatchRuntime, dispatch_benchmark_infer};
 pub use fa_admission::FaWorkerAdmission;
+pub(crate) use paid_work::{JobLevelPaidWork, count_job_level_paid_work};
 
 /// Why a command's worker could not be probed into a usable state.
 ///

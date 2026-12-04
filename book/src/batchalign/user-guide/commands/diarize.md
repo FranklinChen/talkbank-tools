@@ -63,6 +63,15 @@ admission before writing; acoustic eligibility alone is not write permission.
 
 ---
 
+## What pyannoteAI will cost
+
+With `--speaker-engine pyannote-ai`, the server counts the recordings and
+their hours of audio before the first file starts, and the progress display
+prints one note, then continues without asking. pyannoteAI results are
+saved and reused, but this count does not look them up, so the note says
+"up to" and that saved results were not checked. The default local
+`pyannote` prints nothing. See [Paid-Work Notice](../../developer/paid-work-notice.md).
+
 ## Quick start
 
 ```bash

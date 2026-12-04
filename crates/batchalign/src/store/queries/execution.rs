@@ -52,6 +52,18 @@ impl JobStore {
         self.db_persist_job_status(run.job_id()).await;
     }
 
+    /// Record what the run's pre-pass counted of its paid work. In memory
+    /// only (see `JobExecutionState::paid_work`), so nothing is persisted;
+    /// clients read it from the job's projection.
+    pub(in crate::store) async fn record_paid_work(
+        &self,
+        run: &crate::store::RunBinding,
+        notice: crate::api::PaidWorkNotice,
+    ) {
+        // A run that no longer owns the job has nothing to announce.
+        let _owned = self.registry.record_paid_work(run, notice).await;
+    }
+
     /// A cancelled-before-claim task has completion authority only.
     pub(in crate::store) async fn complete_stopped_run(
         &self,

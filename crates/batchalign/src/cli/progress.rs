@@ -51,6 +51,12 @@ pub trait ProgressDisplay: Send + Sync {
     );
     /// Mark processing as complete.
     fn finish(&self);
+    /// Show that the server is counting the job's paid work. No default:
+    /// every display says how it shows this.
+    fn show_paid_work_counting(&self, progress: crate::api::CountingProgress);
+    /// Show what the job will send to paid services, one line per stage.
+    /// Called once, before the first file's line.
+    fn log_paid_work(&self, notes: &crate::api::PaidStageNotes);
     /// Update server health snapshot. Default no-op for non-TUI sinks.
     fn update_health(&self, _health: &HealthResponse) {}
     /// Surface a cancellation receipt for the end-of-run banner.
@@ -201,6 +207,17 @@ impl ProgressDisplay for BatchProgress {
         exclusions: &[crate::api::OutputExclusionRecord],
     ) {
         self.log_diagnosed(filename, diagnostics, exclusions);
+    }
+
+    fn show_paid_work_counting(&self, progress: crate::api::CountingProgress) {
+        self.activity
+            .set_message(format!("{}: {progress}", self.command));
+    }
+
+    fn log_paid_work(&self, notes: &crate::api::PaidStageNotes) {
+        for note in notes.iter() {
+            self.overall.println(format!("  {note}"));
+        }
     }
 
     fn finish(&self) {

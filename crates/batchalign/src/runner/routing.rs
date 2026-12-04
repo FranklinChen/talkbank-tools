@@ -36,11 +36,11 @@ use super::context::{
 };
 use super::dispatch::{
     BenchmarkDispatchPlan, BenchmarkDispatchRuntime, FaDispatchPlan, FaDispatchRuntime,
-    MediaAnalysisDispatchPlan, MediaAnalysisDispatchRuntime, MediaAnalysisRequest,
-    PairingCheckPlan, PairingCheckRuntime, PlanRequest, TranscribeDispatchPlan,
-    TranscribeDispatchRuntime, dispatch_benchmark_infer, dispatch_fa_infer,
-    dispatch_media_analysis_v2, dispatch_pairing_check, dispatch_transcribe_infer,
-    pre_scale_workers, probe_command_worker,
+    JobLevelPaidWork, MediaAnalysisDispatchPlan, MediaAnalysisDispatchRuntime,
+    MediaAnalysisRequest, PairingCheckPlan, PairingCheckRuntime, PlanRequest,
+    TranscribeDispatchPlan, TranscribeDispatchRuntime, count_job_level_paid_work,
+    dispatch_benchmark_infer, dispatch_fa_infer, dispatch_media_analysis_v2,
+    dispatch_pairing_check, dispatch_transcribe_infer, pre_scale_workers, probe_command_worker,
 };
 use super::policy::command_requires_chat_infer;
 use super::test_echo::dispatch_test_echo_files;
@@ -193,6 +193,34 @@ pub(super) async fn dispatch_job_with_execution_context(
             )));
         }
     }
+    // The worker is ready and no file has started: count what the job will
+    // send to paid services, so the notice precedes every file's work. What
+    // is paid is read from the plan the job runs, never its raw options.
+    let paid = match &family {
+        JobLevelFamily::Transcribe(plan) => JobLevelPaidWork::of_transcription(&plan.base_options),
+        JobLevelFamily::Benchmark(plan) => JobLevelPaidWork::of_transcription(&plan.base_options),
+        JobLevelFamily::MediaAnalysis(MediaAnalysisDispatchPlan::Diarize {
+            backend,
+            cache_policy,
+            ..
+        }) => JobLevelPaidWork::of_diarization(*backend, *cache_policy),
+        JobLevelFamily::MediaAnalysis(
+            MediaAnalysisDispatchPlan::Opensmile { .. } | MediaAnalysisDispatchPlan::Avqi { .. },
+        )
+        // Speaker identity matches voices on this server.
+        | JobLevelFamily::SpeakerIdentity
+        | JobLevelFamily::BatchedText(
+            BatchedTextCommand::Morphotag
+            | BatchedTextCommand::Utseg
+            | BatchedTextCommand::Coref
+            | BatchedTextCommand::Compare,
+        ) => JobLevelPaidWork::Nothing,
+        JobLevelFamily::BatchedText(BatchedTextCommand::Translate) => {
+            JobLevelPaidWork::of_translation(job)
+        }
+    };
+    count_job_level_paid_work(job, host.sink().as_ref(), paid, pool.tencent_engine()).await;
+
     // Skipped for per-file text commands (morphotag, translate, coref): they
     // have no job-level language, and pre-scaling against a placeholder would
     // spawn a worker no file is dispatched to; their pipelines spawn

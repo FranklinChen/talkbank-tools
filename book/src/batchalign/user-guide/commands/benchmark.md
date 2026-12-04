@@ -14,6 +14,11 @@ Outputs per audio file:
 
 ---
 
+With a hosted recognizer (Rev.AI, Tencent or Aliyun), the server counts the
+recordings and their hours of audio before the first file starts and prints
+one note, as [`transcribe`](transcribe.md#what-a-paid-engine-will-cost)
+does. See [Paid-Work Notice](../../developer/paid-work-notice.md).
+
 ## Quick start
 
 ```bash

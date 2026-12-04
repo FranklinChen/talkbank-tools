@@ -193,6 +193,11 @@ impl Job {
         true
     }
 
+    /// Record what this run's pre-pass has counted of its paid work so far.
+    pub(crate) fn record_paid_work(&mut self, notice: crate::api::PaidWorkNotice) {
+        self.execution.paid_work = Some(notice);
+    }
+
     /// Record the per-job worker count chosen for this run.
     pub(crate) const fn record_worker_count(&mut self, num_workers: usize) {
         self.schedule.num_workers = Some(num_workers as i64);

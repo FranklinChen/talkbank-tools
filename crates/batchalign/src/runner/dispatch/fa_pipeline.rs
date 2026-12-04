@@ -33,11 +33,12 @@ use super::audio_task::{
     AudioFileTask, AudioTaskReporting, run_audio_file_once, run_audio_file_task,
 };
 use super::fa_admission::FaWorkerRefusal;
+use super::transcript_input::{FileRefusal, PrepareWatcher};
 use super::utr::{UtrPassContext, UtrRecognition, UtrRecognizer, run_utr_pass};
 use super::{FaDispatchPlan, FaWorkerAdmission};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AlignUtrDecision<'a> {
+pub(super) enum AlignUtrDecision<'a> {
     SkipAllTimed,
     Run(&'a crate::options::UtrEngine),
     ProceedWithoutUtr,
@@ -76,7 +77,7 @@ impl FaEvidenceRetention {
     }
 }
 
-fn plan_align_utr_stage<'a>(
+pub(super) fn plan_align_utr_stage<'a>(
     untimed: usize,
     file_lang: &LanguageCode3,
     utr_engine: Option<&'a crate::options::UtrEngine>,
@@ -188,18 +189,29 @@ struct FaFileContext<'a> {
     engine: FaEngineAdmission<'a>,
     /// Typed FA parameter bundle.
     fa_params: FaParams,
-    /// Independently resolved policy for UTR ASR evidence.
-    utr_cache_policy: crate::params::UtrCachePolicies,
     /// Optional before-file path for incremental align reruns.
     before_path: Option<&'a std::path::Path>,
-    /// Optional UTR engine for the pre-pass and fallback paths.
-    utr_engine: Option<&'a crate::options::UtrEngine>,
-    /// Overlap strategy for `+<` utterances during UTR.
-    utr_strategy: super::options::ResolvedUtrStrategy,
+    /// Everything timing recovery of an untimed file needs.
+    utr: FaUtrSettings<'a>,
     /// Debug artifact writer for offline replay.
     dumper: DebugDumper,
     /// Custom media directory from `--media-dir`.
     media_dir: Option<&'a crate::options::AbsoluteMediaRoot>,
+    /// What the file's task starts from: prepared by the paid-work pre-pass
+    /// for a paid job, prepared by the task itself for a free one.
+    start: super::paid_work::FileStart<AlignPrepared>,
+}
+
+/// The job's timing-recovery (UTR) settings, one concern of a file's
+/// context: grouped so the per-file context names it once.
+struct FaUtrSettings<'a> {
+    /// Independently resolved policy for UTR ASR evidence.
+    cache_policy: crate::params::UtrCachePolicies,
+    /// The UTR engine `--main-bullets` admits for the pre-pass and fallback
+    /// paths, or its refusal, which fails every file.
+    engine: Result<Option<&'a crate::options::UtrEngine>, crate::chat_ops::fa::ExactRefusesUtr>,
+    /// Overlap strategy for `+<` utterances during UTR.
+    strategy: super::options::ResolvedUtrStrategy,
 }
 
 #[cfg(test)]
@@ -328,6 +340,19 @@ impl ResolvedMedia {
             prepared,
             identity,
         })
+    }
+
+    /// A recording a test has written itself, measured and identified as
+    /// [`Self::resolve`] would, without the media search.
+    #[cfg(test)]
+    pub(super) async fn for_tests(original: PathBuf) -> Self {
+        let prepared = crate::ensure_wav::MeasuredAudio::probe_fixture(original.clone()).await;
+        let identity = RecordingIdentity::read(&prepared).await;
+        Self {
+            original,
+            prepared,
+            identity,
+        }
     }
 
     /// The recording as FA and worker-hosted UTR engines read it.
@@ -604,16 +629,55 @@ pub(crate) async fn dispatch_fa_infer(
     ));
     let fa_params = plan.options.fa_params;
     let utr_cache_policy = plan.utr_cache_policy;
-    let utr_engine = plan.options.utr_engine;
+    // `--main-bullets exact` keeps untimed utterances untimed; timing
+    // recovery exists to time them. The engine the files use is the one the
+    // policy admits, decided once for the job; a refusal fails every file.
+    let utr_admission = fa_params
+        .boundaries
+        .main_bullets
+        .admit_utr(plan.options.utr_engine);
     let utr_strategy = plan.options.utr_strategy;
     let media_dir = plan.media_dir;
     let file_parallelism = plan.kernel_plan.files_at_once(runtime.num_workers);
+
+    // A job whose admitted timing-recovery engine is hosted prepares every
+    // file before any starts, counts what it will send, and hands each file
+    // its preparation: the transcript is parsed and the recording resolved
+    // once, and no task can send work the count did not see. A refused or
+    // absent engine sends nothing, so there is nothing to count.
+    let starts = match &utr_admission {
+        Ok(Some(engine)) => match crate::spend::HostedUtr::placement(engine) {
+            crate::spend::Placement::Local => super::paid_work::FileStarts::Free,
+            crate::spend::Placement::Hosted(service) => {
+                super::paid_work::count_timing_recovery(
+                    super::paid_work::UtrPrepass {
+                        job,
+                        sink: sink.as_ref(),
+                        cache: &runtime.cache,
+                        tencent: runtime.pool.tencent_engine(),
+                        policies: utr_cache_policy,
+                        engine,
+                        service,
+                    },
+                    super::paid_work::AlignPrepass {
+                        job,
+                        host,
+                        fa_params,
+                        engine,
+                        media_dir: media_dir.as_ref(),
+                    },
+                )
+                .await
+            }
+        },
+        Ok(None) | Err(_) => super::paid_work::FileStarts::Free,
+    };
 
     // Process files concurrently, bounded by available workers.
     let file_sem = Arc::new(tokio::sync::Semaphore::new(file_parallelism));
     let mut tasks = Vec::new();
 
-    for file in &job.pending_files {
+    for (file, start) in starts.with_files(&job.pending_files) {
         // Check cancellation before spawning
         if job.cancel_token.is_cancelled() {
             break;
@@ -633,7 +697,7 @@ pub(crate) async fn dispatch_fa_infer(
         let gpu_models = gpu_models.clone();
         let file = file.clone();
         let before_path = file.before_path();
-        let utr_engine = utr_engine.clone();
+        let utr_admission = utr_admission.clone();
         let utr_strategy = utr_strategy.clone();
         let filename = file.filename().clone();
 
@@ -653,12 +717,18 @@ pub(crate) async fn dispatch_fa_infer(
                         gate: &admission,
                     },
                     fa_params,
-                    utr_cache_policy,
                     before_path: before_path.as_ref().map(|p| p.as_path()),
-                    utr_engine: utr_engine.as_ref(),
-                    utr_strategy,
+                    utr: FaUtrSettings {
+                        cache_policy: utr_cache_policy,
+                        engine: match &utr_admission {
+                            Ok(engine) => Ok(engine.as_ref()),
+                            Err(refused) => Err(*refused),
+                        },
+                        strategy: utr_strategy,
+                    },
                     dumper,
                     media_dir: media_dir.as_ref(),
+                    start,
                 };
                 process_one_fa_file(&file, context).await
             },
@@ -675,79 +745,51 @@ pub(crate) async fn dispatch_fa_infer(
     }
 }
 
-/// Process a single CHAT file through the server-side FA pipeline.
-async fn process_one_fa_file(
+/// A transcript admitted for alignment: read, parsed once, its whole
+/// `@Languages:` header read, and the aligner checked against every language
+/// it declares.
+///
+/// Built only by [`admit_align_transcript`], which both the file task and
+/// the paid-work pre-pass call, so the pre-pass counts exactly the files the
+/// task would take past admission.
+pub(super) struct AdmittedAlignTranscript {
+    /// Where the transcript was read from; media search starts beside it.
+    pub(super) read_path: batchalign_types::paths::ServerPath,
+    /// The parsed transcript, before its route is decided.
+    pub(super) model: crate::fa::FaWorkingDocument,
+    /// The run's FA parameters, admitted against the file's languages.
+    pub(super) admitted: AdmittedFaParams,
+}
+
+/// Read, parse and admit one transcript for alignment.
+pub(super) async fn admit_align_transcript(
+    job: &RunnerJobSnapshot,
     file: &crate::store::PendingJobFile,
-    context: FaFileContext<'_>,
-) -> FileTaskOutcome {
-    let FaFileContext {
-        job,
-        host,
-        sink,
-        pipeline,
-        engine,
-        fa_params,
-        utr_cache_policy,
-        before_path,
-        utr_engine,
-        utr_strategy: _,
-        ref dumper,
-        media_dir,
-    } = context;
-    let job_id = &job.identity.job_id;
-    let file_index = file.file_index();
+    fa_params: FaParams,
+) -> Result<AdmittedAlignTranscript, FileRefusal> {
     let filename = file.filename().as_ref();
-    let lifecycle = FileRunTracker::new(sink.as_ref(), filename);
-
-    lifecycle
-        .begin_first_attempt(WorkUnitKind::FileForcedAlignment, FileStage::Reading)
-        .await;
-
-    // `--main-bullets exact` keeps untimed utterances untimed; timing recovery
-    // exists to time them. The UTR engine the rest of this file uses is the
-    // one the policy admits, so a contradictory job cannot reach the pre-pass.
-    let utr_engine = match fa_params.boundaries.main_bullets.admit_utr(utr_engine) {
-        Ok(admitted) => admitted,
-        Err(refused) => {
-            return lifecycle
-                .fail(&refused.to_string(), FailureCategory::Validation)
-                .await
-                .into();
-        }
-    };
-
-    // Read the CHAT file
     let read_path = file.input_path(&job.filesystem.staging_dir);
-    let chat_text = match tokio::fs::read_to_string(&read_path).await {
-        Ok(content) => content,
-        Err(e) => {
-            let err_msg = format!("Failed to read input: {e}");
-            return lifecycle
-                .fail(&err_msg, FailureCategory::InputMissing)
-                .await
-                .into();
-        }
-    };
+    let chat_text = tokio::fs::read_to_string(&read_path).await.map_err(|e| {
+        FileRefusal::new(
+            format!("Failed to read input: {e}"),
+            FailureCategory::InputMissing,
+        )
+    })?;
 
     // Preserve one source parse and admit every reused prior tier before any
     // media preparation or timing-recovery inference. A declared no-op does
     // not consume the optional prior file.
-    let model = match crate::fa::read_fa_source_named(
+    let model = crate::fa::read_fa_source_named(
         &chat_text,
         talkbank_model::model::TranscriptName::for_path(std::path::Path::new(filename)),
         fa_params.boundaries.main_bullets,
-    ) {
-        Ok(source) => source,
-        Err(error) => {
-            return lifecycle
-                .fail(
-                    &error.to_string(),
-                    crate::runner::util::classify_server_error(&error),
-                )
-                .await
-                .into();
-        }
-    };
+    )
+    .map_err(|error| {
+        FileRefusal::new(
+            error.to_string(),
+            crate::runner::util::classify_server_error(&error),
+        )
+    })?;
     // Read the WHOLE `@Languages:` header in one step. The reading lives on
     // `DeclaredLanguages` rather than here because doing it here is what made
     // header ORDER decide admission: the primary was resolved locally (falling
@@ -763,39 +805,34 @@ async fn process_one_fa_file(
     let declared_languages = match DeclaredLanguages::from_document(model.document()) {
         Ok(declared) => declared,
         Err(DocumentLanguageError::Unusable(error)) => {
-            return lifecycle
-                .fail(
-                    &format!(
-                        "align: unusable @Languages declaration: {error}; fix the header before aligning"
-                    ),
-                    FailureCategory::Validation,
-                )
-                .await
-                .into();
+            return Err(FileRefusal::new(
+                format!(
+                    "align: unusable @Languages declaration: {error}; fix the header before aligning"
+                ),
+                FailureCategory::Validation,
+            ));
         }
         Err(DocumentLanguageError::Header(HeaderLanguageError::UnreadablePrimary { raw })) => {
-            let msg = format!(
-                "align: file '{filename}' declares `@Languages: {raw}`, which is not a \
-                 parseable ISO 639-3 code. Align reads each file's language from its own \
-                 header and has no `--lang` to stand in for it; fix the header and re-run."
-            );
-            return lifecycle
-                .fail(&msg, FailureCategory::Validation)
-                .await
-                .into();
+            return Err(FileRefusal::new(
+                format!(
+                    "align: file '{filename}' declares `@Languages: {raw}`, which is not a \
+                     parseable ISO 639-3 code. Align reads each file's language from its own \
+                     header and has no `--lang` to stand in for it; fix the header and re-run."
+                ),
+                FailureCategory::Validation,
+            ));
         }
         Err(DocumentLanguageError::Header(HeaderLanguageError::NoHeader)) => {
-            let msg = format!(
-                "align: file '{filename}' has no `@Languages:` header. Align reads each \
-                 file's language from its own header and has no `--lang` to stand in for \
-                 it; add the header (for example `@Languages:\teng`) so the aligner, the \
-                 timing-recovery engine and the provenance stamp all name the language \
-                 the file actually declares."
-            );
-            return lifecycle
-                .fail(&msg, FailureCategory::Validation)
-                .await
-                .into();
+            return Err(FileRefusal::new(
+                format!(
+                    "align: file '{filename}' has no `@Languages:` header. Align reads each \
+                     file's language from its own header and has no `--lang` to stand in for \
+                     it; add the header (for example `@Languages:\teng`) so the aligner, the \
+                     timing-recovery engine and the provenance stamp all name the language \
+                     the file actually declares."
+                ),
+                FailureCategory::Validation,
+            ));
         }
     };
     // The selected aligner has to be able to handle every language THIS file
@@ -811,16 +848,266 @@ async fn process_one_fa_file(
     // read off it below, so neither can be the pre-check value: the language
     // used to be cloned off the header on the line ABOVE this call, which made
     // "was it validated" a question about statement order.
-    let admitted = match validate_fa_language_support(declared_languages, fa_params) {
+    let admitted = validate_fa_language_support(declared_languages, fa_params)
+        .map_err(|error| FileRefusal::new(error.to_string(), FailureCategory::Validation))?;
+    Ok(AdmittedAlignTranscript {
+        read_path,
+        model,
+        admitted,
+    })
+}
+
+/// How an align file's timing recovery was decided, from its untimed
+/// utterances and the admitted engine ([`plan_align_utr_stage`]): what the
+/// task acts on and what the paid-work count reads.
+pub(super) enum AlignTiming {
+    /// Every utterance is timed: no recovery.
+    AllTimed { timed: usize },
+    /// Untimed utterances, recovered by this engine.
+    Recover {
+        engine: crate::options::UtrEngine,
+        timed: usize,
+        untimed: usize,
+    },
+    /// Untimed utterances and no engine: their timing is interpolated.
+    WithoutEngine { untimed: usize },
+}
+
+/// The recording half of an align file: resolved, and its timing decided.
+pub(super) struct AlignRecording {
+    pub(super) media: ResolvedMedia,
+    pub(super) timing: AlignTiming,
+}
+
+/// Why an align file's recording half stops it. Separate variants because
+/// the paid-work count treats them differently: an unavailable or
+/// unidentifiable recording would have been sent but cannot be, while a
+/// language the engine does not recognize never reaches recovery.
+pub(super) enum AlignRecordingRefusal {
+    /// The recording could not be found, converted or measured.
+    Media(MediaUnavailable),
+    /// The cache is required, and this recording has no cache identity.
+    Unidentified(String),
+    /// The timing-recovery engine does not recognize the file's language.
+    UtrLanguage(crate::types::request::ValidationError),
+}
+
+impl AlignRecordingRefusal {
+    fn into_file_refusal(self) -> FileRefusal {
+        match self {
+            Self::Media(unavailable) => {
+                FileRefusal::new(unavailable.to_string(), FailureCategory::Validation)
+            }
+            Self::Unidentified(why) => FileRefusal::new(
+                format!("The cache is required, but this recording has no cache identity: {why}"),
+                FailureCategory::Validation,
+            ),
+            Self::UtrLanguage(error) => {
+                FileRefusal::new(error.to_string(), FailureCategory::Validation)
+            }
+        }
+    }
+}
+
+/// An align file decided up to its forced alignment, by
+/// [`prepare_align_file`].
+pub(super) enum AlignPrepared {
+    /// Not admitted: the file fails with this.
+    Refused(FileRefusal),
+    /// A route that reads no recording. The route is boxed: it holds the
+    /// model, which dwarfs the other variants.
+    WithoutRecording {
+        admitted: AdmittedFaParams,
+        route: Box<crate::fa::NoRecordingRoute>,
+    },
+    /// The recording route. Boxed: the model dwarfs the other variants.
+    NeedsAudio(Box<AlignAudioStart>),
+}
+
+/// The recording route of an align file: its admitted parameters, its model,
+/// and its recording resolved with its timing decided, or why not.
+pub(super) struct AlignAudioStart {
+    pub(super) admitted: AdmittedFaParams,
+    pub(super) alignment: crate::fa::ActiveAlignment,
+    pub(super) recording: Result<AlignRecording, AlignRecordingRefusal>,
+}
+
+/// Prepare one align file: admit its transcript, decide its route, and on
+/// the recording route resolve its recording, check its identity against a
+/// required cache, and decide its timing recovery, in that order. The one
+/// preparation, run by the file's task and by the paid-work pre-pass alike,
+/// so the count and the run decide what is sent in one place.
+pub(super) async fn prepare_align_file(
+    job: &RunnerJobSnapshot,
+    host: &DispatchHostContext,
+    file: &crate::store::PendingJobFile,
+    fa_params: FaParams,
+    utr_engine: Option<&crate::options::UtrEngine>,
+    media_dir: Option<&crate::options::AbsoluteMediaRoot>,
+    watcher: PrepareWatcher<'_>,
+) -> AlignPrepared {
+    let AdmittedAlignTranscript {
+        read_path,
+        model,
+        admitted,
+    } = match admit_align_transcript(job, file, fa_params).await {
+        Ok(transcript) => transcript,
+        Err(refusal) => return AlignPrepared::Refused(refusal),
+    };
+    // Decide once from the admitted document. Only the audio route resolves
+    // a recording; the other routes use the transcript alone.
+    let alignment =
+        match AlignRoute::decide(model, RealignmentRequest::from(fa_params.cache_policy)) {
+            AlignRoute::WithoutRecording(route) => {
+                return AlignPrepared::WithoutRecording {
+                    admitted,
+                    route: Box::new(route),
+                };
+            }
+            AlignRoute::NeedsAudio(alignment) => alignment,
+        };
+    watcher.stage(FileStage::ResolvingAudio).await;
+    let recording = prepare_align_recording(
+        job,
+        host,
+        file.filename().as_ref(),
+        read_path.as_path(),
+        alignment.document(),
+        media_dir,
+        fa_params.cache_policy,
+        admitted.primary_language(),
+        utr_engine,
+    )
+    .await;
+    AlignPrepared::NeedsAudio(Box::new(AlignAudioStart {
+        admitted,
+        alignment,
+        recording,
+    }))
+}
+
+/// The recording half of [`prepare_align_file`].
+#[allow(clippy::too_many_arguments)] // The one call site passes each fact once.
+async fn prepare_align_recording(
+    job: &RunnerJobSnapshot,
+    host: &DispatchHostContext,
+    filename: &str,
+    read_path: &std::path::Path,
+    document: &crate::chat_ops::ChatFile,
+    media_dir: Option<&crate::options::AbsoluteMediaRoot>,
+    cache_policy: crate::params::CachePolicy,
+    lang: &LanguageCode3,
+    utr_engine: Option<&crate::options::UtrEngine>,
+) -> Result<AlignRecording, AlignRecordingRefusal> {
+    let media = ResolvedMedia::resolve(job, host, filename, read_path, document, media_dir)
+        .await
+        .map_err(AlignRecordingRefusal::Media)?;
+    // A required cache cannot be met for a recording whose identity cannot
+    // be read; say so, rather than report every request's evidence missing.
+    match (media.identity.view(), cache_policy) {
+        (RecordingIdentityView::Unidentified(why), crate::params::CachePolicy::RequireCache) => {
+            return Err(AlignRecordingRefusal::Unidentified(why.to_string()));
+        }
+        (
+            RecordingIdentityView::Unidentified(_) | RecordingIdentityView::Stable(_),
+            crate::params::CachePolicy::UseCache
+            | crate::params::CachePolicy::SkipCache
+            | crate::params::CachePolicy::RequireCache,
+        ) => {}
+    }
+    let timing =
+        align_timing(document, lang, utr_engine).map_err(AlignRecordingRefusal::UtrLanguage)?;
+    Ok(AlignRecording { media, timing })
+}
+
+/// Whether align's timing recovery runs on `document`, and with which
+/// engine: the one decision, read by the file's task and by the paid-work
+/// count alike.
+pub(super) fn align_timing(
+    document: &crate::chat_ops::ChatFile,
+    lang: &LanguageCode3,
+    utr_engine: Option<&crate::options::UtrEngine>,
+) -> Result<AlignTiming, crate::types::request::ValidationError> {
+    let (timed, untimed) = crate::chat_ops::fa::count_utterance_timing(document);
+    Ok(match plan_align_utr_stage(untimed, lang, utr_engine)? {
+        AlignUtrDecision::SkipAllTimed => AlignTiming::AllTimed { timed },
+        AlignUtrDecision::Run(engine) => AlignTiming::Recover {
+            engine: engine.clone(),
+            timed,
+            untimed,
+        },
+        AlignUtrDecision::ProceedWithoutUtr => AlignTiming::WithoutEngine { untimed },
+    })
+}
+
+/// Process a single CHAT file through the server-side FA pipeline.
+async fn process_one_fa_file(
+    file: &crate::store::PendingJobFile,
+    context: FaFileContext<'_>,
+) -> FileTaskOutcome {
+    let FaFileContext {
+        job,
+        host,
+        sink,
+        pipeline,
+        engine,
+        fa_params,
+        before_path,
+        utr:
+            FaUtrSettings {
+                cache_policy: utr_cache_policy,
+                engine: utr,
+                strategy: utr_strategy,
+            },
+        ref dumper,
+        media_dir,
+        start,
+    } = context;
+    let job_id = &job.identity.job_id;
+    let file_index = file.file_index();
+    let filename = file.filename().as_ref();
+    let lifecycle = FileRunTracker::new(sink.as_ref(), filename);
+
+    lifecycle
+        .begin_first_attempt(WorkUnitKind::FileForcedAlignment, FileStage::Reading)
+        .await;
+
+    let utr_engine = match utr {
         Ok(admitted) => admitted,
-        Err(error) => {
+        Err(refused) => {
             return lifecycle
-                .fail(&error.to_string(), FailureCategory::Validation)
+                .fail(&refused.to_string(), FailureCategory::Validation)
                 .await
                 .into();
         }
     };
-    let file_lang: LanguageCode3 = admitted.primary_language().clone();
+
+    // A paid job's file was prepared by the pre-pass that counted it; a free
+    // job's is prepared here, by the same function.
+    let prepared = match start {
+        super::paid_work::FileStart::Unprepared => {
+            prepare_align_file(
+                job,
+                &host,
+                file,
+                fa_params,
+                utr_engine,
+                media_dir,
+                PrepareWatcher::Task(&lifecycle),
+            )
+            .await
+        }
+        super::paid_work::FileStart::Prepared(prepared) => prepared,
+        super::paid_work::FileStart::Cancelled => {
+            return lifecycle
+                .fail(
+                    "Cancelled before the file started",
+                    FailureCategory::Cancelled,
+                )
+                .await
+                .into();
+        }
+    };
 
     let destination = FaOutputDestination {
         host: host.clone(),
@@ -836,30 +1123,33 @@ async fn process_one_fa_file(
         command_label: "Alignment",
     };
 
-    // Decide once from the admitted document. Only the audio route probes
-    // a worker or resolves a recording. The other routes use the transcript
-    // and never acquire worker identity or cache authority.
-    let mut alignment =
-        match AlignRoute::decide(model, RealignmentRequest::from(fa_params.cache_policy)) {
-            AlignRoute::WithoutRecording(route) => {
-                let params = admitted.params();
-                let boundary_evidence =
-                    crate::chat_ops::fa::BoundaryEvidencePolicy::for_debug(dumper.is_enabled());
-                return run_audio_file_once(
-                    job,
-                    sink.as_ref(),
-                    file,
-                    &lifecycle,
-                    reporting,
-                    move || route.run(params, boundary_evidence),
-                    |result| async {
-                        finalize_fa_output(&destination, result, admitted.primary_language()).await
-                    },
-                )
-                .await;
-            }
-            AlignRoute::NeedsAudio(alignment) => alignment,
-        };
+    let AlignAudioStart {
+        admitted,
+        alignment,
+        recording,
+    } = match prepared {
+        AlignPrepared::Refused(refusal) => return refusal.fail(&lifecycle).await,
+        AlignPrepared::WithoutRecording { admitted, route } => {
+            let params = admitted.params();
+            let boundary_evidence =
+                crate::chat_ops::fa::BoundaryEvidencePolicy::for_debug(dumper.is_enabled());
+            return run_audio_file_once(
+                job,
+                sink.as_ref(),
+                file,
+                &lifecycle,
+                reporting,
+                move || (*route).run(params, boundary_evidence),
+                |result| async {
+                    finalize_fa_output(&destination, result, admitted.primary_language()).await
+                },
+            )
+            .await;
+        }
+        AlignPrepared::NeedsAudio(start) => *start,
+    };
+    let mut alignment = alignment;
+    let file_lang: LanguageCode3 = admitted.primary_language().clone();
 
     // The worker this file's requests reach is keyed by its language, and the
     // FA engine that worker reports is the namespace its cache rows are read
@@ -904,38 +1194,10 @@ async fn process_one_fa_file(
         }
     }
 
-    lifecycle.stage(FileStage::ResolvingAudio).await;
-    let media = match ResolvedMedia::resolve(
-        job,
-        &host,
-        filename,
-        read_path.as_path(),
-        alignment.document(),
-        media_dir,
-    )
-    .await
-    {
-        Ok(media) => media,
-        Err(unavailable) => {
-            return lifecycle
-                .fail(&unavailable.to_string(), FailureCategory::Validation)
-                .await
-                .into();
-        }
+    let AlignRecording { media, timing } = match recording {
+        Ok(recording) => recording,
+        Err(refusal) => return refusal.into_file_refusal().fail(&lifecycle).await,
     };
-    // A required cache cannot be met for a recording whose identity cannot
-    // be read; say so, rather than report every request's evidence missing.
-    if let (RecordingIdentityView::Unidentified(why), crate::params::CachePolicy::RequireCache) =
-        (media.identity.view(), fa_params.cache_policy)
-    {
-        return lifecycle
-            .fail(
-                &format!("The cache is required, but this recording has no cache identity: {why}"),
-                FailureCategory::Validation,
-            )
-            .await
-            .into();
-    }
     // The FA services exist only once the recording's identity is known: the
     // cache they open is the one that identity permits.
     let services = engine.services(
@@ -947,84 +1209,74 @@ async fn process_one_fa_file(
     // UTR pre-pass: if untimed utterances exist and a UTR engine is configured,
     // run ASR to recover utterance-level timing before FA grouping. The model
     // and the anchors the pass observes on it travel together from here.
-    let model = {
-        let (timed, untimed) = crate::chat_ops::fa::count_utterance_timing(alignment.document());
+    let model = match timing {
+        AlignTiming::AllTimed { timed } => {
+            info!(filename, timed, "All utterances timed, skipping UTR");
+            alignment.without_initial_recovery()
+        }
+        AlignTiming::Recover {
+            engine: utr_engine, ..
+        } => {
+            let utr_engine = &utr_engine;
+            lifecycle.stage(FileStage::RecoveringUtteranceTiming).await;
 
-        match plan_align_utr_stage(untimed, &file_lang, utr_engine) {
-            Ok(AlignUtrDecision::SkipAllTimed) => {
-                info!(filename, timed, "All utterances timed, skipping UTR");
-                alignment.without_initial_recovery()
-            }
-            Ok(AlignUtrDecision::Run(utr_engine)) => {
-                lifecycle.stage(FileStage::RecoveringUtteranceTiming).await;
+            // Observed: the pre-pass runs before the audio-file shell, so
+            // it installs its own observer, and the file shows "waiting
+            // for a worker" while one of its checkouts waits.
+            let (utr_progress, utr_waits, utr_forwarder) =
+                spawn_observed_progress_forwarder(sink.clone(), filename.to_string());
 
-                // Observed: the pre-pass runs before the audio-file shell, so
-                // it installs its own observer, and the file shows "waiting
-                // for a worker" while one of its checkouts waits.
-                let (utr_progress, utr_waits, utr_forwarder) =
-                    spawn_observed_progress_forwarder(sink.clone(), filename.to_string());
-
-                let recovered = alignment.recover_initial(utr_engine, async |file| {
-                    run_utr_pass(
-                        file,
-                        UtrPassContext {
-                            pass: crate::api::UtrPass::Initial,
-                            recognition: UtrRecognition {
-                                recognizer: UtrRecognizer::new(
-                                    utr_engine,
-                                    media.original_recording(),
-                                ),
-                                lang: &file_lang,
-                                services: services.utr(),
-                                audio: media.context(),
-                                cache_policy: utr_cache_policy,
-                                filename,
-                                dumper,
-                            },
-                            aggregation_target: Some(admitted.params().aggregation_target()),
-                            strategy: &context.utr_strategy,
+            let recovered = alignment.recover_initial(utr_engine, async |file| {
+                run_utr_pass(
+                    file,
+                    UtrPassContext {
+                        pass: crate::api::UtrPass::Initial,
+                        recognition: UtrRecognition {
+                            recognizer: UtrRecognizer::new(utr_engine, media.original_recording()),
+                            lang: &file_lang,
+                            services: services.utr(),
+                            audio: media.context(),
+                            cache_policy: utr_cache_policy,
+                            filename,
+                            dumper,
                         },
-                        Some(&utr_progress),
-                    )
-                    .await
-                });
-                let recovered =
-                    crate::worker::pool::checkout_wait::observing_pool_waits(utr_waits, recovered)
-                        .await;
-                // Every update the pre-pass sent is published before the next
-                // stage.
-                drop(utr_progress);
-                utr_forwarder.finished().await;
-                match recovered {
-                    Ok(model) => model,
-                    Err(UtrRecoveryStop::Cancelled) => {
-                        return lifecycle
-                            .fail("Timing recovery cancelled", FailureCategory::Cancelled)
-                            .await
-                            .into();
-                    }
-                    Err(UtrRecoveryStop::Failed(failure)) => {
-                        return lifecycle
-                            .fail(&failure.to_string(), FailureCategory::System)
-                            .await
-                            .into();
-                    }
+                        aggregation_target: Some(admitted.params().aggregation_target()),
+                        strategy: &utr_strategy,
+                    },
+                    Some(&utr_progress),
+                )
+                .await
+            });
+            let recovered =
+                crate::worker::pool::checkout_wait::observing_pool_waits(utr_waits, recovered)
+                    .await;
+            // Every update the pre-pass sent is published before the next
+            // stage.
+            drop(utr_progress);
+            utr_forwarder.finished().await;
+            match recovered {
+                Ok(model) => model,
+                Err(UtrRecoveryStop::Cancelled) => {
+                    return lifecycle
+                        .fail("Timing recovery cancelled", FailureCategory::Cancelled)
+                        .await
+                        .into();
+                }
+                Err(UtrRecoveryStop::Failed(failure)) => {
+                    return lifecycle
+                        .fail(&failure.to_string(), FailureCategory::System)
+                        .await
+                        .into();
                 }
             }
-            Ok(AlignUtrDecision::ProceedWithoutUtr) => {
-                warn!(
-                    filename,
-                    untimed,
-                    "Untimed utterances detected but no UTR engine configured, using interpolation"
-                );
-                alignment.without_initial_recovery()
-            }
-            Err(error) => {
-                return lifecycle
-                    .fail(&error.to_string(), FailureCategory::Validation)
-                    .await
-                    .into();
-            }
+        }
+        AlignTiming::WithoutEngine { untimed } => {
+            warn!(
+                filename,
+                untimed,
+                "Untimed utterances detected but no UTR engine configured, using interpolation"
+            );
+            alignment.without_initial_recovery()
         }
     };
 
@@ -1035,7 +1287,7 @@ async fn process_one_fa_file(
         utr_cache_policy,
         media,
         model,
-        utr_strategy: context.utr_strategy.clone(),
+        utr_strategy,
     };
 
     run_audio_file_task(job, sink.clone(), file, &lifecycle, reporting, task).await

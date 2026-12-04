@@ -75,6 +75,9 @@ pub trait RunnerEventSink: Send + Sync {
     /// The run has its memory and starts processing: the job is running.
     async fn mark_job_running(&self);
     async fn record_job_worker_count(&self, worker_count: usize);
+    /// What the run will send to paid services: progress while the
+    /// pre-pass counts, then the counted notes, before any file's work.
+    async fn record_paid_work(&self, notice: crate::api::PaidWorkNotice);
     async fn requeue_job_after_memory_gate(
         &self,
         retry_at: MachineTime,

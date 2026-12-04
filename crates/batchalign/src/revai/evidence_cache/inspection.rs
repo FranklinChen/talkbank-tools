@@ -229,11 +229,33 @@ async fn inspect_utr_response(
             "floating UTR model plan cannot admit a cache row".into(),
         ));
     };
-    let key =
-        identity.keys(|audio| crate::chat_ops::fa::utr_asr_cache_key(audio, engine, language));
+    let key = identity.utr_whole_key(engine, language);
+    let (found_under, evidence) = peek_utr_response(connection, &key, &namespace).await?;
+    Ok(UtrCacheInspection {
+        cache_key: key.current().to_string(),
+        found_under,
+        namespace: namespace.namespace().to_owned(),
+        audio_identity: identity.recording_id().to_string(),
+        evidence,
+        recording_bytes_revalidated: false,
+    })
+}
+
+/// What a run's read of one UTR response would find, read only: the row
+/// under the current key, then, only when it has none, the same request
+/// under the recording's earlier identity, as the run reads them. Takes no
+/// lease, carries no row forward and writes nothing.
+///
+/// Shared by `cache inspect-utr` and the paid-work pre-pass, so the count a
+/// job announces and the report an operator reads cannot disagree about
+/// what is stored. A row is [`InspectedEvidence::DerivedReplayable`] only
+/// if it is in `namespace` and parses as the response a run replays.
+pub(crate) async fn peek_utr_response(
+    connection: &mut SqliteConnection,
+    key: &crate::chat_ops::fa::RecordingKey,
+    namespace: &crate::cache::UtrAsrCacheNamespace,
+) -> Result<(InspectedKey, InspectedEvidence), sqlx::Error> {
     let task = crate::chat_ops::CacheTaskName::UtrAsr.as_str();
-    // The run's order: the current key, then, only when it has no row, the
-    // same request under the earlier identity.
     let current = read_row(connection, key.current(), task, namespace.namespace()).await?;
     let (found_under, row) = match (current, key.carried()) {
         (Err(InspectedEvidence::Missing), Some(carried)) => (
@@ -253,14 +275,18 @@ async fn inspect_utr_response(
             },
         },
     };
-    Ok(UtrCacheInspection {
-        cache_key: key.current().to_string(),
-        found_under,
-        namespace: namespace.namespace().to_owned(),
-        audio_identity: identity.recording_id().to_string(),
-        evidence,
-        recording_bytes_revalidated: false,
-    })
+    Ok((found_under, evidence))
+}
+
+/// Open a cache database for reading only. A missing file is an error, never
+/// a new empty database: a reader must not create the store it inspects.
+pub(crate) async fn open_read_only_cache(db: &Path) -> Result<SqliteConnection, sqlx::Error> {
+    sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(db)
+        .read_only(true)
+        .create_if_missing(false)
+        .connect()
+        .await
 }
 
 /// Inspect derived UTR evidence independently: no raw trace need exist when
@@ -280,12 +306,7 @@ pub async fn inspect_retained_utr_cache(
             "UTR inspection requires one explicit language".into(),
         ));
     };
-    let mut connection = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(db)
-        .read_only(true)
-        .create_if_missing(false)
-        .connect()
-        .await?;
+    let mut connection = open_read_only_cache(db).await?;
     let report = inspect_utr_response(&mut connection, audio, &language, engine).await?;
     connection.close().await?;
     Ok(report)
@@ -332,12 +353,7 @@ pub async fn inspect_retained_rev_cache(
     use crate::cli::error::CliError;
     let request = AdmittedRevReplayRequest::from_trace(&std::fs::read(trace)?)
         .map_err(|error| CliError::InvalidArgument(error.to_string()))?;
-    let mut connection = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(db)
-        .read_only(true)
-        .create_if_missing(false)
-        .connect()
-        .await?;
+    let mut connection = open_read_only_cache(db).await?;
     let raw = match read_row(
         &mut connection,
         &request.key,

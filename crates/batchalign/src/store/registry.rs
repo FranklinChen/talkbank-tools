@@ -551,6 +551,24 @@ impl JobRegistry {
         .unwrap_or(false)
     }
 
+    /// Record a run's paid-work notice, if the run still owns the job.
+    pub(crate) async fn record_paid_work(
+        &self,
+        run: &crate::store::RunBinding,
+        notice: crate::api::PaidWorkNotice,
+    ) -> bool {
+        let binding = run.clone();
+        self.update_job(run.job_id().clone(), move |job| {
+            let current = binding.is_current_for(job);
+            if current {
+                job.record_paid_work(notice);
+            }
+            current
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Consume a run's authority in one actor mutation. Generation admission,
     /// unfinished-file cleanup and final status have no restart interleaving.
     pub(crate) async fn complete_run(

@@ -119,6 +119,7 @@ pub mod engines;
 pub mod execution_plan;
 pub mod options;
 pub mod output_access;
+pub mod paid_work;
 pub mod params;
 pub mod request;
 pub mod response;

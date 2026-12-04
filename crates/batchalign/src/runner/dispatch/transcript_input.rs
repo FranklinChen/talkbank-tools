@@ -43,40 +43,89 @@ pub(super) struct StagedTranscript {
     pub read_path: ServerPath,
 }
 
-/// Read `file`'s staged transcript and admit it, moving `lifecycle` through
-/// its Reading and Parsing stages.
-///
-/// The source text is dropped here, once admitted; nothing after admission
-/// reads it. A failure is recorded on `lifecycle` and returned as the file's
-/// outcome.
-pub(super) async fn read_retained_transcript(
+/// Why a file stops before its work: the message its error carries and how
+/// it is classified. Built by the shared preparation steps, which the file's
+/// task and the paid-work pre-pass both run, so the task fails with exactly
+/// what the pre-pass saw.
+pub(super) struct FileRefusal {
+    message: String,
+    category: FailureCategory,
+}
+
+impl FileRefusal {
+    /// A refusal with this message and category.
+    pub(super) fn new(message: impl Into<String>, category: FailureCategory) -> Self {
+        Self {
+            message: message.into(),
+            category,
+        }
+    }
+
+    /// Fail the file's task with this refusal.
+    pub(super) async fn fail(self, lifecycle: &FileRunTracker<'_>) -> FileTaskOutcome {
+        lifecycle.fail(&self.message, self.category).await.into()
+    }
+}
+
+/// Who watches a file being prepared.
+#[derive(Clone, Copy)]
+pub(super) enum PrepareWatcher<'a> {
+    /// The file's own task, which shows each stage as it is reached.
+    Task(&'a FileRunTracker<'a>),
+    /// The paid-work pre-pass, which shows its own count instead: no file
+    /// has started, so no file's stage moves.
+    Prepass,
+}
+
+impl PrepareWatcher<'_> {
+    /// The file reached `stage`.
+    pub(super) async fn stage(self, stage: FileStage) {
+        match self {
+            Self::Task(lifecycle) => lifecycle.stage(stage).await,
+            Self::Prepass => {}
+        }
+    }
+}
+
+/// Read `file`'s staged transcript and admit it. The source text is dropped
+/// here, once admitted; nothing after admission reads it.
+pub(super) async fn read_staged_transcript(
     job: &RunnerJobSnapshot,
     file: &PendingJobFile,
-    lifecycle: &FileRunTracker<'_>,
-) -> Result<StagedTranscript, FileTaskOutcome> {
+    watcher: PrepareWatcher<'_>,
+) -> Result<StagedTranscript, FileRefusal> {
     let read_path = file.input_path(&job.filesystem.staging_dir);
-    let source = match tokio::fs::read_to_string(&read_path).await {
-        Ok(source) => source,
-        Err(error) => {
-            return Err(lifecycle
-                .fail(
-                    &format!("Failed to read input: {error}"),
-                    FailureCategory::InputMissing,
-                )
-                .await
-                .into());
-        }
-    };
-    lifecycle.stage(FileStage::Parsing).await;
+    let source = tokio::fs::read_to_string(&read_path)
+        .await
+        .map_err(|error| {
+            FileRefusal::new(
+                format!("Failed to read input: {error}"),
+                FailureCategory::InputMissing,
+            )
+        })?;
+    watcher.stage(FileStage::Parsing).await;
     match admit_retained_transcript(&source, read_path.as_path()) {
         Ok(transcript) => Ok(StagedTranscript {
             transcript,
             read_path,
         }),
-        Err(error) => Err(lifecycle
-            .fail(&error.to_string(), classify_server_error(&error))
-            .await
-            .into()),
+        Err(error) => Err(FileRefusal::new(
+            error.to_string(),
+            classify_server_error(&error),
+        )),
+    }
+}
+
+/// [`read_staged_transcript`] for a task, moving `lifecycle` through its
+/// stages; a refusal fails the file and is returned as its outcome.
+pub(super) async fn read_retained_transcript(
+    job: &RunnerJobSnapshot,
+    file: &PendingJobFile,
+    lifecycle: &FileRunTracker<'_>,
+) -> Result<StagedTranscript, FileTaskOutcome> {
+    match read_staged_transcript(job, file, PrepareWatcher::Task(lifecycle)).await {
+        Ok(staged) => Ok(staged),
+        Err(refusal) => Err(refusal.fail(lifecycle).await),
     }
 }
 

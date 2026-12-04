@@ -52,9 +52,10 @@ mod partial_partition_tests;
 #[cfg(test)]
 pub(crate) use input::read_fa_source;
 pub(crate) use input::{
-    AlignRoute, OutstandingTiming, ReadyAlignment, RealignmentRequest, read_fa_source_named,
+    ActiveAlignment, AlignRoute, FaWorkingDocument, NoRecordingRoute, OutstandingTiming,
+    ReadyAlignment, RealignmentRequest, read_fa_source_named,
 };
-use input::{CompleteWor, FaAdmission, NoRecordingRoute};
+use input::{CompleteWor, FaAdmission};
 
 use crate::cache::tasks::{FORCED_ALIGNMENT, FORCED_ALIGNMENT_RAW_EVIDENCE};
 use crate::chat_ops::CacheKey;

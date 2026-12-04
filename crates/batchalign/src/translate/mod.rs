@@ -278,6 +278,42 @@ fn apply_translate_file(
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Render what was spoken, in the writing system `lang` uses: the text a
+/// translator is sent. The one place source text is built, read by the
+/// requests and by the paid-work count alike.
+fn render_sources<'a>(
+    lang: &LanguageCode3,
+    sources: impl Iterator<Item = &'a TranslationSource> + 'a,
+) -> Result<impl Iterator<Item = TranslateBatchItem> + 'a, ServerError> {
+    // Fallible in chatter 0.3.0; stringified error (`LanguageCodeError` not
+    // re-exported upstream).
+    let src_lang_code = LanguageCode::new(lang.as_ref()).map_err(|e| {
+        ServerError::Validation(format!(
+            "translate: invalid source language code {:?}: {e}",
+            lang.as_ref()
+        ))
+    })?;
+    let script = WritingSystem::of_language(&src_lang_code);
+    Ok(sources.map(move |source| source.render(script)))
+}
+
+/// The characters a translate run sends for one admitted transcript on its
+/// route: every item it collects, rendered for the route's source language
+/// as the translator receives it, summed as they are rendered. Translation
+/// results are not saved, so every character is billed by a hosted
+/// translator.
+pub(crate) fn billed_characters(
+    chat_file: &ChatFile,
+    route: &TranslationRoute,
+) -> Result<u64, ServerError> {
+    let payloads = collect_translate_payloads(chat_file);
+    Ok(
+        render_sources(route.source(), payloads.iter().map(|(_, source)| source))?
+            .map(|item| item.text.chars().count() as u64)
+            .sum(),
+    )
+}
+
 /// Translate one batch of items, one worker request per item.
 ///
 /// Renders each [`TranslationSource`] for the source language's script (the
@@ -294,21 +330,8 @@ async fn infer_batch(
 ) -> Result<Vec<Result<AdmittedTranslation, TranslateItemFailure>>, ServerError> {
     let lang = route.source();
     let engine = route.engine();
-    // Fallible in chatter 0.3.0; stringified error (`LanguageCodeError` not
-    // re-exported upstream).
-    let src_lang_code = LanguageCode::new(lang.as_ref()).map_err(|e| {
-        ServerError::Validation(format!(
-            "translate: invalid source language code {:?}: {e}",
-            lang.as_ref()
-        ))
-    })?;
-
-    // Render what was spoken, in the writing system this language uses.
-    let script = WritingSystem::of_language(&src_lang_code);
-    let rendered: Vec<TranslateBatchItem> = items
-        .iter()
-        .map(|(_, source)| source.render(script))
-        .collect();
+    let rendered: Vec<TranslateBatchItem> =
+        render_sources(lang, items.iter().map(|(_, source)| source))?.collect();
     let punct_strings = chat_punct_chars();
     let punct_refs: Vec<&str> = punct_strings.iter().map(|s| s.as_str()).collect();
 

@@ -15,13 +15,10 @@ pub(super) async fn recognize_whole(
     recognition: UtrRecognition<'_>,
     recording: Recording,
 ) -> Result<UtrTokenConversion, crate::error::ServerError> {
-    let key = recognition.audio.identity().keys(|identity| {
-        crate::chat_ops::fa::utr_asr_cache_key(
-            identity,
-            recognition.recognizer.engine(),
-            recognition.lang,
-        )
-    });
+    let key = recognition
+        .audio
+        .identity()
+        .utr_whole_key(recognition.recognizer.engine(), recognition.lang);
     let response = match lookup_utr_asr_cache(
         recognition.services.recording_cache,
         key,

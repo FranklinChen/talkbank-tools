@@ -69,6 +69,9 @@ pub enum TuiUpdate {
     HealthSnapshot(ServerHealth),
     /// Mark the TUI as finished so the loop can exit after showing final state.
     Finished,
+    /// What the job says about paid work: counting progress, or the counted
+    /// notes.
+    PaidWork(PaidWorkPanel),
 }
 
 /// Snapshot of server health data for TUI rendering.
@@ -111,6 +114,42 @@ pub struct AppState {
     pub health: Option<ServerHealth>,
     /// Whether the worker/memory metrics rows are visible.
     pub show_metrics: bool,
+    /// The job's paid-work notice, as shown above the file groups.
+    pub paid_work: PaidWorkPanel,
+}
+
+/// What the paid-work panel shows.
+pub enum PaidWorkPanel {
+    /// The job has said nothing of paid work (a free job, or not yet).
+    Nothing,
+    /// The server is counting.
+    Counting(crate::api::CountingProgress),
+    /// The counted notes, one line per paid stage.
+    Counted(crate::api::PaidStageNotes),
+}
+
+impl PaidWorkPanel {
+    /// How many lines the panel draws.
+    pub fn line_count(&self) -> usize {
+        match self {
+            Self::Nothing => 0,
+            Self::Counting(_) => 1,
+            Self::Counted(notes) => notes.iter().count(),
+        }
+    }
+
+    /// The lines the panel draws, rendered from the held notice as each
+    /// frame asks: nothing is copied to hold them.
+    pub fn lines(&self) -> impl Iterator<Item = String> + '_ {
+        let (counting, counted) = match self {
+            Self::Nothing => (None, None),
+            Self::Counting(progress) => (Some(progress.to_string()), None),
+            Self::Counted(notes) => (None, Some(notes.iter())),
+        };
+        counting
+            .into_iter()
+            .chain(counted.into_iter().flatten().map(ToString::to_string))
+    }
 }
 
 /// Job-level progress summary shown in the header.
@@ -284,6 +323,7 @@ impl AppState {
             },
             health: None,
             show_metrics: true,
+            paid_work: PaidWorkPanel::Nothing,
         }
     }
 
@@ -406,6 +446,9 @@ impl AppState {
             }
             TuiUpdate::Finished => {
                 self.progress.finished = true;
+            }
+            TuiUpdate::PaidWork(panel) => {
+                self.paid_work = panel;
             }
             TuiUpdate::CancelledReceipt(receipt) => {
                 self.progress.cancelled_receipt = Some(receipt);

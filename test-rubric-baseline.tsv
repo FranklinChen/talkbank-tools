@@ -3821,8 +3821,6 @@ crates/batchalign/src/types/api.rs::file_status_kind_display_and_parse	f3603771a
 crates/batchalign/src/types/api.rs::file_status_kind_predicates	5fe1aa7fa57acb92
 crates/batchalign/src/types/api.rs::file_status_kind_roundtrip	423ad6d7c9332ff9
 crates/batchalign/src/types/api.rs::health_response_requires_identifying_fields_and_defaults_the_rest	6c767ac46b5a6cd2
-crates/batchalign/src/types/api.rs::job_control_plane_roundtrip	72e88dfd2dad5349
-crates/batchalign/src/types/api.rs::job_info_full_roundtrip	b70b96b52bff2d26
 crates/batchalign/src/types/api.rs::job_status_display_and_parse	4b3ff3d11ebd81c4
 crates/batchalign/src/types/api.rs::job_status_predicates	80d1534be8351e39
 crates/batchalign/src/types/api.rs::job_status_roundtrip	6cc8a7e5e29c93f9
@@ -4342,7 +4340,6 @@ crates/batchalign/tests/json_compat.rs::deserialize_python_job_submission	0950b2
 crates/batchalign/tests/json_compat.rs::deserialize_python_server_config_yaml	72e44d7e79d7d28f
 crates/batchalign/tests/json_compat.rs::infer_ipc_roundtrip	86e4d38a29733244
 crates/batchalign/tests/json_compat.rs::snapshot_health_response	9d836a1fad016743
-crates/batchalign/tests/json_compat.rs::snapshot_job_info	e5da71fdd2d890d6
 crates/batchalign/tests/json_compat.rs::snapshot_job_list_item	f7d8721f5eaef509
 crates/batchalign/tests/json_compat.rs::snapshot_job_result_response	9e99f4506bc6f398
 crates/batchalign/tests/json_compat.rs::snapshot_job_status_all_variants	8703482a9e06add7

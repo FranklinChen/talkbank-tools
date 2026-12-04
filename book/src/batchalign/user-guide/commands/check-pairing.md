@@ -73,6 +73,14 @@ can still fail for their own reasons (an invalid transcript, a missing
 recording). A cache-only run assesses only the files it has, so run the full
 check before trusting verdicts.
 
+With a paid engine, the server counts first and prints one note before the
+first file starts, then continues without asking: how many recordings will
+be sent and their hours of audio, and how many are already recognized and
+cost nothing. For Tencent the count is exact (each recording's saved
+recognition is looked up, read only); for Rev.AI it says "up to", because
+stored Rev.AI transcripts are not looked up. The default `whisper` engine
+prints nothing. See [Paid-Work Notice](../../developer/paid-work-notice.md).
+
 Each file is recognized in the language its `@Languages:` header declares
 first; there is no `--lang`. Cantonese is compared in Han characters, so the
 transcript's word breaks do not matter. Space-delimited languages are compared

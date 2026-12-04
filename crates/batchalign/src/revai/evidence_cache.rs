@@ -18,7 +18,10 @@ use super::types::{RevTranscriptEvidence, RevTranscriptFidelity};
 
 mod inspection;
 use inspection::AdmittedRevReplayRequest;
-pub(crate) use inspection::{inspect_retained_rev_cache, inspect_retained_utr_cache};
+pub(crate) use inspection::{
+    InspectedEvidence, inspect_retained_rev_cache, inspect_retained_utr_cache,
+    open_read_only_cache, peek_utr_response,
+};
 
 const REV_ASR_EVIDENCE_STORAGE_SCHEMA_VERSION: u32 = 3;
 const REV_ASR_REQUEST_IDENTITY_REVISION: u32 = 2;
@@ -1602,6 +1605,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CacheBackend for RecordingBackend {
+        fn stored_rows(&self) -> crate::cache::StoredRows {
+            crate::cache::StoredRows::NotStored
+        }
         async fn get(
             &self,
             key: &str,

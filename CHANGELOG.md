@@ -5,6 +5,19 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- Before a job sends work to a paid hosted service, the progress display now
+  prints one note per paid service: what it is, how many recordings and
+  hours of audio (characters for `translate`) will be sent, and how many are
+  already saved and cost nothing. The run then continues without asking. For
+  `align` and `check-pairing` with Tencent the count is exact; with Rev.AI it
+  says "up to", since stored Rev.AI transcripts are not looked up. For
+  `transcribe`, `benchmark` and `diarize` with Rev.AI or pyannoteAI it says
+  saved results were not checked; Tencent and Aliyun recognition and all
+  translation are billed in full, since their results are not saved. A job
+  that runs only local engines prints nothing. Nothing else about output,
+  options or exit codes changes. A paid `align` or `check-pairing` job now
+  reads each transcript and converts and hashes each recording once, in the
+  count, instead of again in the file's task.
 - `check-pairing` now recognizes recordings with local Whisper unless
   `--utr-engine` names another engine. It used to default to Rev.AI, as
   `align` does, so a check could bill for recordings it then told you not

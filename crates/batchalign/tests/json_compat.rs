@@ -130,6 +130,15 @@ fn snapshot_job_status_all_variants() {
     insta::assert_json_snapshot!("job_status_all_variants", statuses);
 }
 
+/// Guards: the JSON a job's status is sent as, the shape the dashboard's
+/// generated decoders and older CLIs read, including a counted paid-work
+/// notice (state, stage kind, service, billing method and counts).
+/// Kind: wire
+/// Not a type: field names, tags and their nesting are what serde writes,
+/// which the Rust types do not fix; the snapshot is the record a reader on
+/// the other side of the wire is built against.
+/// State: one in-memory `JobInfo` built by the test and its stored snapshot.
+/// Concurrency: none; one synchronous serialization.
 #[test]
 fn snapshot_job_info() {
     let info = JobInfo {
@@ -149,6 +158,33 @@ fn snapshot_job_info() {
         completed_files: 3,
         current_file: Some("04DM.cha".into()),
         error: None,
+        paid_work: Some(PaidWorkNotice::Counted {
+            stages: PaidStageNotes::new(
+                PaidStageNote::Audio {
+                    service: AudioService::RevAi,
+                    recordings: RecordingsNote {
+                        billing: RecordingBilling::Checked {
+                            whole: 3,
+                            in_part: 1,
+                            saved: 2,
+                            sent_audio: AudioLength {
+                                measured_ms: DurationMs(5_400_000),
+                                unmeasured: 1,
+                            },
+                        },
+                        unavailable: 1,
+                    },
+                },
+                [PaidStageNote::Text {
+                    service: TranslationService::Google,
+                    text: TextNote {
+                        files: 4,
+                        characters: 12_345,
+                        unreadable: 0,
+                    },
+                }],
+            ),
+        }),
         file_statuses: vec![
             FileStatusEntry {
                 filename: "01DM.cha".into(),

@@ -55,6 +55,11 @@ impl TieredCacheBackend {
 
 #[async_trait::async_trait]
 impl CacheBackend for TieredCacheBackend {
+    /// The cold backend is authoritative: every write reaches it first.
+    fn stored_rows(&self) -> super::backend::StoredRows {
+        self.cold.stored_rows()
+    }
+
     async fn get(
         &self,
         key: &str,

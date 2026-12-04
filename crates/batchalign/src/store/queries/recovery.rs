@@ -518,6 +518,7 @@ impl JobStore {
                             file_statuses,
                             results,
                             error: job_error,
+                            paid_work: None,
                         },
                         schedule: JobScheduleState {
                             submitted_at: row.submitted_at,

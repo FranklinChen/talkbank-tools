@@ -35,15 +35,26 @@ pub struct TranslateSubmission<'a> {
     cancellation: Cancellation<'a>,
 }
 
+/// Admit one translate input and decide its route: the one admission a
+/// translate run makes, read by the paid-work count as well, so the count
+/// sends exactly what the run sends.
+pub(crate) fn admit_translation<'a>(
+    file: &'a TextBatchFileInput,
+    options: &crate::options::TranslateOptions,
+) -> Result<(AdmittedTextSource<'a>, TranslationRoute), crate::error::ServerError> {
+    let input = AdmittedTextSource::admit(&crate::chat_parser(), file)?;
+    let language = crate::pipeline::morphosyntax::resolve_per_file_lang(input.document())?;
+    let route = TranslationRoute::for_file(language, options);
+    Ok((input, route))
+}
+
 impl<'a> TranslateSubmission<'a> {
     fn admit(
         file: &'a TextBatchFileInput,
         options: &crate::options::TranslateOptions,
         cancellation: Cancellation<'a>,
     ) -> Result<Self, crate::error::ServerError> {
-        let input = AdmittedTextSource::admit(&crate::chat_parser(), file)?;
-        let language = crate::pipeline::morphosyntax::resolve_per_file_lang(input.document())?;
-        let route = TranslationRoute::for_file(language, options);
+        let (input, route) = admit_translation(file, options)?;
         Ok(Self {
             input,
             route,

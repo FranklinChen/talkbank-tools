@@ -7,6 +7,7 @@ pub use preparation::{
     CorefSubmission, CoreferenceText, MorphotagSource, MorphotagSubmission, PreparedTextFile,
     PreparedTextJob, SegmentationText, TranslateSubmission, TranslationText, UtsegSubmission,
 };
+pub(crate) use preparation::{PreparationMode, admit_translation};
 
 #[cfg(test)]
 struct OnceReply<T>(std::sync::Mutex<Option<T>>);

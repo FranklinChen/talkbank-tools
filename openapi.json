@@ -5,6 +5,98 @@
         "description": "Canonical BLAKE3 identity, admitted from a digest or checked hexadecimal text.",
         "type": "string"
       },
+      "AudioLength": {
+        "description": "A total length of audio: what was measured, and how many recordings could\nnot be measured (so the total is a lower bound when that is not zero).",
+        "properties": {
+          "measured_ms": {
+            "description": "Audio across the measured recordings.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unmeasured": {
+            "description": "Recordings whose length could not be measured.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "measured_ms",
+          "unmeasured"
+        ],
+        "type": "object"
+      },
+      "AudioService": {
+        "description": "A hosted service that receives audio and bills for it.",
+        "oneOf": [
+          {
+            "description": "Rev.AI speech recognition (transcription and timing recovery alike).",
+            "properties": {
+              "name": {
+                "enum": [
+                  "rev_ai"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Tencent recording recognition, billed from the resource pack of the\nengine the account chose.",
+            "properties": {
+              "name": {
+                "enum": [
+                  "tencent"
+                ],
+                "type": "string"
+              },
+              "pack": {
+                "$ref": "#/components/schemas/TencentPack",
+                "description": "The account's engine, which names the pack."
+              }
+            },
+            "required": [
+              "pack",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Aliyun speech recognition.",
+            "properties": {
+              "name": {
+                "enum": [
+                  "aliyun"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "pyannoteAI speaker diarization.",
+            "properties": {
+              "name": {
+                "enum": [
+                  "pyannote_ai"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "BinaryResultDescriptor": {
         "additionalProperties": false,
         "description": "Nonempty artifact identity sent instead of binary bytes in a JSON response.",
@@ -191,6 +283,28 @@
       "CorrelationId": {
         "description": "Correlation ID for tracing a job across log entries (non-empty).\n\nUsually the same as `JobId` but may differ for retried or cloned jobs.",
         "type": "string"
+      },
+      "CountingProgress": {
+        "description": "How far the pre-pass has got: `examined` of `files`. Its `Display` is\nthe one progress wording, read by the line display and the TUI alike.",
+        "properties": {
+          "examined": {
+            "description": "Files examined so far.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "files": {
+            "description": "Pending files the pre-pass will examine. Wide enough for any list\nheld in memory, so it is converted from a length without a fallback.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "examined",
+          "files"
+        ],
+        "type": "object"
       },
       "DecodedAudioShortfallV2": {
         "description": "Wire representation of an admitted empty decoder observation. It grants no\naudio or inference capability and never claims the source was past EOF.",
@@ -1558,6 +1672,17 @@
           "options": {
             "description": "Typed submitted command options captured at job creation time.\n\nThe dashboard uses this to show the original argument/config payload for\ndebugging and operator review without reconstructing a lossy CLI string."
           },
+          "paid_work": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PaidWorkNotice",
+                "description": "What the job will send to paid services (Rev.AI, Tencent, Aliyun,\npyannoteAI, Google): counting progress, then one note per paid stage,\nwritten before the first file's work starts. Absent for a job whose\nengines are all local, and before a paid job's count starts."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "source_dir": {
             "description": "Client's original input directory path, used for display in the\ndashboard and CLI output.  May be empty for content-mode submissions.",
             "type": "string"
@@ -2605,6 +2730,116 @@
           }
         ]
       },
+      "PaidStageNote": {
+        "description": "One paid stage: the service, and what it will be sent.\n\nAudio services take recordings and translation services take text, so the\ntwo are separate variants and a translation service cannot be paired with\na recording count, nor the reverse.",
+        "oneOf": [
+          {
+            "description": "Recordings sent for recognition, timing recovery or speaker\nseparation.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "audio"
+                ],
+                "type": "string"
+              },
+              "recordings": {
+                "$ref": "#/components/schemas/RecordingsNote",
+                "description": "How many recordings, how much audio, and how that was decided."
+              },
+              "service": {
+                "$ref": "#/components/schemas/AudioService",
+                "description": "The service that receives the audio."
+              }
+            },
+            "required": [
+              "service",
+              "recordings",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Utterance text sent for translation.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "text"
+                ],
+                "type": "string"
+              },
+              "service": {
+                "$ref": "#/components/schemas/TranslationService",
+                "description": "The service that receives the text."
+              },
+              "text": {
+                "$ref": "#/components/schemas/TextNote",
+                "description": "How much text."
+              }
+            },
+            "required": [
+              "service",
+              "text",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "PaidStageNotes": {
+        "description": "The notes of a counted job: at least one, since a job with no paid stage\ncarries no notice at all.",
+        "items": {
+          "$ref": "#/components/schemas/PaidStageNote"
+        },
+        "type": "array"
+      },
+      "PaidWorkNotice": {
+        "description": "The paid-work notice of one job.",
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CountingProgress",
+                "description": "The server is examining the pending files. Shown as progress, so a\nlong pre-pass is not silent."
+              },
+              {
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "counting"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "state"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "The server is examining the pending files. Shown as progress, so a\nlong pre-pass is not silent."
+          },
+          {
+            "description": "Every pending file was examined. One note per paid stage.",
+            "properties": {
+              "stages": {
+                "$ref": "#/components/schemas/PaidStageNotes",
+                "description": "The stages, never empty."
+              },
+              "state": {
+                "enum": [
+                  "counted"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "stages",
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "PrimaryMorphologyDeclineCause": {
         "description": "Why an utterance's primary morphology was declined.",
         "enum": [
@@ -2670,6 +2905,209 @@
           "command",
           "fields",
           "timestamp"
+        ],
+        "type": "object"
+      },
+      "RecordingBilling": {
+        "description": "How a stage's sendable recordings will be billed, and how that was\nestablished. Each variant carries exactly the counts its method can know.",
+        "oneOf": [
+          {
+            "description": "Each recording's saved result was looked up, read only, as the run\nwill look it up.\n\nThe recordings sent are `whole + in_part`, held as the two parts so\n\"more sent in part than sent\" cannot be written.",
+            "properties": {
+              "in_part": {
+                "description": "Recordings that will send only their untimed stretches.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "method": {
+                "enum": [
+                  "checked"
+                ],
+                "type": "string"
+              },
+              "saved": {
+                "description": "Recordings whose result is already saved: they cost nothing.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sent_audio": {
+                "$ref": "#/components/schemas/AudioLength",
+                "description": "The audio that will be sent: the whole recording, or only its\nunsaved untimed stretches for a recording recovered in windows."
+              },
+              "whole": {
+                "description": "Recordings that will be sent whole.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "whole",
+              "in_part",
+              "saved",
+              "sent_audio",
+              "method"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Rev.AI timing recovery: each recording's saved timing result was\nlooked up, but Rev.AI's stored transcripts, which can also spare a\nrequest, were not. `saved` cost nothing; up to `up_to` are sent.",
+            "properties": {
+              "audio": {
+                "$ref": "#/components/schemas/AudioLength",
+                "description": "The length of the recordings that may be sent."
+              },
+              "method": {
+                "enum": [
+                  "timing_rows_checked"
+                ],
+                "type": "string"
+              },
+              "saved": {
+                "description": "Recordings whose timing result is already saved.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "up_to": {
+                "description": "Recordings that may be sent.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "up_to",
+              "saved",
+              "audio",
+              "method"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The service has saved results, but this build does not look them up\nbefore the run: up to `recordings` are sent, and some may be saved.",
+            "properties": {
+              "audio": {
+                "$ref": "#/components/schemas/AudioLength",
+                "description": "Their length."
+              },
+              "method": {
+                "enum": [
+                  "saved_not_checked"
+                ],
+                "type": "string"
+              },
+              "recordings": {
+                "description": "Recordings that may be sent.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "recordings",
+              "audio",
+              "method"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The service's results are not saved: every recording is sent.",
+            "properties": {
+              "audio": {
+                "$ref": "#/components/schemas/AudioLength",
+                "description": "Their length."
+              },
+              "method": {
+                "enum": [
+                  "uncached"
+                ],
+                "type": "string"
+              },
+              "recordings": {
+                "description": "Recordings that will be sent.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "recordings",
+              "audio",
+              "method"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The run bypasses saved results: every recording is sent again.",
+            "properties": {
+              "audio": {
+                "$ref": "#/components/schemas/AudioLength",
+                "description": "Their length."
+              },
+              "method": {
+                "enum": [
+                  "cache_bypassed"
+                ],
+                "type": "string"
+              },
+              "recordings": {
+                "description": "Recordings that will be sent.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "recordings",
+              "audio",
+              "method"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The run replays saved results only (`--require-media-cache-tasks`):\na recording with no saved result fails instead of being sent, so\nnothing is billed.",
+            "properties": {
+              "method": {
+                "enum": [
+                  "replay_only"
+                ],
+                "type": "string"
+              },
+              "recordings": {
+                "description": "Recordings the stage reaches.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "recordings",
+              "method"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RecordingsNote": {
+        "description": "The recordings one audio stage reaches.",
+        "properties": {
+          "billing": {
+            "$ref": "#/components/schemas/RecordingBilling",
+            "description": "How the recordings that can be sent will be billed."
+          },
+          "unavailable": {
+            "description": "Recordings the stage would reach but cannot send: not found, not\nconvertible, or of unmeasurable length where the stage needs the\nlength. Their files fail before any request is made.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "billing",
+          "unavailable"
         ],
         "type": "object"
       },
@@ -3659,6 +4097,84 @@
           "used_mb"
         ],
         "type": "object"
+      },
+      "TencentPack": {
+        "description": "Which Tencent resource pack a recognition request draws on.",
+        "oneOf": [
+          {
+            "description": "The engine the account chose, whose tier is the pack billed.",
+            "properties": {
+              "engine": {
+                "description": "The `EngineModelType`, as Tencent's console names it.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "engine"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "engine",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The server's account names no usable engine, so every Tencent request\nof the job is refused before it is sent.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TextNote": {
+        "description": "The text one translation stage sends. No translation service's results\nare saved, so every character is billed.",
+        "properties": {
+          "characters": {
+            "description": "Characters of utterance text sent, as rendered for the engine.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "files": {
+            "description": "Files with text to translate.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unreadable": {
+            "description": "Files that could not be read or parsed: they fail before any request.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "files",
+          "characters",
+          "unreadable"
+        ],
+        "type": "object"
+      },
+      "TranslationService": {
+        "description": "A hosted service that receives text and bills for it.",
+        "enum": [
+          "google",
+          "tencent",
+          "aliyun"
+        ],
+        "type": "string"
       },
       "TrimmedWordTimingTrace": {
         "description": "Wire form of `chat_ops::fa::orchestrate::TrimmedWordTiming`: a word a\nclamp cut to a shorter positive extent, with the extent it had and the\nextent it kept (schema 10). The word still carries `start_ms..end_ms` in\nthe written file; the record exists so a reader can see what was cut\nwithout diffing two files.",

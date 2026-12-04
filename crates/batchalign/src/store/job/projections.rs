@@ -217,6 +217,7 @@ impl Job {
             completed_files: self.execution.completed_files(),
             current_file: None,
             error: self.execution.error.clone(),
+            paid_work: self.execution.paid_work.clone(),
             file_statuses,
             submitted_at: self.schedule.submitted_at,
             submitted_by: self.submitted_by(),

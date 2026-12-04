@@ -44,6 +44,25 @@ per-file results when deciding whether to restart unfinished work.
 
 ---
 
+## What a paid engine will cost
+
+When recognition or speaker diarization uses a hosted service (Rev.AI,
+Tencent, Aliyun, or pyannoteAI with `--diarization enabled`), the server
+counts the recordings and their hours of audio before the first file starts,
+and the progress display prints one note per paid service. The run then
+continues without asking.
+
+- Tencent and Aliyun recognition results are not saved, so the note says
+  every recording is billed.
+- Rev.AI and pyannoteAI results are saved and reused, but this count does
+  not look them up, so the note says "up to" and that saved results were
+  not checked.
+- A recording that cannot be found is listed separately; a length that
+  cannot be measured is named rather than counted as zero.
+- Local engines (Whisper, local Pyannote) print nothing.
+
+How the count is made: [Paid-Work Notice](../../developer/paid-work-notice.md).
+
 ## Quick start
 
 ```bash

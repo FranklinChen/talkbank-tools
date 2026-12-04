@@ -169,6 +169,10 @@ impl RunnerEventSink for StoreRunnerEventSink {
             .await;
     }
 
+    async fn record_paid_work(&self, notice: crate::api::PaidWorkNotice) {
+        self.store.record_paid_work(&self.run, notice).await;
+    }
+
     async fn requeue_job_after_memory_gate(
         &self,
         retry_at: MachineTime,

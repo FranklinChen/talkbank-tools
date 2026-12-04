@@ -73,6 +73,7 @@ fn morphotag_job_fixture(inputs: crate::store::JobInputs) -> Job {
             file_statuses,
             results: Vec::new(),
             error: None,
+            paid_work: None,
         },
         schedule: JobScheduleState {
             submitted_at: crate::unix_time(1_000_000.0),

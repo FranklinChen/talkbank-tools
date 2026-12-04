@@ -193,6 +193,10 @@ impl RunnerEventSink for RecordingSink {
 
     async fn record_job_worker_count(&self, _worker_count: usize) {}
 
+    // The paid-work notice is a job-level display for the CLI; the tests
+    // using this sink observe per-file events only.
+    async fn record_paid_work(&self, _notice: crate::api::PaidWorkNotice) {}
+
     async fn requeue_job_after_memory_gate(
         &self,
         _retry_at: MachineTime,

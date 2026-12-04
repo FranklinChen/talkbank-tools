@@ -102,6 +102,12 @@ pub struct JobExecutionState {
     pub results: Vec<FileResultEntry>,
     /// Job-level error message for terminal failures.
     pub error: Option<String>,
+    /// What this run will send to paid services, once its pre-pass has
+    /// started counting; `None` for a job whose engines are all local, and
+    /// before the pre-pass of a paid job starts. Kept in memory only: a run
+    /// that resumes after a restart counts again, because what is already
+    /// saved may have changed.
+    pub paid_work: Option<crate::api::PaidWorkNotice>,
 }
 
 impl JobExecutionState {

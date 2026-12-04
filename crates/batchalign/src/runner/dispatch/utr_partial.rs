@@ -60,43 +60,41 @@ pub(super) enum RecognizedWindow<'a> {
 }
 
 impl<'a> PendingWindow<'a> {
+    /// Start on the first window of a plan that has one: a plan with no
+    /// window never reaches here (it is
+    /// [`UntimedWindowPlan::WholeRecording`](super::UntimedWindowPlan)).
     pub(super) fn start(
-        windows: Vec<FaWindow>,
+        first: FaWindow,
+        rest: Vec<FaWindow>,
         context: UtrPassContext<'a>,
         backend: crate::transcribe::NonRevAsrBackend,
-    ) -> Result<Self, UtrFullRoute> {
-        let planned = windows.iter().copied().map(UtrWindowBounds::from).collect();
-        let mut remaining = windows.into_iter();
-        let first = remaining.next();
-        let attempt = Attempt {
-            planned,
-            remaining,
-            completed: None,
-        };
-        match first {
-            Some(window) => Ok(Self {
-                attempt,
-                window,
-                context,
-                backend,
-            }),
-            None => Err(attempt.abandon(PartialExecutionStop::NoWindows)),
+    ) -> Self {
+        let planned = std::iter::once(first)
+            .chain(rest.iter().copied())
+            .map(UtrWindowBounds::from)
+            .collect();
+        Self {
+            attempt: Attempt {
+                planned,
+                remaining: rest.into_iter(),
+                completed: None,
+            },
+            window: first,
+            context,
+            backend,
         }
     }
 
     pub(super) async fn run(self) -> Result<WindowResult<'a>, crate::error::ServerError> {
         let context = self.context;
         let window = self.window;
+        // The window's edges, for the log lines below.
         let (start_ms, end_ms) = (window.audio_start().get(), window.end().get());
-        let key = context.recognition.audio.identity().keys(|identity| {
-            crate::chat_ops::fa::utr_asr_segment_cache_key(
-                identity,
-                context.recognition.recognizer.engine(),
-                start_ms,
-                end_ms,
-                context.recognition.lang,
-            )
-        });
+        let key = context.recognition.audio.identity().utr_window_key(
+            context.recognition.recognizer.engine(),
+            &window,
+            context.recognition.lang,
+        );
         let cached = lookup_utr_asr_cache(
             context.recognition.services.recording_cache,
             key,

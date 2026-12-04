@@ -2111,6 +2111,12 @@ pub struct JobInfo {
     /// timeout).  Distinct from per-file errors in `file_statuses`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What the job will send to paid services (Rev.AI, Tencent, Aliyun,
+    /// pyannoteAI, Google): counting progress, then one note per paid stage,
+    /// written before the first file's work starts. Absent for a job whose
+    /// engines are all local, and before a paid job's count starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_work: Option<crate::api::PaidWorkNotice>,
     /// Per-file processing status, one entry per submitted file.
     #[serde(default)]
     pub file_statuses: Vec<FileStatusEntry>,

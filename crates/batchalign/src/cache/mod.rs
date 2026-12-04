@@ -108,7 +108,7 @@ mod tiered;
 
 #[cfg(test)]
 pub(crate) use backend::MockCacheBackend;
-pub use backend::{CacheBackend, CacheStats};
+pub use backend::{CacheBackend, CacheStats, StoredRows};
 pub(crate) use inference_lease::InferenceLease;
 pub use sqlite::SqliteBackend;
 pub use tiered::TieredCacheBackend;
@@ -406,6 +406,11 @@ impl UtteranceCache {
             backend,
             instance_id: CacheInstanceId::fresh(),
         }
+    }
+
+    /// Where this cache's authoritative rows live, for read-only inspection.
+    pub(crate) fn stored_rows(&self) -> StoredRows {
+        self.backend.stored_rows()
     }
 
     pub(super) const fn instance_id(&self) -> CacheInstanceId {

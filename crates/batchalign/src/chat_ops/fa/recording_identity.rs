@@ -356,6 +356,34 @@ impl RecordingIdentity {
         })
     }
 
+    /// The key of timing recovery's whole-recording request. The one builder
+    /// the pass, the paid-work count and `cache inspect-utr` share, so the
+    /// three cannot spell the key differently.
+    #[must_use]
+    pub fn utr_whole_key(&self, engine: &crate::options::UtrEngine, lang: &str) -> RecordingKey {
+        self.keys(|audio| crate::chat_ops::fa::utr_asr_cache_key(audio, engine, lang))
+    }
+
+    /// The key of timing recovery's request for one untimed window, shared as
+    /// [`Self::utr_whole_key`] is.
+    #[must_use]
+    pub fn utr_window_key(
+        &self,
+        engine: &crate::options::UtrEngine,
+        window: &crate::chat_ops::fa::coordinates::FaWindow,
+        lang: &str,
+    ) -> RecordingKey {
+        self.keys(|audio| {
+            crate::chat_ops::fa::utr_asr_segment_cache_key(
+                audio,
+                engine,
+                window.audio_start().get(),
+                window.end().get(),
+                lang,
+            )
+        })
+    }
+
     /// One request's key under this recording's identity, and the same
     /// request's key under the earlier metadata identity when there is one.
     ///

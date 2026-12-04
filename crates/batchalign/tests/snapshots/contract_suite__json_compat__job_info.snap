@@ -1,6 +1,6 @@
 ---
 source: crates/batchalign/tests/json_compat.rs
-assertion_line: 204
+assertion_line: 241
 expression: info
 ---
 {
@@ -21,6 +21,39 @@ expression: info
   "total_files": 10,
   "completed_files": 3,
   "current_file": "04DM.cha",
+  "paid_work": {
+    "state": "counted",
+    "stages": [
+      {
+        "kind": "audio",
+        "service": {
+          "name": "rev_ai"
+        },
+        "recordings": {
+          "billing": {
+            "method": "checked",
+            "whole": 3,
+            "in_part": 1,
+            "saved": 2,
+            "sent_audio": {
+              "measured_ms": 5400000,
+              "unmeasured": 1
+            }
+          },
+          "unavailable": 1
+        }
+      },
+      {
+        "kind": "text",
+        "service": "google",
+        "text": {
+          "files": 4,
+          "characters": 12345,
+          "unreadable": 0
+        }
+      }
+    ]
+  },
   "file_statuses": [
     {
       "filename": "01DM.cha",

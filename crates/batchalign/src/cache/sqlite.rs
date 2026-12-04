@@ -90,6 +90,10 @@ fn default_cache_dir_from(
 
 #[async_trait::async_trait]
 impl CacheBackend for SqliteBackend {
+    fn stored_rows(&self) -> super::backend::StoredRows {
+        super::backend::StoredRows::Sqlite(self.db_path.clone())
+    }
+
     async fn get(
         &self,
         key: &str,

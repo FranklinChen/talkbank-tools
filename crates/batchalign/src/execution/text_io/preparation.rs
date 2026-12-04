@@ -19,6 +19,7 @@ use crate::text_batch::TextBatchFileInput;
 
 mod publication;
 mod submission;
+pub(crate) use submission::admit_translation;
 pub use submission::{
     CorefSubmission, MorphotagSource, MorphotagSubmission, TranslateSubmission, UtsegSubmission,
 };
@@ -33,6 +34,13 @@ pub struct SegmentationText;
 pub struct CoreferenceText;
 pub struct TranslationText {
     options: Arc<crate::options::TranslateOptions>,
+}
+
+impl TranslationText {
+    /// The admitted translate options.
+    pub(crate) fn options(&self) -> &crate::options::TranslateOptions {
+        &self.options
+    }
 }
 
 /// Only this producer implements command admission and prior-reading policy.

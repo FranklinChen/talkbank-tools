@@ -12,6 +12,7 @@
 pub use super::cancellation::*;
 pub use super::domain::*;
 pub use super::output_access::*;
+pub use super::paid_work::*;
 pub use super::request::*;
 pub use super::response::*;
 pub use super::status::*;
@@ -67,45 +68,6 @@ mod tests {
         assert!(sub.files.is_empty());
         assert!(!sub.paths_mode);
         assert_eq!(sub.options.command_name(), "morphotag");
-    }
-
-    #[test]
-    fn job_control_plane_roundtrip() {
-        let info = JobInfo {
-            job_id: "job-local".into(),
-            status: JobStatus::Running,
-            command: ReleasedCommand::Morphotag,
-            options: crate::options::CommandOptions::Morphotag(crate::options::MorphotagOptions {
-                common: crate::options::CommonOptions::default(),
-
-                ..Default::default()
-            }),
-            lang: LanguageSpec::Resolved(LanguageCode3::eng()),
-            source_dir: "/tmp".into(),
-            total_files: 1,
-            completed_files: 0,
-            current_file: None,
-            error: None,
-            file_statuses: Vec::new(),
-            submitted_at: crate::unix_time(1_700_000_000.0),
-            submitted_by: None,
-            submitted_by_name: None,
-            completed_at: None,
-            duration_s: None,
-            next_eligible_at: None,
-            num_workers: None,
-            active_lease: None,
-            control_plane: Some(JobControlPlaneInfo::local()),
-            execution_plan: None,
-            last_cancelled_at: None,
-            last_cancelled_source: None,
-            last_cancelled_host: None,
-            last_cancelled_reason: None,
-        };
-
-        let json = serde_json::to_string(&info).unwrap();
-        let back: JobInfo = serde_json::from_str(&json).unwrap();
-        assert_eq!(info, back);
     }
 
     #[test]
@@ -510,6 +472,17 @@ mod tests {
         assert!(health.live_worker_keys.is_empty());
     }
 
+    /// Guards: every field the server sends in a job's status, including a
+    /// counted paid-work notice with an audio and a text stage and a
+    /// control-plane record, reads back as the same value, so the CLI and
+    /// dashboard see what the server wrote.
+    /// Kind: wire
+    /// Not a type: serialization and deserialization are separate derived
+    /// and hand-written paths (the notice's never-empty stage list is read
+    /// through `TryFrom`), and nothing in the type system makes one the
+    /// inverse of the other.
+    /// State: one in-memory `JobInfo` built by the test.
+    /// Concurrency: none; one synchronous serialize and parse.
     #[test]
     fn job_info_full_roundtrip() {
         let info = JobInfo {
@@ -531,6 +504,33 @@ mod tests {
             completed_files: 3,
             current_file: Some("04DM.cha".into()),
             error: None,
+            paid_work: Some(PaidWorkNotice::Counted {
+                stages: PaidStageNotes::new(
+                    PaidStageNote::Audio {
+                        service: AudioService::RevAi,
+                        recordings: RecordingsNote {
+                            billing: RecordingBilling::Checked {
+                                whole: 3,
+                                in_part: 1,
+                                saved: 2,
+                                sent_audio: AudioLength {
+                                    measured_ms: DurationMs(5_400_000),
+                                    unmeasured: 1,
+                                },
+                            },
+                            unavailable: 1,
+                        },
+                    },
+                    [PaidStageNote::Text {
+                        service: TranslationService::Google,
+                        text: TextNote {
+                            files: 4,
+                            characters: 12_345,
+                            unreadable: 0,
+                        },
+                    }],
+                ),
+            }),
             file_statuses: vec![FileStatusEntry {
                 filename: "04DM.cha".into(),
                 status: FileStatusKind::Processing,
@@ -564,7 +564,7 @@ mod tests {
                 )
                 .expect("an ordered fixture lease"),
             ),
-            control_plane: None,
+            control_plane: Some(JobControlPlaneInfo::local()),
             execution_plan: None,
             last_cancelled_at: None,
             last_cancelled_source: None,

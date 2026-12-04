@@ -97,47 +97,35 @@ pub(crate) enum ModelLocality {
 }
 
 impl ModelLocality {
+    /// Local or remote, read off a placement from [`crate::spend`], which
+    /// holds the one table per kind of engine.
+    const fn of_placement<S>(placement: &crate::spend::Placement<S>) -> Self {
+        match placement {
+            crate::spend::Placement::Local => Self::Local,
+            crate::spend::Placement::Hosted(_) => Self::Remote,
+        }
+    }
+
     /// Where an ASR backend's model runs.
     pub(crate) const fn of_asr(backend: crate::types::worker_v2::AsrBackendV2) -> Self {
-        use crate::types::worker_v2::AsrBackendV2;
-        match backend {
-            AsrBackendV2::LocalWhisper
-            | AsrBackendV2::WhisperHub
-            | AsrBackendV2::HkFunaudio
-            | AsrBackendV2::HkQwen => Self::Local,
-            AsrBackendV2::HkTencent | AsrBackendV2::HkAliyun | AsrBackendV2::Revai => Self::Remote,
-        }
+        Self::of_placement(&crate::spend::HostedAsr::placement(backend))
     }
 
     /// Where a UTR engine's recognizer runs. Every remote engine is a hosted
     /// service the configured account pays for, so a default that must never
     /// spend money is asserted `Local` against this at compile time.
     pub(crate) const fn of_utr(engine: &crate::types::engines::UtrEngine) -> Self {
-        use crate::types::engines::UtrEngine;
-        match engine {
-            UtrEngine::Whisper => Self::Local,
-            UtrEngine::RevAi | UtrEngine::HkTencent => Self::Remote,
-        }
+        Self::of_placement(&crate::spend::HostedUtr::placement(engine))
     }
 
     /// Where a speaker backend's model runs.
     pub(crate) const fn of_speaker(backend: crate::types::worker_v2::SpeakerBackendV2) -> Self {
-        use crate::types::worker_v2::SpeakerBackendV2;
-        match backend {
-            SpeakerBackendV2::Pyannote => Self::Local,
-            SpeakerBackendV2::PyannoteAi => Self::Remote,
-        }
+        Self::of_placement(&crate::spend::HostedSpeaker::placement(backend))
     }
 
     /// Where a translation backend's model runs.
     pub(crate) const fn of_translate(backend: crate::types::worker_v2::TranslateBackendV2) -> Self {
-        use crate::types::worker_v2::TranslateBackendV2;
-        match backend {
-            TranslateBackendV2::Seamless | TranslateBackendV2::Nllb => Self::Local,
-            TranslateBackendV2::Google
-            | TranslateBackendV2::Tencent
-            | TranslateBackendV2::Aliyun => Self::Remote,
-        }
+        Self::of_placement(&crate::spend::translation_placement(backend))
     }
 }
 

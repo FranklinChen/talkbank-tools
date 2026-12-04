@@ -279,6 +279,38 @@ export interface components {
     schemas: {
         /** @description Canonical BLAKE3 identity, admitted from a digest or checked hexadecimal text. */
         ArtifactDigest: string;
+        /**
+         * @description A total length of audio: what was measured, and how many recordings could
+         *     not be measured (so the total is a lower bound when that is not zero).
+         */
+        AudioLength: {
+            /**
+             * Format: int64
+             * @description Audio across the measured recordings.
+             */
+            measured_ms: number;
+            /**
+             * Format: int32
+             * @description Recordings whose length could not be measured.
+             */
+            unmeasured: number;
+        };
+        /** @description A hosted service that receives audio and bills for it. */
+        AudioService: {
+            /** @enum {string} */
+            name: "rev_ai";
+        } | {
+            /** @enum {string} */
+            name: "tencent";
+            /** @description The account's engine, which names the pack. */
+            pack: components["schemas"]["TencentPack"];
+        } | {
+            /** @enum {string} */
+            name: "aliyun";
+        } | {
+            /** @enum {string} */
+            name: "pyannote_ai";
+        };
         /** @description Nonempty artifact identity sent instead of binary bytes in a JSON response. */
         BinaryResultDescriptor: {
             /**
@@ -383,6 +415,23 @@ export interface components {
          *     Usually the same as `JobId` but may differ for retried or cloned jobs.
          */
         CorrelationId: string;
+        /**
+         * @description How far the pre-pass has got: `examined` of `files`. Its `Display` is
+         *     the one progress wording, read by the line display and the TUI alike.
+         */
+        CountingProgress: {
+            /**
+             * Format: int64
+             * @description Files examined so far.
+             */
+            examined: number;
+            /**
+             * Format: int64
+             * @description Pending files the pre-pass will examine. Wide enough for any list
+             *     held in memory, so it is converted from a length without a fallback.
+             */
+            files: number;
+        };
         /**
          * @description Wire representation of an admitted empty decoder observation. It grants no
          *     audio or inference capability and never claims the source was past EOF.
@@ -1151,6 +1200,7 @@ export interface components {
              *     debugging and operator review without reconstructing a lossy CLI string.
              */
             options: unknown;
+            paid_work?: components["schemas"]["PaidWorkNotice"] | null;
             /**
              * @description Client's original input directory path, used for display in the
              *     dashboard and CLI output.  May be empty for content-mode submissions.
@@ -1672,6 +1722,43 @@ export interface components {
             untimed_words: number;
         };
         /**
+         * @description One paid stage: the service, and what it will be sent.
+         *
+         *     Audio services take recordings and translation services take text, so the
+         *     two are separate variants and a translation service cannot be paired with
+         *     a recording count, nor the reverse.
+         */
+        PaidStageNote: {
+            /** @enum {string} */
+            kind: "audio";
+            /** @description How many recordings, how much audio, and how that was decided. */
+            recordings: components["schemas"]["RecordingsNote"];
+            /** @description The service that receives the audio. */
+            service: components["schemas"]["AudioService"];
+        } | {
+            /** @enum {string} */
+            kind: "text";
+            /** @description The service that receives the text. */
+            service: components["schemas"]["TranslationService"];
+            /** @description How much text. */
+            text: components["schemas"]["TextNote"];
+        };
+        /**
+         * @description The notes of a counted job: at least one, since a job with no paid stage
+         *     carries no notice at all.
+         */
+        PaidStageNotes: components["schemas"]["PaidStageNote"][];
+        /** @description The paid-work notice of one job. */
+        PaidWorkNotice: (components["schemas"]["CountingProgress"] & {
+            /** @enum {string} */
+            state: "counting";
+        }) | {
+            /** @description The stages, never empty. */
+            stages: components["schemas"]["PaidStageNotes"];
+            /** @enum {string} */
+            state: "counted";
+        };
+        /**
          * @description Why an utterance's primary morphology was declined.
          * @enum {string}
          */
@@ -1693,6 +1780,99 @@ export interface components {
             };
             /** @description ISO 8601 timestamp string. */
             timestamp: string;
+        };
+        /**
+         * @description How a stage's sendable recordings will be billed, and how that was
+         *     established. Each variant carries exactly the counts its method can know.
+         */
+        RecordingBilling: {
+            /**
+             * Format: int32
+             * @description Recordings that will send only their untimed stretches.
+             */
+            in_part: number;
+            /** @enum {string} */
+            method: "checked";
+            /**
+             * Format: int32
+             * @description Recordings whose result is already saved: they cost nothing.
+             */
+            saved: number;
+            /**
+             * @description The audio that will be sent: the whole recording, or only its
+             *     unsaved untimed stretches for a recording recovered in windows.
+             */
+            sent_audio: components["schemas"]["AudioLength"];
+            /**
+             * Format: int32
+             * @description Recordings that will be sent whole.
+             */
+            whole: number;
+        } | {
+            /** @description The length of the recordings that may be sent. */
+            audio: components["schemas"]["AudioLength"];
+            /** @enum {string} */
+            method: "timing_rows_checked";
+            /**
+             * Format: int32
+             * @description Recordings whose timing result is already saved.
+             */
+            saved: number;
+            /**
+             * Format: int32
+             * @description Recordings that may be sent.
+             */
+            up_to: number;
+        } | {
+            /** @description Their length. */
+            audio: components["schemas"]["AudioLength"];
+            /** @enum {string} */
+            method: "saved_not_checked";
+            /**
+             * Format: int32
+             * @description Recordings that may be sent.
+             */
+            recordings: number;
+        } | {
+            /** @description Their length. */
+            audio: components["schemas"]["AudioLength"];
+            /** @enum {string} */
+            method: "uncached";
+            /**
+             * Format: int32
+             * @description Recordings that will be sent.
+             */
+            recordings: number;
+        } | {
+            /** @description Their length. */
+            audio: components["schemas"]["AudioLength"];
+            /** @enum {string} */
+            method: "cache_bypassed";
+            /**
+             * Format: int32
+             * @description Recordings that will be sent.
+             */
+            recordings: number;
+        } | {
+            /** @enum {string} */
+            method: "replay_only";
+            /**
+             * Format: int32
+             * @description Recordings the stage reaches.
+             */
+            recordings: number;
+        };
+        /** @description The recordings one audio stage reaches. */
+        RecordingsNote: {
+            /** @description How the recordings that can be sent will be billed. */
+            billing: components["schemas"]["RecordingBilling"];
+            /**
+             * Format: int32
+             * @description Recordings the stage would reach but cannot send: not found, not
+             *     convertible, or of unmeasurable length where the stage needs the
+             *     length. Their files fail before any request is made.
+             */
+            unavailable: number;
         };
         /** @description A registry daemon the server found alive and refused to adopt. */
         RefusedRegistryWorker: {
@@ -2172,6 +2352,42 @@ export interface components {
             /** @description Used memory in MB (`total - available`). */
             used_mb: components["schemas"]["MemoryMb"];
         };
+        /** @description Which Tencent resource pack a recognition request draws on. */
+        TencentPack: {
+            /** @description The `EngineModelType`, as Tencent's console names it. */
+            engine: string;
+            /** @enum {string} */
+            kind: "engine";
+        } | {
+            /** @enum {string} */
+            kind: "not_configured";
+        };
+        /**
+         * @description The text one translation stage sends. No translation service's results
+         *     are saved, so every character is billed.
+         */
+        TextNote: {
+            /**
+             * Format: int64
+             * @description Characters of utterance text sent, as rendered for the engine.
+             */
+            characters: number;
+            /**
+             * Format: int32
+             * @description Files with text to translate.
+             */
+            files: number;
+            /**
+             * Format: int32
+             * @description Files that could not be read or parsed: they fail before any request.
+             */
+            unreadable: number;
+        };
+        /**
+         * @description A hosted service that receives text and bills for it.
+         * @enum {string}
+         */
+        TranslationService: "google" | "tencent" | "aliyun";
         /**
          * @description Wire form of `chat_ops::fa::orchestrate::TrimmedWordTiming`: a word a
          *     clamp cut to a shorter positive extent, with the extent it had and the

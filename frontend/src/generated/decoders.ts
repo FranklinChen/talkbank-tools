@@ -1797,6 +1797,364 @@ export type LanguageSpec = string;
 export const LanguageSpec = Schema.String.annotate({
   "identifier": "LanguageSpec"
 });
+export type AudioLength = {
+  readonly "measured_ms": number;
+  readonly "unmeasured": number;
+} & {
+  readonly [x: string]: Schema.Json;
+};
+export const AudioLength = Schema.StructWithRest(Schema.Struct({
+  "measured_ms": Schema.Number.annotate({
+    "format": "int64"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "unmeasured": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]).annotate({
+  "identifier": "AudioLength"
+});
+export type RecordingBilling = {
+  readonly "in_part": number;
+  readonly "method": "checked";
+  readonly "saved": number;
+  readonly "sent_audio": AudioLength;
+  readonly "whole": number;
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "audio": AudioLength;
+  readonly "method": "timing_rows_checked";
+  readonly "saved": number;
+  readonly "up_to": number;
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "audio": AudioLength;
+  readonly "method": "saved_not_checked";
+  readonly "recordings": number;
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "audio": AudioLength;
+  readonly "method": "uncached";
+  readonly "recordings": number;
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "audio": AudioLength;
+  readonly "method": "cache_bypassed";
+  readonly "recordings": number;
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "method": "replay_only";
+  readonly "recordings": number;
+} & {
+  readonly [x: string]: Schema.Json;
+};
+export const RecordingBilling = Schema.Union([Schema.StructWithRest(Schema.Struct({
+  "in_part": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "method": Schema.Literal("checked"),
+  "saved": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "sent_audio": AudioLength,
+  "whole": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "audio": AudioLength,
+  "method": Schema.Literal("timing_rows_checked"),
+  "saved": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "up_to": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "audio": AudioLength,
+  "method": Schema.Literal("saved_not_checked"),
+  "recordings": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "audio": AudioLength,
+  "method": Schema.Literal("uncached"),
+  "recordings": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "audio": AudioLength,
+  "method": Schema.Literal("cache_bypassed"),
+  "recordings": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "method": Schema.Literal("replay_only"),
+  "recordings": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))])], {
+  mode: "oneOf"
+}).annotate({
+  "identifier": "RecordingBilling"
+});
+export type RecordingsNote = {
+  readonly "billing": RecordingBilling;
+  readonly "unavailable": number;
+} & {
+  readonly [x: string]: Schema.Json;
+};
+export const RecordingsNote = Schema.StructWithRest(Schema.Struct({
+  "billing": RecordingBilling,
+  "unavailable": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]).annotate({
+  "identifier": "RecordingsNote"
+});
+export type TencentPack = {
+  readonly "engine": string;
+  readonly "kind": "engine";
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "kind": "not_configured";
+} & {
+  readonly [x: string]: Schema.Json;
+};
+export const TencentPack = Schema.Union([Schema.StructWithRest(Schema.Struct({
+  "engine": Schema.String,
+  "kind": Schema.Literal("engine")
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "kind": Schema.Literal("not_configured")
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))])], {
+  mode: "oneOf"
+}).annotate({
+  "identifier": "TencentPack"
+});
+export type AudioService = {
+  readonly "name": "rev_ai";
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "name": "tencent";
+  readonly "pack": TencentPack;
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "name": "aliyun";
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "name": "pyannote_ai";
+} & {
+  readonly [x: string]: Schema.Json;
+};
+export const AudioService = Schema.Union([Schema.StructWithRest(Schema.Struct({
+  "name": Schema.Literal("rev_ai")
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "name": Schema.Literal("tencent"),
+  "pack": TencentPack
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "name": Schema.Literal("aliyun")
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "name": Schema.Literal("pyannote_ai")
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))])], {
+  mode: "oneOf"
+}).annotate({
+  "identifier": "AudioService"
+});
+export type TranslationService = "google" | "tencent" | "aliyun";
+export const TranslationService = Schema.Literals(["google", "tencent", "aliyun"]).annotate({
+  "identifier": "TranslationService"
+});
+export type TextNote = {
+  readonly "characters": number;
+  readonly "files": number;
+  readonly "unreadable": number;
+} & {
+  readonly [x: string]: Schema.Json;
+};
+export const TextNote = Schema.StructWithRest(Schema.Struct({
+  "characters": Schema.Number.annotate({
+    "format": "int64"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "files": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "unreadable": Schema.Number.annotate({
+    "format": "int32"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]).annotate({
+  "identifier": "TextNote"
+});
+export type PaidStageNote = {
+  readonly "kind": "audio";
+  readonly "recordings": RecordingsNote;
+  readonly "service": AudioService;
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "kind": "text";
+  readonly "service": TranslationService;
+  readonly "text": TextNote;
+} & {
+  readonly [x: string]: Schema.Json;
+};
+export const PaidStageNote = Schema.Union([Schema.StructWithRest(Schema.Struct({
+  "kind": Schema.Literal("audio"),
+  "recordings": RecordingsNote,
+  "service": AudioService
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "kind": Schema.Literal("text"),
+  "service": TranslationService,
+  "text": TextNote
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))])], {
+  mode: "oneOf"
+}).annotate({
+  "identifier": "PaidStageNote"
+});
+export type PaidStageNotes = globalThis.ReadonlyArray<PaidStageNote>;
+export const PaidStageNotes = Schema.Array(PaidStageNote).annotate({
+  "identifier": "PaidStageNotes"
+});
+export type PaidWorkNotice = {
+  readonly "examined": number;
+  readonly "files": number;
+  readonly "state": "counting";
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
+  readonly "stages": PaidStageNotes;
+  readonly "state": "counted";
+} & {
+  readonly [x: string]: Schema.Json;
+};
+export const PaidWorkNotice = Schema.Union([Schema.StructWithRest(Schema.Struct({
+  "examined": Schema.Number.annotate({
+    "format": "int64"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "files": Schema.Number.annotate({
+    "format": "int64"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "state": Schema.Literal("counting")
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "stages": PaidStageNotes,
+  "state": Schema.Literal("counted")
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))])], {
+  mode: "oneOf"
+}).annotate({
+  "identifier": "PaidWorkNotice"
+});
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "writeback_failed";
 export const JobStatus = Schema.Literals(["queued", "running", "completed", "failed", "cancelled", "interrupted", "writeback_failed"]).annotate({
   "identifier": "JobStatus"
@@ -1821,6 +2179,7 @@ export type JobInfo = {
   readonly "next_eligible_at"?: MachineTime | null;
   readonly "num_workers"?: number | null;
   readonly "options": Schema.Json;
+  readonly "paid_work"?: PaidWorkNotice | null;
   readonly "source_dir"?: string;
   readonly "status": JobStatus;
   readonly "submitted_at": MachineTime;
@@ -1872,6 +2231,9 @@ export const JobInfo = Schema.StructWithRest(Schema.Struct({
   "options": Schema.Json.annotate({
     "expected": "JSON value"
   }),
+  "paid_work": Schema.optionalKey(Schema.Union([PaidWorkNotice, Schema.Null], {
+    mode: "oneOf"
+  })),
   "source_dir": Schema.optionalKey(Schema.String),
   "status": JobStatus,
   "submitted_at": MachineTime,
@@ -2359,6 +2721,16 @@ FileStampOutcome satisfies Schema.Codec<FileStampOutcome>;
 FileStatusKind satisfies Schema.Codec<FileStatusKind>;
 FileStatusEntry satisfies Schema.Codec<FileStatusEntry>;
 LanguageSpec satisfies Schema.Codec<LanguageSpec>;
+AudioLength satisfies Schema.Codec<AudioLength>;
+RecordingBilling satisfies Schema.Codec<RecordingBilling>;
+RecordingsNote satisfies Schema.Codec<RecordingsNote>;
+TencentPack satisfies Schema.Codec<TencentPack>;
+AudioService satisfies Schema.Codec<AudioService>;
+TranslationService satisfies Schema.Codec<TranslationService>;
+TextNote satisfies Schema.Codec<TextNote>;
+PaidStageNote satisfies Schema.Codec<PaidStageNote>;
+PaidStageNotes satisfies Schema.Codec<PaidStageNotes>;
+PaidWorkNotice satisfies Schema.Codec<PaidWorkNotice>;
 JobStatus satisfies Schema.Codec<JobStatus>;
 JobInfo satisfies Schema.Codec<JobInfo>;
 JobListItem satisfies Schema.Codec<JobListItem>;

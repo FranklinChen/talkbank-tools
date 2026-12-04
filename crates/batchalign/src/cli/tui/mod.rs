@@ -18,7 +18,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::cli::progress::ProgressDisplay;
 
-use self::app::{AppState, ServerHealth, TuiUpdate};
+use self::app::{AppState, PaidWorkPanel, ServerHealth, TuiUpdate};
 use self::event::TuiEvent;
 
 /// RAII guard for terminal raw mode + alternate screen.
@@ -141,6 +141,14 @@ impl ProgressDisplay for TuiProgress {
 
     fn finish(&self) {
         self.send_update(TuiUpdate::Finished);
+    }
+
+    fn show_paid_work_counting(&self, progress: crate::api::CountingProgress) {
+        self.send_update(TuiUpdate::PaidWork(PaidWorkPanel::Counting(progress)));
+    }
+
+    fn log_paid_work(&self, notes: &crate::api::PaidStageNotes) {
+        self.send_update(TuiUpdate::PaidWork(PaidWorkPanel::Counted(notes.clone())));
     }
 
     fn update_health(&self, health: &HealthResponse) {

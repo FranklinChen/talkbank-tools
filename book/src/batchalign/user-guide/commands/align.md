@@ -151,6 +151,35 @@ does not invent a 1 ms duration to make recovery look successful. Existing
 bullets and marked-overlap policy are preserved; forced alignment may supply
 new timing, but final output must still pass the complete checks.
 
+## What a paid timing engine will cost
+
+When timing recovery uses a paid engine (`--utr-engine rev`, the default, or
+`tencent`), the server first counts what this run will send, and the
+progress display prints one note before the first file starts. The run then
+continues without asking.
+
+```text
+Paid: Tencent recognition (pack: 16k_zh_en_2.0 (Large Model 2.0)) for 12 of 40 recordings, 3.4 hours of audio. 28 are already saved and cost nothing. 9 of those sent send only their untimed stretches.
+```
+
+- The count is exact for Tencent: each recording's saved recognition is
+  looked up, read only, exactly as the run will look it up. A recording
+  that is mostly timed sends only its untimed stretches, and only the
+  stretches not already saved are counted.
+- For Rev.AI the note says "up to": saved timing results are looked up, but
+  stored Rev.AI transcripts (which the run can reuse too) are not, so some
+  recordings counted may cost nothing.
+- Files that are fully timed, refused before timing recovery, or aligned
+  from existing `%wor` are not counted. A recording that cannot be found or
+  read is listed separately and is never sent.
+- `--override-media-cache` says every recording is billed again;
+  `--require-media-cache-tasks utr_asr` says nothing will be billed.
+- `--utr-engine whisper` or `--no-utr` runs locally and prints no note;
+  so does `--main-bullets exact`, which runs no timing recovery.
+
+While the count runs, the display shows "counting paid work N/M". How the count is
+made: [Paid-Work Notice](../../developer/paid-work-notice.md).
+
 ---
 
 ## Quick start

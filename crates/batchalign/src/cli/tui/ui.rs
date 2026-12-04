@@ -97,12 +97,16 @@ pub fn draw(f: &mut Frame, state: &AppState) {
         0
     };
 
+    // Paid-work lines: one per paid stage, at most four.
+    let paid_work_height = state.paid_work.line_count().min(4) as u16;
+
     let chunks = Layout::vertical([
-        Constraint::Length(3),              // header + gauge
-        Constraint::Length(metrics_height), // worker + memory lines
-        Constraint::Min(4),                 // directory groups
-        Constraint::Length(error_height),   // error summary
-        Constraint::Length(1),              // keybind bar
+        Constraint::Length(3),                // header + gauge
+        Constraint::Length(metrics_height),   // worker + memory lines
+        Constraint::Length(paid_work_height), // paid-work notice
+        Constraint::Min(4),                   // directory groups
+        Constraint::Length(error_height),     // error summary
+        Constraint::Length(1),                // keybind bar
     ])
     .split(area);
 
@@ -110,11 +114,27 @@ pub fn draw(f: &mut Frame, state: &AppState) {
     if metrics_height > 0 {
         draw_metrics(f, state, chunks[1]);
     }
-    draw_groups(f, state, chunks[2]);
-    if error_height > 0 {
-        draw_errors(f, state, chunks[3]);
+    if paid_work_height > 0 {
+        let lines: Vec<Line> = state
+            .paid_work
+            .lines()
+            .map(|line| {
+                Line::from(Span::styled(
+                    format!("  {line}"),
+                    Style::default().fg(Color::Yellow),
+                ))
+            })
+            .collect();
+        f.render_widget(
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
+            chunks[2],
+        );
     }
-    draw_keybinds(f, state, chunks[4]);
+    draw_groups(f, state, chunks[3]);
+    if error_height > 0 {
+        draw_errors(f, state, chunks[4]);
+    }
+    draw_keybinds(f, state, chunks[5]);
 }
 
 /// Header: command badge + progress gauge + status breakdown + elapsed + ETA.

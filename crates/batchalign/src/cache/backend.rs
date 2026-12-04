@@ -117,4 +117,18 @@ pub trait CacheBackend: Send + Sync {
 
     /// Return cache statistics.
     async fn stats(&self) -> Result<CacheStats, CacheError>;
+
+    /// Where this backend's authoritative rows live, for a reader that must
+    /// open them read only (the paid-work pre-pass, `cache inspect-utr`).
+    /// No default: each backend states whether it stores rows at all.
+    fn stored_rows(&self) -> StoredRows;
+}
+
+/// Where a cache backend's authoritative rows are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredRows {
+    /// A SQLite database file at this path.
+    Sqlite(std::path::PathBuf),
+    /// Nothing is stored: every lookup misses.
+    NotStored,
 }

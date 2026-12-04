@@ -304,6 +304,23 @@ impl std::fmt::Display for TencentEngine {
     }
 }
 
+/// On the wire an engine is its `EngineModelType`, the name Tencent's console
+/// shows: the paid-work notice names the engine a job will be billed under.
+impl serde::Serialize for TencentEngine {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.wire())
+    }
+}
+
+/// Read back through [`TencentEngine::from_wire`], the one parser, so a name
+/// this build cannot use is refused with the same reason the setting gives.
+impl<'de> serde::Deserialize<'de> for TencentEngine {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::from_wire(&name).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Why a named engine cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TencentEngineRefusal {

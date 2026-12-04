@@ -131,6 +131,15 @@ copy the file first or filter your inputs.
 
 ---
 
+## What a paid translator will cost
+
+With a hosted translator (Google, Tencent or Aliyun), the server counts the
+characters of every utterance it will send, exactly as they are sent, before
+the first file starts. The progress display prints one note, then the run
+continues without asking. Translations are not saved, so every character is
+billed on every run. A file that cannot be read is listed separately. Local
+engines print nothing. See [Paid-Work Notice](../../developer/paid-work-notice.md).
+
 ## Quick start
 
 ```bash

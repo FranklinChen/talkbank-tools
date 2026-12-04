@@ -202,6 +202,7 @@ pub mod runtime_paths;
 /// What a running server publishes about itself (PID, bound port).
 pub mod same_user_key;
 pub mod server_handshake;
+pub(crate) mod spend;
 pub mod staging;
 pub mod stanza_registry;
 pub mod store;

@@ -78,10 +78,13 @@ use super::super::util::{
 };
 use super::audio_output::FileOutput;
 use super::audio_task::{AudioFileTask, AudioTaskReporting, run_audio_file_task};
-use super::fa_pipeline::ResolvedMedia;
+use super::fa_pipeline::{MediaUnavailable, ResolvedMedia};
 use super::plan::PairingCheckPlan;
-use super::transcript_input::{StagedTranscript, read_retained_transcript};
+use super::transcript_input::{
+    FileRefusal, PrepareWatcher, StagedTranscript, read_staged_transcript,
+};
 use super::utr::{UtrRecognition, UtrRecognizer, recognize_whole_recording};
+use talkbank_model::validation::ValidChatFile;
 
 // ---------------------------------------------------------------------------
 // The job's assessment
@@ -500,15 +503,39 @@ pub(crate) async fn dispatch_pairing_check(
     plan: PairingCheckPlan,
 ) {
     let sink = host.sink().clone();
+    let files_at_once = plan.kernel_plan.files_at_once(runtime.num_workers);
+    // A hosted recognizer is paid: prepare every file before any starts,
+    // count what the check will send, and hand each file its preparation.
+    let starts = match crate::spend::HostedUtr::placement(&plan.engine) {
+        crate::spend::Placement::Local => super::paid_work::FileStarts::Free,
+        crate::spend::Placement::Hosted(utr) => {
+            super::paid_work::count_timing_recovery(
+                super::paid_work::UtrPrepass {
+                    job,
+                    sink: sink.as_ref(),
+                    cache: &runtime.cache,
+                    tencent: runtime.pool.tencent_engine(),
+                    policies: plan.cache_policy,
+                    engine: &plan.engine,
+                    service: utr,
+                },
+                super::paid_work::PairingPrepass {
+                    job,
+                    host,
+                    engine: &plan.engine,
+                    media_dir: plan.media_dir.as_ref(),
+                },
+            )
+            .await
+        }
+    };
     let (reports, received) = mpsc::unbounded_channel();
     let assessment = tokio::spawn(assess_job(received));
     let shared = Arc::new(CheckShared {
         job: job.clone(),
         host: host.clone(),
         gpu: plan.gpu_models(),
-        permits: Arc::new(Semaphore::new(
-            plan.kernel_plan.files_at_once(runtime.num_workers),
-        )),
+        permits: Arc::new(Semaphore::new(files_at_once)),
         plan,
         pool: runtime.pool,
         cache: runtime.cache,
@@ -516,7 +543,7 @@ pub(crate) async fn dispatch_pairing_check(
     });
 
     let mut tasks = Vec::new();
-    for file in &job.pending_files {
+    for (file, start) in starts.with_files(&job.pending_files) {
         if job.cancel_token.is_cancelled() {
             break;
         }
@@ -526,7 +553,7 @@ pub(crate) async fn dispatch_pairing_check(
         tasks.push(spawn_supervised_file_task(
             file.filename().clone(),
             "check-pairing file task",
-            async move { process_one_file(&file, shared, reports).await },
+            async move { process_one_file(&file, shared, reports, start).await },
         ));
     }
     // Only the file tasks hold senders now.
@@ -559,10 +586,93 @@ pub(crate) async fn dispatch_pairing_check(
     }
 }
 
+/// A pairing-check file ready for recognition: its admitted transcript, the
+/// language it is recognized in, and its recording.
+pub(super) struct PairingFile {
+    transcript: ValidChatFile,
+    pub(super) language: LanguageCode3,
+    pub(super) media: ResolvedMedia,
+}
+
+/// Why a pairing-check file stops before recognition. Two variants, because
+/// the paid-work count treats them differently: a refused transcript never
+/// reaches recognition, an unavailable recording would have but cannot.
+pub(super) enum PairingRefusal {
+    /// The transcript could not be read or admitted, or its language is one
+    /// the engine does not recognize.
+    Transcript(FileRefusal),
+    /// The recording could not be found, converted or identified.
+    Media(MediaUnavailable),
+}
+
+impl PairingRefusal {
+    fn into_file_refusal(self) -> FileRefusal {
+        match self {
+            Self::Transcript(refusal) => refusal,
+            Self::Media(unavailable) => {
+                FileRefusal::new(unavailable.to_string(), FailureCategory::Validation)
+            }
+        }
+    }
+}
+
+/// Prepare one file for recognition: read and admit its transcript, read its
+/// declared language and check the engine recognizes it, then resolve its
+/// recording. The one preparation, run by the file's task and by the
+/// paid-work pre-pass alike.
+pub(super) async fn prepare_pairing_file(
+    job: &RunnerJobSnapshot,
+    host: &DispatchHostContext,
+    file: &PendingJobFile,
+    engine: &crate::options::UtrEngine,
+    media_dir: Option<&crate::options::AbsoluteMediaRoot>,
+    watcher: PrepareWatcher<'_>,
+) -> Result<PairingFile, PairingRefusal> {
+    let filename = file.filename().as_ref();
+    let StagedTranscript {
+        transcript,
+        read_path,
+    } = read_staged_transcript(job, file, watcher)
+        .await
+        .map_err(PairingRefusal::Transcript)?;
+    let language = DeclaredLanguages::from_document(transcript.document())
+        .map_err(|error| {
+            PairingRefusal::Transcript(FileRefusal::new(
+                format!("check-pairing: file '{filename}': {error}"),
+                FailureCategory::Validation,
+            ))
+        })?
+        .primary()
+        .clone();
+    validate_utr_language_support(&language, engine).map_err(|refusal| {
+        PairingRefusal::Transcript(FileRefusal::new(
+            refusal.to_string(),
+            FailureCategory::Validation,
+        ))
+    })?;
+    watcher.stage(FileStage::ResolvingAudio).await;
+    let media = ResolvedMedia::resolve(
+        job,
+        host,
+        filename,
+        read_path.as_path(),
+        transcript.document(),
+        media_dir,
+    )
+    .await
+    .map_err(PairingRefusal::Media)?;
+    Ok(PairingFile {
+        transcript,
+        language,
+        media,
+    })
+}
+
 async fn process_one_file(
     file: &PendingJobFile,
     shared: Arc<CheckShared>,
     reports: mpsc::UnboundedSender<Recognized>,
+    start: super::paid_work::FileStart<Result<PairingFile, PairingRefusal>>,
 ) -> FileTaskOutcome {
     let filename = file.filename().as_ref();
     let sink = shared.host.sink().clone();
@@ -582,67 +692,54 @@ async fn process_one_file(
         .begin_first_attempt(WorkUnitKind::FileInfer, FileStage::Reading)
         .await;
 
-    // The parsed transcript lives only in this block: once its side is cut
-    // and its media resolved, nothing reads it again.
-    let (facts, media, transcript) = {
-        let StagedTranscript {
-            transcript,
-            read_path,
-        } = match read_retained_transcript(&shared.job, file, &lifecycle).await {
-            Ok(staged) => staged,
-            Err(outcome) => return outcome,
-        };
-        let language = match DeclaredLanguages::from_document(transcript.document()) {
-            Ok(declared) => declared.primary().clone(),
-            Err(error) => {
-                return lifecycle
-                    .fail(
-                        &format!("check-pairing: file '{filename}': {error}"),
-                        FailureCategory::Validation,
-                    )
-                    .await
-                    .into();
-            }
-        };
-        if let Err(refusal) = validate_utr_language_support(&language, &shared.plan.engine) {
+    // A paid job's file was prepared by the pre-pass that counted it; a free
+    // job's is prepared here, by the same function.
+    let prepared = match start {
+        super::paid_work::FileStart::Unprepared => {
+            prepare_pairing_file(
+                &shared.job,
+                &shared.host,
+                file,
+                &shared.plan.engine,
+                shared.plan.media_dir.as_ref(),
+                PrepareWatcher::Task(&lifecycle),
+            )
+            .await
+        }
+        super::paid_work::FileStart::Prepared(prepared) => prepared,
+        super::paid_work::FileStart::Cancelled => {
             return lifecycle
-                .fail(&refusal.to_string(), FailureCategory::Validation)
+                .fail(
+                    "check-pairing: cancelled before the file started",
+                    FailureCategory::Cancelled,
+                )
                 .await
                 .into();
         }
-
-        lifecycle.stage(FileStage::ResolvingAudio).await;
-        let media = match ResolvedMedia::resolve(
-            &shared.job,
-            &shared.host,
-            filename,
-            read_path.as_path(),
-            transcript.document(),
-            shared.plan.media_dir.as_ref(),
-        )
-        .await
-        {
-            Ok(media) => media,
-            Err(unavailable) => {
-                return lifecycle
-                    .fail(&unavailable.to_string(), FailureCategory::Validation)
-                    .await
-                    .into();
-            }
-        };
-        let side = TranscriptSide::cut(
-            transcript.document(),
-            &language,
-            media.identity().recording_id(),
-        );
-        let facts = FileFacts {
-            transcript: file.filename().clone(),
-            recording: DisplayPath::from(media.original_recording().path().display().to_string()),
-            language,
-            engine: shared.plan.engine.clone(),
-        };
-        (facts, media, side)
     };
+    let PairingFile {
+        transcript,
+        language,
+        media,
+    } = match prepared {
+        Ok(ready) => ready,
+        Err(refusal) => return refusal.into_file_refusal().fail(&lifecycle).await,
+    };
+    // The parsed transcript lives only until its side is cut: nothing reads
+    // it again.
+    let side = TranscriptSide::cut(
+        transcript.document(),
+        &language,
+        media.identity().recording_id(),
+    );
+    drop(transcript);
+    let facts = FileFacts {
+        transcript: file.filename().clone(),
+        recording: DisplayPath::from(media.original_recording().path().display().to_string()),
+        language,
+        engine: shared.plan.engine.clone(),
+    };
+    let transcript = side;
 
     let task = PairingCheckTask {
         shared: shared.clone(),

@@ -223,6 +223,7 @@ pub async fn materialize_submission_job(
             file_statuses,
             results: Vec::new(),
             error: None,
+            paid_work: None,
         },
         schedule: JobScheduleState {
             submitted_at: context.submitted_at.instant(),

@@ -212,9 +212,9 @@ impl<'a> UtrRecognizer<'a> {
         engine: &'a UtrEngine,
         original: super::fa_pipeline::OriginalRecording<'a>,
     ) -> Self {
-        let input = match crate::transcribe::AsrBackend::from(engine).as_non_rev() {
-            None => UtrInput::RevAi(original),
-            Some(backend) => UtrInput::Worker(backend),
+        let input = match UtrEngineInput::of(engine) {
+            UtrEngineInput::RevAi => UtrInput::RevAi(original),
+            UtrEngineInput::Worker(backend) => UtrInput::Worker(backend),
         };
         Self { engine, input }
     }
@@ -223,6 +223,217 @@ impl<'a> UtrRecognizer<'a> {
     pub(in crate::runner) const fn engine(&self) -> &'a UtrEngine {
         self.engine
     }
+
+    /// How much of the recording a pass over a transcript with `timed` and
+    /// `untimed` utterances recognizes. The one rule, read by the pass
+    /// itself and by the paid-work pre-pass that counts what it will send.
+    ///
+    /// Only a worker-hosted engine recognizes windows, and only when most
+    /// utterances are already timed in a recording longer than a minute:
+    /// then cutting the untimed stretches out saves recognizing the rest.
+    /// Rev.AI always takes the whole recording in one provider job.
+    pub(in crate::runner) fn reach(
+        &self,
+        timed: usize,
+        untimed: usize,
+        recording: &Recording,
+    ) -> UtrReach {
+        /// Below this share of untimed utterances, windows are worth cutting.
+        const MOSTLY_TIMED: f64 = 0.5;
+        /// A recording of a minute or less is recognized whole.
+        const WINDOWED_ABOVE_MS: u64 = 60_000;
+        let total = timed + untimed;
+        let untimed_ratio = if total > 0 {
+            untimed as f64 / total as f64
+        } else {
+            1.0
+        };
+        match self.input {
+            UtrInput::Worker(backend)
+                if untimed_ratio < MOSTLY_TIMED
+                    && recording.duration().get() > WINDOWED_ABOVE_MS =>
+            {
+                UtrReach::UntimedStretches(backend)
+            }
+            UtrInput::Worker(_) | UtrInput::RevAi(_) => UtrReach::WholeRecording,
+        }
+    }
+}
+
+/// What a windowed pass recognizes: at least one untimed stretch, or the
+/// whole recording and why no window could be cut.
+///
+/// The one decision, made by [`plan_untimed_windows`] and matched by both the
+/// pass and the paid-work pre-pass, so the windows the pre-pass keys and
+/// measures are the windows the pass requests, and a plan with no window can
+/// only mean the whole recording. (It used to be a `Result<Vec<FaWindow>>`
+/// whose error and empty cases each side mapped to "whole recording" by
+/// itself.)
+pub(in crate::runner) enum UntimedWindowPlan {
+    /// The untimed stretches, each padded: never empty.
+    Windows {
+        /// The first window, in recording order.
+        first: FaWindow,
+        /// The windows after it.
+        rest: Vec<FaWindow>,
+    },
+    /// No window can be cut, so the pass recognizes the whole recording.
+    WholeRecording(WholeRecordingReason),
+}
+
+/// Why a windowed pass recognizes the whole recording instead.
+pub(in crate::runner) enum WholeRecordingReason {
+    /// A window would not lie inside the recording.
+    Refused(crate::chat_ops::fa::coordinates::WindowFault),
+    /// The transcript has no untimed stretch to cut.
+    NoWindows,
+}
+
+impl WholeRecordingReason {
+    /// The full-recording route, recording the abandoned partial attempt in
+    /// the shape it has always been recorded in.
+    fn into_route(self) -> UtrFullRoute {
+        let abandoned = match self {
+            Self::Refused(why) => AbandonedPartialAttempt::PlanRefused {
+                reason: PartialPlanRefusal::WindowPlanning {
+                    error: why.to_string(),
+                },
+            },
+            Self::NoWindows => AbandonedPartialAttempt::ExecutionStopped {
+                planned_windows: Vec::new(),
+                completed_windows: Vec::new(),
+                reason: PartialExecutionStop::NoWindows,
+            },
+        };
+        UtrFullRoute::AfterPartial(std::sync::Arc::new(abandoned))
+    }
+}
+
+/// The untimed stretches a windowed pass recognizes, each padded by half a
+/// second of context. The one call, shared with the paid-work pre-pass.
+pub(in crate::runner) fn plan_untimed_windows(
+    chat_file: &crate::chat_ops::ChatFile,
+    recording: &Recording,
+) -> UntimedWindowPlan {
+    /// Context recognized on each side of an untimed stretch.
+    const WINDOW_PADDING_MS: u64 = 500;
+    match crate::chat_ops::fa::find_untimed_windows(chat_file, recording, WINDOW_PADDING_MS) {
+        Err(why) => UntimedWindowPlan::WholeRecording(WholeRecordingReason::Refused(why)),
+        Ok(windows) => {
+            let mut windows = windows.into_iter();
+            match windows.next() {
+                Some(first) => UntimedWindowPlan::Windows {
+                    first,
+                    rest: windows.collect(),
+                },
+                None => UntimedWindowPlan::WholeRecording(WholeRecordingReason::NoWindows),
+            }
+        }
+    }
+}
+
+/// What a UTR engine reads, before any recording is known: the one place an
+/// engine is classified as Rev.AI or worker-hosted. [`UtrRecognizer::new`]
+/// pairs it with the recording; the cache and spend rules read it bare.
+#[derive(Clone, Copy)]
+pub(in crate::runner) enum UtrEngineInput {
+    /// Rev.AI, uploading the recording as found.
+    RevAi,
+    /// A worker-hosted engine, reading the prepared WAV or windows of it.
+    Worker(crate::transcribe::NonRevAsrBackend),
+}
+
+impl UtrEngineInput {
+    /// What `engine` reads.
+    pub(in crate::runner) fn of(engine: &UtrEngine) -> Self {
+        match crate::transcribe::AsrBackend::from(engine).as_non_rev() {
+            None => Self::RevAi,
+            Some(backend) => Self::Worker(backend),
+        }
+    }
+}
+
+/// How Rev.AI's normalized timing rows are read. Rev.AI has no replay-only
+/// access: under a required cache its row is still rebuilt from the
+/// separately retained raw transcript, whose own required-cache gate refuses
+/// a provider call on a raw miss.
+#[derive(Clone, Copy)]
+enum RevRowAccess {
+    Use,
+    Refresh,
+}
+
+impl RevRowAccess {
+    const fn of(policy: CachePolicy) -> Self {
+        match policy {
+            CachePolicy::UseCache | CachePolicy::RequireCache => Self::Use,
+            CachePolicy::SkipCache => Self::Refresh,
+        }
+    }
+}
+
+/// What a job's timing-recovery requests cost under its cache policies,
+/// before any row is read: the run's own rules ([`UtrCacheAccess`] for the
+/// timing rows, the Rev.AI evidence policy for Rev.AI's stored transcripts),
+/// read by the paid-work count so the count and the run cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runner) enum UtrSpendRule {
+    /// A saved timing row is replayed; a missing one is requested.
+    RequestMissing,
+    /// Rev.AI: a saved timing row is replayed; a missing one is rebuilt from
+    /// a stored Rev.AI transcript when there is one, and requested otherwise.
+    RequestMissingUnlessTranscriptStored,
+    /// Timing rows are not read: every recording is requested.
+    RequestAll,
+    /// Rev.AI with timing rows refreshed: a stored Rev.AI transcript is
+    /// still reused, so a recording is requested only when none is stored.
+    RequestUnlessTranscriptStored,
+    /// Nothing is requested: a missing result fails the file.
+    ReplayOnly,
+}
+
+impl UtrSpendRule {
+    /// The rule for `engine` under `policies`.
+    pub(in crate::runner) fn of(
+        policies: crate::params::UtrCachePolicies,
+        engine: &UtrEngine,
+    ) -> Self {
+        match UtrEngineInput::of(engine) {
+            input @ UtrEngineInput::Worker(_) => {
+                match UtrCacheAccess::of_engine_input(policies.response(), input) {
+                    UtrCacheAccess::Use => Self::RequestMissing,
+                    UtrCacheAccess::Refresh => Self::RequestAll,
+                    UtrCacheAccess::ReplayOnly => Self::ReplayOnly,
+                }
+            }
+            UtrEngineInput::RevAi => match (
+                RevRowAccess::of(policies.response()),
+                policies.rev_evidence(),
+            ) {
+                // A required Rev.AI transcript is never requested: a miss
+                // fails the file.
+                (_, CachePolicy::RequireCache) => Self::ReplayOnly,
+                (RevRowAccess::Use, CachePolicy::UseCache) => {
+                    Self::RequestMissingUnlessTranscriptStored
+                }
+                (RevRowAccess::Use, CachePolicy::SkipCache) => Self::RequestMissing,
+                (RevRowAccess::Refresh, CachePolicy::UseCache) => {
+                    Self::RequestUnlessTranscriptStored
+                }
+                (RevRowAccess::Refresh, CachePolicy::SkipCache) => Self::RequestAll,
+            },
+        }
+    }
+}
+
+/// How much of a recording one timing-recovery pass recognizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runner) enum UtrReach {
+    /// The whole recording, in one request.
+    WholeRecording,
+    /// Only the stretches around untimed utterances, cut from the prepared
+    /// WAV and recognized by this worker-hosted backend (never Rev.AI).
+    UntimedStretches(crate::transcribe::NonRevAsrBackend),
 }
 
 impl UtrRecognition<'_> {
@@ -230,8 +441,13 @@ impl UtrRecognition<'_> {
     /// worker route (and so the decode decision a stock Whisper worker is
     /// spawned with) and the UTR cache namespace are derived from.
     fn asr_language(&self) -> crate::transcribe::SingleAsrLanguage {
-        crate::transcribe::SingleAsrLanguage::One(self.lang.clone())
+        utr_asr_language(self.lang)
     }
+}
+
+/// The language UTR requests recognition in, for a transcript in `lang`.
+fn utr_asr_language(lang: &LanguageCode3) -> crate::transcribe::SingleAsrLanguage {
+    crate::transcribe::SingleAsrLanguage::One(lang.clone())
 }
 
 /// Instantiate the already-resolved strategy with this recording's grouping
@@ -281,7 +497,6 @@ pub(in crate::runner) async fn run_utr_pass(
 ) -> Result<UtrPassOutcome, crate::error::ServerError> {
     let chat_file = source.document();
     let (timed, untimed) = crate::chat_ops::fa::count_utterance_timing(chat_file);
-    let total_utts = timed + untimed;
 
     if untimed == 0 {
         info!(
@@ -311,59 +526,44 @@ pub(in crate::runner) async fn run_utr_pass(
     // sending already-timed regions through local model inference. For the
     // Rust-owned Rev.AI path, full-file polling is the better boundary: one
     // provider job, one transcript projection, no segment upload fan-out.
-    let untimed_ratio = if total_utts > 0 {
-        untimed as f64 / total_utts as f64
-    } else {
-        1.0
-    };
-    // Only a worker-hosted engine recognizes windows, and the route carries
-    // its backend, proven not to be Rev.AI, so no segment can reach Rev.AI.
-    let partial_backend = match context.recognition.recognizer.input {
-        UtrInput::Worker(backend) if untimed_ratio < 0.5 && recording.duration().get() > 60_000 => {
-            Some(backend)
-        }
-        UtrInput::Worker(_) | UtrInput::RevAi(_) => None,
-    };
-
-    if let Some(backend) = partial_backend {
-        let windows = match crate::chat_ops::fa::find_untimed_windows(chat_file, &recording, 500) {
-            Ok(windows) => windows,
-            Err(why) => {
-                warn!(
-                    context.recognition.filename,
-                    error = %why,
-                    "Partial UTR window is not inside the recording, falling back to full-file recovery"
-                );
-                let route = UtrFullRoute::AfterPartial(std::sync::Arc::new(
-                    AbandonedPartialAttempt::PlanRefused {
-                        reason: PartialPlanRefusal::WindowPlanning {
-                            error: why.to_string(),
-                        },
-                    },
-                ));
-                return run_utr_pass_full(source, context, recording, progress, route).await;
-            }
-        };
-
-        let total_windows = windows.len() as i64;
-        let mut pending = match partial::PendingWindow::start(windows, context, backend) {
-            Ok(pending) => pending,
-            Err(route) => {
-                info!(
-                    context.recognition.filename,
-                    "Partial UTR: no windows found, falling back to full-file recovery"
-                );
-                if let Some(tx) = progress {
-                    use super::super::util::{FileStage, ProgressUpdate};
-                    let _ = tx.send(ProgressUpdate::new(
-                        FileStage::RecoveringUtteranceTiming,
-                        Some(0),
-                        Some(1),
-                    ));
+    // The windowed reach carries its backend, proven not to be Rev.AI, so no
+    // segment can reach Rev.AI.
+    if let UtrReach::UntimedStretches(backend) = context
+        .recognition
+        .recognizer
+        .reach(timed, untimed, &recording)
+    {
+        let (first, rest) = match plan_untimed_windows(chat_file, &recording) {
+            UntimedWindowPlan::Windows { first, rest } => (first, rest),
+            UntimedWindowPlan::WholeRecording(reason) => {
+                match &reason {
+                    WholeRecordingReason::Refused(why) => warn!(
+                        context.recognition.filename,
+                        error = %why,
+                        "Partial UTR window is not inside the recording, falling back to full-file recovery"
+                    ),
+                    WholeRecordingReason::NoWindows => {
+                        info!(
+                            context.recognition.filename,
+                            "Partial UTR: no windows found, falling back to full-file recovery"
+                        );
+                        if let Some(tx) = progress {
+                            use super::super::util::{FileStage, ProgressUpdate};
+                            let _ = tx.send(ProgressUpdate::new(
+                                FileStage::RecoveringUtteranceTiming,
+                                Some(0),
+                                Some(1),
+                            ));
+                        }
+                    }
                 }
+                let route = reason.into_route();
                 return run_utr_pass_full(source, context, recording, progress, route).await;
             }
         };
+
+        let total_windows = 1 + rest.len() as i64;
+        let mut pending = partial::PendingWindow::start(first, rest, context, backend);
         info!(
             context.recognition.filename,
             windows = total_windows,
@@ -640,7 +840,7 @@ fn infer_worker_utr<'run>(
 /// different things for the two kinds of engine, and the lookup is the one
 /// place that must know which, before it takes a lease or cuts a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UtrCacheAccess {
+pub(in crate::runner) enum UtrCacheAccess {
     /// Replay a stored row, or infer on a miss.
     Use,
     /// Infer even when a row is stored (a forced refresh), except that a
@@ -656,12 +856,30 @@ impl UtrCacheAccess {
     /// and is rebuilt from the separately retained raw transcript, whose own
     /// required-cache gate still refuses a provider call on a raw miss.
     fn of(policy: CachePolicy, input: UtrInput<'_>) -> Self {
-        match (policy, input) {
-            (CachePolicy::UseCache, _) | (CachePolicy::RequireCache, UtrInput::RevAi(_)) => {
-                Self::Use
-            }
-            (CachePolicy::SkipCache, _) => Self::Refresh,
-            (CachePolicy::RequireCache, UtrInput::Worker(_)) => Self::ReplayOnly,
+        Self::of_engine_input(
+            policy,
+            match input {
+                UtrInput::RevAi(_) => UtrEngineInput::RevAi,
+                UtrInput::Worker(backend) => UtrEngineInput::Worker(backend),
+            },
+        )
+    }
+
+    /// The one table, before any recording is known.
+    pub(in crate::runner) const fn of_engine_input(
+        policy: CachePolicy,
+        input: UtrEngineInput,
+    ) -> Self {
+        match input {
+            UtrEngineInput::RevAi => match RevRowAccess::of(policy) {
+                RevRowAccess::Use => Self::Use,
+                RevRowAccess::Refresh => Self::Refresh,
+            },
+            UtrEngineInput::Worker(_) => match policy {
+                CachePolicy::UseCache => Self::Use,
+                CachePolicy::SkipCache => Self::Refresh,
+                CachePolicy::RequireCache => Self::ReplayOnly,
+            },
         }
     }
 
@@ -847,32 +1065,42 @@ impl UtrAsrInferred<'_> {
 /// named the safe direction is to recompute, never to reuse rows that may have
 /// come from other weights.
 fn utr_cache_eligibility(recognition: UtrRecognition<'_>) -> UtrAsrCacheEligibility {
-    let models = match crate::model_manifest::utr_pinned_models(
+    utr_cache_eligibility_for(
         recognition.recognizer.engine(),
         recognition.lang,
         recognition.services.pipeline.pool.tencent_engine(),
-    ) {
+        recognition.filename,
+    )
+}
+
+/// [`utr_cache_eligibility`] from its inputs alone: the engine, the
+/// transcript language and the account's Tencent engine. The paid-work
+/// pre-pass reads the namespace a run would read through this, before any
+/// recognition context exists.
+pub(in crate::runner) fn utr_cache_eligibility_for(
+    engine: &UtrEngine,
+    lang: &LanguageCode3,
+    tencent: &crate::model_manifest::TencentEngineSetting,
+    filename: &str,
+) -> UtrAsrCacheEligibility {
+    let models = match crate::model_manifest::utr_pinned_models(engine, lang, tencent) {
         Ok(models) => models,
         Err(error) => {
             warn!(
-                recognition.filename,
-                engine = recognition.recognizer.engine().as_wire_name(),
+                filename,
+                engine = engine.as_wire_name(),
                 %error,
                 "UTR ASR models could not be resolved; running without cache reuse"
             );
             return UtrAsrCacheEligibility::Floating;
         }
     };
-    match UtrAsrCacheNamespace::for_pinned_plan(
-        recognition.recognizer.engine(),
-        &models,
-        &recognition.asr_language(),
-    ) {
+    match UtrAsrCacheNamespace::for_pinned_plan(engine, &models, &utr_asr_language(lang)) {
         Ok(eligibility) => eligibility,
         Err(error) => {
             warn!(
-                recognition.filename,
-                engine = recognition.recognizer.engine().as_wire_name(),
+                filename,
+                engine = engine.as_wire_name(),
                 %error,
                 "UTR ASR producer could not be named; running without cache reuse"
             );
@@ -1661,19 +1889,9 @@ mod utr_evidence_cache_tests {
         };
         let first = windows[0];
         let segment_key = identity
-            .keys(|audio| {
-                crate::chat_ops::fa::utr_asr_segment_cache_key(
-                    audio,
-                    &engine,
-                    first.audio_start().get(),
-                    first.end().get(),
-                    &language,
-                )
-            })
+            .utr_window_key(&engine, &first, &language)
             .into_current();
-        let full_key = identity
-            .keys(|audio| crate::chat_ops::fa::utr_asr_cache_key(audio, &engine, &language))
-            .into_current();
+        let full_key = identity.utr_whole_key(&engine, &language).into_current();
         cache
             .put(
                 segment_key.as_str(),
@@ -1686,15 +1904,7 @@ mod utr_evidence_cache_tests {
         if matches!(case, FullFallbackCase::PartialSuccess) {
             let second = windows[1];
             let key = identity
-                .keys(|audio| {
-                    crate::chat_ops::fa::utr_asr_segment_cache_key(
-                        audio,
-                        &engine,
-                        second.audio_start().get(),
-                        second.end().get(),
-                        &language,
-                    )
-                })
+                .utr_window_key(&engine, &second, &language)
                 .into_current();
             cache
                 .put(
