@@ -879,7 +879,7 @@ mod seam_replay;
 mod tests {
     use crate::chat_ops::fa::{FaGroup, FaWord, TimeSpan};
     use crate::chat_ops::{UtteranceIdx, WordIdx};
-    use crate::fa::units::test_support::{anchored_group, plan_for};
+    use crate::fa::units::test_support::{anchored_group, plan_for, plan_for_recording};
 
     use super::*;
     use crate::api::NonNegativeSeconds;
@@ -1063,7 +1063,11 @@ mod tests {
             crate::types::engines::FaEngineName::Wave2Vec,
             &namespace,
         );
-        let hit = admission.resolve(raw.get(&keys[0]), derived.get(&keys[0]));
+        let hit = admission.resolve(
+            raw.get(&keys[0]),
+            derived.get(&keys[0]),
+            super::super::StoredUnder::Current,
+        );
         assert_eq!(
             hit.admitted.expect("admitted cache result").layer(),
             super::super::units::CacheEvidenceLayer::Raw,
@@ -1071,6 +1075,7 @@ mod tests {
         let fallback = admission.resolve(
             Some(&serde_json::json!({"malformed": true})),
             derived.get(&keys[0]),
+            super::super::StoredUnder::Current,
         );
         assert_eq!(
             fallback.admitted.expect("admitted fallback").layer(),
@@ -1130,8 +1135,12 @@ mod tests {
         let withheld = super::super::FaServices {
             recording_cache: super::super::RecordingCache::for_recording(
                 &cache,
-                &crate::chat_ops::fa::RecordingIdentity::read(&directory.path().join("absent.wav"))
-                    .await,
+                &crate::chat_ops::fa::RecordingIdentity::read(
+                    &crate::ensure_wav::MeasuredAudio::unmeasurable_fixture(
+                        directory.path().join("absent.wav"),
+                    ),
+                )
+                .await,
             ),
             ..keyed
         };
@@ -1162,6 +1171,137 @@ mod tests {
         assert_eq!(raw.len(), 1, "a stable recording's row is written");
         let (derived, raw) = super::super::cache_storage::read_values(&keys, withheld).await;
         assert!(derived.is_empty() && raw.is_empty(), "nothing is read");
+        pool.shutdown().await;
+    }
+
+    /// Guards: FA evidence the same request stored under the recording's
+    /// earlier identity is admitted against that key, replayed, and written
+    /// forward under the current key; the same row read as if it were the
+    /// current key's is refused, so no row is ever paired with another key.
+    /// Kind: contract
+    /// Not a type: Which rows a user's cache already holds is persistent state
+    /// written by earlier builds, read back through SQLite.
+    /// State: Private SQLite cache; a pool whose interpreter path does not
+    /// exist, so no inference can run.
+    /// Concurrency: Private temporary directory; every write is awaited before
+    /// the next read.
+    #[tokio::test]
+    async fn evidence_under_the_earlier_identity_is_carried_forward() {
+        use crate::chat_ops::fa::RecordingIdentity;
+        let groups = single_groups(&[(0, 100)]);
+        // The row an earlier build stored: keyed by the identity the new
+        // recording carries.
+        let earlier_build = RecordingIdentity::earlier_build_for_tests("stable");
+        let earlier = plan_for_recording(&groups, &earlier_build);
+        let earlier_unit = earlier.units().next().expect("one request");
+        let carrying = RecordingIdentity::carrying_for_tests("content", "stable");
+        let current = plan_for_recording(&groups, &carrying);
+        let unit = current.units().next().expect("one request");
+        let carried = unit.scope().carried().expect("the recording carries a key");
+        assert_eq!(carried.stored(), earlier_unit.cache_key());
+        assert_eq!(carried.current(), unit.cache_key());
+
+        let namespace = crate::engine_reports::FaCacheNamespace::for_test("carried-v1");
+        let response = ExecuteResponseV2::success(
+            "one".into(),
+            TaskResultV2::IndexedWordTimingResult(
+                crate::types::worker_v2::IndexedWordTimingResultV2 {
+                    indexed_timings: vec![None],
+                },
+            ),
+            NonNegativeSeconds::try_from(0.01).unwrap(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let cache = crate::cache::UtteranceCache::sqlite(Some(directory.path().join("cache")))
+            .await
+            .unwrap();
+        let pool = crate::worker::pool::WorkerPool::new(crate::worker::pool::PoolConfig {
+            python_path: directory
+                .path()
+                .join("inference-is-forbidden")
+                .to_string_lossy()
+                .into_owned(),
+            ..crate::worker::pool::PoolConfig::for_tests()
+        });
+        let gpu = crate::worker::pool::GpuModelPlan::alignment(
+            crate::types::engines::FaEngineName::Wave2Vec,
+            None,
+        );
+        let services = super::super::FaServices::for_tests(
+            crate::pipeline::PipelineServices::new(&pool, &cache),
+            &namespace,
+            &gpu,
+        );
+        let mut ledger = super::super::units::UnitLedger::open(&earlier);
+        let stored = FaWorkerReply {
+            reply: ledger.replies.pop().expect("one reply ticket"),
+            result: FaWorkerUnitResult::Evidence(Box::new(
+                FaUnitEvidenceAdmission {
+                    requested_engine: crate::types::engines::FaEngineName::Wave2Vec,
+                    cache_namespace: &namespace,
+                    unit: earlier_unit,
+                }
+                .admit(&response, FaEvidenceRoute::Direct)
+                .unwrap(),
+            )),
+        };
+        assert!(stored.retain(services).await.unwrap().is_none());
+
+        let carried_keys = vec![carried.stored().as_str().to_owned()];
+        let current_keys = vec![carried.current().as_str().to_owned()];
+        let (derived, raw) =
+            super::super::cache_storage::read_values(&carried_keys, services).await;
+        let admission = super::super::FaCacheUnitAdmission::new(
+            unit.scoped(),
+            crate::types::engines::FaEngineName::Wave2Vec,
+            &namespace,
+        );
+        let misread = admission.resolve(
+            raw.get(&carried_keys[0]),
+            None,
+            super::super::StoredUnder::Current,
+        );
+        assert!(
+            misread.admitted.is_none(),
+            "a row stored under another key is not the current key's"
+        );
+        let resolution = admission.resolve(
+            raw.get(&carried_keys[0]),
+            derived.get(&carried_keys[0]),
+            super::super::StoredUnder::Carried(carried),
+        );
+        assert_eq!(
+            resolution.admitted.expect("carried evidence").layer(),
+            super::super::units::CacheEvidenceLayer::Raw,
+        );
+        let (derived, raw) =
+            super::super::cache_storage::read_values(&current_keys, services).await;
+        assert!(
+            derived.is_empty() && raw.is_empty(),
+            "nothing is written yet"
+        );
+        resolution
+            .carried_forward
+            .expect("raw evidence is carried forward")
+            .store(services.recording_cache)
+            .await;
+
+        let (derived, raw) =
+            super::super::cache_storage::read_values(&current_keys, services).await;
+        let replay = admission.resolve(
+            raw.get(&current_keys[0]),
+            derived.get(&current_keys[0]),
+            super::super::StoredUnder::Current,
+        );
+        assert_eq!(
+            replay
+                .admitted
+                .expect("the carried row under the current key")
+                .layer(),
+            super::super::units::CacheEvidenceLayer::Raw,
+        );
+        assert!(replay.refusals.is_empty() && replay.carried_forward.is_none());
+        assert_eq!(derived.len(), 1, "the derived layer is written forward too");
         pool.shutdown().await;
     }
 

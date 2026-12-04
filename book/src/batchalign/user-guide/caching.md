@@ -257,9 +257,10 @@ not cache misses. Historical typed projections retain their lower fidelity;
 they are not relabelled exact provider JSON.
 
 Optional `--utr-audio-path original/audio.wav` also inspects the current derived
-Rev UTR metadata key and pinned namespace. It reads path/size/mtime only, never
-recording bytes. Its derived status is separate from raw admission and does not
-change the command's raw-admission exit status. Neither lookup certifies the
+Rev UTR key and pinned namespace. It identifies the recording by its content,
+as a run does, and reports the content key and which key the row was found
+under (`found_under`); see the next example. Its derived status is separate
+from raw admission and does not change the command's raw-admission exit status. Neither lookup certifies the
 path's content binding to the retained trace: preserve that independent media
 provenance. Normalized token sidecars are not substitutes for provider traces.
 
@@ -276,12 +277,14 @@ batchalign3 cache inspect-utr --audio-path original/audio.wav \
   --lang eng --engine rev --db existing_cache.db
 ```
 
-This reports the canonical path/mtime/size identity, exact derived key, pinned
-namespace and payload admission. Exit 0 means that derived response is
-replayable, not that raw provider evidence exists or the recording content was
-rehash-verified. Exit 1 means this specific derived lookup was not admitted;
-it is not a global absence claim. The command reads metadata only and has no
-provider or inference capability.
+This reports the content identity, the exact derived key (`cache_key`), the
+key the row was read from (`found_under`: `current`, or `carried` with the
+pre-2026-12-04 path/mtime/size key in `carried_cache_key`, read only when
+`cache_key` has no row), the pinned namespace and payload admission. Exit 0 means that derived response is replayable, not that raw
+provider evidence exists. Exit 1 means this specific derived lookup was not
+admitted; it is not a global absence claim. The command hashes the recording
+and reads the database; it writes nothing (a run, not inspection, carries a
+row forward) and has no provider or inference capability.
 
 ## What invalidates the cache
 
@@ -295,9 +298,12 @@ provider or inference capability.
 | Changed only the speaker normalization algorithm | Derived speaker segments | Raw speaker inference evidence |
 | Upgraded batchalign or an identified model revision | Affected audio evidence | Entries from unchanged engines/models |
 
-Cache keys hash the inputs relevant to each task. FA and UTR use the legacy
-path/mtime/size `AudioIdentity`; Rev and speaker evidence use a true digest of
-the inference-media bytes. Rev also keys provider-visible presentation, so
+Cache keys hash the inputs relevant to each task. FA and UTR use an
+`AudioIdentity` that is a BLAKE3 digest of the source recording's bytes, so a
+copy, a move or a rename of the same recording reuses its entries; entries
+written before 2026-12-04 under the earlier path/mtime/size identity are
+carried forward the first time a run reads that file at its old path, unchanged.
+Rev and speaker evidence use a true digest of the inference-media bytes. Rev also keys provider-visible presentation, so
 copies and renames share results only when their normalized upload extensions
 match. Engine or model revision strings are stored alongside each entry.
 

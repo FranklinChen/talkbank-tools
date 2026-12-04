@@ -241,7 +241,9 @@ authoritative policy and current enforcement scope.
 
 FA group keys are BLAKE3 hashes over:
 
-- audio identity (resolved path, mtime, and size)
+- audio identity (BLAKE3 of the source recording's bytes; see
+  [audio task cache](../../../architecture/runtime/audio-task-cache.md) for how
+  rows keyed by the earlier path, mtime and size are carried forward)
 - file-relative audio window (`start_ms`, `end_ms`)
 - normalized word sequence
 - typed FA engine

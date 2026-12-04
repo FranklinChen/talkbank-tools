@@ -59,8 +59,9 @@ read of the recording, silently.
   ffmpeg, from the source path.
 - For those container formats the conversion cache is keyed on a hash of
   every byte of the source, so a second run still reads the whole source; it
-  skips only the conversion. Other formats are identified by path, size and
-  modification time, once per file.
+  skips only the conversion. That same hash identifies the recording in the
+  forced-alignment and utterance-timing cache keys. A native format is
+  hashed once for those keys, a full read of the source.
 - With the default `--utr-engine rev`, any transcript that has untimed
   utterances causes the **whole original file** to be uploaded to Rev.AI,
   a video included. See the engine table below.

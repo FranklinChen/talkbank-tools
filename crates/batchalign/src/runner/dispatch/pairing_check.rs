@@ -58,7 +58,7 @@ use batchalign_transform::pairing::{
 
 use crate::api::{DisplayPath, LanguageCode3, NumWorkers};
 use crate::cache::UtteranceCache;
-use crate::chat_ops::fa::AudioIdentity;
+use crate::chat_ops::fa::RecordingId;
 use crate::chat_ops::fa::utr::{
     ProjectedPairing, RecognitionSide, TranscriptSide, UtrLexicalUnits,
 };
@@ -90,11 +90,11 @@ use super::utr::{UtrRecognition, UtrRecognizer, recognize_whole_recording};
 /// One file's pairing, reported to the job's assessment.
 ///
 /// Recordings are keyed by the cache identity the recognition was requested
-/// under ([`AudioIdentity`]): two transcripts of one recording count it once
+/// under ([`RecordingId`]): two transcripts of one recording count it once
 /// among the recordings that contain a phrase.
 struct Recognized {
     pending: Pending,
-    pairing: ProjectedPairing<AudioIdentity>,
+    pairing: ProjectedPairing<RecordingId>,
 }
 
 /// What a file is answered with: its facts and the channel its document goes
@@ -401,7 +401,7 @@ struct PairingCheckTask {
     shared: Arc<CheckShared>,
     facts: FileFacts,
     media: ResolvedMedia,
-    transcript: TranscriptSide<AudioIdentity>,
+    transcript: TranscriptSide<RecordingId>,
     /// Held from before the file is read until it reports.
     permit: OwnedSemaphorePermit,
     /// Moved into the file's report; dropped with the task if it never
@@ -411,7 +411,7 @@ struct PairingCheckTask {
 
 #[async_trait::async_trait]
 impl AudioFileTask for PairingCheckTask {
-    type AttemptOutput = RecognitionSide<AudioIdentity>;
+    type AttemptOutput = RecognitionSide<RecordingId>;
 
     async fn run_attempt(
         &mut self,
@@ -433,7 +433,7 @@ impl AudioFileTask for PairingCheckTask {
         };
         let tokens = recognize_whole_recording(recognition).await?;
         self.transcript
-            .recognized(&tokens, self.media.identity().keying().clone())
+            .recognized(&tokens, self.media.identity().recording_id())
             .map_err(|mismatch| ServerError::Persistence(mismatch.to_string()))
     }
 
@@ -633,7 +633,7 @@ async fn process_one_file(
         let side = TranscriptSide::cut(
             transcript.document(),
             &language,
-            media.identity().keying().clone(),
+            media.identity().recording_id(),
         );
         let facts = FileFacts {
             transcript: file.filename().clone(),

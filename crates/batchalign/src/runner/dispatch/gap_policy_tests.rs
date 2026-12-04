@@ -4,8 +4,8 @@
 use super::extract_fa_dispatch_params;
 use crate::chat_ops::WordIdx;
 use crate::chat_ops::fa::{
-    AudioIdentity, BulletRepairPolicy, FaGroup, FaProjection, FaWord, MainBulletAuthority,
-    TimeSpan, WhisperTextMode, WordGapHealing, WordTiming, apply_fa_results_with_projection_policy,
+    BulletRepairPolicy, FaGroup, FaProjection, FaWord, MainBulletAuthority, TimeSpan,
+    WhisperTextMode, WordGapHealing, WordTiming, apply_fa_results_with_projection_policy,
     cache_key,
 };
 use crate::cli::args::{Cli, build_typed_options};
@@ -57,7 +57,7 @@ fn measured_end_policy_reaches_final_wor_without_changing_model_inputs() {
         let words = vec!["hello".to_owned(), "world".to_owned()];
         keys.push(cache_key(
             &words,
-            &AudioIdentity::from_metadata("sample.wav", 1, 2),
+            crate::chat_ops::fa::MetadataIdentity::for_tests("sample.wav", 1, 2).audio(),
             0,
             2000,
             params.whisper_text,
@@ -121,7 +121,7 @@ fn measured_end_policy_reaches_final_wor_without_changing_model_inputs() {
 /// Kind: contract
 /// Not a type: The option family proof cannot establish the exact request text-mode value and historical cache-key literal for actual CLI argument combinations.
 /// State: Real CLI and JSON decoding, worker-request construction and cache-key calculation run in memory. No model, database or filesystem effect is used.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// Concurrency: Synchronous loop over four flag combinations; each iteration parses its own argument vector and hashes its own key, with no cache or worker.
 #[test]
 fn whisper_shaping_and_legacy_cache_keys_are_independent_of_gap_healing() {
     use crate::worker::request_builder_v2::{fa_backend_for_engine, text_mode_for};
@@ -143,7 +143,7 @@ fn whisper_shaping_and_legacy_cache_keys_are_independent_of_gap_healing() {
             assert!(params.word_end_policy().ends_are_derived());
             let key = cache_key(
                 &["hello".to_owned()],
-                &AudioIdentity::from_metadata("sample.wav", 1, 2),
+                crate::chat_ops::fa::MetadataIdentity::for_tests("sample.wav", 1, 2).audio(),
                 0,
                 2000,
                 params.whisper_text,

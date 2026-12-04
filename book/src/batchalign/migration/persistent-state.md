@@ -57,8 +57,12 @@ recomputes from scratch so that model or pipeline changes always take
 effect immediately.
 
 Audio cache keys combine media identity with the parameters owned by each
-cache layer. Media identity currently uses canonical path, modification time and size;
-it is not a content digest. The UTR normalized-response keys include the
+cache layer. Media identity is a BLAKE3 digest of every byte of the source
+recording (for a converted container, its conversion fingerprint), so a
+copied, moved or renamed recording reuses its entries. Entries
+written before 2026-12-04 were keyed by canonical path, modification time and
+size; a lookup that misses reads the same request under that identity and
+copies a hit forward under the digest key, once. The UTR normalized-response keys include the
 selected ASR provider, language and, for segments, window bounds. Provider-free
 legacy UTR entries are not automatically replayed because their producing
 backend is unknown.

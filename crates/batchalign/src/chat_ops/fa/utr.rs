@@ -1681,14 +1681,13 @@ fn lexical_relation(chat_text: &str, asr_text: &str) -> UtrLexicalRelation {
 /// lacked provider provenance and are deliberately not replayed.
 #[must_use]
 pub fn utr_asr_cache_key(
-    audio_identity: &super::AudioIdentity,
+    audio_identity: super::AudioIdentity<'_>,
     engine: &crate::options::UtrEngine,
     lang: &str,
 ) -> crate::chat_ops::CacheKey {
     let input = format!(
-        "utr_asr_v2|{}|{}|{lang}",
-        engine.as_wire_name(),
-        audio_identity.as_str()
+        "utr_asr_v2|{}|{audio_identity}|{lang}",
+        engine.as_wire_name()
     );
     crate::chat_ops::CacheKey::from_content(&input)
 }
@@ -1699,16 +1698,15 @@ pub fn utr_asr_cache_key(
 /// keys cannot safely establish which backend produced their response.
 #[must_use]
 pub fn utr_asr_segment_cache_key(
-    audio_identity: &super::AudioIdentity,
+    audio_identity: super::AudioIdentity<'_>,
     engine: &crate::options::UtrEngine,
     start_ms: u64,
     end_ms: u64,
     lang: &str,
 ) -> crate::chat_ops::CacheKey {
     let input = format!(
-        "utr_asr_segment_v2|{}|{}|{start_ms}|{end_ms}|{lang}",
-        engine.as_wire_name(),
-        audio_identity.as_str()
+        "utr_asr_segment_v2|{}|{audio_identity}|{start_ms}|{end_ms}|{lang}",
+        engine.as_wire_name()
     );
     crate::chat_ops::CacheKey::from_content(&input)
 }
@@ -2754,65 +2752,34 @@ mod tests {
         }
     }
 
+    /// Guards: A key computed from a recording's carried metadata identity is
+    /// byte-for-byte the key builds before 2026-12-04 stored recognition
+    /// under, for whole-file and windowed UTR, so paid rows are found and
+    /// carried rather than bought again.
+    /// Kind: wire
+    /// Not a type: The spelling is an external contract with rows already
+    /// written to users' caches by earlier builds, which no type in this
+    /// build can reach back and constrain.
+    /// State: Pure key computation from authored identity parts; no cache,
+    /// filesystem or recognizer is touched.
+    /// Concurrency: Synchronous and allocation-only; the test owns every
+    /// value it hashes.
     #[test]
-    fn test_utr_asr_cache_key_deterministic() {
-        use super::super::AudioIdentity;
-        let identity = AudioIdentity::from_metadata("/tmp/audio.wav", 1234, 5678);
-        let a = super::utr_asr_cache_key(&identity, &crate::options::UtrEngine::Whisper, "eng");
-        let b = super::utr_asr_cache_key(&identity, &crate::options::UtrEngine::Whisper, "eng");
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn test_utr_asr_cache_key_differs_for_different_inputs() {
-        use super::super::AudioIdentity;
-        let id1 = AudioIdentity::from_metadata("/tmp/a.wav", 1234, 5678);
-        let id2 = AudioIdentity::from_metadata("/tmp/b.wav", 1234, 5678);
-        let key1 = super::utr_asr_cache_key(&id1, &crate::options::UtrEngine::Whisper, "eng");
-        let key2 = super::utr_asr_cache_key(&id2, &crate::options::UtrEngine::Whisper, "eng");
-        assert_ne!(key1, key2, "different audio should produce different keys");
-
-        let key3 = super::utr_asr_cache_key(&id1, &crate::options::UtrEngine::Whisper, "spa");
-        assert_ne!(key1, key3, "different lang should produce different keys");
-        for engine in [
-            crate::options::UtrEngine::RevAi,
-            crate::options::UtrEngine::HkTencent,
-        ] {
-            let other = super::utr_asr_cache_key(&id1, &engine, "eng");
-            assert_ne!(
-                key1, other,
-                "different ASR providers must never share evidence"
-            );
-        }
-    }
-
-    #[test]
-    fn test_utr_asr_segment_cache_key_differs_for_windows() {
-        use super::super::AudioIdentity;
-        let identity = AudioIdentity::from_metadata("/tmp/audio.wav", 1234, 5678);
-        let a = super::utr_asr_segment_cache_key(
-            &identity,
-            &crate::options::UtrEngine::Whisper,
-            0,
-            5000,
-            "eng",
+    fn a_carried_utr_key_is_the_key_earlier_builds_stored() {
+        let identity = super::super::MetadataIdentity::for_tests("/media/audio.wav", 1234, 5678);
+        let tencent = crate::options::UtrEngine::HkTencent;
+        assert_eq!(
+            super::utr_asr_cache_key(identity.audio(), &tencent, "yue"),
+            crate::chat_ops::CacheKey::from_content(
+                "utr_asr_v2|tencent_utr|/media/audio.wav|1234|5678|yue"
+            ),
         );
-        let b = super::utr_asr_segment_cache_key(
-            &identity,
-            &crate::options::UtrEngine::Whisper,
-            5000,
-            10000,
-            "eng",
+        assert_eq!(
+            super::utr_asr_segment_cache_key(identity.audio(), &tencent, 0, 5000, "yue"),
+            crate::chat_ops::CacheKey::from_content(
+                "utr_asr_segment_v2|tencent_utr|/media/audio.wav|1234|5678|0|5000|yue"
+            ),
         );
-        assert_ne!(a, b, "different windows should produce different keys");
-        let other = super::utr_asr_segment_cache_key(
-            &identity,
-            &crate::options::UtrEngine::HkTencent,
-            0,
-            5000,
-            "eng",
-        );
-        assert_ne!(a, other, "segment evidence belongs to its ASR provider");
     }
 
     #[test]

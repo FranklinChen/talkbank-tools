@@ -387,6 +387,48 @@ impl ReplayableFaRawEvidence {
         expected_words: ExpectedFaWords,
         cache_key: &CacheKey,
     ) -> Result<Self, FaRawEvidenceError> {
+        Self::decode_stored(
+            value,
+            requested_engine,
+            cache_namespace,
+            expected_words,
+            cache_key,
+            cache_key,
+        )
+    }
+
+    /// Decode evidence the same request stored under the recording's earlier
+    /// identity: admitted against the key it was stored under, exactly as
+    /// [`Self::decode`] admits a current row, and returned under the current
+    /// key, so it can be written forward there and replayed from it.
+    pub(super) fn decode_carried(
+        value: serde_json::Value,
+        requested_engine: FaEngineName,
+        cache_namespace: &FaCacheNamespace,
+        expected_words: ExpectedFaWords,
+        carried: crate::chat_ops::fa::CarriedKey<'_>,
+    ) -> Result<Self, FaRawEvidenceError> {
+        Self::decode_stored(
+            value,
+            requested_engine,
+            cache_namespace,
+            expected_words,
+            carried.stored(),
+            carried.current(),
+        )
+    }
+
+    /// Admit a row stored under `stored_under` and hold it as the evidence of
+    /// the request keyed `admitted_as`. The two differ only for a carried row,
+    /// whose pair [`crate::chat_ops::fa::CarriedKey`] proves is one request.
+    fn decode_stored(
+        value: serde_json::Value,
+        requested_engine: FaEngineName,
+        cache_namespace: &FaCacheNamespace,
+        expected_words: ExpectedFaWords,
+        stored_under: &CacheKey,
+        admitted_as: &CacheKey,
+    ) -> Result<Self, FaRawEvidenceError> {
         let raw: RawFaRawEvidence = serde_json::from_value(value)?;
         let request_engine_identity = match (raw.schema_version, raw.request_engine_identity) {
             (1, None) => FaRequestEngineIdentity {
@@ -429,7 +471,7 @@ impl ReplayableFaRawEvidence {
                 current: expected_words.get(),
             });
         }
-        if &raw.cache_key != cache_key {
+        if &raw.cache_key != stored_under {
             return Err(FaRawEvidenceError::CacheKeyDrift);
         }
 
@@ -443,7 +485,7 @@ impl ReplayableFaRawEvidence {
             requested_engine,
             cache_namespace,
             expected_words,
-            cache_key,
+            admitted_as,
             FaEvidenceRoute::Direct,
         )?;
         if raw.effective_engine != admitted.effective_engine {

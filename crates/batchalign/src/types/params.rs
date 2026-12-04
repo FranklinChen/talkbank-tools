@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::chat_ops::CacheTaskName;
-use crate::chat_ops::fa::AudioIdentity;
+use crate::chat_ops::fa::RecordingIdentity;
 use crate::chat_ops::fa::coordinates::Recording;
 use crate::chat_ops::morphosyntax_ops::{MultilingualPolicy, MwtDict, TokenizationMode};
 use crate::ensure_wav::MeasuredAudio;
@@ -439,18 +439,21 @@ impl From<bool> for L2MorphotagPolicy {
 #[derive(Clone, Copy)]
 pub struct AudioContext<'a> {
     media: &'a MeasuredAudio,
-    /// Content-based identity for cache keying.
-    pub audio_identity: &'a AudioIdentity,
+    identity: &'a RecordingIdentity,
 }
 
 impl<'a> AudioContext<'a> {
     /// Bind the cache identity to the prepared recording used by alignment.
     #[must_use]
-    pub const fn new(media: &'a MeasuredAudio, audio_identity: &'a AudioIdentity) -> Self {
-        Self {
-            media,
-            audio_identity,
-        }
+    pub const fn new(media: &'a MeasuredAudio, identity: &'a RecordingIdentity) -> Self {
+        Self { media, identity }
+    }
+
+    /// The prepared recording's cache identity: every FA and UTR key is built
+    /// from it, through [`RecordingIdentity::keys`].
+    #[must_use]
+    pub const fn identity(&self) -> &'a RecordingIdentity {
+        self.identity
     }
 
     /// The prepared input read by alignment's media consumers.
@@ -641,7 +644,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("lecture.mp3");
         write_unpadded_cbr_mp3(&source);
-        let identity = crate::chat_ops::fa::AudioIdentity::from_metadata("lecture.mp3", 0, 0);
+        let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
 
         let measured = crate::ensure_wav::prepare_measured_audio(&source)
             .await

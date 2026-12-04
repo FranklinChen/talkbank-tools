@@ -7,8 +7,8 @@ use crate::cache::{UtteranceCache, tasks::FORCED_ALIGNMENT};
 use crate::chat_ops::fa::coordinates::{Ms, Recording};
 use crate::chat_ops::fa::utr::AsrTimingToken;
 use crate::chat_ops::fa::{
-    AnchoredPart, AudioIdentity, EndOverlapPolicy, ExistingWorBoundaryPolicy, MainBulletPolicy,
-    ReviewLevel, WordGapHealing, WordTiming, group_with_declared_window_limit,
+    AnchoredPart, EndOverlapPolicy, ExistingWorBoundaryPolicy, MainBulletPolicy, ReviewLevel,
+    WordGapHealing, WordTiming, group_with_declared_window_limit,
 };
 use crate::types::engines::FaEngineName;
 use crate::types::params::{CachePolicy, WorTierPolicy};
@@ -166,7 +166,7 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
             let dir = tempfile::tempdir().expect("directory");
             let audio_path = dir.path().join("sample.mp3");
             crate::media::probe::fixtures::write_unpadded_cbr_mp3(&audio_path);
-            let identity = AudioIdentity::from_metadata("sample.mp3", 0, 0);
+            let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
             let measured = crate::ensure_wav::MeasuredAudio::probe_fixture(&audio_path).await;
             let audio = AudioContext::new(&measured, &identity);
             let pool = WorkerPool::new(PoolConfig::for_tests());
@@ -218,22 +218,23 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                     expected_timings[word.utterance_word_index.raw()] =
                         WordTiming::fixture(end - 80, end);
                 }
-                let owned_only_key = crate::chat_ops::fa::cache_key(
-                    &piece
-                        .words()
-                        .iter()
-                        .map(|word| word.text.clone())
-                        .collect::<Vec<_>>(),
-                    &identity,
-                    piece.ownership_window().audio_start().get(),
-                    piece.ownership_window().end().get(),
-                    crate::chat_ops::fa::WhisperTextMode::SpaceJoined,
-                    FaEngineName::Wave2Vec,
-                    &crate::chat_ops::fa::FaKeyLanguage::for_engine(
-                        FaEngineName::Wave2Vec,
-                        &crate::api::LanguageCode3::eng(),
-                    ),
-                );
+                let words: Vec<_> = piece.words().iter().map(|word| word.text.clone()).collect();
+                let owned_only_key = identity
+                    .keys(|audio| {
+                        crate::chat_ops::fa::cache_key(
+                            &words,
+                            audio,
+                            piece.ownership_window().audio_start().get(),
+                            piece.ownership_window().end().get(),
+                            crate::chat_ops::fa::WhisperTextMode::SpaceJoined,
+                            FaEngineName::Wave2Vec,
+                            &crate::chat_ops::fa::FaKeyLanguage::for_engine(
+                                FaEngineName::Wave2Vec,
+                                &crate::api::LanguageCode3::eng(),
+                            ),
+                        )
+                    })
+                    .into_current();
                 if piece.words() != piece.request_words() {
                     assert_ne!(
                         unit.cache_key(),

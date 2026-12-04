@@ -45,41 +45,6 @@ mod tests {
     use crate::scheduling::FailureCategory;
     use crate::worker::error::WorkerError;
 
-    /// Guards: A dotted path spelling and a staging symlink resolve to the same cache identity as the recording itself, so neither triggers another ASR run.
-    /// Kind: boundary
-    /// Not a type: Path canonicalization and symlink resolution are filesystem behavior.
-    /// State: Private temporary directory holding one small file and, on Unix, one symlink.
-    /// Concurrency: Private temporary directory; no shared state.
-    #[tokio::test]
-    async fn audio_identity_resolves_media_aliases() {
-        let directory = tempfile::tempdir().expect("temporary media directory");
-        let media = directory.path().join("audio.wav");
-        std::fs::write(&media, b"media identity fixture").expect("write media");
-        let direct = crate::chat_ops::fa::AudioIdentity::read(&media)
-            .await
-            .expect("media identity");
-        let dotted = directory.path().join(".").join("audio.wav");
-        assert_eq!(
-            direct,
-            crate::chat_ops::fa::AudioIdentity::read(&dotted)
-                .await
-                .expect("alias identity"),
-            "path spelling must not trigger another ASR run"
-        );
-        #[cfg(unix)]
-        {
-            let alias = directory.path().join("staged.wav");
-            std::os::unix::fs::symlink(&media, &alias).expect("media symlink");
-            assert_eq!(
-                direct,
-                crate::chat_ops::fa::AudioIdentity::read(&alias)
-                    .await
-                    .expect("symlink identity"),
-                "staging symlinks must share the original media identity"
-            );
-        }
-    }
-
     #[test]
     fn apply_result_filename_basic() {
         use std::path::PathBuf;

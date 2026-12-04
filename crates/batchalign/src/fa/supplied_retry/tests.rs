@@ -5,8 +5,8 @@ use crate::api::LanguageCode3;
 use crate::cache::UtteranceCache;
 use crate::chat_ops::fa::coordinates::{Ms, Recording};
 use crate::chat_ops::fa::{
-    AudioIdentity, EndOverlapPolicy, ExistingWorBoundaryPolicy, MainBulletAuthority,
-    MainBulletPolicy, ReviewLevel, WhisperTextMode, WordGapHealing,
+    EndOverlapPolicy, ExistingWorBoundaryPolicy, MainBulletAuthority, MainBulletPolicy,
+    ReviewLevel, WhisperTextMode, WordGapHealing,
 };
 use crate::params::{AudioContext, CachePolicy, FaParams};
 use crate::pipeline::PipelineServices;
@@ -56,7 +56,7 @@ async fn cached_primary_retries_only_projected_gaps_and_retains_evidence() {
         let groups = vec![group];
         let directory = tempfile::tempdir().unwrap();
         let audio_path = directory.path().join("absent.wav");
-        let identity = AudioIdentity::from_metadata("absent.wav", 0, 0);
+        let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
         let measured = crate::ensure_wav::MeasuredAudio::unmeasurable_fixture(&audio_path);
         let audio = AudioContext::new(&measured, &identity);
         let pool = WorkerPool::new(PoolConfig::for_tests());
@@ -335,7 +335,7 @@ async fn optional_required_cache_miss_cannot_prepare_decode_or_infer() {
     let directory = tempfile::tempdir().unwrap();
     // Deliberately absent: any decoder attempt would fail this boundary.
     let path = directory.path().join("absent.wav");
-    let identity = AudioIdentity::from_metadata("absent.wav", 0, 0);
+    let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
     let measured = crate::ensure_wav::MeasuredAudio::unmeasurable_fixture(&path);
     let audio = AudioContext::new(&measured, &identity);
     let chat = TreeSitterParser::new().unwrap().parse_chat_file(

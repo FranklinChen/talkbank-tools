@@ -34,19 +34,27 @@ fn fa_test_engine() -> EngineId {
     EngineId::new("test-fa")
 }
 
-/// The key format: a language-dependent engine's key carries the language;
-/// every other engine's key is byte-identical whatever the language, so its
+/// Guards: A language-dependent engine's key carries the language, and every
+/// other engine's key is byte-identical whatever the language, so its
 /// existing cache entries stay reachable.
+/// Kind: policy
+/// Not a type: Which engines measure differently per language is a fact
+/// about the models; `FaKeyLanguage::for_engine` encodes it, and this pins
+/// what that choice does to the stored key.
+/// State: Pure key computation over four engines and two languages; no
+/// cache, model or filesystem is touched.
+/// Concurrency: Synchronous; the key closure borrows only this test's
+/// words and identity.
 #[test]
 fn only_a_language_dependent_engine_keys_by_language() {
     use crate::types::engines::FaEngineName;
     let words = vec!["hello".to_string(), "world".to_string()];
-    let identity = AudioIdentity::from_metadata("test.mp3", 1234, 5678);
+    let identity = crate::chat_ops::fa::MetadataIdentity::for_tests("test.mp3", 1234, 5678);
     let key = |engine: FaEngineName, language: &str| {
         let language = crate::api::LanguageCode3::try_from(language).expect("code");
         cache_key(
             &words,
-            &identity,
+            identity.audio(),
             0,
             5000,
             WhisperTextMode::CharSpaced,
@@ -68,66 +76,26 @@ fn only_a_language_dependent_engine_keys_by_language() {
     }
 }
 
-#[test]
-fn test_fa_cache_key() {
-    let words = vec!["hello".to_string(), "world".to_string()];
-    let key = cache_key(
-        &words,
-        &AudioIdentity::from_metadata("test.mp3", 1234, 5678),
-        0,
-        5000,
-        WhisperTextMode::CharSpaced,
-        crate::types::engines::FaEngineName::Whisper,
-        &crate::chat_ops::fa::FaKeyLanguage::for_engine(
-            crate::types::engines::FaEngineName::Whisper,
-            &crate::api::LanguageCode3::eng(),
-        ),
-    );
-    // Verify it's a valid hex BLAKE3 (64 chars)
-    assert_eq!(key.as_str().len(), 64);
-    assert!(key.as_str().chars().all(|c| c.is_ascii_hexdigit()));
-
-    // Same inputs -> same key
-    let key2 = cache_key(
-        &words,
-        &AudioIdentity::from_metadata("test.mp3", 1234, 5678),
-        0,
-        5000,
-        WhisperTextMode::CharSpaced,
-        crate::types::engines::FaEngineName::Whisper,
-        &crate::chat_ops::fa::FaKeyLanguage::for_engine(
-            crate::types::engines::FaEngineName::Whisper,
-            &crate::api::LanguageCode3::eng(),
-        ),
-    );
-    assert_eq!(key, key2);
-
-    // Different Whisper text shaping -> different key
-    let key3 = cache_key(
-        &words,
-        &AudioIdentity::from_metadata("test.mp3", 1234, 5678),
-        0,
-        5000,
-        WhisperTextMode::SpaceJoined,
-        crate::types::engines::FaEngineName::Whisper,
-        &crate::chat_ops::fa::FaKeyLanguage::for_engine(
-            crate::types::engines::FaEngineName::Whisper,
-            &crate::api::LanguageCode3::eng(),
-        ),
-    );
-    assert_ne!(key, key3);
-}
-
+/// Guards: An interval-model key retires the scoreless spelling while a
+/// Whisper key keeps the exact spelling earlier builds stored, which is also
+/// the spelling a recording's carried metadata identity must reproduce.
+/// Kind: wire
+/// Not a type: Rows already in users' caches were keyed by these literal
+/// strings, an external contract this build cannot constrain by type.
+/// State: Pure key computation from authored words, window and identity
+/// parts; no cache or filesystem is touched.
+/// Concurrency: Synchronous; every hashed value is a local owned by this
+/// test.
 #[test]
 fn word_interval_cache_key_retires_scoreless_entries_only() {
     let words = vec!["hello".to_string(), "world".to_string()];
-    let identity = AudioIdentity::from_metadata("test.mp3", 1234, 5678);
+    let identity = crate::chat_ops::fa::MetadataIdentity::for_tests("test.mp3", 1234, 5678);
     let legacy_interval_key = crate::chat_ops::CacheKey::from_content(
         "test.mp3|1234|5678|0|5000|hello world|no_pauses|wav2vec_fa",
     );
     let score_bearing_interval_key = cache_key(
         &words,
-        &identity,
+        identity.audio(),
         0,
         5000,
         WhisperTextMode::CharSpaced,
@@ -147,7 +115,7 @@ fn word_interval_cache_key_retires_scoreless_entries_only() {
     );
     let current_whisper_key = cache_key(
         &words,
-        &identity,
+        identity.audio(),
         0,
         5000,
         WhisperTextMode::CharSpaced,

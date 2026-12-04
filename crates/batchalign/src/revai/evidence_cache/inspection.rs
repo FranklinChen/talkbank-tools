@@ -160,14 +160,32 @@ impl RevCacheInspection {
     }
 }
 
-/// A metadata-key inspection is not a recording-content attestation.
+/// What a derived UTR lookup would find for one recording. It reports the
+/// stored row only; it does not replay or re-verify a recognition.
 #[derive(Debug, Serialize)]
 pub struct UtrCacheInspection {
+    /// The key a run reads and writes: from the recording's content identity.
     cache_key: String,
+    /// Which key `evidence` describes.
+    #[serde(flatten)]
+    found_under: InspectedKey,
     namespace: String,
     audio_identity: String,
     evidence: InspectedEvidence,
     recording_bytes_revalidated: bool,
+}
+
+/// Which key an inspected UTR row was read from, serialized as a
+/// `found_under` tag beside the report's other fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "found_under", rename_all = "snake_case")]
+pub enum InspectedKey {
+    /// The current, content-identity key (`cache_key`).
+    Current,
+    /// The same request under the recording's pre-2026-12-04
+    /// path/mtime/size identity, read because `cache_key` had no row; a run
+    /// would carry the row forward.
+    Carried { carried_cache_key: String },
 }
 
 impl UtrCacheInspection {
@@ -189,9 +207,10 @@ async fn inspect_utr_response(
         ));
     }
     // The identity the runner keys this recording's rows by, read the same way.
-    let identity = crate::chat_ops::fa::AudioIdentity::read(audio)
-        .await
-        .map_err(|error| CliError::InvalidArgument(error.to_string()))?;
+    let identity = crate::chat_ops::fa::RecordingIdentity::inspect(audio).await;
+    if let crate::chat_ops::fa::RecordingIdentityView::Unidentified(why) = identity.view() {
+        return Err(CliError::InvalidArgument(why.to_string()));
+    }
     // Read from the account's settings the way the server reads them, so the
     // namespace inspected is the one this account's runs write under.
     let tencent = crate::model_manifest::TencentEngineSetting::from_account();
@@ -210,15 +229,22 @@ async fn inspect_utr_response(
             "floating UTR model plan cannot admit a cache row".into(),
         ));
     };
-    let key = crate::chat_ops::fa::utr_asr_cache_key(&identity, engine, language);
-    let evidence = match read_row(
-        connection,
-        &key,
-        crate::chat_ops::CacheTaskName::UtrAsr.as_str(),
-        namespace.namespace(),
-    )
-    .await?
-    {
+    let key =
+        identity.keys(|audio| crate::chat_ops::fa::utr_asr_cache_key(audio, engine, language));
+    let task = crate::chat_ops::CacheTaskName::UtrAsr.as_str();
+    // The run's order: the current key, then, only when it has no row, the
+    // same request under the earlier identity.
+    let current = read_row(connection, key.current(), task, namespace.namespace()).await?;
+    let (found_under, row) = match (current, key.carried()) {
+        (Err(InspectedEvidence::Missing), Some(carried)) => (
+            InspectedKey::Carried {
+                carried_cache_key: carried.stored().to_string(),
+            },
+            read_row(connection, carried.stored(), task, namespace.namespace()).await?,
+        ),
+        (current, _) => (InspectedKey::Current, current),
+    };
+    let evidence = match row {
         Err(status) => status,
         Ok(value) => match serde_json::from_value::<crate::transcribe::AsrResponse>(value) {
             Ok(_) => InspectedEvidence::DerivedReplayable,
@@ -228,9 +254,10 @@ async fn inspect_utr_response(
         },
     };
     Ok(UtrCacheInspection {
-        cache_key: key.to_string(),
+        cache_key: key.current().to_string(),
+        found_under,
         namespace: namespace.namespace().to_owned(),
-        audio_identity: identity.to_string(),
+        audio_identity: identity.recording_id().to_string(),
         evidence,
         recording_bytes_revalidated: false,
     })
@@ -576,7 +603,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let identity = crate::chat_ops::fa::AudioIdentity::from_metadata(
+        // Seeded the way a build before 2026-12-04 stored it: under the
+        // path/mtime/size identity, which inspection reads as the carried key.
+        let identity = crate::chat_ops::fa::MetadataIdentity::for_tests(
             path.to_str().unwrap(),
             mtime,
             metadata.len(),
@@ -598,7 +627,7 @@ mod tests {
         else {
             panic!("pinned Rev model")
         };
-        let key = crate::chat_ops::fa::utr_asr_cache_key(&identity, &engine, "eng");
+        let key = crate::chat_ops::fa::utr_asr_cache_key(identity.audio(), &engine, "eng");
         let mut connection = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(&db)
             .connect()
@@ -627,7 +656,12 @@ mod tests {
             .await
             .unwrap();
         assert!(independent.is_replayable());
-        assert_eq!(independent.cache_key, key.to_string());
+        assert_eq!(
+            independent.found_under,
+            InspectedKey::Carried {
+                carried_cache_key: key.to_string()
+            }
+        );
         assert_eq!(std::fs::read(&db).unwrap(), before);
     }
 }

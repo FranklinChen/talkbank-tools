@@ -306,11 +306,12 @@ impl ResolvedMedia {
                 error,
             })?;
 
-        // The cache identity (path, modification time, size). A recording
-        // whose metadata cannot be read is still aligned, with no cache read
-        // or write, rather than under a path-only key that would replay an
-        // earlier version's results.
-        let identity = RecordingIdentity::read(prepared.path()).await;
+        // The cache identity: a digest of the recording's content, plus
+        // the path/mtime/size identity rows were keyed by before 2026-12-04,
+        // so those are carried forward. A recording that cannot be read is
+        // still aligned, with no cache read or write, rather than under a
+        // path-only key that would replay an earlier version's results.
+        let identity = RecordingIdentity::read(&prepared).await;
         if let RecordingIdentityView::Unidentified(why) = identity.view() {
             warn!(filename, %why, "Recording identity unreadable; aligning without the cache");
         }
@@ -331,7 +332,7 @@ impl ResolvedMedia {
 
     /// The recording as FA and worker-hosted UTR engines read it.
     pub(super) const fn context(&self) -> AudioContext<'_> {
-        AudioContext::new(&self.prepared, self.identity.keying())
+        AudioContext::new(&self.prepared, &self.identity)
     }
 
     /// The prepared recording's cache identity, or why it has none.

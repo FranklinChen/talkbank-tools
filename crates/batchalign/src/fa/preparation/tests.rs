@@ -7,8 +7,8 @@ use super::*;
 use crate::cache::UtteranceCache;
 use crate::chat_ops::fa::coordinates::{FaWindow, Ms, Recording};
 use crate::chat_ops::fa::{
-    AnchorIndex, AudioIdentity, EndOverlapPolicy, ExistingWorBoundaryPolicy, GroupSpan,
-    MainBulletPolicy, ReviewLevel, WhisperTextMode, WordGapHealing, group_utterances,
+    AnchorIndex, EndOverlapPolicy, ExistingWorBoundaryPolicy, GroupSpan, MainBulletPolicy,
+    ReviewLevel, WhisperTextMode, WordGapHealing, group_utterances,
 };
 use crate::engine_reports::FaCacheNamespace;
 use crate::pipeline::PipelineServices;
@@ -83,7 +83,7 @@ async fn a_resource_partition_can_retain_transcript_timing_when_no_request_fits(
     let groups = file
         .finish()
         .expect("reused timing makes this a partial file, even with zero model capacity");
-    let audio = AudioIdentity::from_metadata("test.wav", 0, 0);
+    let audio = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
     let params = params();
     let plan = DispatchPlan::prepared(
         &groups,
@@ -123,7 +123,7 @@ async fn worker_roundtrip_retained_preparation_reaches_reply_admission_without_r
     )
         .expect_error_free()
         .into_document();
-    let identity = AudioIdentity::from_metadata("sample.wav", 0, 0);
+    let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
     let measured = crate::ensure_wav::MeasuredAudio::probe_fixture(&audio_path).await;
     let audio = AudioContext::new(&measured, &identity);
     let anchors = AnchorIndex::not_observed();
@@ -282,7 +282,7 @@ async fn admitted_cached_geometry_requires_neither_a_decoder_nor_a_model_prepare
     )
         .expect_error_free()
         .into_document();
-    let identity = AudioIdentity::from_metadata("already-resolved.wav", 0, 0);
+    let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
     let measured = crate::ensure_wav::MeasuredAudio::unmeasurable_fixture(&audio_path);
     let audio = AudioContext::new(&measured, &identity);
     let anchors = AnchorIndex::not_observed();
@@ -450,7 +450,7 @@ async fn an_empty_decode_keeps_its_measurement_without_loading_a_model_or_failin
         crate::chat_ops::fa::coordinates::FileMs::new(2_000),
     )
     .unwrap();
-    let identity = AudioIdentity::from_metadata("sample.wav", 0, 0);
+    let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
     let measured = crate::ensure_wav::MeasuredAudio::unmeasurable_fixture(&audio_path);
     let audio = AudioContext::new(&measured, &identity);
     let params = params();
@@ -527,7 +527,7 @@ async fn worker_roundtrip_shared_contexts_reuse_native_preparation_and_execute_o
     let directory = tempfile::tempdir().unwrap();
     let audio_path = directory.path().join("shared.wav");
     crate::media::probe::fixtures::write_pcm_wav(&audio_path, 1);
-    let identity = AudioIdentity::from_metadata("shared.wav", 0, 0);
+    let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
     let measured = crate::ensure_wav::MeasuredAudio::unmeasurable_fixture(&audio_path);
     let audio = AudioContext::new(&measured, &identity);
     let params = params();

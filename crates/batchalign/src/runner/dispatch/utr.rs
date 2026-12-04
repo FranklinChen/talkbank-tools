@@ -891,9 +891,14 @@ fn utr_cache_eligibility(recognition: UtrRecognition<'_>) -> UtrAsrCacheEligibil
 ///
 /// An unidentified recording is treated as a floating plan: its key could
 /// match an earlier version of the file, so nothing is read or stored.
+///
+/// A lookup that may replay also carries forward a row the same request
+/// stored under the recording's earlier metadata identity
+/// ([`read_or_carry_utr_asr`]); a forced refresh carries nothing, since it
+/// replays nothing that was stored before it started.
 async fn lookup_utr_asr_cache<'c>(
     recording_cache: crate::fa::RecordingCache<'c>,
-    cache_key: CacheKey,
+    key: crate::chat_ops::fa::RecordingKey,
     eligibility: &UtrAsrCacheEligibility,
     access: UtrCacheAccess,
 ) -> Result<UtrAsrCacheLookup<'c>, crate::error::ServerError> {
@@ -908,24 +913,25 @@ async fn lookup_utr_asr_cache<'c>(
         }),
     };
     let Some(cache) = recording_cache.keyed() else {
-        return Ok(unshared(cache_key));
+        return Ok(unshared(key.into_current()));
     };
     let namespace = match eligibility {
         // A floating plan cannot promise a stored row came from the same
         // weights, so there is nothing safe to read and nothing to share.
-        UtrAsrCacheEligibility::Floating => return Ok(unshared(cache_key)),
+        UtrAsrCacheEligibility::Floating => return Ok(unshared(key.into_current())),
         UtrAsrCacheEligibility::Pinned(namespace) => namespace.clone(),
     };
     // A warm row needs no lease: hits stay lock-free, and only a miss that
     // may infer pays for single flight (then reads again under the lease).
     match access {
         UtrCacheAccess::Use | UtrCacheAccess::ReplayOnly => {
-            if let Some(response) = read_utr_asr_cache(cache, &cache_key, &namespace).await? {
+            if let Some(response) = read_or_carry_utr_asr(cache, &key, &namespace).await? {
                 return Ok(UtrAsrCacheLookup::Hit(Box::new(response)));
             }
         }
         UtrCacheAccess::Refresh => {}
     }
+    let cache_key = key.into_current();
     match access {
         // Replay only: what is stored now is the answer. No lease, no second
         // read, and no window is cut for an inference that may not run.
@@ -965,20 +971,79 @@ async fn lookup_utr_asr_cache<'c>(
     }
 }
 
+/// Read the response stored under `key`'s current key or, when there is none,
+/// carry forward the one the same request stored under the recording's
+/// earlier metadata identity.
+///
+/// A carried row is admitted exactly as a current one (a malformed row fails
+/// closed), then its stored value is written unchanged under the current key,
+/// so later lookups, at this path or any copy of the same bytes, find it
+/// directly. The write is best effort: if it fails, this run still uses the
+/// response and the next run carries it again.
+async fn read_or_carry_utr_asr(
+    cache: &UtteranceCache,
+    key: &crate::chat_ops::fa::RecordingKey,
+    namespace: &UtrAsrCacheNamespace,
+) -> Result<Option<crate::transcribe::AsrResponse>, crate::error::ServerError> {
+    if let Some(response) = read_utr_asr_cache(cache, key.current(), namespace).await? {
+        return Ok(Some(response));
+    }
+    let Some(carried) = key.carried() else {
+        return Ok(None);
+    };
+    let Some(stored) = read_utr_asr_row(cache, carried.stored(), namespace).await? else {
+        return Ok(None);
+    };
+    let response = admit_utr_asr_row(&stored, carried.stored())?;
+    match cache
+        .put(
+            carried.current().as_str(),
+            tasks::UTR_ASR,
+            namespace,
+            &stored,
+        )
+        .await
+    {
+        Ok(()) => info!(
+            from = %carried.stored(),
+            to = %carried.current(),
+            "UTR ASR row carried forward from the recording's metadata identity"
+        ),
+        Err(error) => warn!(%error, "UTR ASR row could not be carried forward (non-fatal)"),
+    }
+    Ok(Some(response))
+}
+
 /// Read one stored UTR ASR response. A malformed row fails closed.
 async fn read_utr_asr_cache(
     cache: &UtteranceCache,
     cache_key: &CacheKey,
     namespace: &UtrAsrCacheNamespace,
 ) -> Result<Option<crate::transcribe::AsrResponse>, crate::error::ServerError> {
-    let stored = cache
+    read_utr_asr_row(cache, cache_key, namespace)
+        .await?
+        .map(|stored| admit_utr_asr_row(&stored, cache_key))
+        .transpose()
+}
+
+/// The stored value of one UTR ASR row, unparsed.
+async fn read_utr_asr_row(
+    cache: &UtteranceCache,
+    cache_key: &CacheKey,
+    namespace: &UtrAsrCacheNamespace,
+) -> Result<Option<serde_json::Value>, crate::error::ServerError> {
+    cache
         .get(cache_key.as_str(), tasks::UTR_ASR, namespace)
         .await
-        .map_err(|error| crate::error::ServerError::Persistence(error.to_string()))?;
-    let Some(stored) = stored else {
-        return Ok(None);
-    };
-    serde_json::from_value(stored).map(Some).map_err(|error| {
+        .map_err(|error| crate::error::ServerError::Persistence(error.to_string()))
+}
+
+/// Parse a stored UTR ASR row; a malformed one fails closed.
+fn admit_utr_asr_row(
+    stored: &serde_json::Value,
+    cache_key: &CacheKey,
+) -> Result<crate::transcribe::AsrResponse, crate::error::ServerError> {
+    <crate::transcribe::AsrResponse as serde::Deserialize>::deserialize(stored).map_err(|error| {
         crate::error::ServerError::Persistence(format!(
             "invalid cached UTR ASR response for key {cache_key}: {error}"
         ))
@@ -1530,7 +1595,6 @@ mod utr_evidence_cache_tests {
 
     async fn partial_cache_hit_then_extraction_failure(case: FullFallbackCase) {
         use crate::api::AudioPositionSeconds;
-        use crate::chat_ops::fa::AudioIdentity;
         use crate::engine_reports::FaCacheNamespace;
         use crate::pipeline::PipelineServices;
         use crate::types::engines::FaEngineName;
@@ -1591,19 +1655,25 @@ mod utr_evidence_cache_tests {
             .unwrap();
         let engine = UtrEngine::Whisper;
         let language = LanguageCode3::eng();
-        let identity = AudioIdentity::from_metadata("recording.mp3", 0, 0);
+        let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
         let UtrAsrCacheEligibility::Pinned(namespace) = test_eligibility(&engine) else {
             panic!("test requires pinned cache")
         };
         let first = windows[0];
-        let segment_key = crate::chat_ops::fa::utr_asr_segment_cache_key(
-            &identity,
-            &engine,
-            first.audio_start().get(),
-            first.end().get(),
-            &language,
-        );
-        let full_key = crate::chat_ops::fa::utr_asr_cache_key(&identity, &engine, &language);
+        let segment_key = identity
+            .keys(|audio| {
+                crate::chat_ops::fa::utr_asr_segment_cache_key(
+                    audio,
+                    &engine,
+                    first.audio_start().get(),
+                    first.end().get(),
+                    &language,
+                )
+            })
+            .into_current();
+        let full_key = identity
+            .keys(|audio| crate::chat_ops::fa::utr_asr_cache_key(audio, &engine, &language))
+            .into_current();
         cache
             .put(
                 segment_key.as_str(),
@@ -1615,13 +1685,17 @@ mod utr_evidence_cache_tests {
             .unwrap();
         if matches!(case, FullFallbackCase::PartialSuccess) {
             let second = windows[1];
-            let key = crate::chat_ops::fa::utr_asr_segment_cache_key(
-                &identity,
-                &engine,
-                second.audio_start().get(),
-                second.end().get(),
-                &language,
-            );
+            let key = identity
+                .keys(|audio| {
+                    crate::chat_ops::fa::utr_asr_segment_cache_key(
+                        audio,
+                        &engine,
+                        second.audio_start().get(),
+                        second.end().get(),
+                        &language,
+                    )
+                })
+                .into_current();
             cache
                 .put(
                     key.as_str(),
@@ -2155,6 +2229,11 @@ mod utr_evidence_cache_tests {
         )
     }
 
+    /// `key` as the current key of a recording with no earlier identity.
+    fn keyed(key: &CacheKey) -> crate::chat_ops::fa::RecordingKey {
+        crate::chat_ops::fa::RecordingIdentity::stable_for_tests().keys(|_| key.clone())
+    }
+
     /// The cache eligibility one engine resolves for a test, which must be the
     /// pinned arm: every UTR engine's composition is fully pinned in this
     /// build, and a test that silently ran against `Floating` would exercise
@@ -2212,7 +2291,7 @@ mod utr_evidence_cache_tests {
 
         let error = lookup_utr_asr_cache(
             stable(&cache),
-            key.clone(),
+            keyed(&key),
             &eligibility,
             UtrCacheAccess::Use,
         )
@@ -2249,7 +2328,7 @@ mod utr_evidence_cache_tests {
 
         let leader = lookup_utr_asr_cache(
             stable(&cache),
-            key.clone(),
+            keyed(&key),
             &eligibility,
             UtrCacheAccess::Use,
         )
@@ -2264,13 +2343,18 @@ mod utr_evidence_cache_tests {
             // The lookup borrows the task's own cache handle, so the task
             // returns only what it replayed: the response on a hit.
             tokio::spawn(async move {
-                lookup_utr_asr_cache(stable(&cache), key, &eligibility, UtrCacheAccess::Use)
-                    .await
-                    .map(|lookup| match lookup {
-                        UtrAsrCacheLookup::Hit(response) => Some(*response),
-                        // `Use` never refuses; either arm is "not replayed".
-                        UtrAsrCacheLookup::Miss(_) | UtrAsrCacheLookup::Refused(_) => None,
-                    })
+                lookup_utr_asr_cache(
+                    stable(&cache),
+                    keyed(&key),
+                    &eligibility,
+                    UtrCacheAccess::Use,
+                )
+                .await
+                .map(|lookup| match lookup {
+                    UtrAsrCacheLookup::Hit(response) => Some(*response),
+                    // `Use` never refuses; either arm is "not replayed".
+                    UtrAsrCacheLookup::Miss(_) | UtrAsrCacheLookup::Refused(_) => None,
+                })
             })
         };
         // Either the follower parks behind the leader's lease (two contenders),
@@ -2320,12 +2404,14 @@ mod utr_evidence_cache_tests {
         // be read: its lookup misses, and its miss may store nothing.
         let withheld = crate::fa::RecordingCache::for_recording(
             &cache,
-            &crate::chat_ops::fa::RecordingIdentity::read(std::path::Path::new(
-                "/nonexistent/unidentified.wav",
-            ))
+            &crate::chat_ops::fa::RecordingIdentity::read(
+                &crate::ensure_wav::MeasuredAudio::unmeasurable_fixture(
+                    "/nonexistent/unidentified.wav",
+                ),
+            )
             .await,
         );
-        let lookup = lookup_utr_asr_cache(withheld, key.clone(), &eligibility, UtrCacheAccess::Use)
+        let lookup = lookup_utr_asr_cache(withheld, keyed(&key), &eligibility, UtrCacheAccess::Use)
             .await
             .expect("withheld lookup");
         assert!(matches!(
@@ -2358,10 +2444,90 @@ mod utr_evidence_cache_tests {
                 &recording,
             )),
         );
-        let lookup = lookup_utr_asr_cache(stable(&cache), key, &eligibility, access)
+        let lookup = lookup_utr_asr_cache(stable(&cache), keyed(&key), &eligibility, access)
             .await
             .expect("a derived miss must remain distinguishable from a raw evidence miss");
 
         assert!(matches!(lookup, UtrAsrCacheLookup::Miss(_)));
+    }
+
+    /// Guards: A row the same request stored under the recording's earlier
+    /// metadata identity is replayed by a lookup that may replay, and written
+    /// forward under the content key; a forced refresh carries nothing.
+    /// Kind: contract
+    /// Not a type: Which rows a user's cache already holds is persistent
+    /// state written by earlier builds.
+    /// State: Private SQLite cache seeded with one row under the carried key.
+    /// Concurrency: One owned cache; lookups run one after another.
+    #[tokio::test]
+    async fn a_row_under_the_earlier_identity_is_carried_forward() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let cache = UtteranceCache::sqlite(Some(tempdir.path().join("cache")))
+            .await
+            .expect("cache");
+        let eligibility = test_eligibility(&UtrEngine::Whisper);
+        let UtrAsrCacheEligibility::Pinned(namespace) = &eligibility else {
+            panic!("every UTR engine composition is fully pinned in this build")
+        };
+        let identity =
+            crate::chat_ops::fa::RecordingIdentity::carrying_for_tests("content", "metadata");
+        let recording = crate::fa::RecordingCache::for_recording(&cache, &identity);
+        let key = || {
+            identity.keys(|audio| {
+                crate::chat_ops::fa::utr_asr_cache_key(audio, &UtrEngine::Whisper, "eng")
+            })
+        };
+        let response = crate::transcribe::AsrResponse {
+            seam_ambiguities: Vec::new(),
+            tokens: Vec::new(),
+            lang: LanguageCode3::eng(),
+            source_monologues: None,
+            model: None,
+        };
+        let stored = serde_json::to_value(&response).expect("response JSON");
+        let carried = key();
+        let carried = carried.carried().expect("the identity carries one");
+        cache
+            .put(
+                carried.stored().as_str(),
+                tasks::UTR_ASR,
+                namespace,
+                &stored,
+            )
+            .await
+            .expect("seed the earlier row");
+
+        let refresh = lookup_utr_asr_cache(recording, key(), &eligibility, UtrCacheAccess::Refresh)
+            .await
+            .expect("refresh lookup");
+        assert!(
+            matches!(refresh, UtrAsrCacheLookup::Miss(_)),
+            "a refresh replays nothing"
+        );
+        drop(refresh);
+        assert_eq!(
+            cache
+                .get(carried.current().as_str(), tasks::UTR_ASR, namespace)
+                .await
+                .expect("read current"),
+            None,
+            "a refresh carries nothing forward"
+        );
+
+        let lookup = lookup_utr_asr_cache(recording, key(), &eligibility, UtrCacheAccess::Use)
+            .await
+            .expect("carrying lookup");
+        assert!(
+            matches!(lookup, UtrAsrCacheLookup::Hit(_)),
+            "the earlier row is replayed"
+        );
+        assert_eq!(
+            cache
+                .get(carried.current().as_str(), tasks::UTR_ASR, namespace)
+                .await
+                .expect("read current"),
+            Some(stored),
+            "the row is written forward, unchanged, under the content key"
+        );
     }
 }

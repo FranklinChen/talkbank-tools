@@ -20,6 +20,7 @@ pub mod origin;
 pub mod outcome;
 mod postprocess;
 mod presence;
+mod recording_identity;
 pub mod repair;
 mod rescue_narrow_bullets;
 pub(crate) mod resource_partition;
@@ -74,6 +75,12 @@ pub use self::orchestrate::{
     strip_wor_from_monotonicity_stripped_utterances,
 };
 pub(crate) use self::orchestrate::{WrittenFaDecisions, apply_resolved_fa_groups};
+#[cfg(test)]
+pub(crate) use self::recording_identity::MetadataIdentity;
+pub use self::recording_identity::{
+    AudioIdentity, AudioIdentityError, CarriedKey, RecordingId, RecordingIdentity,
+    RecordingIdentityView, RecordingKey,
+};
 pub use self::split::{AnchoredPart, AnchoredPiece, AnchoredSplit, Pieces, UnavailablePiece};
 #[cfg(test)]
 pub(crate) use self::wor_refresh::refresh_submitted_wor;
@@ -1159,171 +1166,6 @@ pub(super) fn get_word_timing(word: &Word) -> Option<TimeSpan> {
 }
 
 // ---------------------------------------------------------------------------
-// AudioIdentity
-// ---------------------------------------------------------------------------
-
-/// Content identity for an audio file used in FA cache keys.
-///
-/// # Invariant
-///
-/// Format: `"{resolved_path}|{mtime_secs}|{file_size}"`. Fast identity
-/// based on filesystem metadata (no file content hashing). Created by
-/// [`AudioIdentity::from_metadata`] in the server runner.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct AudioIdentity(String);
-
-impl AudioIdentity {
-    /// Build an identity from resolved path + filesystem metadata.
-    #[must_use]
-    pub fn from_metadata(path: &str, mtime_secs: u64, size: u64) -> Self {
-        Self(format!("{path}|{mtime_secs}|{size}"))
-    }
-
-    /// Access the raw identity string (for display/logging).
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for AudioIdentity {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Why a recording's metadata identity could not be read.
-#[derive(Debug, thiserror::Error)]
-pub enum AudioIdentityError {
-    /// The path could not be resolved, or its metadata or modification time
-    /// could not be read.
-    #[error("could not read the metadata of {path}: {source}")]
-    Unreadable {
-        /// The path as given.
-        path: String,
-        /// The filesystem's account.
-        source: std::io::Error,
-    },
-    /// The modification time is earlier than 1970.
-    #[error("the modification time of {0} is before 1970")]
-    BeforeEpoch(String),
-    /// The resolved path is not UTF-8, so it cannot be part of a key.
-    #[error("the resolved path of {0} is not UTF-8")]
-    NonUtf8Path(String),
-}
-
-impl AudioIdentity {
-    /// Read a recording's identity: its resolved path (so a symlink or
-    /// another spelling of the path shares one identity), modification time
-    /// and size.
-    ///
-    /// # Errors
-    ///
-    /// Any of the three cannot be read.
-    pub async fn read(path: &std::path::Path) -> Result<Self, AudioIdentityError> {
-        let shown = || path.display().to_string();
-        let unreadable = |source| AudioIdentityError::Unreadable {
-            path: shown(),
-            source,
-        };
-        let resolved = tokio::fs::canonicalize(path).await.map_err(unreadable)?;
-        let metadata = tokio::fs::metadata(&resolved).await.map_err(unreadable)?;
-        let mtime = metadata
-            .modified()
-            .map_err(unreadable)?
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| AudioIdentityError::BeforeEpoch(shown()))?
-            .as_secs();
-        let resolved = resolved
-            .to_str()
-            .ok_or_else(|| AudioIdentityError::NonUtf8Path(shown()))?;
-        Ok(Self::from_metadata(resolved, mtime, metadata.len()))
-    }
-}
-
-/// What the runner could establish about a prepared recording, decided once
-/// when its media is resolved.
-///
-/// Rows in the FA and UTR caches are keyed by [`AudioIdentity`], whose
-/// modification time and size are what tell one version of a file from the
-/// next. When that metadata cannot be read, a key built from the path alone
-/// would match every earlier version of the file and replay its results, so
-/// such a recording is still aligned but reads and writes no cache row.
-///
-/// The state is private and [`Self::read`] is the only constructor outside
-/// tests, so a stable identity exists only for a recording whose metadata
-/// was actually read; the cache handle ([`crate::fa::RecordingCache`]) opens
-/// only for one.
-#[derive(Debug, Clone)]
-pub struct RecordingIdentity(IdentityState);
-
-#[derive(Debug, Clone)]
-enum IdentityState {
-    Stable(AudioIdentity),
-    Unidentified {
-        /// Unique to this reading, so it keys only requests within this run
-        /// and can match no stored row even if one were written.
-        run_local: AudioIdentity,
-        why: std::sync::Arc<AudioIdentityError>,
-    },
-}
-
-/// A borrowed view of a [`RecordingIdentity`]'s state. It cannot be turned
-/// back into an identity, so matching on it grants nothing.
-#[derive(Debug, Clone, Copy)]
-pub enum RecordingIdentityView<'a> {
-    /// Resolved path, modification time and size were read.
-    Stable(&'a AudioIdentity),
-    /// The metadata could not be read, for this reason.
-    Unidentified(&'a AudioIdentityError),
-}
-
-impl RecordingIdentity {
-    /// Read the identity of the recording at `path`, or record why it has
-    /// none.
-    pub async fn read(path: &std::path::Path) -> Self {
-        Self(match AudioIdentity::read(path).await {
-            Ok(identity) => IdentityState::Stable(identity),
-            Err(why) => IdentityState::Unidentified {
-                run_local: AudioIdentity(format!(
-                    "{}|unidentified|{}",
-                    path.display(),
-                    uuid::Uuid::new_v4()
-                )),
-                why: std::sync::Arc::new(why),
-            },
-        })
-    }
-
-    /// A stable identity for a test that needs the cache opened.
-    #[cfg(test)]
-    pub(crate) fn stable_for_tests() -> Self {
-        Self(IdentityState::Stable(AudioIdentity::from_metadata(
-            "test.wav", 1, 2,
-        )))
-    }
-
-    /// Which state this identity is in.
-    #[must_use]
-    pub fn view(&self) -> RecordingIdentityView<'_> {
-        match &self.0 {
-            IdentityState::Stable(identity) => RecordingIdentityView::Stable(identity),
-            IdentityState::Unidentified { why, .. } => RecordingIdentityView::Unidentified(why),
-        }
-    }
-
-    /// The identity this run's request keys are built from: the stable
-    /// identity, or the run-local one of an unidentified recording.
-    #[must_use]
-    pub const fn keying(&self) -> &AudioIdentity {
-        match &self.0 {
-            IdentityState::Stable(identity) => identity,
-            IdentityState::Unidentified { run_local, .. } => run_local,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Cache key computation
 // ---------------------------------------------------------------------------
 
@@ -1367,7 +1209,7 @@ impl FaKeyLanguage {
 #[must_use]
 pub fn cache_key(
     words: &[String],
-    audio_identity: &AudioIdentity,
+    audio_identity: AudioIdentity<'_>,
     start_ms: u64,
     end_ms: u64,
     whisper_text: WhisperTextMode,
@@ -1423,8 +1265,7 @@ pub fn cache_key(
         KeyScope::Scoped(code) => format!("|lang={code}"),
     };
     let input = format!(
-        "{}|{start_ms}|{end_ms}|{text}|{text_mode_key}|{engine_str}{result_schema}{language_key}",
-        audio_identity.0
+        "{audio_identity}|{start_ms}|{end_ms}|{text}|{text_mode_key}|{engine_str}{result_schema}{language_key}"
     );
     crate::chat_ops::CacheKey::from_content(&input)
 }

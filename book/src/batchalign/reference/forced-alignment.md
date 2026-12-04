@@ -2687,12 +2687,16 @@ Both caches use the same SQLite database (the analysis cache, see [Filesystem Pa
 | Change `--lang` | Re-runs (lang is part of UTR key) | Re-runs (lang is part of FA key) |
 | Change `--utr-engine` | Misses: ASR provider is part of the key | Reuse depends on resulting windows and words |
 | Second run, nothing changed | Can reuse matching retained entries | Can reuse matching retained entries |
+| Copy, move or rename the audio | Stays cached (same bytes) | Stays cached (same bytes) |
 
-**Audio identity** is computed from the file's canonical path, modification time, and size, not
-a content hash. Symlinks and alternate path spellings resolve to the same identity.
-If you move or rename the audio file, the cache will miss even if the
-content is identical. Conversely, overwriting a file in place with different content
-will miss only if the modification time or size changes (which the OS updates on write).
+**Audio identity** is a BLAKE3 digest of every byte of the source recording
+(for a converted container, the conversion fingerprint, which is that digest
+under the name of the conversion recipe), so the same recording at any path,
+under any name, shares its entries, and any change to its bytes misses. Entries written before 2026-12-04 were keyed by
+canonical path, modification time and size; a run that reads the file at that
+old path, unchanged, finds them through the carried key and copies them forward
+under the digest key (see
+[audio task cache](../../architecture/runtime/audio-task-cache.md#audioidentity-fa-and-utr)).
 
 ### Why fallback traces are live-run evidence today
 

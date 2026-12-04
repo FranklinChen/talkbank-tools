@@ -505,8 +505,8 @@ mod tests {
         use crate::cache::UtteranceCache;
         use crate::chat_ops::fa::utr::AsrTimingToken;
         use crate::chat_ops::fa::{
-            AudioIdentity, EndOverlapPolicy, ExistingWorBoundaryPolicy, MainBulletPolicy,
-            ReviewLevel, WhisperTextMode,
+            EndOverlapPolicy, ExistingWorBoundaryPolicy, MainBulletPolicy, ReviewLevel,
+            WhisperTextMode,
         };
         use crate::params::{CachePolicy, WorTierPolicy};
         use crate::pipeline::PipelineServices;
@@ -570,7 +570,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let audio_path = directory.path().join("sample.mp3");
         crate::media::probe::fixtures::write_unpadded_cbr_mp3(&audio_path);
-        let identity = AudioIdentity::from_metadata("sample.mp3", 0, 0);
+        let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
         let measured = crate::ensure_wav::MeasuredAudio::probe_fixture(&audio_path).await;
         let audio = AudioContext::new(&measured, &identity);
         let pool = WorkerPool::new(PoolConfig::for_tests());

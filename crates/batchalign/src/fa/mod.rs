@@ -441,27 +441,48 @@ impl AdmittedCachedFaTimings {
     }
 }
 
-/// Re-admit and locally reparse immutable FA worker evidence for one request.
-fn replay_cached_raw_evidence(
+/// Which key a candidate row was read from.
+#[derive(Clone, Copy)]
+enum StoredUnder<'k> {
+    /// The request's current key.
+    Current,
+    /// The same request's key under the recording's earlier identity
+    /// ([`crate::chat_ops::fa::RecordingKey`]).
+    Carried(crate::chat_ops::fa::CarriedKey<'k>),
+}
+
+/// Re-admit immutable FA worker evidence for one request, read from the key
+/// `under` names; a carried row comes back under the request's current key.
+fn admit_cached_raw_evidence(
     value: serde_json::Value,
     engine: crate::types::engines::FaEngineName,
     cache_namespace: &FaCacheNamespace,
     request: crate::chat_ops::fa::GroupUnit<'_>,
     key: &crate::chat_ops::CacheKey,
-) -> Result<transport::ReplayedFaTimings, ServerError> {
-    let evidence = raw_evidence::ReplayableFaRawEvidence::decode(
-        value,
-        engine,
-        cache_namespace,
-        raw_evidence::ExpectedFaWords::new(request.words().len()),
-        key,
-    )
+    under: StoredUnder<'_>,
+) -> Result<raw_evidence::ReplayableFaRawEvidence, ServerError> {
+    let words = raw_evidence::ExpectedFaWords::new(request.words().len());
+    match under {
+        StoredUnder::Current => raw_evidence::ReplayableFaRawEvidence::decode(
+            value,
+            engine,
+            cache_namespace,
+            words,
+            key,
+        ),
+        StoredUnder::Carried(carried) => raw_evidence::ReplayableFaRawEvidence::decode_carried(
+            value,
+            engine,
+            cache_namespace,
+            words,
+            carried,
+        ),
+    }
     .map_err(|error| {
         ServerError::Validation(format!(
             "cached raw FA evidence for {key:?} was refused: {error}"
         ))
-    })?;
-    transport::replay_input_evidence(evidence, request)
+    })
 }
 
 /// A cache layer whose value was present but could not be admitted.
@@ -475,6 +496,26 @@ struct RefusedFaCacheLayer {
 struct FaCacheResolution {
     admitted: Option<units::AdmittedCacheAnswer>,
     refusals: Vec<RefusedFaCacheLayer>,
+    /// Raw evidence admitted from the recording's earlier identity and now
+    /// held under the current key, with its replayed timings: what the caller
+    /// writes forward so the next lookup finds it directly.
+    carried_forward: Option<CarriedFaEvidence>,
+}
+
+/// Evidence carried from the recording's earlier identity, ready to store
+/// under the request's current key.
+pub(super) struct CarriedFaEvidence {
+    timings: Vec<Option<WordTiming>>,
+    raw: raw_evidence::ReplayableFaRawEvidence,
+}
+
+impl CarriedFaEvidence {
+    /// Write both layers under the current key. Best effort, as every FA
+    /// cache write is: on failure this run's timings stand and the next run
+    /// carries the row again.
+    pub(super) async fn store(self, recording_cache: RecordingCache<'_>) {
+        cache_storage::store_unit_evidence(recording_cache, &self.timings, self.raw).await;
+    }
 }
 
 /// Capability binding one current FA request to the exact facts against
@@ -501,37 +542,53 @@ impl<'a> FaCacheUnitAdmission<'a> {
         }
     }
 
+    /// Admit the raw layer, else the derived one, read from the key `under`
+    /// names. A raw row read from the earlier identity is also returned for
+    /// writing forward; a derived-only one is replayed but not written, since
+    /// a derived row is only ever stored beside the raw evidence it projects.
     fn resolve(
         &self,
         raw_value: Option<&serde_json::Value>,
         derived_value: Option<&serde_json::Value>,
+        under: StoredUnder<'_>,
     ) -> FaCacheResolution {
         use units::{AdmittedCacheAnswer, CacheEvidenceLayer};
 
         let key = self.request.scope().key();
         let mut refusals = Vec::new();
         if let Some(value) = raw_value {
-            let raw = replay_cached_raw_evidence(
+            let raw = admit_cached_raw_evidence(
                 value.clone(),
                 self.engine,
                 self.cache_namespace,
                 self.request.input(),
                 key,
+                under,
             )
-            .map_err(|error| error.to_string())
             .and_then(|evidence| {
-                AdmittedCacheAnswer::bind(
-                    &self.request,
-                    evidence.into_timings(),
-                    CacheEvidenceLayer::Raw,
-                )
-                .map_err(|error| error.to_string())
+                let carried = match under {
+                    StoredUnder::Current => None,
+                    StoredUnder::Carried(_) => Some(evidence.clone()),
+                };
+                transport::replay_input_evidence(evidence, self.request.input())
+                    .map(|replayed| (replayed.into_timings(), carried))
+            })
+            .map_err(|error| error.to_string())
+            .and_then(|(timings, carried)| {
+                let carried_forward = carried.map(|raw| CarriedFaEvidence {
+                    timings: timings.clone(),
+                    raw,
+                });
+                AdmittedCacheAnswer::bind(&self.request, timings, CacheEvidenceLayer::Raw)
+                    .map(|admitted| (admitted, carried_forward))
+                    .map_err(|error| error.to_string())
             });
             match raw {
-                Ok(admitted) => {
+                Ok((admitted, carried_forward)) => {
                     return FaCacheResolution {
                         admitted: Some(admitted),
                         refusals,
+                        carried_forward,
                     };
                 }
                 Err(error) => refusals.push(RefusedFaCacheLayer {
@@ -542,12 +599,16 @@ impl<'a> FaCacheUnitAdmission<'a> {
         }
 
         if let Some(value) = derived_value {
+            let stored_under = match under {
+                StoredUnder::Current => key,
+                StoredUnder::Carried(carried) => carried.stored(),
+            };
             let derived = AdmittedCachedFaTimings::decode(
                 value.clone(),
                 self.engine,
                 self.cache_namespace,
                 self.request.input().words().len(),
-                key,
+                stored_under,
             )
             .map_err(|error| error.to_string())
             .and_then(|timings| {
@@ -563,6 +624,7 @@ impl<'a> FaCacheUnitAdmission<'a> {
                     return FaCacheResolution {
                         admitted: Some(admitted),
                         refusals,
+                        carried_forward: None,
                     };
                 }
                 Err(error) => refusals.push(RefusedFaCacheLayer {
@@ -574,6 +636,7 @@ impl<'a> FaCacheUnitAdmission<'a> {
         FaCacheResolution {
             admitted: None,
             refusals,
+            carried_forward: None,
         }
     }
 }
@@ -1734,7 +1797,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let audio_path = dir.path().join("sample.mp3");
         crate::media::probe::fixtures::write_unpadded_cbr_mp3(&audio_path);
-        let identity = crate::chat_ops::fa::AudioIdentity::from_metadata("sample.mp3", 0, 0);
+        let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
         let measured = crate::ensure_wav::MeasuredAudio::probe_fixture(&audio_path).await;
         let audio = AudioContext::new(&measured, &identity);
         let pool = WorkerPool::new(PoolConfig {

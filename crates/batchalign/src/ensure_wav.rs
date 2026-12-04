@@ -82,19 +82,21 @@ impl NativeContainerSource {
 
     async fn measure(self) -> MeasuredAudio {
         let (path, outcome) = self.0.measure().await;
-        MeasuredAudio::new(path, outcome)
+        MeasuredAudio::new(path, PreparedContent::NativeSource, outcome)
     }
 }
 
-/// A WAV in the conversion cache.
+/// A WAV in the conversion cache, with the fingerprint of the source it was
+/// converted from.
 enum ConvertedMedia {
     /// Converted by this call: its length was read right after conversion.
     Fresh {
         path: PathBuf,
+        fingerprint: String,
         duration: Result<AudioDuration, ProbeError>,
     },
     /// Already published by an earlier conversion; measured when asked.
-    Published(PathBuf),
+    Published { path: PathBuf, fingerprint: String },
 }
 
 enum PreparedMedia {
@@ -107,18 +109,89 @@ impl PreparedMedia {
         match self {
             Self::Native(native) => native.into_path(),
             Self::Converted(ConvertedMedia::Fresh { path, .. })
-            | Self::Converted(ConvertedMedia::Published(path)) => path,
+            | Self::Converted(ConvertedMedia::Published { path, .. }) => path,
         }
     }
 
     async fn measure(self) -> MeasuredAudio {
         match self {
             Self::Native(native) => native.measure().await,
-            Self::Converted(ConvertedMedia::Fresh { path, duration }) => {
-                MeasuredAudio::new(path, duration)
+            Self::Converted(ConvertedMedia::Fresh {
+                path,
+                fingerprint,
+                duration,
+            }) => MeasuredAudio::new(path, PreparedContent::converted(fingerprint), duration),
+            Self::Converted(ConvertedMedia::Published { path, fingerprint }) => {
+                MeasuredAudio::probe(path, PreparedContent::converted(fingerprint)).await
             }
-            Self::Converted(ConvertedMedia::Published(path)) => MeasuredAudio::probe(path).await,
         }
+    }
+}
+
+/// What a prepared recording's content is, as preparation established it.
+///
+/// Made only in this module, so every cache key built from one hashed real
+/// bytes. Two forms, whose spellings never coincide:
+///
+/// - a native source, used in place: `blake3-audio-v1:<hex>` of its bytes;
+/// - a converted source: the conversion fingerprint, every byte of the source
+///   under the conversion recipe. The converted WAV itself is not hashed: it
+///   would cost a second full read, and ffmpeg writes its own version into the
+///   header, so an ffmpeg upgrade would make the same recording a new one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ContentDigest(DigestForm);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum DigestForm {
+    Native(blake3::Hash),
+    Converted(String),
+}
+
+impl ContentDigest {
+    /// Hash a native source on a blocking thread.
+    async fn of_native(path: &Path) -> Result<Self, std::io::Error> {
+        let path = path.to_path_buf();
+        crate::blocking::spawn_in_span(move || hash_file(&path))
+            .await
+            .map_err(std::io::Error::other)?
+            .map(|hash| Self(DigestForm::Native(hash)))
+    }
+
+    /// A digest for a test of key formulas, distinct for distinct labels.
+    #[cfg(test)]
+    pub(crate) fn for_tests(label: &str) -> Self {
+        Self::spelled_for_tests(format!("test-{label}"))
+    }
+
+    /// A digest that displays as exactly `spelling`, for a test that must
+    /// reproduce a key an earlier build computed from another spelling.
+    #[cfg(test)]
+    pub(crate) const fn spelled_for_tests(spelling: String) -> Self {
+        Self(DigestForm::Converted(spelling))
+    }
+}
+
+impl std::fmt::Display for ContentDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            DigestForm::Native(hash) => write!(f, "blake3-audio-v1:{}", hash.to_hex()),
+            DigestForm::Converted(fingerprint) => f.write_str(fingerprint),
+        }
+    }
+}
+
+/// Whether the prepared path is the source itself or a conversion of it.
+enum PreparedContent {
+    /// A native container used in place; hashed when its identity is asked
+    /// for, since only a run that keys a cache needs it.
+    NativeSource,
+    /// A conversion, whose source preparation already hashed.
+    Converted(ContentDigest),
+}
+
+impl PreparedContent {
+    const fn converted(fingerprint: String) -> Self {
+        Self::Converted(ContentDigest(DigestForm::Converted(fingerprint)))
     }
 }
 
@@ -126,14 +199,34 @@ impl PreparedMedia {
 /// terminal observation for this owner and can be shared across FA and UTR.
 pub struct MeasuredAudio {
     path: PathBuf,
+    content: PreparedContent,
     outcome: Result<AudioDuration, Arc<ProbeError>>,
 }
 
 impl MeasuredAudio {
-    fn new(path: PathBuf, outcome: Result<AudioDuration, ProbeError>) -> Self {
+    fn new(
+        path: PathBuf,
+        content: PreparedContent,
+        outcome: Result<AudioDuration, ProbeError>,
+    ) -> Self {
         Self {
             path,
+            content,
             outcome: outcome.map_err(Arc::new),
+        }
+    }
+
+    /// The prepared recording's content digest: a native source is hashed
+    /// now; a converted one reuses the fingerprint its conversion was cached
+    /// under.
+    ///
+    /// # Errors
+    ///
+    /// A native source could not be read.
+    pub async fn content_digest(&self) -> Result<ContentDigest, std::io::Error> {
+        match &self.content {
+            PreparedContent::NativeSource => ContentDigest::of_native(&self.path).await,
+            PreparedContent::Converted(digest) => Ok(digest.clone()),
         }
     }
 
@@ -142,17 +235,17 @@ impl MeasuredAudio {
     /// never passed container admission (an mp4 soundfile cannot read), and
     /// the failure surfaced inside the worker instead of at admission.
     /// Production reaches it only through [`prepare_measured_audio`].
-    async fn probe(path: impl Into<PathBuf>) -> Self {
+    async fn probe(path: impl Into<PathBuf>, content: PreparedContent) -> Self {
         let path = path.into();
         let outcome = MediaProbe::new(&path).duration().await;
-        Self::new(path, outcome)
+        Self::new(path, content, outcome)
     }
 
     /// A real measurement of a native fixture, for tests that build an FA
     /// context around a recording they wrote themselves.
     #[cfg(test)]
     pub(crate) async fn probe_fixture(path: impl Into<PathBuf>) -> Self {
-        Self::probe(path).await
+        Self::probe(path, PreparedContent::NativeSource).await
     }
 
     /// Pure fixture for a downstream check that owns its window separately.
@@ -164,7 +257,7 @@ impl MeasuredAudio {
             input: path.display().to_string(),
             diagnostics: "the fixture supplies its own window".to_owned(),
         };
-        Self::new(path, Err(error))
+        Self::new(path, PreparedContent::NativeSource, Err(error))
     }
 
     /// The audio whose timeline was observed.
@@ -353,14 +446,20 @@ impl ConversionSource {
                     source_path.display(),
                     cached_wav.display()
                 );
-                return Ok(ConvertedMedia::Published(cached_wav));
+                return Ok(ConvertedMedia::Published {
+                    path: cached_wav,
+                    fingerprint: fp,
+                });
             }
 
             // Convert under a per-fingerprint exclusive lock, held until the result
             // is published, which `LockedCacheSlot` is what guarantees.
             let slot = match LockedCacheSlot::acquire(&effective_cache_dir, &fp)? {
                 CacheSlot::AlreadyPublished(path) => {
-                    return Ok(ConvertedMedia::Published(path));
+                    return Ok(ConvertedMedia::Published {
+                        path,
+                        fingerprint: fp,
+                    });
                 }
                 CacheSlot::Ours(slot) => slot,
             };
@@ -378,6 +477,7 @@ impl ConversionSource {
                 .commit()?;
             Ok(ConvertedMedia::Fresh {
                 path,
+                fingerprint: fp,
                 duration: wav.into_duration(),
             })
         })
@@ -512,13 +612,62 @@ pub fn cache_stats(cache_dir: Option<&Path>) -> (PathBuf, u64, usize) {
 /// exclusively between their first and last blocks. Streaming bounds memory,
 /// while hashing every byte makes such changes select distinct cache entries.
 fn media_fingerprint(path: &Path) -> Result<String, std::io::Error> {
-    let file = std::fs::File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(file)?;
     Ok(format!(
         "whole-pcm16-mono16k-strict-v3-{}",
-        hasher.finalize().to_hex()
+        hash_file(path)?.to_hex()
     ))
+}
+
+/// BLAKE3 of every byte of a file, streamed so memory stays bounded by the
+/// reader's buffer. Blocking: call it on a blocking thread.
+pub(crate) fn hash_file(path: &Path) -> Result<blake3::Hash, std::io::Error> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(path)?)?;
+    Ok(hasher.finalize())
+}
+
+/// Where preparation would put a recording, and its content digest, found
+/// without converting anything: for an inspection that must read what a run
+/// would key by and write nothing.
+pub(crate) struct UnpreparedIdentity {
+    /// The path a run's preparation reads: the source itself, or its
+    /// conversion in the default media cache (which may not exist yet).
+    pub(crate) prepared_path: PathBuf,
+    /// The digest a run would key the recording by.
+    pub(crate) content: ContentDigest,
+}
+
+/// Identify `source` as [`prepare_measured_audio`] would, without converting.
+///
+/// # Errors
+///
+/// The container could not be admitted, or the source could not be read.
+pub(crate) async fn identify_unprepared(
+    source: &Path,
+) -> Result<UnpreparedIdentity, EnsureWavError> {
+    Ok(
+        match MediaPreparation::inspect(source.to_path_buf()).await? {
+            MediaPreparation::Native(native) => {
+                let content = ContentDigest::of_native(native.0.path()).await?;
+                UnpreparedIdentity {
+                    prepared_path: native.into_path(),
+                    content,
+                }
+            }
+            MediaPreparation::Convert(conversion) => {
+                let fingerprint = {
+                    let path = conversion.0.path().to_path_buf();
+                    crate::blocking::spawn_in_span(move || media_fingerprint(&path))
+                        .await
+                        .map_err(std::io::Error::other)??
+                };
+                UnpreparedIdentity {
+                    prepared_path: default_cache_dir().join(format!("{fingerprint}.wav")),
+                    content: ContentDigest(DigestForm::Converted(fingerprint)),
+                }
+            }
+        },
+    )
 }
 
 fn default_cache_dir() -> PathBuf {

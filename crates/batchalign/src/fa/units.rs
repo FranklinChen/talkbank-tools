@@ -149,7 +149,7 @@ pub(super) struct RequestScope(std::sync::Arc<ScopeData>);
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ScopeData {
-    key: CacheKey,
+    key: crate::chat_ops::fa::RecordingKey,
     words: Vec<SourceWordPosition>,
 }
 
@@ -175,8 +175,15 @@ impl RequestScope {
         }))
     }
 
+    /// The key this request's rows are read and written under.
     pub(super) fn key(&self) -> &CacheKey {
-        &self.0.key
+        self.0.key.current()
+    }
+
+    /// The same request under the recording's earlier identity, whose rows
+    /// are carried forward when the current key has none.
+    pub(super) fn carried(&self) -> Option<crate::chat_ops::fa::CarriedKey<'_>> {
+        self.0.key.carried()
     }
 }
 
@@ -301,22 +308,23 @@ impl<'g> DispatchUnit<'g> {
 /// formula cannot drift between the preparation, candidate and dispatch
 /// sites that each used to spell it out.
 pub(super) struct RequestKeying<'a> {
-    audio_identity: &'a crate::chat_ops::fa::AudioIdentity,
+    identity: &'a crate::chat_ops::fa::RecordingIdentity,
     whisper_text: crate::chat_ops::fa::WhisperTextMode,
     engine: crate::types::engines::FaEngineName,
     language: crate::chat_ops::fa::FaKeyLanguage,
 }
 
 impl<'a> RequestKeying<'a> {
-    /// The keying for `engine` aligning `audio_identity` in `language`.
+    /// The keying for `engine` aligning the recording `identity` names in
+    /// `language`.
     pub(super) fn new(
-        audio_identity: &'a crate::chat_ops::fa::AudioIdentity,
+        identity: &'a crate::chat_ops::fa::RecordingIdentity,
         whisper_text: crate::chat_ops::fa::WhisperTextMode,
         engine: crate::types::engines::FaEngineName,
         language: &crate::api::LanguageCode3,
     ) -> Self {
         Self {
-            audio_identity,
+            identity,
             whisper_text,
             engine,
             language: crate::chat_ops::fa::FaKeyLanguage::for_engine(engine, language),
@@ -326,28 +334,31 @@ impl<'a> RequestKeying<'a> {
     /// The keying of one preparation context.
     pub(super) fn of(context: &FaPreparationContext<'a>) -> Self {
         Self::new(
-            context.audio.audio_identity,
+            context.audio.identity(),
             context.params.whisper_text,
             context.params.engine,
             context.worker_lang,
         )
     }
 
-    /// The cache key of `words` aligned in `window`.
+    /// The cache key of `words` aligned in `window`, and the same request's
+    /// key under the recording's earlier identity.
     pub(super) fn key(
         &self,
         words: &[String],
         window: crate::chat_ops::fa::coordinates::FaWindow,
-    ) -> CacheKey {
-        cache_key(
-            words,
-            self.audio_identity,
-            window.audio_start().get(),
-            window.end().get(),
-            self.whisper_text,
-            self.engine,
-            &self.language,
-        )
+    ) -> crate::chat_ops::fa::RecordingKey {
+        self.identity.keys(|audio| {
+            cache_key(
+                words,
+                audio,
+                window.audio_start().get(),
+                window.end().get(),
+                self.whisper_text,
+                self.engine,
+                &self.language,
+            )
+        })
     }
 }
 
@@ -942,7 +953,7 @@ pub(super) async fn resolve_group_timings<'a>(
     let plan = DispatchPlan::prepared(
         &groups,
         RequestKeying::new(
-            audio.audio_identity,
+            audio.identity(),
             fa_params.whisper_text,
             fa_params.engine,
             worker_lang,
@@ -1036,11 +1047,21 @@ pub mod test_support {
     /// A plan over `groups` with fixed run parameters, for unit tests of the
     /// transport and assembly.
     pub fn plan_for(groups: &[FaGroup]) -> DispatchPlan<'_> {
-        let identity = crate::chat_ops::fa::AudioIdentity::from_metadata("/tmp/test.wav", 0, 0);
+        plan_for_recording(
+            groups,
+            &crate::chat_ops::fa::RecordingIdentity::stable_for_tests(),
+        )
+    }
+
+    /// [`plan_for`], keyed by the recording `identity` names.
+    pub fn plan_for_recording<'g>(
+        groups: &'g [FaGroup],
+        identity: &crate::chat_ops::fa::RecordingIdentity,
+    ) -> DispatchPlan<'g> {
         DispatchPlan::build(
             groups,
             RequestKeying::new(
-                &identity,
+                identity,
                 crate::chat_ops::fa::WhisperTextMode::CharSpaced,
                 crate::types::engines::FaEngineName::Wave2Vec,
                 &crate::api::LanguageCode3::eng(),
@@ -1419,7 +1440,7 @@ mod tests {
         let groups: Vec<_> = crate::chat_ops::fa::resource_partition::planning_queue(groups)
             .map(|input| preserved.classify_source(input).into_cache_only())
             .collect();
-        let identity = crate::chat_ops::fa::AudioIdentity::from_metadata("test.wav", 0, 0);
+        let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
         let plan = DispatchPlan::prepared(
             &groups,
             RequestKeying::new(

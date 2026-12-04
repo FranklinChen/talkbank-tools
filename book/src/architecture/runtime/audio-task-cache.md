@@ -64,9 +64,9 @@ every real scenario in the second bucket.
 1. **Audio inference is expensive.** Whisper ASR takes 30-120 seconds
    per file. FA takes 10-60 seconds. Caching saves minutes, not
    milliseconds.
-2. **Audio rarely changes.** FA and UTR use `AudioIdentity` (path + mtime +
-   size). Speaker raw evidence uses a full BLAKE3 byte digest so copies and
-   renames share results while changed source bytes invalidate them.
+2. **Audio rarely changes.** FA, UTR and speaker raw evidence are keyed by a
+   full BLAKE3 digest of the audio's bytes, so copies and renames share
+   results while changed bytes invalidate them.
 3. **Hit rates are high for repeated alignment.** Re-running `align`
    on a corpus where only a few files changed gives near-100% hit
    rate for unchanged audio.
@@ -240,47 +240,94 @@ internally.
 
 ### `AudioIdentity` (FA and UTR)
 
-The `AudioIdentity` newtype (`crates/batchalign/src/chat_ops/fa/mod.rs`)
-identifies an audio file for cache keying. It is computed from
-**filesystem metadata only**, not from a content hash of the audio
-data.
+The `AudioIdentity` newtype
+(`crates/batchalign/src/chat_ops/fa/recording_identity.rs`) is the recording
+part of every FA and UTR cache key. Since 2026-12-04 it is a digest of the
+audio's content:
 
-**Format:** `"{resolved_path}|{mtime_secs}|{file_size}"`
+**Format:** for a source used as it is (WAV, MP3 and the other native
+containers), `"blake3-audio-v1:{hex}"`, the BLAKE3 digest of every byte of
+the file, streamed on a blocking thread so memory stays bounded. For a source
+that is converted to WAV first, the conversion fingerprint
+`"whole-pcm16-mono16k-strict-v3-{hex}"` that names the converted file in the
+media cache: the same BLAKE3 digest of the source's bytes, under the name of
+the conversion recipe.
 
-Construction in `compute_audio_identity()`
-(`runner/util/media.rs`):
-
-1. `tokio::fs::metadata(audio_path)` to get file metadata.
-2. Extract `meta.len()` (file size in bytes).
-3. Extract `meta.modified()` (mtime seconds since Unix epoch).
-4. Build `AudioIdentity::from_metadata(path, mtime_secs, size)`.
+The converted WAV itself is deliberately not hashed. ffmpeg writes its own
+version into the WAV header, so the same source converted by two ffmpeg
+builds would get two identities, and hashing the WAV would read the
+recording a second time when conversion has already hashed the source.
 
 Implications:
 
-- **Renaming or moving a file changes the identity** because the
-  resolved path is part of the key.
-- **Re-encoding audio changes the identity** because re-encoding
-  changes both mtime and file size.
-- **Touching a file (updating mtime without changing content)
-  changes the identity**, causing a cache miss.
-- **Copying a file preserves content but changes mtime**, so the
-  copy gets a different identity.
-- **No content hashing is performed**: deliberate performance
-  tradeoff.
-- **A file replaced within the same second at the same size keeps
-  its identity**, because the modification time is recorded in whole
-  seconds. Only a program writing the same path twice inside one
-  second, or a copy tool that sets the modification time to a value an
-  earlier version already had, can produce it.
+- **Copying, moving or renaming a file keeps its identity**, so a
+  recording staged into another folder replays the recognition, and
+  for a paid recognizer costs nothing, again.
+- **Any change to the bytes changes the identity**, including a
+  same-size edit inside one second, which the metadata identity
+  could not see.
+- **Touching a file does not invalidate anything.**
+- **Every run reads a native recording once more to hash it.** Alignment
+  reads the whole recording anyway; over a network mount the hash is
+  one extra pass over the file. A converted recording costs nothing
+  extra: conversion already hashed its source to find the cached WAV.
 
-**When the metadata cannot be read**, media resolution records the
+#### Carrying rows written before 2026-12-04
+
+Rows stored by earlier builds are keyed by the metadata identity
+`"{resolved_path}|{mtime_secs}|{file_size}"`, and for a paid recognizer
+they hold recognition that was paid for. `RecordingIdentity::read`
+therefore also reads that metadata identity, before and after hashing,
+and keeps it only if both readings agree (a file rewritten during the
+hash could otherwise pair one version's rows with another's digest).
+
+```mermaid
+flowchart LR
+    S[source recording] -->|BLAKE3 of every byte| C[content identity]
+    P[prepared audio] -->|path, mtime, size, unchanged across the hash| M[metadata identity]
+    C --> K["RecordingIdentity::keys(formula)"]
+    M --> K
+    K --> R["RecordingKey { current, carried }"]
+    R -->|read current| H{row?}
+    H -->|yes| U[use it]
+    H -->|no| CK[read carried]
+    CK -->|row| W[admit against carried key, write under current, use it]
+```
+
+`RecordingIdentity::keys` applies one request's key formula to both
+identities and is the only way to make a `RecordingKey`, so a carried
+key is always the same request as its current key. A lookup that may
+replay reads the current key, and only when that has no row in any
+layer, the carried one:
+
+- **UTR** (`runner/dispatch/utr.rs`, `read_or_carry_utr_asr`): the
+  stored value is admitted as a current row would be and written
+  unchanged under the current key. A forced refresh carries nothing.
+- **FA** (`fa/units/cache.rs`, `admit`): raw evidence is decoded by
+  `ReplayableFaRawEvidence::decode_carried`, which checks the embedded
+  key against the carried key and returns the evidence under the
+  current key; it is replayed and both layers are written forward. A
+  derived-only row is replayed but not written, since a derived row is
+  only ever stored beside the raw evidence it projects. A requested
+  Whisper attention capture is never satisfied by a carried row.
+- **`cache inspect-utr`** reports both keys and which one holds the
+  row; it writes nothing.
+
+Rows are carried only from the path an earlier build read, unchanged:
+once a recording has been moved or touched, its earlier rows are out
+of reach, exactly as they were before 2026-12-04. Writes forward are
+best effort; a failure leaves this run's result intact and the next
+run carries the row again. The carried read can be removed once the
+fleet's caches hold no rows worth keeping under the metadata identity.
+
+**When the recording cannot be read**, media resolution records the
 recording's `RecordingIdentity` as unidentified instead of keying it by
 its path alone (which would match, and replay, every earlier version
 of the file). The recording is still aligned, with a warning; under
 `--require-cache` the file is refused with that reason instead, since
 the requirement cannot be met. `RecordingIdentity::read` is the only
 constructor outside tests, so a stable identity exists only when the
-metadata was actually read. The file's FA services carry a
+recording's bytes were actually hashed. The file's FA services carry a
 `RecordingCache` opened from that identity: `fa/cache_storage.rs`
 reads and writes FA rows only through it, and the UTR ASR lookup opens
 it and grants the write to the same handle, so an unidentified

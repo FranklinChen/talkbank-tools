@@ -1,11 +1,12 @@
 //! Cache admission binds timings to request geometry before preparation is skipped.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::resolution::{ReplyRefusal, bind_timings};
 use super::*;
 use crate::fa::cache_storage::read_values;
+use crate::fa::{FaServices, StoredUnder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::fa) enum CacheEvidenceLayer {
@@ -113,24 +114,16 @@ impl CandidateCacheReceipts {
         if context.params.cache_policy == crate::params::CachePolicy::SkipCache {
             return None;
         }
-        let receipt = match self.entries.entry(request.scope().clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let key = request.scope().key().as_str().to_owned();
-                let (derived, raw) =
-                    read_values(std::slice::from_ref(&key), context.services).await;
-                let answer = resolve(request, context, raw.get(&key), derived.get(&key)).await;
-                entry.insert(answer.into())
-            }
-        };
-        match receipt {
-            CandidateReceipt::Admitted(answer) => Some(answer.clone()),
-            CandidateReceipt::Miss => None,
+        self.populate(std::iter::once(request.clone()), context)
+            .await;
+        match self.entries.get(request.scope()) {
+            Some(CandidateReceipt::Admitted(answer)) => Some(answer.clone()),
+            Some(CandidateReceipt::Miss) | None => None,
         }
     }
 
-    /// Load only unexamined scopes, in one store batch. Aliases share the
-    /// admitted projection or the same miss.
+    /// Load only unexamined scopes, in one store batch per identity. Aliases
+    /// share the admitted projection or the same miss.
     async fn populate<'g>(
         &mut self,
         requests: impl IntoIterator<Item = ScopedFaRequest<'g>> + Send,
@@ -144,18 +137,8 @@ impl CandidateCacheReceipts {
             .filter(|request| !self.entries.contains_key(request.scope()))
             .map(|request| (request.scope().clone(), request))
             .collect();
-        let mut keys: Vec<_> = requests
-            .keys()
-            .map(|scope| scope.key().as_str().to_owned())
-            .collect();
-        keys.sort_unstable();
-        keys.dedup();
-        let (derived, raw) = read_values(&keys, context.services).await;
-        for (scope, request) in requests {
-            let key = scope.key().as_str();
-            let answer = resolve(&request, context, raw.get(key), derived.get(key)).await;
-            self.entries.insert(scope, answer.into());
-        }
+        self.entries
+            .extend(admit(requests.into_values().collect(), context).await);
     }
 
     /// Look up each ticket's checked outcome and consume hits. Only misses
@@ -200,27 +183,112 @@ pub(in crate::fa) async fn collect_candidate_cache<'g>(
     receipts
 }
 
+/// Read and admit distinct requests: one store batch for every current key,
+/// then one for the earlier-identity key of each request with no row under
+/// its current key in either layer. A request with any current row is decided
+/// by it, admitted or refused, and never falls back: a refused current row is
+/// a fact about this request, not an absence.
+async fn admit<'g>(
+    requests: Vec<ScopedFaRequest<'g>>,
+    context: FaPreparationContext<'_>,
+) -> Vec<(RequestScope, CandidateReceipt)> {
+    let (derived, raw) = read_distinct(
+        requests.iter().map(|request| request.scope().key()),
+        context.services,
+    )
+    .await;
+    let mut receipts = Vec::with_capacity(requests.len());
+    let mut uncached = Vec::new();
+    for request in requests {
+        let key = request.scope().key().as_str();
+        match (raw.get(key), derived.get(key)) {
+            (None, None) => uncached.push(request),
+            (raw, derived) => {
+                let answer = resolve(&request, context, raw, derived, StoredUnder::Current).await;
+                receipts.push((request.into_scope(), answer.into()));
+            }
+        }
+    }
+    let (derived, raw) = read_distinct(
+        uncached
+            .iter()
+            .filter_map(|request| request.scope().carried())
+            .map(|carried| carried.stored()),
+        context.services,
+    )
+    .await;
+    for request in uncached {
+        // No row under the current key: the earlier identity's row, if the
+        // recording has one, decides; otherwise this is a miss.
+        let answer = match request.scope().carried() {
+            Some(carried) => {
+                let stored = carried.stored().as_str();
+                resolve(
+                    &request,
+                    context,
+                    raw.get(stored),
+                    derived.get(stored),
+                    StoredUnder::Carried(carried),
+                )
+                .await
+            }
+            None => None,
+        };
+        receipts.push((request.into_scope(), answer.into()));
+    }
+    receipts
+}
+
+/// One store batch for the distinct keys among `keys`.
+async fn read_distinct<'k>(
+    keys: impl Iterator<Item = &'k crate::chat_ops::CacheKey>,
+    services: FaServices<'_>,
+) -> (
+    HashMap<String, serde_json::Value>,
+    HashMap<String, serde_json::Value>,
+) {
+    let mut keys: Vec<_> = keys.map(|key| key.as_str().to_owned()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    read_values(&keys, services).await
+}
+
 async fn resolve(
     request: &ScopedFaRequest<'_>,
     context: FaPreparationContext<'_>,
     raw: Option<&serde_json::Value>,
     derived: Option<&serde_json::Value>,
+    under: StoredUnder<'_>,
 ) -> Option<AdmittedCacheAnswer> {
     let key = request.scope().key().as_str();
     if context.services.attention_capture_dir.is_some()
         && context.params.engine == crate::types::engines::FaEngineName::Whisper
-        && !crate::fa::attention_capture::cached_available(raw, key).await
     {
-        return None;
+        // A capture is filed under the key it was made for, so a carried row
+        // cannot supply one for the current key: infer afresh instead.
+        let captured = match under {
+            StoredUnder::Current => crate::fa::attention_capture::cached_available(raw, key).await,
+            StoredUnder::Carried(_) => false,
+        };
+        if !captured {
+            return None;
+        }
     }
     let resolution = FaCacheUnitAdmission::new(
         request.clone(),
         context.params.engine,
         context.services.cache_namespace,
     )
-    .resolve(raw, derived);
+    .resolve(raw, derived, under);
     for refusal in resolution.refusals {
         warn!(error = %refusal.error, cache_layer = refusal.layer, key, "Cached FA evidence was refused");
+    }
+    if let Some(carried) = resolution.carried_forward {
+        info!(
+            key,
+            "FA evidence carried forward from the recording's metadata identity"
+        );
+        carried.store(context.services.recording_cache).await;
     }
     resolution.admitted
 }

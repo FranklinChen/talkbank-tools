@@ -2439,11 +2439,9 @@ crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::monotonicity_clamp_
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::neighbouring_bullets_do_not_authorize_untimed_requests	2bc869c7e39951fd
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::no_injection_projection_carries_end_overlap_policy_into_ordering	020cd493ee035a39
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::one_outlier_start_strips_only_itself	cf31714a64f54f16
-crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::only_a_language_dependent_engine_keys_by_language	c40dff31d00bd492
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::test_apply_indexed_timings_reports_nothing_when_every_word_is_timed	f1b49e54342684f6
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::test_apply_indexed_timings_reports_words_the_host_left_untimed	2a59f160bf168878
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::test_apply_indexed_timings_says_why_each_word_has_no_timing	6ac384a056a05095
-crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::test_fa_cache_key	39601b9c7068e369
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::test_indexed_untimed_counters_are_derived_from_the_reasons	7ca122f7c91bf284
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::test_monotonicity_clamps_overlapping_end_times	9a732f1260ce7332
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::test_monotonicity_enforcement	24b757f905545f72
@@ -2453,7 +2451,6 @@ crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::test_parse_fa_respo
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::test_parse_fa_response_token_level_mismatch_does_not_skip_tokens	78dd6126372e426e
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::test_parse_fa_response_token_level_punctuation_token_is_ignored	5a9280a903ed18cc
 crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::test_parse_fa_response_token_level_zero_width_word_does_not_erase_suffix	14ce47cb6822bbeb
-crates/batchalign/src/chat_ops/fa/tests/inject_and_parse.rs::word_interval_cache_key_retires_scoreless_entries_only	1238abb0cf21bd51
 crates/batchalign/src/chat_ops/fa/tests/kept_main_bullets.rs::ca_transcript_keeps_bullets_and_clamps_existing_wor_in_place	f53286409a617cd4
 crates/batchalign/src/chat_ops/fa/tests/kept_main_bullets.rs::exact_refuses_utterance_timing_recovery	5ca27841deda7fc4
 crates/batchalign/src/chat_ops/fa/tests/kept_main_bullets.rs::narrow_kept_bullet_produces_no_widening_record	9859c24cdc7da041
@@ -2542,9 +2539,6 @@ crates/batchalign/src/chat_ops/fa/utr.rs::test_inject_utr_empty_tokens	eb0a540ed
 crates/batchalign/src/chat_ops/fa/utr.rs::test_inject_utr_untimed_gets_timing	fd84200e08ef5a70
 crates/batchalign/src/chat_ops/fa/utr.rs::test_plan_utr_alignment_falls_back_to_dp_when_exact_match_is_ambiguous	17c8e5f707bacad4
 crates/batchalign/src/chat_ops/fa/utr.rs::test_plan_utr_alignment_uses_unique_exact_subsequence_fast_path	d5ea4d854d8b1e99
-crates/batchalign/src/chat_ops/fa/utr.rs::test_utr_asr_cache_key_deterministic	f275cc297d5aac2a
-crates/batchalign/src/chat_ops/fa/utr.rs::test_utr_asr_cache_key_differs_for_different_inputs	b86fb9a7418661da
-crates/batchalign/src/chat_ops/fa/utr.rs::test_utr_asr_segment_cache_key_differs_for_windows	6207b303037a4f4d
 crates/batchalign/src/chat_ops/fa/utr.rs::timing_corridor_intersection_is_positive_bounded_and_never_extended	1113c180bb02f8fe
 crates/batchalign/src/chat_ops/fa/utr/anchors.rs::an_inverted_token_or_a_word_past_the_utterance_is_refused	635cce29c6aa3965
 crates/batchalign/src/chat_ops/fa/utr/anchors.rs::an_unobserved_index_recovers_nothing	2197ea01227248a5
@@ -3610,7 +3604,6 @@ crates/batchalign/src/routes/jobs/mod.rs::correlation_id_uses_x_request_id_when_
 crates/batchalign/src/routes/jobs/output_folders.rs::output_folder_http_boundary_admits_only_loopback_peers	efbe1af01c17f47d
 crates/batchalign/src/runner/dispatch/fa_admission.rs::another_key_does_not_wait_for_a_running_probe	97b5285379194bf7
 crates/batchalign/src/runner/dispatch/fa_admission.rs::concurrent_askers_of_one_key_share_one_probe	fafc1b9a09b6d02b
-crates/batchalign/src/runner/dispatch/gap_policy_tests.rs::whisper_shaping_and_legacy_cache_keys_are_independent_of_gap_healing	7fd5a0d02a442230
 crates/batchalign/src/runner/dispatch/kernel_plan.rs::benchmark_kernel_plan_delegates_small_host_policy	2a8ce58b9b29a4f7
 crates/batchalign/src/runner/dispatch/kernel_plan.rs::compare_kernel_plan_keeps_paired_profile	2ac173c6f063d913
 crates/batchalign/src/runner/dispatch/kernel_plan.rs::morphotag_kernel_plan_stays_single_dispatch_batch	5a82c32628fc291a

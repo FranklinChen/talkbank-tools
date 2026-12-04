@@ -88,13 +88,15 @@ impl<'a> PendingWindow<'a> {
         let context = self.context;
         let window = self.window;
         let (start_ms, end_ms) = (window.audio_start().get(), window.end().get());
-        let key = crate::chat_ops::fa::utr_asr_segment_cache_key(
-            context.recognition.audio.audio_identity,
-            context.recognition.recognizer.engine(),
-            start_ms,
-            end_ms,
-            context.recognition.lang,
-        );
+        let key = context.recognition.audio.identity().keys(|identity| {
+            crate::chat_ops::fa::utr_asr_segment_cache_key(
+                identity,
+                context.recognition.recognizer.engine(),
+                start_ms,
+                end_ms,
+                context.recognition.lang,
+            )
+        });
         let cached = lookup_utr_asr_cache(
             context.recognition.services.recording_cache,
             key,

@@ -196,8 +196,9 @@ batchalign3 [--server http://<your-server>:8001] align input/ output/ --lang eng
   │  │       output: 16kHz mono PCM_S16LE WAV                           │
   │  │                                                                   │
   │  │  4. AUDIO IDENTITY                                                │
-  │  │     compute_audio_identity(path, mtime, size)                     │
-  │  │     used as cache key component for FA results                    │
+  │  │     RecordingIdentity::read: BLAKE3 of the source file's bytes    │
+  │  │     (+ pre-2026-12-04 path|mtime|size, to carry old rows forward) │
+  │  │     used as cache key component for FA and UTR results            │
   │  │                                                                   │
   │  │  5. AUDIO DURATION PROBE                                          │
   │  │     MediaProbe → AudioDuration (stated or packet-walked, never    │
