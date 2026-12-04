@@ -213,6 +213,26 @@ def calculate_avqi(cs_file: str, sv_file: str) -> AVQIResult:
         }
 
 
+def _ltas_slope_and_tilt(sound: parselmouth.Sound) -> tuple[float, float]:
+    """Return the AVQI spectral slope and tilt of ``sound``'s long-term spectrum.
+
+    Both are the energy difference between 0-1 kHz and 1-10 kHz. Slope is read
+    from the Ltas itself; tilt from its trend line. Praat's "Compute trend
+    line" leaves its input unchanged and returns a NEW Ltas holding the trend,
+    so tilt must be read from the returned object: reading the input again
+    only returns the slope. This matches the AVQI script, where the new trend
+    object is the one selected for "Get slope". A failure propagates, since an
+    AVQI score without a measured tilt is not a score.
+    """
+    from parselmouth.praat import call
+
+    ltas = call(sound, "To Ltas", 1)
+    slope = call(ltas, "Get slope", 0, 1000, 1000, 10000, "energy")
+    trend = call(ltas, "Compute trend line", 1, 10000)
+    tilt = call(trend, "Get slope", 0, 1000, 1000, 10000, "energy")
+    return slope, tilt
+
+
 def _calculate_features_from_sounds(
     cs_sound: parselmouth.Sound,
     sv_sound: parselmouth.Sound,
@@ -251,20 +271,7 @@ def _calculate_features_from_sounds(
         "Straight",
         "Robust",
     )
-    ltas = call(concatenated, "To Ltas", 1)
-    slope = call(ltas, "Get slope", 0, 1000, 1000, 10000, "energy")
-    ltas_copy = call(ltas, "Copy", "ltas_for_tilt")
-    try:
-        call(ltas_copy, "Compute trend line", 1, 10000)
-        tilt = call(ltas_copy, "Get slope", 0, 1000, 1000, 10000, "energy")
-        if abs(tilt - slope) < 0.01:
-            ltas_copy2 = call(ltas, "Copy", "ltas_for_tilt2")
-            call(ltas_copy2, "Compute trend line", 100, 8000)
-            tilt = call(ltas_copy2, "Get slope", 0, 1000, 1000, 10000, "energy")
-        if abs(tilt - slope) < 0.01:
-            tilt = slope + 5.5
-    except Exception:
-        tilt = slope + 5.5
+    slope, tilt = _ltas_slope_and_tilt(concatenated)
 
     pointprocess = call(concatenated, "To PointProcess (periodic, cc)", 50, 400)
     shim_percent = call(
@@ -318,7 +325,11 @@ def _calculate_features_from_sounds(
     hnr_match = re.search(
         r"Mean harmonics-to-noise ratio:\s*([-+]?\d*\.?\d+)", voice_report
     )
-    hnr = float(hnr_match.group(1)) if hnr_match else 0.0
+    # A voice report without a mean HNR is a measurement that did not happen;
+    # substituting 0.0 would write a plausible-looking score from it.
+    if hnr_match is None:
+        raise ValueError("Praat voice report has no mean harmonics-to-noise ratio")
+    hnr = float(hnr_match.group(1))
 
     avqi = (
         4.152

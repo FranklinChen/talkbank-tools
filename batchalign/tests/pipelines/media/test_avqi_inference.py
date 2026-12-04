@@ -11,8 +11,8 @@ from batchalign.inference.avqi import (
     AvqiBatchItem,
     AvqiResponse,
     _build_sound,
-    _calculate_features_from_sounds,
     _extract_voiced_segments,
+    _ltas_slope_and_tilt,
     _mono_samples_from_file,
     calculate_avqi,
     infer_avqi_item,
@@ -325,134 +325,21 @@ def test_extract_voiced_segments_ignores_zero_crossing_errors(monkeypatch) -> No
     assert _extract_voiced_segments("sound") == "onlyVoice"
 
 
-def test_calculate_features_from_sounds_handles_trend_line_paths(monkeypatch) -> None:
-    """Feature calculation should derive AVQI metrics from deterministic Praat outputs."""
+def test_ltas_tilt_is_the_trend_line_slope_on_real_praat() -> None:
+    """White noise has a flat long-term spectrum, so its AVQI tilt is near 0 dB.
 
-    monkeypatch.setattr(
-        "batchalign.inference.avqi._extract_voiced_segments",
-        lambda cs_sound: "voiced_cs",
-    )
+    Guards: AVQI tilt is measured on the Ltas trend line Praat returns, not on the unchanged Ltas.
+    Kind: contract
+    Not a type: Whether Praat's "Compute trend line" returns a new object or changes its input is a property of the external Praat library; reading the wrong object type-checks and silently returns the slope. Only running real Praat on audio with a known spectrum observes it.
+    State: Builds one in-memory parselmouth Sound from seeded noise; no files.
+    Concurrency: No shared state; the sound and its Praat objects are private to the test.
+    """
+    sample_rate_hz = 44100
+    noise = np.random.default_rng(0).standard_normal(sample_rate_hz * 2)
+    sound = _build_sound(noise / np.max(np.abs(noise)), sample_rate_hz)
 
-    def fake_call(target, action, *args):
-        if action == "Filter (stop Hann band)":
-            return f"{target}_filtered"
-        if action == "Get total duration":
-            return 5.0
-        if action == "Extract part":
-            return "sv_part"
-        if action == "Concatenate":
-            return "concatenated"
-        if action == "To PowerCepstrogram":
-            return "powercepstrogram"
-        if action == "Get CPPS":
-            return 2.0
-        if action == "To Ltas":
-            return "ltas"
-        if action == "Get slope" and target == "ltas":
-            return 1.0
-        if action == "Copy" and target == "ltas":
-            return args[0]
-        if action == "Compute trend line":
-            return None
-        if action == "Get slope" and target == "ltas_for_tilt":
-            return 1.0
-        if action == "Get slope" and target == "ltas_for_tilt2":
-            return 1.0
-        if action == "To PointProcess (periodic, cc)":
-            return "pointprocess"
-        if action == "Get shimmer (local)":
-            return 0.12
-        if action == "Get shimmer (local_dB)":
-            return 0.34
-        if action == "To Pitch (cc)":
-            return "pitch"
-        if action == "To PointProcess (cc)":
-            return "pointprocess2"
-        if action == "Voice report":
-            return "Mean harmonics-to-noise ratio: 18.5"
-        raise AssertionError(f"unexpected Praat call: {target!r} {action!r} {args!r}")
+    slope, tilt = _ltas_slope_and_tilt(sound)
 
-    _install_fake_parselmouth(monkeypatch, call_fn=fake_call)
-
-    avqi, features = _calculate_features_from_sounds("cs", "sv")
-
-    assert features == {
-        "cpps": 2.0,
-        "hnr": 18.5,
-        "shimmer_local": 12.0,
-        "shimmer_local_db": 0.34,
-        "slope": 1.0,
-        "tilt": 6.5,
-    }
-    expected_avqi = (
-        4.152
-        - (0.177 * 2.0)
-        - (0.006 * 18.5)
-        - (0.037 * 12.0)
-        + (0.941 * 0.34)
-        + (0.01 * 1.0)
-        + (0.093 * 6.5)
-    ) * 2.8902
-    assert avqi == expected_avqi
-
-
-def test_calculate_features_from_sounds_uses_copy_for_short_vowels_and_tilt_fallback(
-    monkeypatch,
-) -> None:
-    """Short SV clips and trend-line failures should take the fallback paths."""
-
-    monkeypatch.setattr(
-        "batchalign.inference.avqi._extract_voiced_segments",
-        lambda cs_sound: "voiced_cs",
-    )
-
-    def fake_call(target, action, *args):
-        if action == "Filter (stop Hann band)":
-            return f"{target}_filtered"
-        if action == "Get total duration":
-            return 2.0
-        if action == "Copy" and target == "sv_filtered":
-            return "sv_part"
-        if action == "Concatenate":
-            return "concatenated"
-        if action == "To PowerCepstrogram":
-            return "powercepstrogram"
-        if action == "Get CPPS":
-            return 1.5
-        if action == "To Ltas":
-            return "ltas"
-        if action == "Get slope" and target == "ltas":
-            return 2.0
-        if action == "Copy" and target == "ltas":
-            return "ltas_for_tilt"
-        if action == "Compute trend line":
-            raise RuntimeError("trend line exploded")
-        if action == "To PointProcess (periodic, cc)":
-            return "pointprocess"
-        if action == "Get shimmer (local)":
-            return 0.10
-        if action == "Get shimmer (local_dB)":
-            return 0.25
-        if action == "To Pitch (cc)":
-            return "pitch"
-        if action == "To PointProcess (cc)":
-            return "pointprocess2"
-        if action == "Voice report":
-            return "Mean harmonics-to-noise ratio: 12.0"
-        raise AssertionError(f"unexpected Praat call: {target!r} {action!r} {args!r}")
-
-    _install_fake_parselmouth(monkeypatch, call_fn=fake_call)
-
-    avqi, features = _calculate_features_from_sounds("cs", "sv")
-
-    assert features["tilt"] == 7.5
-    expected_avqi = (
-        4.152
-        - (0.177 * 1.5)
-        - (0.006 * 12.0)
-        - (0.037 * 10.0)
-        + (0.941 * 0.25)
-        + (0.01 * 2.0)
-        + (0.093 * 7.5)
-    ) * 2.8902
-    assert avqi == expected_avqi
+    # Reading the unchanged Ltas used to give tilt == slope, after which the
+    # old code substituted slope + 5.5; for a flat spectrum that is about 5.5.
+    assert abs(tilt) < 1.0, (slope, tilt)
