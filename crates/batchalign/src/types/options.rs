@@ -26,6 +26,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::worker::execute_result_v2::ModelLocality;
+
 pub use super::params::{MergeAbbrevPolicy, UtsegFallbackPolicy, WorTierPolicy};
 
 mod diarize;
@@ -557,6 +559,19 @@ const fn default_standalone_speaker_engine() -> SpeakerEngineName {
     SpeakerEngineName::Pyannote
 }
 
+impl DiarizeOptions {
+    /// The engine `diarize` uses when none is named: local pyannote. The
+    /// paid pyannoteAI path runs only when named.
+    pub const DEFAULT_SPEAKER_ENGINE: SpeakerEngineName = SpeakerEngineName::Pyannote;
+}
+
+// `diarize`'s default never calls a paid provider (see the check-pairing
+// assertion below).
+const _: () = assert!(matches!(
+    ModelLocality::of_speaker(DiarizeOptions::DEFAULT_SPEAKER_ENGINE.worker_backend()),
+    ModelLocality::Local
+));
+
 /// Options for the `speaker-identify` command.
 ///
 /// # Why there is no default threshold, and no `Default` on this struct
@@ -619,9 +634,8 @@ pub struct AvqiOptions {
 ///
 /// The check recognizes each recording through `align`'s timing-recovery
 /// request, so the engine is a UTR engine and the recognition is cached
-/// under the key `align` reads: checking a folder and then aligning it pays
-/// for recognition once. There is no `Default`: a check without an engine
-/// has nothing to compare.
+/// under the key `align` reads: checking a folder and then aligning it with
+/// the same engine recognizes each recording once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckPairingOptions {
     /// Shared options.
@@ -637,6 +651,12 @@ pub struct CheckPairingOptions {
 }
 
 impl CheckPairingOptions {
+    /// The engine a check uses when none is named: local Whisper, not
+    /// `align`'s billed Rev.AI. A check decides which files are worth
+    /// aligning, so paying to recognize the ones it rejects is waste. The
+    /// evidence is on the book's `check-pairing` page.
+    pub const DEFAULT_UTR_ENGINE: UtrEngine = UtrEngine::Whisper;
+
     /// The engine that runs: an operator engine override wins over the
     /// selection, as it does for `align`, so the two commands recognize a
     /// recording with the same engine and share its cache row.
@@ -645,6 +665,13 @@ impl CheckPairingOptions {
         self.common.engine_overrides.utr_or(&self.utr_engine)
     }
 }
+
+// A check's default never calls a paid provider: pointing it at a remote
+// engine fails to compile here, rather than surfacing on someone's invoice.
+const _: () = assert!(matches!(
+    ModelLocality::of_utr(&CheckPairingOptions::DEFAULT_UTR_ENGINE),
+    ModelLocality::Local
+));
 
 // ---------------------------------------------------------------------------
 // CommandOptions tagged enum

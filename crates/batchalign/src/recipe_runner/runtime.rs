@@ -38,7 +38,7 @@ pub fn test_options(command: ReleasedCommand) -> crate::options::CommandOptions 
         ReleasedCommand::CheckPairing => {
             CommandOptions::CheckPairing(crate::options::CheckPairingOptions {
                 common: CommonOptions::default(),
-                utr_engine: crate::options::UtrEngine::RevAi,
+                utr_engine: crate::options::CheckPairingOptions::DEFAULT_UTR_ENGINE,
                 media_dir: None,
             })
         }

@@ -109,6 +109,17 @@ impl ModelLocality {
         }
     }
 
+    /// Where a UTR engine's recognizer runs. Every remote engine is a hosted
+    /// service the configured account pays for, so a default that must never
+    /// spend money is asserted `Local` against this at compile time.
+    pub(crate) const fn of_utr(engine: &crate::types::engines::UtrEngine) -> Self {
+        use crate::types::engines::UtrEngine;
+        match engine {
+            UtrEngine::Whisper => Self::Local,
+            UtrEngine::RevAi | UtrEngine::HkTencent => Self::Remote,
+        }
+    }
+
     /// Where a speaker backend's model runs.
     pub(crate) const fn of_speaker(backend: crate::types::worker_v2::SpeakerBackendV2) -> Self {
         use crate::types::worker_v2::SpeakerBackendV2;

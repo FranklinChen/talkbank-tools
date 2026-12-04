@@ -5,6 +5,13 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- `check-pairing` now recognizes recordings with local Whisper unless
+  `--utr-engine` names another engine. It used to default to Rev.AI, as
+  `align` does, so a check could bill for recordings it then told you not
+  to align. Checking with the default is now free but slower (roughly 40
+  minutes per hour of audio on a CPU). Naming `--utr-engine tencent` or
+  `rev` behaves as before, and its recognition is reused by an `align` with
+  the same engine. `align`'s default is unchanged.
 - A worker startup waiting for a host startup slot (another startup on the
   host not yet ready) no longer retires the pool's idle workers. It used to
   retire one after each refusal, though no idle worker holds a startup slot,

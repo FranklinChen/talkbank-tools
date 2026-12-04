@@ -1,7 +1,7 @@
 # check-pairing
 
 **Status:** Current
-**Last updated:** 2026-12-03 06:39 EST
+**Last updated:** 2026-12-04 11:45 EST
 
 Check that each transcript in a folder belongs to the recording it is paired
 with, before you align it.
@@ -16,8 +16,13 @@ transcript's distinctive phrases occur in it, in order, far beyond chance.
 transcript, `<stem>_pairing.json`.
 
 ```bash
-batchalign3 check-pairing corpus/ -o checked/ --utr-engine tencent
+batchalign3 check-pairing corpus/ -o checked/
 ```
+
+**Checking is free by default.** Without `--utr-engine`, each recording is
+recognized by Whisper on this machine, which costs nothing but time (roughly
+40 minutes per hour of audio on a CPU). A paid engine (`tencent`, `rev`) runs
+only when you name it.
 
 ---
 
@@ -43,18 +48,26 @@ Each file also records the counts the verdict was decided from
 
 ## Engines and the cache
 
-`--utr-engine` takes the engines `align --utr-engine` takes, with the same
-default. Each recording is recognized with exactly the request `align` makes
-for utterance timing recovery, under the same cache key: aligning a checked
+`--utr-engine` takes the engines `align --utr-engine` takes, but not its
+default (Rev.AI, which bills): a check exists to decide which recordings are
+worth aligning, so paying to recognize the ones it rejects is waste. On 31
+Cantonese recordings checked with both, Whisper found the same two
+mismatches as Tencent and decided ten recordings on which Tencent had too
+little to go on.
+
+Each recording is recognized with exactly the request `align` makes for
+utterance timing recovery, under the same cache key: aligning a checked
 folder afterwards with the same engine replays the recognition instead of
-paying for it again.
+recognizing it again. So naming a paid engine for the check
+(`--utr-engine tencent`) costs nothing extra only for the recordings you then
+align with that engine.
 
 To see first what is already recognized, run once with
 `--require-media-cache-tasks utr_asr`: nothing new is recognized, and files
 whose recognition is stored get verdicts. With a worker-hosted engine
-(`--utr-engine tencent` or `whisper`), each file without one fails with "no
-cached recognition of this recording for the selected engine" and its cache
-key; with Rev.AI (the default), with "required Rev.AI evidence is
+(`--utr-engine tencent` or `whisper`, the default), each file without one
+fails with "no cached recognition of this recording for the selected engine"
+and its cache key; with Rev.AI, with "required Rev.AI evidence is
 unavailable". Those files are what a full run would pay to recognize. Files
 can still fail for their own reasons (an invalid transcript, a missing
 recording). A cache-only run assesses only the files it has, so run the full
@@ -69,7 +82,7 @@ in words, ignoring case and punctuation at word edges.
 
 | Option | Meaning |
 | --- | --- |
-| `--utr-engine` | Engine that recognizes each recording (default as `align`). |
+| `--utr-engine` | Engine that recognizes each recording. Default `whisper`, local and free; `tencent` and `rev` bill. |
 | `--media-dir PATH` | Directory to search for recordings, as `align --media-dir`. |
 
 The input, output and server options are those every command takes.

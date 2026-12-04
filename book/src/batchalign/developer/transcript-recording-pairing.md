@@ -212,7 +212,11 @@ outcome on the fixture:
 - **Inside `align`, transcripts with times skip UTR**, so align has no
   recognition to score. The `check-pairing` command recognizes every
   recording whatever its timing, at the cost of one whole-recording
-  recognition each (cached for a later `align`).
+  recognition each (cached for a later `align` with the same engine). Its
+  default engine is local Whisper, never a paid provider
+  (`CheckPairingOptions::DEFAULT_UTR_ENGINE`, held to
+  `ModelLocality::Local` by a compile-time assertion; `diarize`'s default
+  is held the same way).
 
 ## The `check-pairing` command
 

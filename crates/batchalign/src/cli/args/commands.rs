@@ -839,7 +839,7 @@ pub struct DiarizeArgs {
     #[arg(
         long,
         value_parser = engine_selection_parser::<SpeakerEngineName>(),
-        default_value = "pyannote"
+        default_value = crate::options::DiarizeOptions::DEFAULT_SPEAKER_ENGINE.selection_name(),
     )]
     pub speaker_engine: SpeakerEngineName,
 
@@ -915,12 +915,12 @@ pub struct CheckPairingArgs {
     #[command(flatten)]
     pub common: CommonOpts,
 
-    /// Engine that recognizes each recording: the engine `align` would use
-    /// for timing recovery, so a later `align` replays the recognition from
-    /// the cache instead of paying for it again.
+    /// Engine that recognizes each recording. A paid engine (`tencent`,
+    /// `rev`) runs only when named. A later `align` with the same engine
+    /// replays the recognition from the cache instead of recognizing again.
     #[arg(
         long,
-        default_value = AppUtrEngine::DEFAULT.selection_name(),
+        default_value = crate::options::CheckPairingOptions::DEFAULT_UTR_ENGINE.selection_name(),
         value_parser = engine_selection_parser::<AppUtrEngine>(),
     )]
     pub utr_engine: AppUtrEngine,
