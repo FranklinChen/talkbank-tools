@@ -25,6 +25,20 @@ MAKEFILE = REPO / "Makefile"
 WORKFLOWS = REPO / ".github" / "workflows"
 #: The make target that runs CI's Clippy for CI's own target (x86_64 Linux).
 CROSS_LINT = "lint-cross-linux"
+#: Targets that build a file the Rust compile itself reads, with what reads it.
+#: The gate must run each one before its first step that reaches a cargo
+#: command. A name check alone cannot see this: the dashboard build was once
+#: exempt here as "not a correctness gate", while the default `embed-dashboard`
+#: feature cannot compile without its output, and a stale `frontend/dist` in
+#: every long-lived checkout hid that until a clean worktree's gate failed
+#: (2026-12-04).
+COMPILE_INPUTS: dict[str, str] = {
+    "batchalign-dashboard-build": (
+        "the default embed-dashboard feature compiles frontend/dist into the "
+        "server (include_dir! in crates/batchalign/src/routes/dashboard.rs), "
+        "and the desktop app's Tauri frontendDist compiles it in too"
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -56,11 +70,6 @@ Exemption = HookExemption | RecipeInvariantExemption
 #: Everything here is covered only once CI runs, which is why anything touching
 #: these areas goes to a branch first (docs/contributing/pushing.md).
 EXEMPT: dict[str, Exemption] = {
-    # Builds the dashboard's JS bundle. Needs `npm ci` against the network and
-    # is not a correctness gate on committed Rust.
-    "batchalign-dashboard-build": HookExemption(
-        "network npm install, not a correctness gate"
-    ),
     # Runs in its own workflow job with its own Linux toolchain setup; the hook
     # covers the Rust side that can fail from committed content.
     "batchalign-build-pyo3": HookExemption("separate job with its own toolchain setup"),
@@ -302,7 +311,16 @@ def make_targets(text: str) -> set[str]:
     This deliberately handles the repository's direct-command convention, not
     arbitrary shell execution. Quoted prose and comments confer no coverage.
     """
-    targets: set[str] = set()
+    return set(make_target_sequence(text))
+
+
+def make_target_sequence(text: str) -> list[str]:
+    """The make targets `text` invokes, in the order it invokes them.
+
+    The order matters where one step builds what a later step compiles (see
+    `COMPILE_INPUTS`); `make_targets` is this list as a set.
+    """
+    targets: list[str] = []
     for line in text.splitlines():
         command = line.strip().removeprefix("run:").strip().lstrip("@")
         command = command.replace("$(MAKE)", "make")
@@ -318,7 +336,7 @@ def make_targets(text: str) -> set[str]:
             if word in {";", "&&", "||", "|"}:
                 break
             if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", word):
-                targets.add(word)
+                targets.append(word)
     return targets
 
 
@@ -397,6 +415,42 @@ def reachable(roots: set[str], recipes: dict[str, Recipe]) -> set[str]:
     return seen
 
 
+def runs_cargo(recipe: Recipe) -> bool:
+    """Whether a recipe line launches cargo (build, clippy, test, run, ...)."""
+    return any(
+        launched_words(command)[:1] == ["cargo"]
+        for command in recipe.commands
+        if not _is_comment(command)
+    )
+
+
+def misordered_compile_inputs(gate_text: str, recipes: dict[str, Recipe]) -> list[str]:
+    """Each `COMPILE_INPUTS` producer the gate runs late or not at all.
+
+    A producer must be one of the gate's own top-level make steps, before the
+    first step whose reachable targets launch cargo.
+    """
+    steps = [target for target in make_target_sequence(gate_text) if target in recipes]
+    compiling = [
+        index
+        for index, step in enumerate(steps)
+        if any(
+            runs_cargo(recipes[t]) for t in reachable({step}, recipes) if t in recipes
+        )
+    ]
+    if not compiling:
+        return []
+    first_compile = compiling[0]
+    errors = []
+    for producer, reader in COMPILE_INPUTS.items():
+        position = steps.index(producer) if producer in steps else None
+        if position is None or position > first_compile:
+            errors.append(
+                f"'make {producer}' must run before 'make {steps[first_compile]}': {reader}"
+            )
+    return errors
+
+
 def invalid_exemption_invariants(
     recipes: dict[str, Recipe], gate_targets: set[str]
 ) -> list[str]:
@@ -459,6 +513,15 @@ def main() -> int:
         )
         return 1
     hook_targets = reachable(hook_roots, recipes)
+
+    misordered = misordered_compile_inputs(GATE.read_text(encoding="utf-8"), recipes)
+    if misordered:
+        print(
+            "the local gate compiles before building what it compiles:", file=sys.stderr
+        )
+        for error in misordered:
+            print(f"  {error}", file=sys.stderr)
+        return 1
 
     invalid_invariants = invalid_exemption_invariants(recipes, hook_targets)
     if invalid_invariants:

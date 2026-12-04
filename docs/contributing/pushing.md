@@ -45,10 +45,16 @@ it does not replace those checks with a smaller subset.
 prerequisites and direct recursive make commands. It checks all push/PR-triggered
 workflows. Comments and echoed suggestions cannot establish coverage.
 
-It enforces two rules, so neither depends on review:
+It enforces three rules, so none depends on review:
 
 - **A workflow target the gate does not reach fails**, unless `EXEMPT` gives
-  the reason (today: checks that need a built wheel or the npm frontend).
+  the reason (today: checks that need a built wheel).
+- **A gate that compiles before building what it compiles fails.** Each
+  target in `COMPILE_INPUTS` (today the dashboard build, whose
+  `frontend/dist` the default `embed-dashboard` feature and the desktop app
+  compile in) must be one of `scripts/gate.sh`'s own steps, before the first
+  step that reaches a cargo command. A name check could not see this: a
+  long-lived checkout keeps a stale `dist`, so only a clean worktree failed.
 - **A workflow step that runs a verifier directly fails.** A verifier is found
   by the program a command invokes (mypy, stubtest, pytest, ruff, shellcheck,
   actionlint, lychee, unittest, `cargo test`/`clippy`/`fmt`/`llvm-cov`/`deny`,

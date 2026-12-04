@@ -195,6 +195,39 @@ class CoverageEvidenceTests(unittest.TestCase):
             ["uv run --no-sync mypy", "python3 - <<'PY'", "cargo test -p x"],
         )
 
+    def test_gate_must_build_compile_inputs_before_it_compiles(self):
+        """The order rule for files the Rust compile reads.
+
+        Guards:      a gate that compiles before building `frontend/dist`, which
+                     passed every name check and failed only in a clean worktree
+                     (2026-12-04), because the dashboard build was exempt and
+                     long-lived checkouts kept a stale `dist`
+        Kind:        policy
+        Not a type:  the order is the line order of a shell script that the
+                     Python checker reads as text; no Python type can hold it
+        State:       none
+        Concurrency: none
+        """
+        makefile = (
+            "produce:\n\tpython3 build_assets.py\n"
+            "compile:\n\t$(MAKE) inner\n"
+            "inner:\n\tcargo clippy -p x\n"
+            "lint-shell:\n\tshellcheck x.sh\n"
+        )
+        recipes = makefile_recipes(makefile)
+        cases = [
+            ("make lint-shell\nmake produce\nmake compile\n", True),
+            ("make produce\nmake lint-shell\nmake compile\n", True),
+            ("make lint-shell\nmake compile\nmake produce\n", False),
+            ("make lint-shell\nmake compile\n", False),
+            ("make lint-shell\n", True),
+        ]
+        with patch.object(checker, "COMPILE_INPUTS", {"produce": "a test asset"}):
+            for gate, valid in cases:
+                with self.subTest(gate=gate):
+                    errors = checker.misordered_compile_inputs(gate, recipes)
+                    self.assertEqual(not errors, valid, errors)
+
     def test_prerequisite_cycle_terminates(self):
         recipes = makefile_recipes("first: second\nsecond: first\n")
         self.assertEqual(reachable({"first"}, recipes), {"first", "second"})

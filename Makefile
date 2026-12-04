@@ -571,24 +571,21 @@ ci-local:
 
 # Full release-source verification, including the one pre-push gate.
 ci-full:
-	@# Build the assets that the default `embed-dashboard` feature compiles into
-	@# the Rust binary. The GitHub Rust job does this before batchalign-ci-rust;
-	@# omitting it locally made two embedded-dashboard tests fail only after a
-	@# clean worktree removed frontend/dist.
-	@$(MAKE) batchalign-dashboard-build
-	@# `batchalign-ci-rust` below owns clippy and check for the imported BA3
-	@# crates. Run clippy only for the remaining workspace member here;
-	@# the former workspace-wide clippy + check compiled the BA3 graph twice
-	@# before running the same gate again.
+	@# The gate runs first: it builds the dashboard assets before its first
+	@# compile (the default `embed-dashboard` feature and the desktop app's
+	@# Tauri `frontendDist` both compile frontend/dist in), owns Rust/PyO3
+	@# verification plus shell, Python-source, schema and book checks, and
+	@# records the push receipt, so a release prepared with ci-full needs no
+	@# second Rust suite. `check_push_gate_sync.py` refuses a gate that compiles
+	@# before building what it compiles.
+	@echo "==> complete pre-push gate"
+	@$(MAKE) gate
+	@# `batchalign-ci-rust` in the gate owns clippy and check for the imported
+	@# BA3 crates. Run clippy only for the remaining workspace member here.
 	@echo "==> clippy (remaining workspace members)"
 	cargo clippy -p batchalign-dashboard-desktop --all-targets -- -D warnings
 	@echo "==> runtime_constants.toml drift check"
 	@cargo run -p xtask --quiet -- gen-runtime-toml --check
-	@# The gate owns Rust/PyO3 verification plus shell, Python-source, schema
-	@# and book checks. Calling it here also records the push receipt, avoiding
-	@# a second Rust suite when preparing a release with ci-full then gate.
-	@echo "==> complete pre-push gate"
-	@$(MAKE) gate
 	@echo "✓ ci-full passed"
 
 # Verify the complete local pre-push gate once; the hook only checks its receipt.

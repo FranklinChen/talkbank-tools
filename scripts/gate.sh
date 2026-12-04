@@ -10,6 +10,11 @@ make lint-shell
 make lint-actionlint
 make test-rubric
 make gate-receipts-test
+# The default embed-dashboard feature compiles frontend/dist into the server,
+# so it is built before the first step that compiles. CI's Rust job builds it
+# the same way; a stale dist in a long-lived checkout used to hide its absence
+# here (check_push_gate_sync.py COMPILE_INPUTS now refuses a gate without it).
+make batchalign-dashboard-build
 make batchalign-ci-rust
 # CI lints on x86_64 Linux; this host is not that platform, so run CI's Clippy
 # for CI's target too (type sizes differ by target; see scripts/cross-lint.sh).

@@ -1279,8 +1279,10 @@ flowchart TD
 ### What a green gate does not cover
 
 - The `EXEMPT` table in `scripts/check_push_gate_sync.py` lists targets
-  only CI runs (the wheel-installed Python suite, the dashboard bundle,
-  stubtest against the CI wheel). It is the honest list of what a green
+  only CI runs (the wheel-installed Python suite, stubtest against the CI
+  wheel). The dashboard bundle is not among them: the gate builds it before
+  its first compile, because the default `embed-dashboard` feature and the
+  desktop app both compile `frontend/dist` in. It is the honest list of what a green
   gate does not prove; a change in one of those areas is checked only by
   CI.
 - The sync checker treats a raw workflow command as a check when it runs a
