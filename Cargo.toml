@@ -110,11 +110,11 @@ batchalign-transform = { path = "crates/batchalign-transform" }
 # Keep every CHAT crate on the same revision; never commit path overrides.
 # talkbank-transform is the GENERIC transform;
 # batchalign-transform (above) holds the ML accretion.
-talkbank-transform = { git = "https://github.com/TalkBank/chatter", rev = "469398a20464d3618a7ffc80fc376f1cb381a150", default-features = false }
+talkbank-transform = { git = "https://github.com/TalkBank/chatter", rev = "844e88f39619dedc8f3d9a77c7479342bb35ac42", default-features = false }
 # Stage 1 dedup: talkbank-tools no longer carries its own copies of these.
-talkbank-model = { git = "https://github.com/TalkBank/chatter", rev = "469398a20464d3618a7ffc80fc376f1cb381a150" }
-talkbank-parser = { git = "https://github.com/TalkBank/chatter", rev = "469398a20464d3618a7ffc80fc376f1cb381a150" }
-talkbank-parser-tests = { git = "https://github.com/TalkBank/chatter", rev = "469398a20464d3618a7ffc80fc376f1cb381a150" }
+talkbank-model = { git = "https://github.com/TalkBank/chatter", rev = "844e88f39619dedc8f3d9a77c7479342bb35ac42" }
+talkbank-parser = { git = "https://github.com/TalkBank/chatter", rev = "844e88f39619dedc8f3d9a77c7479342bb35ac42" }
+talkbank-parser-tests = { git = "https://github.com/TalkBank/chatter", rev = "844e88f39619dedc8f3d9a77c7479342bb35ac42" }
 
 tempfile = "3.27"
 thiserror = "^2.0.21"
