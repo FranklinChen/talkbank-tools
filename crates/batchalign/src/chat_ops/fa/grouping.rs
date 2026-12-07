@@ -52,24 +52,47 @@ impl SourceIdentity {
     }
 }
 
-/// An audio route owns this unedited source. Recovery borrows it and FA
-/// can mutate only a fork; the retained timing population remains valid.
+/// An audio route owns this clock-checked working source. Recovery borrows
+/// it and FA can mutate only a fork; the retained timing population remains valid.
 pub(crate) struct RecoverySource {
     file: SourceBoundDocument,
     timed: usize,
     untimed: Option<NonZeroUsize>,
 }
 
+/// Word-tier edits made on the same working copy before reuse can start.
+pub(crate) struct WithheldWor(Vec<UtteranceIdx>);
+
+impl WithheldWor {
+    pub(super) fn contains(&self, utterance: UtteranceIdx) -> bool {
+        self.0.binary_search(&utterance).is_ok()
+    }
+}
+
 impl RecoverySource {
-    pub(crate) fn freeze(file: SourceBoundDocument) -> Self {
+    pub(crate) fn freeze(
+        mut file: SourceBoundDocument,
+        recording: Option<Recording>,
+        authority: &super::MainBulletAuthority,
+    ) -> (Self, WithheldWor) {
+        let withheld_wor = match (recording, authority) {
+            (Some(recording), super::MainBulletAuthority::DeriveFromWords) => {
+                file.withhold_timing_past_end(recording)
+            }
+            _ => WithheldWor(Vec::new()),
+        };
         let (timed, untimed) = file.source.timing_counts();
-        Self {
-            file,
-            timed,
-            untimed: NonZeroUsize::new(untimed),
-        }
+        (
+            Self {
+                file,
+                timed,
+                untimed: NonZeroUsize::new(untimed),
+            },
+            withheld_wor,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn document(&self) -> &ChatFile {
         &self.file
     }
@@ -196,6 +219,49 @@ impl SourceBoundDocument {
         }
     }
 
+    /// Withhold timing from the working copy before either UTR or FA can
+    /// use it. The census retains the exact submitted main bullets.
+    fn withhold_timing_past_end(&mut self, recording: Recording) -> WithheldWor {
+        let mut withheld_wor = Vec::new();
+        let records = Arc::make_mut(&mut self.source.utterances);
+        let utterances = self
+            .file
+            .lines_mut()
+            .as_mut_slice()
+            .iter_mut()
+            .filter_map(|line| match line {
+                Line::Utterance(utterance) => Some(utterance),
+                _ => None,
+            });
+        for (ordinal, (utterance, record)) in utterances.zip(records).enumerate() {
+            if record.presence != RecordingPresence::InRecording {
+                continue;
+            }
+            if let SubmittedBullet::Parsed { start_ms, end_ms } = record.bullet
+                && recording.overshoot_of(FileMs::new(end_ms)).is_some()
+            {
+                record.bullet = SubmittedBullet::BeyondRecording {
+                    start_ms,
+                    end_ms,
+                    recording,
+                };
+                utterance.edit_tiers().main.content.bullet = None;
+                tracing::debug!(
+                    utterance = ordinal,
+                    start_ms,
+                    end_ms,
+                    recording_ms = recording.duration().get(),
+                    "Submitted main bullet withheld from alignment"
+                );
+            }
+            let utterance_index = UtteranceIdx::new(ordinal);
+            if super::wor_refresh::withhold_wor_past_end(utterance, utterance_index, recording) {
+                withheld_wor.push(utterance_index);
+            }
+        }
+        WithheldWor(withheld_wor)
+    }
+
     pub(super) const fn identity(&self) -> &SourceIdentity {
         &self.identity
     }
@@ -245,6 +311,7 @@ pub(crate) struct SourceCensus {
     utterances: Arc<[SourceRecord]>,
 }
 
+#[derive(Clone)]
 pub(crate) struct SourceRecord {
     speaker: talkbank_model::SpeakerCode,
     location: talkbank_model::Location,
@@ -255,10 +322,21 @@ pub(crate) struct SourceRecord {
 
 /// Actual submitted bullet observations. The public trace also has a
 /// NotRecorded variant for callers without a source census.
+#[derive(Clone)]
 enum SubmittedBullet {
     Absent,
-    Parsed { start_ms: u64, end_ms: u64 },
-    Unparsed { source: String },
+    Parsed {
+        start_ms: u64,
+        end_ms: u64,
+    },
+    BeyondRecording {
+        start_ms: u64,
+        end_ms: u64,
+        recording: Recording,
+    },
+    Unparsed {
+        source: String,
+    },
 }
 
 impl SubmittedBullet {
@@ -277,7 +355,7 @@ impl SubmittedBullet {
 
     fn edges(&self) -> Option<super::utr::TimedUtrNeighbours> {
         match self {
-            Self::Absent | Self::Unparsed { .. } => None,
+            Self::Absent | Self::Unparsed { .. } | Self::BeyondRecording { .. } => None,
             Self::Parsed { start_ms, end_ms } => Some(super::utr::TimedUtrNeighbours {
                 start_ms: *start_ms,
                 end_ms: *end_ms,
@@ -291,6 +369,15 @@ impl SubmittedBullet {
             Self::Parsed { start_ms, end_ms } => FaOriginalBulletTrace::Parsed {
                 start_ms: *start_ms,
                 end_ms: *end_ms,
+            },
+            Self::BeyondRecording {
+                start_ms,
+                end_ms,
+                recording,
+            } => FaOriginalBulletTrace::BeyondRecording {
+                start_ms: *start_ms,
+                end_ms: *end_ms,
+                recording_end_ms: recording.duration().get(),
             },
             Self::Unparsed { source } => FaOriginalBulletTrace::Unparsed {
                 source: source.clone(),
@@ -339,7 +426,9 @@ impl SourceCensus {
     fn timing_counts(&self) -> (usize, usize) {
         self.recorded_bullets()
             .fold((0, 0), |(timed, untimed), bullet| match bullet {
-                SubmittedBullet::Absent => (timed, untimed + 1),
+                SubmittedBullet::Absent | SubmittedBullet::BeyondRecording { .. } => {
+                    (timed, untimed + 1)
+                }
                 SubmittedBullet::Parsed { .. } | SubmittedBullet::Unparsed { .. } => {
                     (timed + 1, untimed)
                 }

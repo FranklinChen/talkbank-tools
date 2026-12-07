@@ -240,6 +240,7 @@ impl<'c, T> PerSearched<'c, T> {
 
 /// A timed, non-overlap utterance usable as a region boundary, with the
 /// bullet that makes it one.
+#[derive(Clone, Copy)]
 struct Anchor {
     index: usize,
     timing: ObservedWordTiming,
@@ -262,7 +263,7 @@ const fn anchor_timing(info: &UtrUtteranceInfo) -> Option<ObservedWordTiming> {
 /// Patience sorting with predecessor links: O(n log n). Among chains of the
 /// maximum length it returns the one patience sorting builds, which is
 /// deterministic for a given census.
-fn anchor_chain(census: &[UtrUtteranceInfo]) -> Vec<Anchor> {
+fn select_anchors(census: &[UtrUtteranceInfo]) -> Vec<Anchor> {
     let candidates: Vec<Anchor> = census
         .iter()
         .enumerate()
@@ -286,106 +287,104 @@ fn anchor_chain(census: &[UtrUtteranceInfo]) -> Vec<Anchor> {
     let mut chain = Vec::with_capacity(tails.len());
     let mut cursor = tails.last().copied();
     while let Some(position) = cursor {
-        chain.push(position);
+        chain.push(candidates[position]);
         cursor = previous[position];
     }
     chain.reverse();
-    let mut candidates: Vec<Option<Anchor>> = candidates.into_iter().map(Some).collect();
     chain
-        .into_iter()
-        .filter_map(|position| candidates[position].take())
-        .collect()
 }
 
-/// The anchors a pass may bound its hints by: the [`anchor_chain`], by
-/// census ordinal. Built only from a census, so projection bounds and region
-/// boundaries come from one chain: a timed utterance left out of the chain
-/// (its start contradicts the chain's) keeps its timing but bounds nothing,
-/// where reading every retained bullet let one out-of-order bullet raise the
-/// floor of, or crop, every hint after it (2026-11-12 review).
-pub(super) struct ChainAnchors(Vec<Option<ObservedWordTiming>>);
+/// The selected source anchors. The search partitions with this chain
+/// and passes ownership to projection so both use the same boundaries.
+pub(super) struct AnchorChain {
+    selected: Vec<Anchor>,
+    utterances: usize,
+}
 
-impl ChainAnchors {
-    /// The chain of `census`.
+impl AnchorChain {
     pub(super) fn of(census: &[UtrUtteranceInfo]) -> Self {
-        let mut by_ordinal = vec![None; census.len()];
-        for anchor in anchor_chain(census) {
-            by_ordinal[anchor.index] = Some(anchor.timing);
+        Self {
+            selected: select_anchors(census),
+            utterances: census.len(),
         }
-        Self(by_ordinal)
     }
 
+    /// Consume the search boundaries into a projection lookup. An utterance
+    /// outside the chain keeps its timing but has no authority over hints.
+    pub(super) fn into_projection(self) -> ProjectionAnchors {
+        let mut by_ordinal = vec![None; self.utterances];
+        for anchor in self.selected {
+            by_ordinal[anchor.index] = Some(anchor.timing);
+        }
+        ProjectionAnchors(by_ordinal)
+    }
+
+    /// Partition in document order. Every utterance belongs to one region.
+    pub(super) fn partition(&self) -> Vec<UtrRegion> {
+        let Some(last_utterance) = self.utterances.checked_sub(1) else {
+            return Vec::new();
+        };
+        // An anchor at utterance 0 bounds nothing before it. The first region
+        // still opens at the stream edge.
+        let (mut leading_end, boundaries) = match self.selected.split_first() {
+            Some((first, rest)) if first.index == 0 => (Some(first.timing.end_ms), rest),
+            _ => (None, self.selected.as_slice()),
+        };
+        let mut regions = Vec::with_capacity(boundaries.len() + 1);
+        let mut first = 0;
+        let mut onset_floor = UtrRegionEdge::StreamEdge;
+        for position in 0..=boundaries.len() {
+            let next = boundaries.get(position);
+            let (last, onset_ceiling, searched_end) = match next {
+                Some(anchor) => (
+                    anchor.index - 1,
+                    UtrRegionEdge::Anchor {
+                        utterance_index: UtrUtteranceOrdinal(anchor.index),
+                        // Never below the trailing anchor's start (a degenerate
+                        // bullet must not invert the window), nor below the
+                        // leading anchor's end: anchors share a start, and a
+                        // zero-length trailing bullet would otherwise close the
+                        // window before the region's own leading words.
+                        ms: anchor
+                            .timing
+                            .end_ms
+                            .max(anchor.timing.start_ms)
+                            .max(leading_end.unwrap_or(0)),
+                    },
+                    anchor.index + 1,
+                ),
+                None => (last_utterance, UtrRegionEdge::StreamEdge, self.utterances),
+            };
+            regions.push(UtrRegion {
+                span: UtrRegionSpan {
+                    first_utterance: UtrUtteranceOrdinal(first),
+                    last_utterance: UtrUtteranceOrdinal(last),
+                    onset_floor,
+                    onset_ceiling,
+                },
+                searched_end,
+            });
+            if let Some(anchor) = next {
+                first = anchor.index;
+                onset_floor = UtrRegionEdge::Anchor {
+                    utterance_index: UtrUtteranceOrdinal(anchor.index),
+                    ms: anchor.timing.start_ms,
+                };
+                leading_end = Some(anchor.timing.end_ms);
+            }
+        }
+        regions
+    }
+}
+
+/// Search anchors indexed by census ordinal for the projection walk.
+pub(super) struct ProjectionAnchors(Vec<Option<ObservedWordTiming>>);
+
+impl ProjectionAnchors {
     /// The anchor timing of the utterance at `ordinal`, if it is in the chain.
     pub(super) fn at(&self, ordinal: usize) -> Option<ObservedWordTiming> {
         self.0.get(ordinal).copied().flatten()
     }
-}
-
-/// Partition a census into anchored regions, in document order.
-///
-/// Every utterance is owned by exactly one region; an empty census has none.
-pub(super) fn partition(census: &[UtrUtteranceInfo]) -> Vec<UtrRegion> {
-    let Some(last_utterance) = census.len().checked_sub(1) else {
-        return Vec::new();
-    };
-    // An anchor at utterance 0 bounds nothing before it: the first region
-    // always opens at the stream edge, so tokens before the first bullet
-    // still belong to a region.
-    let chain = anchor_chain(census);
-    // The end of the anchor that opens the current region, if it is one: a
-    // region's window never closes before its own leading anchor's words.
-    let mut leading_end = chain
-        .first()
-        .filter(|anchor| anchor.index == 0)
-        .map(|anchor| anchor.timing.end_ms);
-    let boundaries: Vec<Anchor> = chain
-        .into_iter()
-        .filter(|anchor| anchor.index > 0)
-        .collect();
-    let mut regions = Vec::with_capacity(boundaries.len() + 1);
-    let mut first = 0;
-    let mut onset_floor = UtrRegionEdge::StreamEdge;
-    for position in 0..=boundaries.len() {
-        let next = boundaries.get(position);
-        let (last, onset_ceiling, searched_end) = match next {
-            Some(anchor) => (
-                anchor.index - 1,
-                UtrRegionEdge::Anchor {
-                    utterance_index: UtrUtteranceOrdinal(anchor.index),
-                    // Never below the trailing anchor's start (a degenerate
-                    // bullet must not invert the window), nor below the
-                    // leading anchor's end: anchors share a start, and a
-                    // zero-length trailing bullet would otherwise close the
-                    // window before the region's own leading words.
-                    ms: anchor
-                        .timing
-                        .end_ms
-                        .max(anchor.timing.start_ms)
-                        .max(leading_end.unwrap_or(0)),
-                },
-                anchor.index + 1,
-            ),
-            None => (last_utterance, UtrRegionEdge::StreamEdge, census.len()),
-        };
-        regions.push(UtrRegion {
-            span: UtrRegionSpan {
-                first_utterance: UtrUtteranceOrdinal(first),
-                last_utterance: UtrUtteranceOrdinal(last),
-                onset_floor,
-                onset_ceiling,
-            },
-            searched_end,
-        });
-        if let Some(anchor) = next {
-            first = anchor.index;
-            onset_floor = UtrRegionEdge::Anchor {
-                utterance_index: UtrUtteranceOrdinal(anchor.index),
-                ms: anchor.timing.start_ms,
-            };
-            leading_end = Some(anchor.timing.end_ms);
-        }
-    }
-    regions
 }
 
 #[cfg(test)]
@@ -419,6 +418,11 @@ mod tests {
             .collect()
     }
 
+    /// Guards: Separate anchors bound the owned utterances, contextual lookahead, and half-open token windows.
+    /// Kind: policy
+    /// Not a type: The exact partition depends on the submitted times and ordered utterances.
+    /// State: Two timed turns interspersed with untimed turns and onsets at the window edges.
+    /// Concurrency: The census and regions are local values.
     #[test]
     fn regions_partition_every_utterance_at_anchors() {
         let census = [
@@ -429,7 +433,7 @@ mod tests {
             info(Some((5_000, 6_000)), false),
             info(None, false),
         ];
-        let regions = partition(&census);
+        let regions = AnchorChain::of(&census).partition();
         assert_eq!(owned(&regions), vec![(0, 0), (1, 3), (4, 5)]);
         // Owned utterances plus the trailing anchor as context.
         assert_eq!(regions[0].searched(&census).infos().len(), 2);
@@ -449,6 +453,11 @@ mod tests {
     /// Two anchors may share a start; a zero-length trailing bullet at that
     /// instant must not close the window before the leading anchor's own
     /// span, which would leave the region's untimed utterances no tokens.
+    /// Guards: A degenerate following bullet leaves the preceding anchor's span searchable.
+    /// Kind: policy
+    /// Not a type: Independently positive starts can coincide and the prior anchor's measured end can be later.
+    /// State: One positive anchor and one zero-length bullet at its onset.
+    /// Concurrency: The geometry is owned by the fixture.
     #[test]
     fn a_degenerate_trailing_anchor_keeps_the_leading_anchors_span_in_the_window() {
         let census = [
@@ -458,7 +467,7 @@ mod tests {
             info(Some((1_000, 1_000)), false),
             info(None, false),
         ];
-        let regions = partition(&census);
+        let regions = AnchorChain::of(&census).partition();
         assert_eq!(owned(&regions), vec![(0, 0), (1, 2), (3, 4)]);
         assert!(regions[1].span().admits_onset(1_000));
         assert!(
@@ -468,17 +477,27 @@ mod tests {
         assert!(!regions[1].span().admits_onset(2_000));
     }
 
+    /// Guards: Without an interior boundary, either an untimed or a leading timed turn can search both stream edges.
+    /// Kind: policy
+    /// Not a type: The leading timestamp is valid data that need not bound speech before the first turn.
+    /// State: The same source order with either no bullet or one leading bullet, and tokens at both stream edges.
+    /// Concurrency: Each region plan borrows its local census.
     #[test]
-    fn a_timed_first_utterance_still_opens_at_the_stream_edge() {
-        let census = [info(Some((1_000, 2_000)), false), info(None, false)];
-        let regions = partition(&census);
-        assert_eq!(owned(&regions), vec![(0, 1)]);
-        assert!(
-            regions[0].span().admits_onset(0),
-            "speech before the first bullet"
-        );
+    fn a_source_without_an_interior_anchor_searches_both_stream_edges() {
+        for timing in [None, Some((1_000, 2_000))] {
+            let census = [info(timing, false), info(None, false)];
+            let regions = AnchorChain::of(&census).partition();
+            assert_eq!(owned(&regions), vec![(0, 1)]);
+            assert!(regions[0].span().admits_onset(0));
+            assert!(regions[0].span().admits_onset(u64::MAX));
+        }
     }
 
+    /// Guards: Out-of-order and overlap bullets are excluded from search boundaries and projection bounds.
+    /// Kind: policy
+    /// Not a type: Which supplied intervals can coexist in the monotone chain depends on their recorded values and order.
+    /// State: Two stable anchors, an out-of-order bullet, and an overlap-marked bullet with a valid interval.
+    /// Concurrency: Both phases use the fixture's single selected chain.
     #[test]
     fn contradictory_and_overlap_bullets_are_members_not_boundaries() {
         // u1 starts after u3 although it precedes it: the longest
@@ -492,20 +511,10 @@ mod tests {
             info(Some((4_500, 4_800)), true),
             info(None, false),
         ];
-        let chain: Vec<usize> = anchor_chain(&census)
-            .iter()
-            .map(|anchor| anchor.index)
-            .collect();
-        assert_eq!(chain, vec![2, 3]);
-        assert_eq!(owned(&partition(&census)), vec![(0, 1), (2, 2), (3, 5)]);
-    }
-
-    #[test]
-    fn an_untimed_census_is_one_region_over_the_whole_stream() {
-        let census = [info(None, false), info(None, false)];
-        let regions = partition(&census);
-        assert_eq!(owned(&regions), vec![(0, 1)]);
-        assert!(regions[0].span().admits_onset(0) && regions[0].span().admits_onset(u64::MAX));
-        assert!(partition(&[]).is_empty());
+        let chain = AnchorChain::of(&census);
+        assert_eq!(owned(&chain.partition()), vec![(0, 1), (2, 2), (3, 5)]);
+        let projection = chain.into_projection();
+        assert!(projection.at(1).is_none());
+        assert!(projection.at(4).is_none());
     }
 }

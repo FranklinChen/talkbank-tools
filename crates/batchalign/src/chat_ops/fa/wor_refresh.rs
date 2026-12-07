@@ -10,11 +10,12 @@ use talkbank_model::alignment::{
     WorSlotMembershipPolicy, WorTimingCorrespondence, WorTimingHull, WorTimingSequence,
     assess_wor_timing_sequence, corroborate_wor_timing,
 };
-use talkbank_model::model::dependent_tier::WorTier;
+use talkbank_model::model::dependent_tier::{WorItem, WorTier};
 use talkbank_model::model::{Bullet, ChatFile, DependentTier, Line, MainTier, Utterance};
 
+use super::coordinates::{FileMs, Recording};
 use super::extraction::try_walk_wor_units;
-use super::grouping::SourceIdentity;
+use super::grouping::{SourceIdentity, WithheldWor};
 use super::orchestrate::strip_internal_bullet_tokens;
 use super::{
     ExistingWorBoundaryPolicy, RecordingPresence, SourceBoundDocument, TimeSpan, WordTiming,
@@ -101,6 +102,10 @@ pub(crate) struct PartialWorAssessment {
     remainder: WorRemainder,
 }
 
+/// Reuse whose saved prefix has been invalidated at every edited word tier.
+/// The suffix can now finish only on a fork of that source.
+pub(crate) struct RecordingWorAssessment(Box<PartialWorAssessment>);
+
 enum WorRemainder {
     Exhausted,
     Suffix {
@@ -110,16 +115,32 @@ enum WorRemainder {
 }
 
 impl PartialWorAssessment {
+    pub(crate) fn after_clock(
+        mut self: Box<Self>,
+        withheld: WithheldWor,
+    ) -> RecordingWorAssessment {
+        self.prefix
+            .retain(|entry| !withheld.contains(entry.utterance));
+        RecordingWorAssessment(self)
+    }
+}
+
+impl RecordingWorAssessment {
     pub(crate) fn refresh(
         &self,
         file: &mut SourceBoundDocument,
     ) -> Result<Vec<RefreshedWorEntry>, crate::error::AlignmentSourceBindingFailure> {
-        if !self.identity.same_source(file.identity()) {
+        let PartialWorAssessment {
+            identity,
+            prefix,
+            remainder,
+        } = self.0.as_ref();
+        if !identity.same_source(file.identity()) {
             return Err(
                 crate::error::AlignmentSourceBindingFailure::WorAssessmentFromDifferentSource,
             );
         }
-        let suffix = match &self.remainder {
+        let suffix = match remainder {
             WorRemainder::Exhausted => &[][..],
             WorRemainder::Suffix {
                 first_unexamined,
@@ -134,11 +155,57 @@ impl PartialWorAssessment {
         };
         Ok(apply_selection(
             file,
-            self.prefix.iter().chain(suffix),
+            prefix.iter().chain(suffix),
             ExistingWorBoundaryPolicy::Preserve,
             |utterance, slots| RefreshedWorEntry { utterance, slots },
         ))
     }
+}
+
+/// Clear out-of-clock intervals on the working tier, retaining its words,
+/// separators and other intervals. Return whether earlier reuse is stale.
+pub(super) fn withhold_wor_past_end(
+    utterance: &mut Utterance,
+    ordinal: UtteranceIdx,
+    recording: Recording,
+) -> bool {
+    let mut changed = false;
+    if utterance.wor_tier().is_none() {
+        return changed;
+    }
+    for tier in utterance.edit_tiers().dependent_tiers.iter_mut() {
+        let DependentTier::Wor(wor) = &mut tier.tier else {
+            continue;
+        };
+        for (item_index, item) in wor.items.iter_mut().enumerate() {
+            let word = match item {
+                WorItem::Word(word) => &**word,
+                WorItem::Untranscribed(stretch) => stretch.word(),
+                WorItem::Separator { .. } => continue,
+            };
+            let Some(bullet) = &word.inline_bullet else {
+                continue;
+            };
+            if recording
+                .overshoot_of(FileMs::new(bullet.timing.end_ms))
+                .is_some()
+            {
+                tracing::debug!(
+                    utterance = ordinal.raw(),
+                    item_index,
+                    start_ms = bullet.timing.start_ms,
+                    end_ms = bullet.timing.end_ms,
+                    recording_ms = recording.duration().get(),
+                    "Submitted word-tier interval withheld from alignment"
+                );
+                let mut untimed = word.clone();
+                untimed.inline_bullet = None;
+                *item = WorItem::from_word(untimed);
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 impl WorRefreshDecision {

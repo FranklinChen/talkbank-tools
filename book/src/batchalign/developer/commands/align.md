@@ -604,6 +604,14 @@ order and sorts their accepted tokens by recording time before normalization.
 Both derive the model summary from the responses used by that pass. These
 transitions construct the existing schema-3 sidecar shape.
 
+The global search selects one `AnchorChain` from its utterance census.
+It partitions the search with that chain, then returns the correspondence
+plan and the selected chain together. Projection consumes the selected
+chain into an utterance-indexed lookup for its bounds. A source bullet
+outside the selected chain can keep its timing without constraining the
+projected hints. The two-pass strategy uses the same global search and
+projection for its first pass.
+
 An audio-backed source becomes `ReadyAlignment` when it either finishes the
 initial recovery decision or explicitly skips it. The ready state owns the
 current anchors and one recovery history for that source. Each successful
@@ -636,8 +644,10 @@ flowchart LR
     partial -->|Window stops| full["Retain partial evidence and try whole-recording recovery"]
     initial -->|Whole recording| full
     full --> wholeEvidence["Keep one current response and its provider token order"]
-    windowEvidence --> ready["Ready with the plan and source-checked recovery history"]
-    wholeEvidence --> ready
+    windowEvidence --> search["Global search returns its plan with the selected anchor chain"]
+    wholeEvidence --> search
+    search --> projection["Consume the same chain to bound projected hints"]
+    projection --> ready["Ready with the plan and source-checked recovery history"]
     skipped --> attempt["Issue an editable FA attempt from the retained source"]
     ready --> attempt
     attempt -->|Retry with permit| fallback["Consume fallback permit and run the same plan with a fresh cursor"]
@@ -866,9 +876,26 @@ Implementation: `crates/batchalign/src/chat_ops/fa/mod.rs:506-537`. The injectio
 The route check corroborates submitted `%wor` slots and their timing geometry
 in utterance order. A complete selection goes directly to refresh without
 recording access. The first refusal instead yields an audio route with the
-accepted prefix and the first unexamined ordinal. Initial and fallback UTR
-attach anchors and observations to the admitted source while leaving its
-CHAT model intact.
+accepted prefix and the first unexamined ordinal. The media resolver borrows
+`PendingAlignRecording` to find the audio. Preparation then consumes that
+state with the retained measurement outcome to produce `ActiveAlignment`.
+Under `derive`, a supplied main bullet past the measured end becomes
+`BeyondRecording` in the source census and leaves an empty main bullet in the
+working model. Grouped source-window traces keep `original_bullet.kind` as
+`beyond_recording`, with the submitted start and end and the measured
+`recording_end_ms`. That evidence survives when UTR supplies a new window.
+The same clock transition clears out-of-range submitted `%wor` word and
+stretch intervals from the working copy. Its `WithheldWor` carries the
+edited utterance ordinals to the pending partial refresh. Consuming that
+evidence invalidates the affected saved prefix entries and yields a
+`RecordingWorAssessment`. The suffix is still assessed once on the
+clock-checked working copy. An FA attempt can refresh only through that
+assessment.
+The same frozen recovery population serves the paid prepass, local-window planning,
+and the actual run. `keep` and `exact` retain their supplied-anchor behavior.
+With no measured clock, the existing duration failure remains with the media.
+Initial and fallback UTR attach anchors and observations to this source
+without writing into its working CHAT.
 
 ```mermaid
 flowchart TD
@@ -877,7 +904,13 @@ flowchart TD
     Route -->|No| Scan["Assess submitted word tiers up to the first refusal"]
     Scan -->|Complete selection| Refresh["Refresh without a recording"]
     Scan -->|Audio needed| Partial["Retain accepted slots and first unexamined ordinal"]
-    Partial --> Anchors["UTR can add anchors to the same source"]
+    Force --> Pending["PendingAlignRecording"]
+    Partial --> Pending
+    Pending --> Measured["Resolve media and bind the duration result"]
+    Measured --> WordGate["Withhold out-of-clock word slots and invalidate their saved refreshes"]
+    WordGate --> Active["ActiveAlignment with one frozen timing population"]
+    Active --> Anchors["UTR can add anchors to the same source"]
+    Active --> Rejected["Carry withheld interval and measured clock into source-window traces"]
     Anchors --> Full["First full audio attempt completes the assessment once"]
     Full --> Attempt["Apply accepted slots to a pristine attempt"]
     Attempt --> Retry["Retry uses the same assessment"]

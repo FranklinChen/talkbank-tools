@@ -470,21 +470,26 @@ impl<'source, 'tokens> GlobalUtrInput<'source, 'tokens> {
         let lexical = lexical::UtrLexicalStream::from_tokens(self.tokens);
         let plan = UtrAlignmentPlan::assemble(
             UtrOrderModel::of(census, participation),
-            regions::partition(census).iter().map(|region| {
-                build_alignment_plan(
-                    UtrAlignmentStrategy::GlobalDp,
-                    &[],
-                    &lexical,
-                    UtrMatchSelection {
-                        selected: Ok(Vec::new()),
-                        admission: CorrespondenceProof::Complete(ReconciledCommonMatches::empty()),
-                        per_utterance: region
-                            .searched(census)
-                            .map(|_| UtteranceSelection::UNSEARCHED),
-                    },
-                    participation,
-                )
-            }),
+            regions::AnchorChain::of(census)
+                .partition()
+                .iter()
+                .map(|region| {
+                    build_alignment_plan(
+                        UtrAlignmentStrategy::GlobalDp,
+                        &[],
+                        &lexical,
+                        UtrMatchSelection {
+                            selected: Ok(Vec::new()),
+                            admission: CorrespondenceProof::Complete(
+                                ReconciledCommonMatches::empty(),
+                            ),
+                            per_utterance: region
+                                .searched(census)
+                                .map(|_| UtteranceSelection::UNSEARCHED),
+                        },
+                        participation,
+                    )
+                }),
         );
         let (skipped, unmatched) =
             census.iter().fold((0, 0), |(skipped, unmatched), info| {
@@ -514,7 +519,7 @@ struct PreparedGlobalUtr<'source> {
     anchors: AnchorIndex,
     following_starts: Vec<FollowingStarts>,
     /// The anchors that bound hints: floors and ceilings come only from these.
-    chain: regions::ChainAnchors,
+    chain: regions::ProjectionAnchors,
 }
 
 /// The same source census after projection, including any written UTR hints.
@@ -657,7 +662,7 @@ impl<'a> PreparedGlobalUtr<'a> {
         control: &C,
     ) -> Result<Self, C::Error> {
         let census = &input.source.census;
-        let plan = plan_global_utr_alignment_for(
+        let PlannedGlobalSearch { plan, chain } = plan_global_utr_alignment_for(
             census,
             input.tokens,
             match_mode,
@@ -672,7 +677,7 @@ impl<'a> PreparedGlobalUtr<'a> {
             };
             census.len()
         ];
-        let chain = regions::ChainAnchors::of(census);
+        let chain = chain.into_projection();
         let mut ceiling: Option<u64> = None;
         let mut speaker_ceilings = std::collections::BTreeMap::<&str, u64>::new();
         for ordinal in (0..census.len()).rev() {
@@ -1106,6 +1111,13 @@ pub(super) fn plan_global_utr_alignment(
         participation,
         &Uninterrupted,
     ))
+    .plan
+}
+
+/// The alignment observations and the exact anchor chain that bounded them.
+struct PlannedGlobalSearch {
+    plan: UtrAlignmentPlan,
+    chain: regions::AnchorChain,
 }
 
 /// Plan against utterance information already collected, so a caller that
@@ -1120,10 +1132,11 @@ fn plan_global_utr_alignment_for<C: WorkControl + ?Sized>(
     dp_match_mode: MatchMode,
     participation: GlobalUtrParticipation,
     control: &C,
-) -> Result<UtrAlignmentPlan, C::Error> {
+) -> Result<PlannedGlobalSearch, C::Error> {
     control.check()?;
     let order = UtrOrderModel::of(utt_infos, participation);
-    let regions = regions::partition(utt_infos);
+    let chain = regions::AnchorChain::of(utt_infos);
+    let regions = chain.partition();
     let plan = |region: &regions::UtrRegion, contested: &ContestedTokens| {
         let lexical = lexical::UtrLexicalStream::within_region(asr_tokens, region);
         plan_region(
@@ -1147,21 +1160,25 @@ fn plan_global_utr_alignment_for<C: WorkControl + ?Sized>(
     // are planned again with that claim withdrawn. Rare, and only those
     // regions pay for it.
     let contested = ContestedTokens::between(&first);
-    if contested.is_empty() {
-        return Ok(UtrAlignmentPlan::assemble(order, first));
-    }
-    let plans = regions
-        .iter()
-        .zip(first)
-        .map(|(region, local)| {
-            if contested.touches(&local) {
-                plan(region, &contested)
-            } else {
-                Ok(local)
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(UtrAlignmentPlan::assemble(order, plans))
+    let plans = if contested.is_empty() {
+        first
+    } else {
+        regions
+            .iter()
+            .zip(first)
+            .map(|(region, local)| {
+                if contested.touches(&local) {
+                    plan(region, &contested)
+                } else {
+                    Ok(local)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(PlannedGlobalSearch {
+        plan: UtrAlignmentPlan::assemble(order, plans),
+        chain,
+    })
 }
 
 /// Provider tokens whose correspondence the regional decomposition cannot
@@ -2115,7 +2132,7 @@ mod tests {
         utt_infos: &[UtrUtteranceInfo],
         mode: MatchMode,
     ) -> UtrAlignmentPlan {
-        let regions = regions::partition(utt_infos);
+        let regions = regions::AnchorChain::of(utt_infos).partition();
         assert_eq!(regions.len(), 1, "an untimed census is one region");
         let prepared = PreparedUtrTokens::spaced(asr_tokens);
         let lexical = lexical::UtrLexicalStream::from_tokens(&prepared);

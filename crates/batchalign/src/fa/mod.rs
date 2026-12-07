@@ -52,7 +52,7 @@ mod partial_partition_tests;
 pub(crate) use input::read_fa_source;
 pub(crate) use input::{
     ActiveAlignment, AlignRoute, FaWorkingDocument, NoRecordingRoute, OutstandingTiming,
-    ReadyAlignment, RealignmentRequest, read_fa_source_named,
+    PendingAlignRecording, ReadyAlignment, RealignmentRequest, read_fa_source_named,
 };
 use input::{CompleteWor, FaAdmission};
 

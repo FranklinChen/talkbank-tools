@@ -1255,7 +1255,7 @@ mod tests {
         ) else {
             panic!("the authored transcript needs its recording");
         };
-        AlignRecording::prepare(media, &alignment, lang, engine)
+        AlignRecording::prepare(media, alignment, lang, engine)
     }
 
     fn examine(text: &str, media: ResolvedMedia, engine: &UtrEngine) -> UtrExamination {
@@ -1268,7 +1268,8 @@ mod tests {
     /// pass itself makes on an authored transcript: a fully timed file sends
     /// nothing; a mostly timed file over a minute long sends only its untimed
     /// stretch to a worker-hosted engine; Rev.AI always takes the whole
-    /// recording.
+    /// recording. An authored bullet 1 ms past the measured recording end
+    /// creates a tail request, while one ending exactly there stays eligible.
     /// Kind: policy
     /// Not a type: which utterances carry bullets, and how long the
     /// recording is, are facts of the input bytes. The window cut depends on
@@ -1284,6 +1285,27 @@ mod tests {
 
         assert!(matches!(
             examine(ALL_TIMED, two_minutes().await, &tencent),
+            UtrExamination::NotReached
+        ));
+
+        // The last turn starts inside the recording but its end is outside.
+        // Its original span cannot be used to skip recognition or delimit it.
+        let past_end = ALL_TIMED.replace("100000_102000", "100000_120001");
+        let UtrExamination::Reaches {
+            requests: UtrRequests::Windows(windows),
+            ..
+        } = examine(&past_end, two_minutes().await, &tencent)
+        else {
+            panic!("a bullet beyond the measured end requires recovery");
+        };
+        let [window] = windows.as_slice() else {
+            panic!("one unsupported tail creates one window");
+        };
+        assert_eq!(window.length, DurationMs(120_000 - (52_000 - 500)));
+
+        let exact_end = ALL_TIMED.replace("100000_102000", "100000_120000");
+        assert!(matches!(
+            examine(&exact_end, two_minutes().await, &tencent),
             UtrExamination::NotReached
         ));
 

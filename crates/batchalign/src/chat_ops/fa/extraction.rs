@@ -9,7 +9,7 @@ use talkbank_model::model::{Utterance, UtteranceContent, Word, WordCategory};
 
 /// One lexical CHAT slot before it is expanded into model labels. Its
 /// treatment stays attached to the cleaned form across source admission.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ModelWord<Text> {
     text: Text,
     kind: ModelWordKind,
@@ -59,7 +59,7 @@ impl ModelWord<Box<str>> {
 
 /// The ordered CHAT word slots used by alignment. Compound fillers keep
 /// their single destination here and expand only when preparing labels.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LexicalSlots(Box<[ModelWord<Box<str>>]>);
 
 impl LexicalSlots {

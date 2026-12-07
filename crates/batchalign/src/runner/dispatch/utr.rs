@@ -2116,6 +2116,7 @@ mod utr_evidence_cache_tests {
             ) else {
                 panic!("the submitted transcript needs recording-backed alignment");
             };
+            let alignment = alignment.bind_duration(context.recognition.audio.measured_recording());
             let plan = PreparedUtrPlan::prepare(
                 &alignment.recovery_input().unwrap(),
                 context.recognition.recognizer,
@@ -2320,6 +2321,7 @@ mod utr_evidence_cache_tests {
                 panic!("the untimed transcript requires the recording route");
             };
             let ready = alignment
+                .bind_duration(context.recognition.audio.measured_recording())
                 .recover_initial(&engine, async |source| {
                     let plan = PreparedUtrPlan::prepare(
                         source,
@@ -2553,7 +2555,8 @@ mod utr_evidence_cache_tests {
     async fn unavailable_provider_retains_admitted_document_and_records_the_cause() {
         let temp = tempfile::tempdir().unwrap();
         let audio = temp.path().join("audio.wav");
-        crate::media::probe::fixtures::write_pcm_wav(&audio, 0);
+        crate::media::probe::fixtures::write_pcm_wav_deciseconds(&audio, 0, 10);
+        let measured = super::super::fa_pipeline::ResolvedMedia::for_tests(audio.clone()).await;
         let cache = UtteranceCache::sqlite(Some(temp.path().join("cache")))
             .await
             .unwrap();
@@ -2582,6 +2585,7 @@ mod utr_evidence_cache_tests {
         };
         let dumper = DebugDumper::new(None);
         let mut ready = alignment
+            .bind_duration(measured.context().measured_recording())
             .recover_initial(&UtrEngine::RevAi, async |_| {
                 resolve_rev_utr_asr_response(
                     &request,

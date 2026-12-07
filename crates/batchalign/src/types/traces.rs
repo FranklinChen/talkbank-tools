@@ -1844,12 +1844,22 @@ pub struct FaSourceWindowTrace {
 pub enum FaOriginalBulletTrace {
     /// The original source had no bullet.
     Absent,
-    /// The original source contained numeric timing.
+    /// The original source contained numeric timing without a recorded clock refusal.
     Parsed {
         /// Original start in milliseconds.
         start_ms: u64,
         /// Original end in milliseconds.
         end_ms: u64,
+    },
+    /// The original interval was withheld as a search anchor because it
+    /// ended past the measured recording.
+    BeyondRecording {
+        /// Original start in milliseconds.
+        start_ms: u64,
+        /// Original end in milliseconds.
+        end_ms: u64,
+        /// Measured recording end in milliseconds on the FA clock.
+        recording_end_ms: u64,
     },
     /// The original source carried a rejected, unparsed bullet.
     Unparsed {

@@ -442,7 +442,7 @@ pub enum AlignRoute {
     WithoutRecording(NoRecordingRoute),
     /// Words to time, or a re-alignment asked for: the recording is required,
     /// and alignment runs in full, in part, or incrementally against a prior.
-    NeedsAudio(ActiveAlignment),
+    NeedsAudio(PendingAlignRecording),
 }
 
 /// The two routes that finish a file without opening its recording.
@@ -482,7 +482,7 @@ impl AlignRoute {
             anchors,
         } = active;
         let (file, submitted_wor) = match realign {
-            RealignmentRequest::Requested => (file, AudioSubmittedWor::Realign),
+            RealignmentRequest::Requested => (file, PendingAudioWor::Realign),
             RealignmentRequest::NotRequested => match CompleteWorDocument::admit(file) {
                 CompleteWorAdmission::Complete(document) => {
                     return Self::WithoutRecording(NoRecordingRoute::RefreshOnly(CompleteWor {
@@ -492,18 +492,17 @@ impl AlignRoute {
                     }));
                 }
                 CompleteWorAdmission::NeedsAudio { source, assessment } => {
-                    (source, AudioSubmittedWor::Resume(assessment))
+                    (source, PendingAudioWor::Resume(assessment))
                 }
             },
         };
-        Self::NeedsAudio(ActiveAlignment {
+        Self::NeedsAudio(PendingAlignRecording {
             document: ActiveFaDocument {
-                file: crate::chat_ops::fa::RecoverySource::freeze(file),
+                file,
                 admission,
                 anchors,
             },
             main_bullets,
-            before: None,
             submitted_wor,
         })
     }
@@ -538,9 +537,14 @@ impl CompleteWor {
     }
 }
 
-pub(super) enum AudioSubmittedWor {
+enum PendingAudioWor {
     Realign,
     Resume(Box<crate::chat_ops::fa::PartialWorAssessment>),
+}
+
+pub(super) enum AudioSubmittedWor {
+    Realign,
+    Resume(crate::chat_ops::fa::RecordingWorAssessment),
 }
 
 /// One attempt can consume the recording route's submitted timing decision.
@@ -575,9 +579,56 @@ impl AttemptSubmittedWor<'_> {
     }
 }
 
-/// An active file whose alignment needs the recording, with the prior it is
-/// aligned against when one was declared. Issued only by
-/// [`AlignRoute::decide`]; the file task holds one across retries.
+/// The transcript is admitted, but its main-tier anchors have not yet been
+/// checked against the recording. This state can resolve media, not plan UTR.
+pub struct PendingAlignRecording {
+    document: ActiveFaDocument,
+    main_bullets: crate::chat_ops::fa::MainBulletAuthority,
+    submitted_wor: PendingAudioWor,
+}
+
+impl PendingAlignRecording {
+    pub(crate) fn document(&self) -> &ChatFile {
+        &self.document.file
+    }
+
+    pub(crate) fn bind_duration(
+        self,
+        measurement: Result<
+            crate::chat_ops::fa::coordinates::Recording,
+            crate::error::RecordingDurationError,
+        >,
+    ) -> ActiveAlignment {
+        let ActiveFaDocument {
+            file,
+            admission,
+            anchors,
+        } = self.document;
+        // Without a measurement there is no authority to withhold an anchor.
+        // The media-dependent stages still see the original probe failure.
+        let (file, withheld_wor) =
+            crate::chat_ops::fa::RecoverySource::freeze(file, measurement.ok(), &self.main_bullets);
+        let submitted_wor = match self.submitted_wor {
+            PendingAudioWor::Realign => AudioSubmittedWor::Realign,
+            PendingAudioWor::Resume(assessment) => {
+                AudioSubmittedWor::Resume(assessment.after_clock(withheld_wor))
+            }
+        };
+        ActiveAlignment {
+            document: ActiveFaDocument {
+                file,
+                admission,
+                anchors,
+            },
+            main_bullets: self.main_bullets,
+            before: None,
+            submitted_wor,
+        }
+    }
+}
+
+/// The recording-aware source for initial recovery and subsequent FA attempts,
+/// with the retained prior when one was declared.
 pub struct ActiveAlignment {
     document: ActiveFaDocument<crate::chat_ops::fa::RecoverySource>,
     main_bullets: crate::chat_ops::fa::MainBulletAuthority,
@@ -592,7 +643,7 @@ impl ActiveAlignment {
         self
     }
 
-    /// The admitted model, for a stage that reads it before an attempt.
+    #[cfg(test)]
     pub(crate) fn document(&self) -> &ChatFile {
         self.document.file.document()
     }
@@ -984,7 +1035,12 @@ mod tests {
         else {
             panic!("the fixture needs recording-backed alignment");
         };
-        alignment
+        alignment.bind_duration(Ok(fixture_recording()))
+    }
+
+    fn fixture_recording() -> crate::chat_ops::fa::coordinates::Recording {
+        use crate::chat_ops::fa::coordinates::{Ms, Recording};
+        Recording::of_duration(Ms(10_000)).expect("positive authored recording length")
     }
 
     /// Guards: Forced alignment may reread audio for a fully timed
@@ -1005,6 +1061,7 @@ mod tests {
             panic!("forced realignment needs the recording");
         };
         let ready = active
+            .bind_duration(Ok(fixture_recording()))
             .recover_initial(&crate::options::UtrEngine::Whisper, async |_| {
                 panic!("a fully timed source cannot invoke recognition for recovery");
             })
@@ -1049,10 +1106,60 @@ mod tests {
         ));
     }
 
-    /// Guards: Original supplied bullets survive recovery and omission of an utterance is a source-binding failure.
+    /// Guards: The measured clock invalidates a saved word-tier refresh before
+    /// it can restore impossible timings. In-range slots stay on the source.
+    /// Kind: transcript
+    /// Not a type: Written word and stretch intervals can end beyond a
+    /// positive measured clock even when their CHAT sequence corroborates.
+    /// State: An admitted refresh prefix with one in-range word, one
+    /// out-of-range word, one out-of-range stretch, and an untimed next turn.
+    /// Concurrency: The authored source, clock and attempt are test-local.
+    #[test]
+    fn recording_gate_withholds_out_of_clock_word_and_stretch_intervals() {
+        use crate::chat_ops::fa::coordinates::{Ms, Recording};
+        let input = never_aligned("@Media:\tsample, audio\n").replace(
+            "hello world .",
+            "hello xxx world .\n%wor:\thello \u{15}0_2000\u{15} xxx \u{15}2100_2300\u{15} world \u{15}2300_2400\u{15} .",
+        );
+        let AlignRoute::NeedsAudio(pending) = AlignRoute::decide(
+            read_named(&input).expect("admitted CHAT with a partial refresh"),
+            RealignmentRequest::NotRequested,
+        ) else {
+            panic!("the second turn needs audio");
+        };
+        let ready = pending
+            .bind_duration(Ok(Recording::of_duration(Ms(2_000)).unwrap()))
+            .without_initial_recovery();
+        let mut attempt = ready.attempt();
+        let reused = attempt
+            .submitted_wor
+            .refresh(&mut attempt.chat_file, crate::params::CachePolicy::UseCache)
+            .unwrap();
+        assert_eq!(reused.touched().count(), 0);
+        let wor = attempt
+            .chat_file
+            .utterances()
+            .next()
+            .unwrap()
+            .wor_tier()
+            .unwrap();
+        let intervals: Vec<_> = wor
+            .words()
+            .map(|word| {
+                word.inline_bullet
+                    .as_ref()
+                    .map(|bullet| bullet.timing.end_ms)
+            })
+            .collect();
+        assert_eq!(intervals, vec![Some(2_000), None]);
+        assert_eq!(wor.untranscribed_stretches().count(), 1);
+        assert!(wor.untranscribed_stretches().next().unwrap().is_none());
+    }
+
+    /// Guards: A clock refusal survives recovery into the serialized source window, and omission of an utterance fails source binding.
     /// Kind: transcript
     /// Not a type: A transformed valid document may silently lose an utterance used as an original timing witness.
-    /// State: Original and changed CHAT, timed tokens and exact retained bullet trace.
+    /// State: Authored CHAT, a 2 s recording, synthetic timed tokens, and serialized source windows.
     /// Concurrency: Source-owned evidence is read without ambient state.
     #[tokio::test]
     async fn source_bullets_survive_recovery_and_missing_utterances_are_refused() {
@@ -1060,9 +1167,11 @@ mod tests {
         use crate::chat_ops::fa::utr::AsrTimingToken;
         use crate::types::traces::FaOriginalBulletTrace;
 
-        let input = never_aligned("@Media:\tsample, audio\n");
-        let working = read_named(&input).expect("admitted untimed source");
-        let before = working
+        let unanchored = never_aligned("@Media:\tsample, audio\n");
+        let input = unanchored.replace("hello world .", "hello world . \u{15}0_2001\u{15}");
+        let working = read_named(&input).expect("admitted source");
+        let before = read_named(&unanchored)
+            .expect("expected working source")
             .document()
             .unvalidated_text()
             .into_unvalidated_string();
@@ -1075,7 +1184,14 @@ mod tests {
                 end_ms: index as u64 * 200 + 100,
             })
             .collect();
-        let ready = audio_source(working)
+        let recording = Recording::of_duration(Ms(2_000)).unwrap();
+        let AlignRoute::NeedsAudio(pending) =
+            AlignRoute::decide(working, RealignmentRequest::NotRequested)
+        else {
+            panic!("a recording is needed");
+        };
+        let ready = pending
+            .bind_duration(Ok(recording))
             .recover_initial(&crate::options::UtrEngine::Whisper, async |chat| {
                 Ok(crate::runner::CompletedRecognition::synthetic(
                     crate::chat_ops::fa::utr::observe_spaced(chat, &tokens),
@@ -1095,7 +1211,6 @@ mod tests {
                 .into_unvalidated_string(),
             before
         );
-        let recording = Recording::of_duration(Ms(2_000)).unwrap();
         let grouping = active
             .chat_file
             .group(
@@ -1110,11 +1225,16 @@ mod tests {
             .flat_map(|group| group.source_windows().unwrap())
             .collect();
         assert_eq!(windows.len(), 2);
-        assert!(
-            windows
-                .iter()
-                .all(|window| window.original_bullet == FaOriginalBulletTrace::Absent)
+        assert_eq!(
+            serde_json::to_value(&windows[0].original_bullet).unwrap(),
+            serde_json::json!({
+                "kind": "beyond_recording",
+                "start_ms": 0,
+                "end_ms": 2001,
+                "recording_end_ms": 2000,
+            })
         );
+        assert_eq!(windows[1].original_bullet, FaOriginalBulletTrace::Absent);
         assert!(windows.iter().all(|window| matches!(
             window.localization,
             crate::types::traces::FaSourceLocalizationTrace::UtrCandidates

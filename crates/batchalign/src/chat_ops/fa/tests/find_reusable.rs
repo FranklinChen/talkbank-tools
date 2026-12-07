@@ -5,8 +5,8 @@ use super::*;
 /// Guards: The audio route retains usable submitted tiers before and after the first refusal across two attempts.
 /// Kind: transcript
 /// Not a type: The input text supplies absent tiers or intervals, lexical drift, short or dominant words and a hull running past the next start. Their policy outcomes depend on the admitted geometry.
-/// State: Each authored transcript supplies one source and two pristine attempts, whose retained slots and written output are compared.
-/// Concurrency: Cases are independent and need no worker, recording or cache.
+/// State: Each authored transcript and declared clock supply one checked source and two pristine attempts, whose retained slots and written output are compared.
+/// Concurrency: Cases are independent and need no worker, media file or cache.
 #[test]
 fn audio_attempts_preserve_admitted_timing_on_both_sides_of_a_refused_tier() {
     let header = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n";
@@ -62,8 +62,15 @@ fn audio_attempts_preserve_admitted_timing_on_both_sides_of_a_refused_tier() {
             panic!("the refused tier still needs a recording: {reason}");
         };
         let refused = get_utterance(&source, 1).to_chat_string();
+        let recording = coordinates::Recording::of_duration(coordinates::Ms(4_000)).unwrap();
+        let (source, withheld_wor) = RecoverySource::freeze(
+            source,
+            Some(recording),
+            &MainBulletAuthority::DeriveFromWords,
+        );
+        let assessment = assessment.after_clock(withheld_wor);
 
-        for mut attempt in [source.clone(), source] {
+        for mut attempt in [source.fork_attempt(), source.fork_attempt()] {
             let lines = assessment
                 .refresh(&mut attempt)
                 .expect("same admitted source");

@@ -86,8 +86,8 @@ pub use self::split::{AnchoredPart, AnchoredPiece, AnchoredSplit, Pieces, Unavai
 #[cfg(test)]
 pub(crate) use self::wor_refresh::refresh_submitted_wor;
 pub(crate) use self::wor_refresh::{
-    CompleteWorAdmission, CompleteWorDocument, PartialWorAssessment, RefreshedWorDocument,
-    RefreshedWorEntry, RefreshedWordSlots, adopt_prior_wor,
+    CompleteWorAdmission, CompleteWorDocument, PartialWorAssessment, RecordingWorAssessment,
+    RefreshedWorDocument, RefreshedWorEntry, RefreshedWordSlots, adopt_prior_wor,
     refresh_existing_alignment_for_utterance,
 };
 // `#[cfg(test)]` (2026-09-01 review, item 12): test-fixture conveniences with

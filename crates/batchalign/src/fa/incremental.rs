@@ -552,7 +552,14 @@ mod tests {
         ) else {
             panic!("the submitted source needs alignment");
         };
+        let directory = tempfile::tempdir().unwrap();
+        let audio_path = directory.path().join("sample.mp3");
+        crate::media::probe::fixtures::write_unpadded_cbr_mp3(&audio_path);
+        let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
+        let measured = crate::ensure_wav::MeasuredAudio::probe_fixture(&audio_path).await;
+        let audio = AudioContext::new(&measured, &identity);
         let mut ready = alignment
+            .bind_duration(audio.measured_recording())
             .recover_initial(&crate::options::UtrEngine::Whisper, async |_| {
                 Err(ServerError::Worker(
                     crate::worker::error::WorkerError::WorkerResponse(
@@ -577,12 +584,6 @@ mod tests {
             .await
             .unwrap();
         let active = ready.attempt();
-        let directory = tempfile::tempdir().unwrap();
-        let audio_path = directory.path().join("sample.mp3");
-        crate::media::probe::fixtures::write_unpadded_cbr_mp3(&audio_path);
-        let identity = crate::chat_ops::fa::RecordingIdentity::stable_for_tests();
-        let measured = crate::ensure_wav::MeasuredAudio::probe_fixture(&audio_path).await;
-        let audio = AudioContext::new(&measured, &identity);
         let pool = WorkerPool::new(PoolConfig::for_tests());
         let cache = UtteranceCache::sqlite(Some(directory.path().join("cache")))
             .await

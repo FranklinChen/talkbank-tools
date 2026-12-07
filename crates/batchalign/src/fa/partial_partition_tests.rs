@@ -126,7 +126,9 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
             ) else {
                 panic!("the source needs alignment");
             };
+            let recording = Recording::of_duration(Ms(300_000)).expect("recording");
             let ready = alignment
+                .bind_duration(Ok(recording))
                 .recover_initial(&crate::options::UtrEngine::Whisper, async |chat| {
                     Ok(crate::runner::CompletedRecognition::synthetic(
                         crate::chat_ops::fa::utr::observe_spaced(chat, &tokens),
@@ -138,7 +140,6 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                 })
                 .await
                 .expect("synthetic UTR anchors");
-            let recording = Recording::of_duration(Ms(300_000)).expect("recording");
             let mut params = FaParams {
                 boundaries: crate::options::AlignBoundaryOptions {
                     word_gaps: WordGapHealing::PreserveMeasured,

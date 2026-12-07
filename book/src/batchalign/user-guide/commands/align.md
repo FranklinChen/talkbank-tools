@@ -211,11 +211,23 @@ actually contains untimed utterances.
 
 In practice that means:
 
-- fully timed files can skip UTR entirely and go straight to FA
+- files whose spoken utterances have usable timing can skip UTR and go straight to FA
 - partially timed or untimed files may require UTR before FA
 - backend/language errors should be read as “this file needs UTR, and the
   selected UTR backend cannot support it”, not as “forced alignment itself is
   unavailable for this language”
+
+When Batchalign opens the recording under the default `--main-bullets derive`
+policy, a supplied main-tier timestamp that ends past the measured audio cannot
+anchor the search. Batchalign treats that utterance as needing timing and can
+use UTR to look for it while keeping the in-range anchors. A timestamp exactly
+at the measured end is eligible. Check the recording and transcript pairing if
+many timestamps lie outside the recording. UTR can recover timing for speech
+it finds in the supplied audio.
+On this recording-backed route, Batchalign also clears submitted `%wor`
+word and stretch intervals that end past the recording. It keeps the
+words and other tier content. A saved complete refresh of an edited tier
+can no longer supply its old timing to the alignment.
 
 The diagram below shows how CLI flags control the alignment pipeline at
 runtime. Source: `crates/batchalign/src/runner/dispatch/`.
@@ -228,7 +240,9 @@ flowchart TD
     reuse_check -->|Yes: no recording read| reuse["Refresh main-tier bullets from %wor\nmechanically, then resolve overlap\n(--end-overlap-policy) and only THEN\noptionally regenerate %wor from the\nresolved state"]
     reuse_check -->|No: NeedsAudio| resolve_audio[Resolve audio file]
     resolve_audio --> ensure_wav[ensure_wav: convert mp4→wav if needed]
-    ensure_wav --> count[count_utterance_timing → timed, untimed]
+    ensure_wav --> measure["Measure the prepared recording"]
+    measure --> clock_check["With derive, withhold main and word-tier timing past the measured end"]
+    clock_check --> count["Count usable timing for UTR"]
     reuse --> done([Output .cha file])
 
     count --> utr_check{untimed > 0?}

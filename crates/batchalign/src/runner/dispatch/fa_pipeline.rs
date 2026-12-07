@@ -898,16 +898,18 @@ impl PlannedAlignmentRecovery {
 /// The file's resolved recording and the recovery plan prepared against it.
 pub(super) struct AlignRecording {
     media: ResolvedMedia,
+    alignment: crate::fa::ActiveAlignment,
     timing: AlignTiming,
 }
 
 impl AlignRecording {
     pub(super) fn prepare(
         media: ResolvedMedia,
-        alignment: &crate::fa::ActiveAlignment,
+        alignment: crate::fa::PendingAlignRecording,
         lang: &LanguageCode3,
         engine: Option<&crate::options::UtrEngine>,
     ) -> Result<Self, crate::types::request::ValidationError> {
+        let alignment = alignment.bind_duration(media.context().measured_recording());
         let timing = match (alignment.recovery_input(), engine) {
             (None, _) => AlignTiming::AllTimed {
                 timed: alignment.timing_counts().0,
@@ -929,7 +931,11 @@ impl AlignRecording {
                 }))
             }
         };
-        Ok(Self { media, timing })
+        Ok(Self {
+            media,
+            alignment,
+            timing,
+        })
     }
 
     pub(super) fn recovery(&self) -> Option<(&ResolvedMedia, &PlannedAlignmentRecovery)> {
@@ -989,7 +995,6 @@ pub(super) enum AlignPrepared {
 /// and its recording resolved with its timing decided, or why not.
 pub(super) struct AlignAudioStart {
     pub(super) admitted: AdmittedFaParams,
-    pub(super) alignment: crate::fa::ActiveAlignment,
     pub(super) recording: Result<AlignRecording, AlignRecordingRefusal>,
 }
 
@@ -1033,7 +1038,7 @@ pub(super) async fn prepare_align_file(
         host,
         file.filename().as_ref(),
         read_path.as_path(),
-        &alignment,
+        alignment,
         media_dir,
         fa_params.cache_policy,
         admitted.primary_language(),
@@ -1042,7 +1047,6 @@ pub(super) async fn prepare_align_file(
     .await;
     AlignPrepared::NeedsAudio(Box::new(AlignAudioStart {
         admitted,
-        alignment,
         recording,
     }))
 }
@@ -1054,7 +1058,7 @@ async fn prepare_align_recording(
     host: &DispatchHostContext,
     filename: &str,
     read_path: &std::path::Path,
-    alignment: &crate::fa::ActiveAlignment,
+    alignment: crate::fa::PendingAlignRecording,
     media_dir: Option<&crate::options::AbsoluteMediaRoot>,
     cache_policy: crate::params::CachePolicy,
     lang: &LanguageCode3,
@@ -1172,7 +1176,6 @@ async fn process_one_fa_file(
 
     let AlignAudioStart {
         admitted,
-        alignment,
         recording,
     } = match prepared {
         AlignPrepared::Refused(refusal) => return refusal.fail(&lifecycle).await,
@@ -1195,7 +1198,6 @@ async fn process_one_fa_file(
         }
         AlignPrepared::NeedsAudio(start) => *start,
     };
-    let mut alignment = alignment;
     let file_lang: LanguageCode3 = admitted.primary_language().clone();
 
     // The worker this file's requests reach is keyed by its language, and the
@@ -1214,7 +1216,7 @@ async fn process_one_fa_file(
 
     // A declared `--before` prior is read here, on the one route that aligns
     // against it; the no-recording routes never parse one they would drop.
-    if let Some(path) = before_path {
+    let prior = if let Some(path) = before_path {
         let prior_text = match tokio::fs::read_to_string(path).await {
             Ok(text) => text,
             Err(error) => {
@@ -1228,7 +1230,7 @@ async fn process_one_fa_file(
             }
         };
         match crate::fa::RetainedFaPrior::admit(&prior_text) {
-            Ok(prior) => alignment = alignment.with_prior(prior),
+            Ok(prior) => Some(prior),
             Err(error) => {
                 return lifecycle
                     .fail(
@@ -1239,11 +1241,21 @@ async fn process_one_fa_file(
                     .into();
             }
         }
-    }
+    } else {
+        None
+    };
 
-    let AlignRecording { media, timing } = match recording {
+    let AlignRecording {
+        media,
+        alignment,
+        timing,
+    } = match recording {
         Ok(recording) => recording,
         Err(refusal) => return refusal.into_file_refusal().fail(&lifecycle).await,
+    };
+    let alignment = match prior {
+        Some(prior) => alignment.with_prior(prior),
+        None => alignment,
     };
     // The FA services exist only once the recording's identity is known: the
     // cache they open is the one that identity permits.
