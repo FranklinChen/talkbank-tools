@@ -57,6 +57,40 @@ fn audio_model(ms: u64) -> DeclaredModel {
     }
 }
 
+/// Guards: A refused full trailing pad can yield separately admitted smaller
+/// context without replacing the source words or crossing the next source.
+/// Kind: policy
+/// Not a type: Only the probe observes which additional waveform fits.
+/// State: An authored recording and source window with a declared sample limit.
+/// Concurrency: The model double and source are local to this test.
+#[tokio::test]
+async fn a_tail_recovers_smaller_context_under_the_loaded_audio_limit() {
+    let mut request = source(2, 2_000);
+    let recording = Recording::of_duration(Ms(8_000)).unwrap();
+    let owned = FaWindow::within(&recording, FileMs::new(0), FileMs::new(2_000)).unwrap();
+    request.window = owned;
+    request.source_window = owned;
+    for (limit, expected_end) in [(2_800, 2_800), (2_000, 2_000)] {
+        let split = finish(
+            plan_before(
+                request.clone(),
+                AnchorLookup::NotRecovered,
+                FileMs::new(6_000),
+                &mut audio_model(limit),
+            )
+            .await
+            .unwrap(),
+        );
+        let parts: Vec<_> = split.pieces().collect();
+        let [ResourcePart::Request(piece)] = parts.as_slice() else {
+            panic!("one admitted request with the two original words");
+        };
+        assert_eq!(piece.words(), request.words());
+        assert_eq!(piece.window().audio_start(), FileMs::new(0));
+        assert_eq!(piece.window().end(), FileMs::new(expected_end));
+    }
+}
+
 #[tokio::test]
 async fn a_complete_twenty_second_request_needs_no_anchor_when_it_fits() {
     let split = finish(

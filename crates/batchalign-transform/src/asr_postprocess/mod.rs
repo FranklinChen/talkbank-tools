@@ -66,21 +66,26 @@ pub use chunking::{
 };
 pub use cleanup::DroppedAsrToken;
 pub(crate) use cleanup::{InitialCapSlot, initial_cap_slot};
-pub use compounds::merge_compounds;
 pub(crate) use english_caps::{InitialCapital, initial_capital};
 pub use expand::write_word_forms;
 pub use han_script::{AlignedNormalization, HanScriptNormalization, NormalizationChangedLength};
 pub use num2text::{NoSpokenReading, expand_number};
-pub use seam::{SeamAmbiguity, UnplacedSeams, WindowOrdinal, place_seam_ambiguities};
+pub use seam::{
+    ResponseTokenOrdinal, RetainedWindowObservation, SeamAmbiguity, UnplacedSeams,
+    WindowObservationAddress, WindowOrdinal, WindowSeamSupport, place_seam_ambiguities,
+};
 pub use snapshot::AsrPipelineSnapshot;
 pub use timing::{
     AdmittedInterval, IntervalBound, IntervalRefusal, PositiveInterval, UntimedCause, WordTiming,
     covering_all_timed,
 };
 pub use utterance::{
+    GroupedFlatAsr, PreparedRecognition, SeamTokenOutsideResponse, TrackedFlatAsr,
     chunk_monologues, chunk_monologues_with_snapshot, finalize_utterances, prepare_asr_chunks,
-    prepare_monologue_words, prepare_monologue_words_with_snapshot, process_raw_asr,
-    utterances_from_prepared_chunks, utterances_from_segmented_chunks,
+    prepare_monologue_words, prepare_monologue_words_with_revision,
+    prepare_monologue_words_with_snapshot, prepare_recognition,
+    prepare_recognition_from_monologues, process_raw_asr, utterances_from_prepared_chunks,
+    utterances_from_segmented_chunks,
 };
 
 use prepare::trim_word_boundaries;
@@ -147,10 +152,16 @@ pub enum WordKind {
     /// This word is part of a retrace group, a repeated n-gram that
     /// should be wrapped in `<...> [/]` annotation in the CHAT output.
     Retrace,
+    /// A display form for an unresolved numeric source observation.
+    UnresolvedNumeric,
 }
 
 mod ancestry;
-pub use ancestry::{PreparedTokenAddress, PreparedTokenAncestry};
+pub use ancestry::{CapturePieceAddress, PreparedTokenAddress, PreparedTokenAncestry};
+mod correction;
+pub use correction::{CapturedWhisperPreparation, LexicalReplayRevision};
+mod numeric_review;
+pub use numeric_review::RecognitionReviews;
 
 /// A single token from ASR output, with timing information.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -195,7 +206,7 @@ impl AsrWord {
                     (None, _) | (Some(_), Some(_)) => None,
                 }
             }
-            WordKind::Retrace => None,
+            WordKind::Retrace | WordKind::UnresolvedNumeric => None,
         }
     }
 
@@ -210,13 +221,55 @@ impl AsrWord {
     }
 }
 
+/// Punctuation rules that precede the prepared-word fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsrPreparationRevision {
+    /// Schema-3 receipts produced before the scanner recognized Unicode ellipsis.
+    BeforeUnicodeEllipsis,
+    /// Admit Unicode ellipsis and explicit CHAT trailing off as untimed marks.
+    TypedEllipsisV1,
+    /// Keep an unjoined recognizer fragment on its own side of a boundary.
+    LexicalHyphensV2,
+    /// Preserve numeric marks and source timing when the spoken reading is unresolved.
+    NumericObservationsV3,
+    /// Keep a closing apostrophe after a sentence mark outside the lexical stream.
+    QuotedSentenceEndV4,
+    /// Retain a lone ASCII hyphen as source evidence, outside lexical timing.
+    StandaloneHyphenV5,
+}
+
+impl AsrPreparationRevision {
+    /// Preparation applied to fresh recognition.
+    pub const CURRENT: Self = Self::StandaloneHyphenV5;
+
+    const fn admits_numeric_observations(self) -> bool {
+        matches!(
+            self,
+            Self::NumericObservationsV3 | Self::QuotedSentenceEndV4 | Self::StandaloneHyphenV5
+        )
+    }
+
+    const fn admits_quoted_sentence_end(self) -> bool {
+        matches!(self, Self::QuotedSentenceEndV4 | Self::StandaloneHyphenV5)
+    }
+
+    const fn withholds_standalone_hyphens(self) -> bool {
+        matches!(self, Self::StandaloneHyphenV5)
+    }
+
+    const fn preserves_ellipsis(self) -> bool {
+        !matches!(self, Self::BeforeUnicodeEllipsis)
+    }
+}
+
 /// A mark that ends an utterance but that CHAT cannot write as a terminator.
 /// Neither is a CHAT word either, so an utterance closed by one ends with a
 /// terminator this pipeline adds ([`SynthesisCause::UnwritableMark`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnwritableEndMark {
-    /// A run of two or more periods (`...`), written as `...`.
+    /// A Unicode ellipsis or a run of at least two periods, represented as `...`.
     Ellipsis,
     /// A pause, `(.)`.
     Pause,
@@ -235,25 +288,36 @@ impl UnwritableEndMark {
         }
     }
 
-    /// The mark `text` is, whole: `(.)`, or a run of two or more periods.
-    pub(super) fn parse(text: &str) -> Option<Self> {
-        if text == Self::Pause.text() {
-            Some(Self::Pause)
-        } else if text.len() >= 2 && text.bytes().all(|byte| byte == b'.') {
-            Some(Self::Ellipsis)
-        } else {
-            None
+    /// Consume one complete unwritable mark from the start of the text.
+    pub(super) fn split_leading(
+        text: &str,
+        revision: AsrPreparationRevision,
+    ) -> Option<(Self, &str)> {
+        if let Some(rest) = text.strip_prefix(Self::Pause.text()) {
+            return Some((Self::Pause, rest));
         }
+        if revision.preserves_ellipsis()
+            && let Some(rest) = text.strip_prefix('…')
+        {
+            return Some((Self::Ellipsis, rest));
+        }
+        let rest = text.trim_start_matches('.');
+        (text.len() - rest.len() >= 2).then_some((Self::Ellipsis, rest))
     }
 
-    /// The mark `text` ends with, and the text before it: `(.)`, or a run
-    /// of two or more periods.
+    /// The mark `text` is in its entirety.
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        let (mark, rest) =
+            Self::split_leading(text, AsrPreparationRevision::BeforeUnicodeEllipsis)?;
+        rest.is_empty().then_some(mark)
+    }
+
+    /// The mark at the end of `text` and the lexical text preceding it.
     pub(super) fn split_trailing(text: &str) -> Option<(&str, Self)> {
         if let Some(before) = text.strip_suffix(Self::Pause.text()) {
             return Some((before, Self::Pause));
         }
-        // A run after `+` belongs to a CHAT terminator (`+...`), not to an
-        // ellipsis.
+        // A run after `+` belongs to the explicit CHAT terminator.
         let before = text.trim_end_matches('.');
         (text.len() - before.len() >= 2 && !before.ends_with('+'))
             .then_some((before, Self::Ellipsis))

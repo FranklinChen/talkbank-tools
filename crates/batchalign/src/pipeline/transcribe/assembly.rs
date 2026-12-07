@@ -93,29 +93,32 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
     };
     let desc = transcript.description;
 
-    let built = build_chat::build_chat(desc).map_err(|error| match error {
-        // Neither malformed input nor an internal fault: words reached CHAT
-        // assembly and none of them was content, which is what a Cantonese
-        // engine that recognized only punctuation produces. Carried as the
-        // typed emptiness so the failure names the stage, rather than being
-        // flattened into a validation message.
-        build_chat::BuildChatError::NoUtteranceSurvivedBuild { described } => {
-            ServerError::EmptyTranscription(EmptyTranscription::ChatBuild { described })
-        }
-        // Listed rather than caught, so a new refusal has to be classified
-        // here. Their classification as validation is unchanged.
-        other @ (build_chat::BuildChatError::ParserInit(_)
-        | build_chat::BuildChatError::BlankComment
-        | build_chat::BuildChatError::UnwritableComment { .. }
-        | build_chat::BuildChatError::Utterance { .. }
-        | build_chat::BuildChatError::UndeclaredUtteranceLanguage { .. }) => {
-            ServerError::Validation(format!("Failed to build CHAT: {other}"))
-        }
-    })?;
+    let built =
+        build_chat::build_chat_with_recognition_reviews(desc, &ctx.evidence.recognition_reviews)
+            .map_err(|error| match error {
+                // Neither malformed input nor an internal fault: words reached CHAT
+                // assembly and none of them was content, which is what a Cantonese
+                // engine that recognized only punctuation produces. Carried as the
+                // typed emptiness so the failure names the stage, rather than being
+                // flattened into a validation message.
+                build_chat::BuildChatError::NoUtteranceSurvivedBuild { described } => {
+                    ServerError::EmptyTranscription(EmptyTranscription::ChatBuild { described })
+                }
+                // Listed rather than caught, so a new refusal has to be classified
+                // here. Their classification as validation is unchanged.
+                other @ (build_chat::BuildChatError::ParserInit(_)
+                | build_chat::BuildChatError::BlankComment
+                | build_chat::BuildChatError::UnwritableComment { .. }
+                | build_chat::BuildChatError::RecognitionComment(_)
+                | build_chat::BuildChatError::Utterance { .. }
+                | build_chat::BuildChatError::UndeclaredUtteranceLanguage { .. }) => {
+                    ServerError::Validation(format!("Failed to build CHAT: {other}"))
+                }
+            })?;
     report_synthesized_terminators(&ctx, &built.synthesized_ends);
     let synthesized_terminators = std::num::NonZeroUsize::new(built.synthesized_ends.len());
     let mut chat_file = built.file;
-    if ctx.dumper.is_enabled() && !P::REPLAY {
+    if (!P::REPLAY && ctx.dumper.is_enabled()) || ctx.evidence.whisper_replay.is_some() {
         ctx.evidence.emitted_ancestry = Some(built.ancestry);
     }
     // A seam the recognizer's windows could not reconcile by evidence is in
@@ -136,7 +139,11 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
         synthesized_terminators,
         ctx.state.abbreviations,
     );
-    crate::provenance::inject_provenance(&mut chat_file, &provenance)?;
+    crate::provenance::inject_provenance_with_clock(
+        &mut chat_file,
+        &provenance,
+        &ctx.provenance_clock,
+    )?;
 
     // Inject human-readable "unchecked ASR" warning (a user's workflow depends on this).
     crate::provenance::inject_unchecked_warning(&mut chat_file, &asr)?;

@@ -31,7 +31,7 @@ pub struct AsrPipelineSnapshot {
     /// Stage 0: raw ASR elements as received from the provider.
     /// Captured by the caller before invoking the pipeline.
     pub raw_elements: Vec<AsrElement>,
-    /// Stage 1: after `merge_compounds`.
+    /// Stage 1: the compound walk's output, before lexical review and title cleanup.
     pub after_compound_merge: Vec<AsrElement>,
     /// Stage 2: after `extract_timed_words` (raw seconds → ms timing).
     pub after_timing_extract: Vec<AsrWord>,

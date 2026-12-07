@@ -67,6 +67,21 @@ pub enum TokenizationMode {
 }
 ```
 
+Request preparation resolves the effective analysis mode for the batch's
+language once. `MorphosyntaxRequestMode` keeps the language and resolved mode
+together through chunking and attachment preparation. The V2 encoder writes
+the `retokenize` boolean from that pair. For Japanese, `--retokenize` runs
+particle division first and the later morphosyntax request preserves those
+tokens. For English, the same option requests Stanza retokenization directly.
+
+```mermaid
+flowchart LR
+    A[Requested mode and batch language] --> B[Resolve effective analysis mode]
+    B --> C[Language-bound request mode]
+    C --> D[Prepare each chunk and its attachment]
+    D --> E[Encode worker language and retokenize flag]
+```
+
 ### Preserve mode (default, `--keeptokens`)
 
 The CHAT main tier is the source of truth. Stanza still analyses the text
@@ -77,7 +92,7 @@ and `%mor` stay 1:1.
 - Main tier stays untouched: `*PAR: I don't know .`
 - `%mor` emits a single clitic-joined item:
   `aux|do-Fin-Ind-Pres-S3~part|not`
-- Mapped by `map_ud_sentence()` in
+- Mapped by `map_preserved()` in
   `crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs`.
 
 ### Retokenize mode (`--retokenize`)
@@ -87,7 +102,7 @@ each UD word is its own CHAT word, and each UD word gets its own MOR item.
 
 - Main tier rewritten: `*PAR: I do n't know .`
 - `%mor` emits two items: `pro:sub|I aux|do-Fin-Ind-Pres-S3 part|not v|know .`
-- Driven by `map_ud_sentence_expanded()` (same file) for the MOR side,
+- Driven by `map_retokenized()` (same file) for the MOR side,
   and by `retokenize_utterance()` in
   `crates/batchalign-transform/src/retokenize.rs` for the main tier
   rewrite (with `parse_helpers.rs` and `rebuild.rs` as siblings under
@@ -116,6 +131,10 @@ each UD word is its own CHAT word, and each UD word gets its own MOR item.
   would be written where its first word stood, moving the content between
   them; the rewrite is refused instead (`RetokenizeContext::at_boundary` in
   `retokenize/rebuild.rs`), reported with class `merge_crosses_content`.
+  This also applies when the lexicon expands a shared token into several
+  pieces. For an admitted merge, the first source word that owns a piece
+  writes it. A later word sharing that piece writes only the pieces it first
+  owns.
 - So that a segmenter cannot produce such a token in the first place, every
   batch item carries the utterance's **word runs** (`retokenize::WordRuns`,
   the `runs` field of the IPC item): run lengths partitioning its words,
@@ -135,11 +154,29 @@ each UD word is its own CHAT word, and each UD word gets its own MOR item.
   The walk, its refusal and `ServerError::WordRunsDisagree` are deleted.
   Items with no authority to retokenize (secondary-language spans) send
   every word as its own run.
-- A token the `--lexicon` MWT lexicon names becomes the lexicon's pieces,
-  one item each (`SurfaceItems::expand`). The first piece keeps the
-  token's analysis and relation; each later piece repeats the analysis
-  and is attached to the first as `FIXED`. Every `%gra` index and head is
-  renumbered, the terminator's relation included.
+- BA3 applies the `--lexicon` MWT dictionary once per token. A missing
+  or empty entry keeps the token. An entry with one piece supplies its spelling
+  and keeps the same item position. When an entry splits a token, the first
+  piece keeps the token's analysis and relation. Each later piece repeats
+  the analysis and attaches to the first as `FIXED`. BA3 renumbers the
+  affected `%gra` positions and heads, including the terminator's. When every
+  token still takes one item, BA3 uses the original positions and relations.
+
+### Splits of one source word
+
+A split is exclusive when its tokens belong to exactly one original word.
+BA3 admits the token boundaries against that word's typed content before it
+writes the pieces. For Mandarin, the cuts in `去(看)电影` can produce
+`去(看) 电影` while keeping the shortening. A cut that would break a
+shortening, create a wholly unspoken word, or redistribute a word-level
+marker declines that utterance's split analysis with a reason. BA3 writes the
+original utterance with a review note. Keep-tokens mode analyzes the
+original boundaries.
+
+Tokens shared between words use the merge path. An explicit multiword
+expansion retains its source-token ownership through the mapping. It can
+admit a spelling change for a plain unmarked word, as in Spanish
+`decírmelo` becoming `decir me lo`.
 
 ### What happens to the other word-aligned tiers
 
@@ -165,6 +202,11 @@ and new main tiers, `%pho` and `%mod` by the Pho-domain units, `%sin` by
 the Sin-domain units. A rewrite whose tokens are the transcript's own words
 changes nothing, so a timed or phonologically transcribed utterance keeps
 its `%wor` and its `%pho` and still gets its `%mor`.
+
+When a `%wor` tier needs comparison, Chatter's `MainTier::clone_with_content`
+takes the already-built replacement body and retains the source tier's
+metadata. The comparison uses that candidate with the original tier still
+in place. The replacement body travels forward with its timing decision.
 
 The decision travels in the admitted rewrite (`AdmittedRewrite`), and its
 `write()` is the only way to install the new main tier: it applies the
@@ -245,11 +287,11 @@ flowchart TD
     Stanza --> Raw["UdSentence JSON\n(ipc-schema/generated)"]
     Raw --> Mode{"TokenizationMode\n(talkbank-transform/src/morphosyntax/types.rs:106)"}
 
-    Mode -->|"Preserve"| MapMerge["map_ud_sentence()\n(talkbank-transform/src/morphosyntax/sentence_mapping.rs:77)"]
+    Mode -->|"Preserve"| MapMerge["map_preserved()\n(talkbank-transform/src/morphosyntax/sentence_mapping.rs)"]
     MapMerge --> InjectP["inject_morphosyntax()\n(talkbank-transform/src/inject.rs)"]
     InjectP --> Serial["validate, then WriteChat\n(the valid file's writer)"]
 
-    Mode -->|"StanzaRetokenize"| MapExp["map_ud_sentence_expanded()\n(batchalign-transform/src/morphosyntax/sentence_mapping.rs)"]
+    Mode -->|"StanzaRetokenize"| MapExp["map_retokenized()\n(batchalign-transform/src/morphosyntax/sentence_mapping.rs)"]
     MapExp --> Retok["retokenize_utterance()\n(batchalign-transform/src/retokenize.rs)"]
     Retok --> Rebuild["rebuild_content()\n(talkbank-transform/src/retokenize/rebuild.rs)"]
     Rebuild --> InjectR["(no separate inject step)"]
@@ -262,8 +304,8 @@ flowchart TD
 
 Both branches end with `inject_morphosyntax()`: the tier-insertion machinery is mode-agnostic.
 The difference is upstream:
-- **Preserve**: `map_ud_sentence()` merges MWT components into clitics
-- **StanzaRetokenize**: `map_ud_sentence_expanded()` expands each component into a separate MOR item, then `retokenize_utterance()` rewrites the main tier to match Stanza's tokenization before calling `inject_morphosyntax()`
+- **Preserve**: `map_preserved()` merges MWT components into clitics
+- **StanzaRetokenize**: `map_retokenized()` expands each component into a separate MOR item, then `retokenize_utterance()` rewrites the main tier to match Stanza's tokenization before calling `inject_morphosyntax()`
 
 ## Character-DP realignment (the Python layer)
 
@@ -336,11 +378,11 @@ followed by their components) into `Vec<Mor>`.
 flowchart LR
     UD["UdSentence\nwith Range + components"] --> Branch{"TokenizationMode?"}
 
-    Branch -->|"Preserve"| Merge["map_ud_sentence()\n(crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs:77)"]
+    Branch -->|"Preserve"| Merge["map_preserved()\n(crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs)"]
     Merge --> Assemble["assemble_mors()\n(crates/batchalign-transform/src/morphosyntax/mapping_helpers.rs)"]
     Assemble --> OneMor["One Mor per CHAT word\naux|do~part|not"]
 
-    Branch -->|"StanzaRetokenize"| Expand["map_ud_sentence_expanded()\n(crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs)"]
+    Branch -->|"StanzaRetokenize"| Expand["map_retokenized()\n(crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs)"]
     Expand --> PerComp["One Mor per UD component\n(skip Range parent)\naux|do + part|not"]
     PerComp --> Rewrite["retokenize_utterance()\n(crates/batchalign-transform/src/retokenize.rs)\nrewrites main tier"]
 
@@ -348,13 +390,13 @@ flowchart LR
     Rewrite --> Inject
 ```
 
-`map_ud_sentence_expanded()` skips the Range parent entirely and returns
-one Mor per component word, in order. The length of the returned Mor vector
-equals the number of Stanza tokens in the main-tier rewrite, so the
-retokenize path can consume them with a simple cursor
-(`ctx.mor_cursor` in `retokenize/rebuild.rs`).
+`map_retokenized()` skips the Range parent and returns one MOR
+item per component word, in order. Retokenization admits the item count
+against the surface tokens before applying the lexicon. During writeback,
+the ordered token mapping gives each source word the pieces it can emit.
+The rebuilt content and its dependent tiers are admitted together.
 
-`map_ud_sentence()` assembles the MWT components into one clitic-joined
+`map_preserved()` assembles the MWT components into one clitic-joined
 Mor via `assemble_mors()`, so the returned vector length matches the
 original CHAT word count.
 
@@ -369,7 +411,7 @@ reading `~/batchalign2-master/batchalign/pipelines/morphosyntax/ud.py`.
 |---|---|---|
 | Stanza mode | `tokenize_no_ssplit=True`, free tokenizer (NOT pretokenized). Config built in `_build_nlp()` at line 1004. | Mixed: `tokenize_pretokenized=True` for non-MWT languages and Japanese; free tokenizer with `tokenize_postprocessor` for English and other MWT languages. Config in `batchalign/worker/_stanza_loading.py` line 102-140. |
 | Preserve vs retokenize branch | Single `morphoanalyze()` function at line 713 branches on the `retokenize` boolean parameter at line 833. | Typed `TokenizationMode` enum in `morphosyntax/mod.rs`; dispatch branch in `morphosyntax/inject.rs` at line 158. |
-| MWT contraction fix | Inline regex on emitted %mor string at line 826: `re.sub(r"~part\|s verb\|(\w+)-Ger-S", r"~aux|is verb|\1-Part-Pres-S", mor)`. | MWT handling is type-level, not textual: `UdId::Range` parent tokens are detected in `map_ud_sentence()` / `map_ud_sentence_expanded()` and mapped at the AST layer. |
+| MWT contraction fix | Inline regex on emitted %mor string at line 826: `re.sub(r"~part\|s verb\|(\w+)-Ger-S", r"~aux|is verb|\1-Part-Pres-S", mor)`. | MWT handling is type-level, not textual: `UdId::Range` parent tokens are detected in `map_preserved()` / `map_retokenized()` and mapped at the AST layer. |
 | Character-DP aligner | Internal `align()` function from `batchalign.utils.dp` operating on `PayloadTarget`/`ReferenceTarget` lists, called at line 872. | Rust `align_tokens()` exposed via `batchalign_core`, called from the Python `_tokenizer_realign.py` postprocessor. Hirschberg divide-and-conquer (`crates/batchalign-transform/src/dp_align/`). |
 | Main-tier rewrite | Text surgery: 14+ chained `.replace()` and `re.sub()` calls at lines 925-942, then a sanity-check reparse of the result. | AST rewrite: `rebuild_content()` walks the parsed `UtteranceContent` and splices Stanza tokens in place (`retokenize/rebuild.rs`), re-using the tree-sitter fragment parser. No string surgery. |
 | `%wor` preservation | Not handled, BA2 had no `%wor` tier concept at this layer. | Retokenize-mode invalidates `%wor` bullets; FA must be re-run. See the Known Limitations section. |
@@ -395,8 +437,8 @@ flowchart TD
         R_Extract --> R_Worker["Python worker\n(infer_morphosyntax)"]
         R_Worker --> R_Stanza["stanza.Pipeline\npretokenized or postprocessor"]
         R_Stanza --> R_Map{"TokenizationMode"}
-        R_Map -->|"Preserve"| R_Merge["map_ud_sentence()\n(crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs:77)"]
-        R_Map -->|"StanzaRetokenize"| R_Exp["map_ud_sentence_expanded()\n(crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs)"]
+        R_Map -->|"Preserve"| R_Merge["map_preserved()\n(crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs)"]
+        R_Map -->|"StanzaRetokenize"| R_Exp["map_retokenized()\n(crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs)"]
         R_Exp --> R_Retok["retokenize_utterance()\n(crates/batchalign-transform/src/retokenize.rs)"]
         R_Merge --> R_Inject["inject_morphosyntax()\n(crates/batchalign-transform/src/inject.rs)"]
         R_Retok --> R_Inject
@@ -434,7 +476,7 @@ What BA3 got wrong that BA2 got right (or at least, did simply):
 | `crates/batchalign-transform/src/retokenize.rs` | `retokenize_utterance()` entry point (`:195`); `build_word_token_mapping()` (`:67`); inline `#[cfg(test)]` tests |
 | `crates/batchalign-transform/src/retokenize/rebuild.rs` | `rebuild_content()` (`:47`): AST walk that splices Stanza tokens into the `UtteranceContent` |
 | `crates/batchalign-transform/src/retokenize/parse_helpers.rs` | Fragment-parser helpers (re-uses tree-sitter fragment parsing) |
-| `crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs` | `map_ud_sentence()` (merge, `:81`) and `map_ud_sentence_expanded()` (per-component, `:24`) |
+| `crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs` | `map_preserved()` (merge) and `map_retokenized()` (per-component) |
 | `crates/batchalign-transform/src/morphosyntax/mapping_helpers.rs` | `assemble_mors()` (`:60`): clitic-join MOR construction |
 | `batchalign/inference/_tokenizer_realign.py` | `TokenizerContext`, `make_tokenizer_postprocessor`, `_realign_sentence`, `_conform` |
 | `batchalign/inference/morphosyntax.py` | `batch_infer_morphosyntax()`: dispatches Stanza per language, sets `original_words` |
@@ -532,7 +574,7 @@ following source files, read during authoring:
   entry point; sibling helpers under
   `crates/batchalign-transform/src/retokenize/{parse_helpers,rebuild}.rs`.
 - `crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs`:
-  `map_ud_sentence` (`:81`) and `map_ud_sentence_expanded` (`:24`).
+  `map_ud_sentence` (`:81`) and `map_retokenized` (`:24`).
 - `batchalign/inference/_tokenizer_realign.py`: `_conform`,
   `_is_contraction` (`:120`), `_realign_sentence` (`:148`), and the
   MWT-hint overlay block.

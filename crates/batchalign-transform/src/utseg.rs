@@ -9,9 +9,7 @@
 //! ## Outcome model
 //!
 //! Every utterance visited by `collect_utseg_payloads` + `apply_utseg_results`
-//! produces exactly one [`UtsegOutcome`]. This is the sibling-task analog of
-//! morphotag's [`MorOutcome`](crate::morphosyntax::outcome::MorOutcome) and
-//! serves the same architectural purpose: making correct-by-design behavior
+//! produces exactly one [`UtsegOutcome`]. It makes correct-by-design behavior
 //! (e.g. single-word utterances that trivially need no segmentation) visible
 //! as a typed `NotApplicable` outcome rather than invisible silent skip, and
 //! making worker-response shape mismatches fail loudly as typed
@@ -49,7 +47,7 @@ use talkbank_model::model::{
 };
 use talkbank_transform::utterance_split::{
     BoundaryTerminator as ChildEnding, EarlierChildEndings, InvalidatedTier, SplitOutcome,
-    UtteranceSplitPlan,
+    SplitRefusal, UtteranceSplitPlan,
 };
 
 use crate::asr_postprocess::{InitialCapSlot, InitialCapital, initial_cap_slot, initial_capital};
@@ -105,9 +103,7 @@ pub struct UtsegOutcome {
 
 /// The three possible utseg outcomes per utterance.
 ///
-/// Structurally parallel to
-/// [`MorOutcomeKind`](crate::morphosyntax::outcome::MorOutcomeKind); see
-/// the morphotag invariants architecture doc for rationale.
+/// Expected absence and response mismatches have distinct variants.
 #[derive(Debug, Clone)]
 pub enum UtsegOutcomeKind {
     /// The utterance did not require segmentation.
@@ -365,12 +361,32 @@ impl UtsegTierInvalidation {
     }
 }
 
-/// What applying a segmentation did to a file: the dependent tiers its
-/// splits could not carry.
+/// Evidence that a proposed split was refused and the source was kept whole.
+#[derive(Debug)]
+pub struct RetainedSeparatorCut {
+    utterance_ordinal: usize,
+    content_index: usize,
+}
+
+impl RetainedSeparatorCut {
+    /// Zero-based utterance ordinal in the exact input, before splicing.
+    pub const fn utterance_ordinal(&self) -> usize {
+        self.utterance_ordinal
+    }
+
+    /// Zero-based main-tier content index of the stranded separator.
+    pub const fn content_index(&self) -> usize {
+        self.content_index
+    }
+}
+
+/// What applying a segmentation did to the file, in original source order.
 #[derive(Debug)]
 pub struct UtsegApplied {
-    /// Dependent tiers a split invalidated, in input order.
+    /// Dependent tiers a split invalidated.
     pub invalidated: Vec<UtsegTierInvalidation>,
+    /// Whole source utterances retained because a proposed cut strands a separator.
+    pub retained_separator_cuts: Vec<RetainedSeparatorCut>,
 }
 
 /// A proposed segmentation that cannot be applied without changing source structure.
@@ -461,6 +477,7 @@ pub struct PlannedSplits {
     children: HashMap<usize, Vec<Utterance>>,
     /// Dependent tiers the splits could not carry, in input order.
     invalidated: Vec<UtsegTierInvalidation>,
+    retained_separator_cuts: Vec<RetainedSeparatorCut>,
 }
 
 impl PlannedSplits {
@@ -475,8 +492,9 @@ impl PlannedSplits {
     ///
     /// # Errors
     ///
-    /// [`UtsegApplyRefusal::Partition`] when a split cannot preserve its
-    /// source, [`UtsegApplyRefusal::UnknownUtterance`] when a segmentation
+    /// A leading-separator refusal retains its source in the plan. Other
+    /// partition refusals stop the plan. [`UtsegApplyRefusal::UnknownUtterance`]
+    /// stops it when a segmentation
     /// names an utterance the split was not given.
     pub fn plan<'source>(
         orthography: SplitChildOrthography,
@@ -485,6 +503,7 @@ impl PlannedSplits {
     ) -> Result<Self, UtsegApplyRefusal> {
         let mut children = HashMap::new();
         let mut invalidated = Vec::new();
+        let mut retained_separator_cuts = Vec::new();
         // The ordinals a lent source consumed a segmentation for.
         let mut consumed = std::collections::HashSet::new();
         for (ordinal, source) in sources {
@@ -496,6 +515,9 @@ impl PlannedSplits {
                 // One child: the source stands exactly as it is, with every
                 // dependent tier, so its line is not replaced.
                 FinishedSplit::Unchanged => {}
+                FinishedSplit::RetainedSeparatorCut(cut) => {
+                    retained_separator_cuts.push(cut);
+                }
                 FinishedSplit::Split {
                     children: split,
                     losses,
@@ -522,6 +544,7 @@ impl PlannedSplits {
         Ok(Self {
             children,
             invalidated,
+            retained_separator_cuts,
         })
     }
 
@@ -532,6 +555,7 @@ impl PlannedSplits {
         (
             UtsegApplied {
                 invalidated: self.invalidated,
+                retained_separator_cuts: self.retained_separator_cuts,
             },
             SplitChildren(self.children),
         )
@@ -641,10 +665,10 @@ pub fn splice_utterances<L: SpliceLine, E>(
 
 /// Apply all proposed splits to an admitted document, consuming it.
 ///
-/// The document's own error-free utterances are planned first, while it is
-/// borrowed; only when every split has admitted its partition is the
-/// document released and its lines rebuilt, without a copy. A refusal drops
-/// the document unchanged, so no partially split file can reach the output.
+/// The document's own error-free utterances are planned while borrowed. A
+/// proposed leading separator keeps its whole source and is recorded. Once
+/// the complete plan has admitted, the document's lines are rebuilt without
+/// cloning the file. Other refusals stop before any line changes.
 ///
 /// # Errors
 ///
@@ -672,6 +696,8 @@ pub fn apply_utseg_results(
 enum FinishedSplit<'source> {
     /// Every word named the same child; the source stands.
     Unchanged,
+    /// The output must keep the source and record the refused separator cut.
+    RetainedSeparatorCut(RetainedSeparatorCut),
     /// Two or more children, each with its end and orthography decided, and
     /// the dependent tiers the split could not carry.
     Split {
@@ -703,13 +729,31 @@ fn split_source<'source>(
         }
         SegmentEnds::Unstated => EarlierChildEndings::Period,
     };
-    let outcome = UtteranceSplitPlan::for_morphology(source, segmentation.assignments(), endings)
-        .map_err(|source| UtsegApplyRefusal::Partition {
-            utterance_ordinal: ordinal,
-            source,
-        })?
-        .execute();
-    match outcome {
+    // The segmentation constructors keep predicted endings parallel to
+    // their cuts. Chatter checks the slot count, runs and indivisible
+    // content before deciding whether the admitted cut strands a separator.
+    let plan = match UtteranceSplitPlan::for_morphology(source, segmentation.assignments(), endings)
+    {
+        Ok(plan) => plan,
+        Err(SplitRefusal::LeadingSeparator { content_index }) => {
+            return Ok(FinishedSplit::RetainedSeparatorCut(RetainedSeparatorCut {
+                utterance_ordinal: ordinal,
+                content_index,
+            }));
+        }
+        Err(
+            source @ (SplitRefusal::SlotCount { .. }
+            | SplitRefusal::DisjointGroup { .. }
+            | SplitRefusal::IndivisibleContent { .. }
+            | SplitRefusal::BoundaryTerminatorCount { .. }),
+        ) => {
+            return Err(UtsegApplyRefusal::Partition {
+                utterance_ordinal: ordinal,
+                source,
+            });
+        }
+    };
+    match plan.execute() {
         SplitOutcome::Unchanged => Ok(FinishedSplit::Unchanged),
         SplitOutcome::Split(split) => {
             let (children, losses) = split.into_parts();
@@ -915,7 +959,9 @@ fn split_segmented(
         .next()
         .expect("fixture has an utterance");
     match split_source(source, segmentation, orthography, 0).expect("admitted test partition") {
-        FinishedSplit::Unchanged => vec![source.utterance().clone()],
+        FinishedSplit::Unchanged | FinishedSplit::RetainedSeparatorCut(_) => {
+            vec![source.utterance().clone()]
+        }
         FinishedSplit::Split { children, .. } => children,
     }
 }

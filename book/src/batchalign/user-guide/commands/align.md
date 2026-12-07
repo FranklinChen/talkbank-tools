@@ -163,9 +163,9 @@ Paid: Tencent recognition (pack: 16k_zh_en_2.0 (Large Model 2.0)) for 12 of 40 r
 ```
 
 - The count is exact for Tencent: each recording's saved recognition is
-  looked up, read only, exactly as the run will look it up. A recording
-  that is mostly timed sends only its untimed stretches, and only the
-  stretches not already saved are counted.
+  looked up, read only, exactly as the run will look it up. When more than half of a recording’s utterances are
+  timed and the audio exceeds 60 seconds, Tencent uses windows around its untimed
+  stretches. Only windows without saved recognition are counted.
 - For Rev.AI the note says "up to": saved timing results are looked up, but
   stored Rev.AI transcripts (which the run can reuse too) are not, so some
   recordings counted may cost nothing.
@@ -354,49 +354,31 @@ description of current default behavior.
 
 ### UTR internals: partial vs full-file ASR
 
-When fewer than 50% of utterances are untimed and audio is longer than 60 s,
-`run_utr_pass()` uses partial-window ASR (running ASR only over untimed
-regions) rather than a full-file pass.
+Local Whisper uses windows around missing timing when BA3 can locate every
+missing run inside the recording and the padded windows cover less audio than
+the whole file. Turns marked as overlapping may need speech outside these gaps,
+so an untimed overlap uses the whole file. With cache reads enabled, an eligible
+whole-recording result is used before cutting new windows. Rev.AI always uses
+the whole recording. Tencent uses its paid schedule described above.
 
 ```mermaid
 flowchart TD
-    entry(["run_utr_pass()"]) --> parse[Parse CHAT\ncount timed vs untimed]
-    parse --> zero{untimed == 0?}
-    zero -->|Yes| noop([Return: nothing to do])
-    zero -->|No| ratio{untimed < 50%\nAND audio > 60s?}
-
-    ratio -->|Yes| partial_mode
-
-    subgraph partial_mode [Partial-Window ASR]
-        direction TB
-        pw_find[find_untimed_windows\nPadding: 500ms, merge overlaps]
-        pw_find --> pw_loop["For each window (start, end):"]
-        pw_loop --> pw_seg_cache{Segment\ncache hit?}
-        pw_seg_cache -->|Hit| pw_use[Use cached segment ASR]
-        pw_seg_cache -->|Miss| pw_extract["extract_audio_segment()\nffmpeg -ss/-to → cached WAV"]
-        pw_extract --> pw_infer[infer_asr on segment]
-        pw_infer --> pw_store[Cache segment result]
-        pw_store --> pw_use
-        pw_use --> pw_offset[Offset token times\nby window start_ms]
-        pw_offset --> pw_loop
-    end
-
-    ratio -->|No| full_mode
-
-    subgraph full_mode [Full-File ASR]
-        direction TB
-        ff_cache{Full-file\ncache hit?}
-        ff_cache -->|Hit| ff_use[Use cached ASR]
-        ff_cache -->|Miss| ff_infer[infer_asr on full audio]
-        ff_infer --> ff_store[Cache full result]
-        ff_store --> ff_use
-    end
-
-    partial_mode --> inject
-    full_mode --> inject
-
-    inject["inject_utr_timing()\nExact-subsequence fast path,\nelse global DP"]
-    inject --> result([Return updated CHAT + UtrResult])
+    source[Admitted CHAT and measured recording] --> need{Needs timing recovery?}
+    need -->|No| skip([Continue to alignment])
+    need -->|Yes| engine{UTR engine}
+    engine -->|Whisper| gaps{All missing runs bounded and padded windows shorter?}
+    engine -->|Tencent| paid{More than half timed and audio over 60 s?}
+    engine -->|Rev.AI| whole[Read or recognize whole recording]
+    gaps -->|No| whole
+    gaps -->|Yes| cached{Eligible whole cache hit?}
+    cached -->|Yes| replay[Reuse whole response]
+    cached -->|No| windows[Read or recognize each window]
+    paid -->|Yes| windows
+    paid -->|No| whole
+    windows --> search[Search for correspondence using timed tokens]
+    whole --> search
+    replay --> search
+    search --> hints([Pass timing evidence to forced alignment])
 ```
 
 ### Rerun hardening rules
@@ -605,7 +587,7 @@ the same cached alignment evidence.
 | `--utr-fuzzy THRESHOLD` | `0.85` | Two-pass only: Jaro-Winkler similarity threshold. Global/auto remain case-insensitive exact; `1.0` = exact only |
 | `--utr-ca-markers {enabled,disabled}` | `enabled` | Use CA overlap markers (⌈⌉⌊⌋) to set alignment windows |
 | `--utr-density-threshold N` | `0.30` | Max overlap fraction before skipping pass-1 exclusion (0.0-1.0) |
-| `--utr-tight-buffer MS` | `500` | Pass-2 tight window buffer in milliseconds |
+| `--utr-tight-buffer MS` | `500` | Initial pass-2 buffer in milliseconds. Retries only widen the search when they can add unclaimed words. |
 | `--fa-engine {wav2vec,whisper,cantonese,qwen3_fa}` | `wav2vec` (reports word start and end; see §"Forced alignment reference") | Forced-alignment model. `cantonese` is the jyutping-preprocessing engine, formerly reachable only as `wav2vec_fa_canto` through the flag below. `qwen3_fa` (also spelled `qwen3-fa` or `qwen3`) is `Qwen/Qwen3-ForcedAligner-0.6B-hf`, the SAME aligner the Qwen3-ASR engine uses for its own word timestamps, run here against a transcript you already have; it reports word start and end, and it supports only `yue`, `zho`, `cmn` and `eng`, refusing any file that DECLARES another language in `@Languages:`, primary or secondary, by name at admission rather than falling back to another engine. |
 | `--fa-engine-custom NAME` |: | **Deprecated alias for `--fa-engine`**, still honoured, hidden from `--help`. |
 | `--wor` / `--nowor` | `--wor` | Include or suppress the `%wor` word-timing tier |

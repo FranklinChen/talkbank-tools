@@ -81,7 +81,7 @@ struct AdoptedFaAttempt<'run> {
     admission: super::input::FaAdmission,
     main_bullets: crate::chat_ops::fa::MainBulletAuthority,
     anchors: &'run crate::chat_ops::fa::AnchorIndex,
-    recovery: super::input::AttemptUtrEvidence<'run>,
+    recovery: &'run crate::provenance::UtrContribution,
     preserved: PreservedWorTimings,
 }
 
@@ -271,7 +271,7 @@ pub fn process_fa_incremental<'run>(
                     // The recording was resolved even though `%wor` supplied the timing.
                     FaExecutionEvidence::recording_without_groups(
                         services.cache_namespace,
-                        recovery.retain(),
+                        recovery.clone(),
                     ),
                 )
                 .with_written_decisions(written),
@@ -375,7 +375,7 @@ pub fn process_fa_incremental<'run>(
                     group_evidence,
                     fallback_events,
                     supplied_retries: Some(supplied_retries),
-                    recovery: recovery.retain(),
+                    recovery: recovery.clone(),
                 }),
             )
             .with_written_decisions(written_decisions),
@@ -494,7 +494,7 @@ mod tests {
         )
     }
 
-    /// Guards: The retained receipt links a two-edge edit of a prior `%wor` word to the written slot and reports a separate prior word that stayed untimed after fit.
+    /// Guards: Retained timing evidence links a two-edge edit of a prior `%wor` word to the written slot, explains a drop after fit, and attributes successful recognition to the fallback beside the initial failure.
     /// Kind: journey
     /// Not a type: Prior CHAT supplies the actual measured intervals. Its written `%wor` may be regenerated, and a removed word may recover before publication.
     /// State: Admitted before and after CHAT, recording observation, cache and debug artifact.
@@ -522,7 +522,7 @@ mod tests {
         .replace("600_1000", "260_1000")
         .replace("%wor:\tgoodbye \u{15}1500_2000\u{15} .\n", "");
         let prior = RetainedFaPrior::admit(&before).unwrap();
-        let after = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n@Media:\ttest, audio\n*CHI:\thello world . \u{15}300_900\u{15}\n*CHI:\tgoodbye . \u{15}1500_2000\u{15}\n%wor:\tgoodbye \u{15}1550_1950\u{15} .\n@End\n";
+        let after = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n@Media:\ttest, audio\n*CHI:\thello world . \u{15}300_900\u{15}\n*CHI:\tgoodbye .\n%wor:\tgoodbye \u{15}1550_1950\u{15} .\n@End\n";
         let working = super::super::read_fa_source_named(
             after,
             talkbank_model::model::TranscriptName::Anonymous,
@@ -552,15 +552,25 @@ mod tests {
         ) else {
             panic!("the submitted source needs alignment");
         };
-        let ready = alignment
-            .recover_initial(&crate::options::UtrEngine::Whisper, async |chat| {
-                Ok(crate::provenance::UtrPassOutcome::Recovered(
-                    crate::runner::CompletedRecognition::synthetic(
-                        crate::chat_ops::fa::utr::observe_spaced(chat, &tokens),
-                        crate::provenance::UtrProducer::new(
-                            &crate::options::UtrEngine::Whisper,
-                            crate::provenance::UtrModels::Unreported,
-                        ),
+        let mut ready = alignment
+            .recover_initial(&crate::options::UtrEngine::Whisper, async |_| {
+                Err(ServerError::Worker(
+                    crate::worker::error::WorkerError::WorkerResponse(
+                        "controlled request failure".into(),
+                    ),
+                ))
+            })
+            .await
+            .unwrap();
+        ready
+            .fallback()
+            .expect("the failed request permits a retry")
+            .run(async |engine, chat, _| {
+                Ok(crate::runner::CompletedRecognition::synthetic(
+                    crate::chat_ops::fa::utr::observe_spaced(chat, &tokens),
+                    crate::provenance::UtrProducer::new(
+                        engine,
+                        crate::provenance::UtrModels::Unreported,
                     ),
                 ))
             })
@@ -669,7 +679,10 @@ mod tests {
             wor_drops,
             [&serde_json::json!({"tier":"wor", "word_index":0, "start_ms":100, "end_ms":250}),]
         );
-        let (output, _, recovery) = retained.into_parts();
+        dumper
+            .dump_utr_evidence("test.cha", retained.recovery())
+            .unwrap();
+        let (output, _) = retained.into_parts();
         let report = serde_json::to_value(&output.shortfalls).unwrap();
         assert_eq!(report[0]["first_untimed"][0]["cause"]["kind"], "removed");
         assert_eq!(
@@ -679,6 +692,8 @@ mod tests {
                 "measured": [{"tier":"wor", "word_index":0, "start_ms":100, "end_ms":250}],
             }]),
         );
+        assert_eq!(report[1]["pass"], "initial");
+        assert_eq!(report[1]["category"], "provider_transient");
         let output = output.document.as_str();
         let stamps = crate::provenance::extract_provenance(output).unwrap();
         let stamp = &stamps[0].fields;
@@ -688,17 +703,16 @@ mod tests {
         assert_eq!(stamp["utr"], "whisper");
         assert!(output.contains("%wor:\thello world \u{15}300_900\u{15} ."));
         assert!(output.contains("%wor:\tgoodbye \u{15}1550_1950\u{15} ."));
-        assert_eq!(recovery.len(), 1);
-        let evidence = serde_json::to_value(recovery[0].as_ref()).unwrap();
-        assert_eq!(evidence["pass"], "initial");
-        assert_eq!(evidence["tokens"], serde_json::to_value(&tokens).unwrap());
-        assert_eq!(evidence["result"]["alignment"]["strategy"], "global");
-        dumper.dump_utr_evidence("test.cha", &recovery).unwrap();
         let persisted: serde_json::Value = serde_json::from_slice(
             &std::fs::read(directory.path().join("test_utr_evidence.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(persisted["completed_passes"][0], evidence);
+        let [pass] = persisted["completed_passes"].as_array().unwrap().as_slice() else {
+            panic!("only the fallback completed recognition");
+        };
+        assert_eq!(pass["pass"], "fallback");
+        assert_eq!(pass["tokens"], serde_json::to_value(&tokens).unwrap());
+        assert_eq!(pass["result"]["alignment"]["strategy"], "global");
         pool.shutdown().await;
     }
 

@@ -1,7 +1,7 @@
 # NLP Pipeline Decision Architecture
 
 **Status:** Current
-**Last updated:** 2026-11-18 11:07 EST
+**Last updated:** 2026-12-05 19:06 EST
 
 This chapter documents how batchalign3's four NLP pipelines (morphotag,
 utseg, coref, forced alignment) represent per-utterance decisions, how
@@ -28,13 +28,11 @@ losing a clitic. When one of those invariants is expressed as a raw
 skips a bad case, a single upstream regression can strip annotations
 across thousands of utterances without any operator-visible signal.
 
-The architecture below exists to make that class of failure harder to absorb
-silently. Each pipeline defines typed outcomes and can convert anomalies into a
-shared `DecisionRecord`. Forced alignment retains those records in structured
-evidence; morphotag traces anomaly records but does not yet persist its
-collection; utseg and coref do not yet have complete production sinks. Count
-mismatches at invariant boundaries return typed diagnostics carrying enough
-context to triage without re-running.
+Forced alignment retains structured `DecisionRecord` values.
+Morphotag carries per-utterance declines to the file's job record and
+review notes. Utterance segmentation can retain its own debug evidence
+in transcribe. Count mismatches return typed diagnostics with the
+context observed at the boundary.
 
 Four pipelines participate, each with its own natural shape:
 
@@ -60,9 +58,9 @@ flowchart LR
     end
 ```
 
-Each pipeline's invariant is different, but all four define typed outcomes that
-can map to one reporting vocabulary, [`DecisionRecord`](#the-decisionrecord-surface).
-Only FA currently carries that vocabulary through a durable evidence sink.
+The shared [`DecisionRecord`](#the-decisionrecord-surface) vocabulary
+covers alignment, utterance segmentation and coreference. Morphotag
+uses the report from its own installation pipeline.
 
 > **No CHAT projection.** Decisions are recorded and traced, but current BA3
 > never serializes them into `%xalign` or `%xrev`. Legacy `ReviewLevel` values
@@ -73,63 +71,32 @@ Only FA currently carries that vocabulary through a durable evidence sink.
 
 ### Morphotag
 
-Each utterance produces exactly one
-``MorOutcome``
-with one of three kinds:
+CHAT extraction yields the original words and their run partition.
+The nonempty partition is the only input to primary payload construction.
+A wordless utterance stops at `NoWords`. An utterance with words and
+without a terminator becomes a decline before inference. An admitted
+response can install morphology or produce a decline with a typed cause.
 
 ```mermaid
-classDiagram
-    class MorOutcome {
-        +line_idx: usize
-        +speaker: SpeakerCode
-        +kind: MorOutcomeKind
-        +to_decision_record() Option~DecisionRecord~
-    }
-    class MorOutcomeKind {
-        <<enumeration>>
-        NotApplicable(reason)
-        Aligned(n_words)
-        MisalignmentBug(diagnostic)
-    }
-    class NotApplicableReason {
-        <<enumeration>>
-        Empty
-        FillerOnly
-        FragmentOnly
-        NonwordOnly
-        UntranscribedOnly
-        OmissionOnly
-        AllRetraced
-        MixedNonLinguistic
-    }
-    class MisalignmentDiagnostic {
-        +chat_words: Vec~String~
-        +stanza_tokens_after_mapping: Vec~String~
-        +expected: MorAlignableWordCount
-        +actual: MorItemCount
-        +suspected_class: MisalignmentClass
-    }
-    class MisalignmentClass {
-        <<enumeration>>
-        MorGraCountMismatch
-        MergeCrossesContent
-        TokensDivergeFromWords
-        Unknown
-    }
-    MorOutcome *-- MorOutcomeKind
-    MorOutcomeKind ..> NotApplicableReason
-    MorOutcomeKind ..> MisalignmentDiagnostic
-    MisalignmentDiagnostic *-- MisalignmentClass
+flowchart LR
+    Source["Source utterance"] --> Runs["Extract MOR runs once"]
+    Runs -->|"Empty"| NoWords["NoWords"]
+    Runs -->|"At least one run"| Nonempty["NonEmptyMorRuns"]
+    Nonempty --> Terminator{"Main-tier terminator?"}
+    Terminator -->|"Absent"| Decline["DeclinedUtterance"]
+    Terminator -->|"Present"| Ready["MorphologyInput"]
+    Ready --> Request["Primary worker request"]
+    Request --> Reply["Admit reply and writeback"]
+    Reply -->|"Refused"| Decline
+    Reply -->|"Written"| Written["WrittenPrimary"]
+    Decline --> Report["PrimaryReport"]
+    Written --> Producer["Installed model and repair evidence"]
+    Report --> Review["Job shortfall and review note"]
 ```
 
-`NotApplicable` is the common correct-by-construction case (filler-only
-utterances, untranscribed, all-retraced). `Aligned` is the happy path.
-`MisalignmentBug` is **always** a pipeline bug, never an expected
-divergence, because the 1-to-1 invariant is deterministic by
-construction when extraction, Stanza realignment, and MWT reassembly
-cooperate. The `MisalignmentClass` classifier points a developer at
-the most likely failing stage; see
-[`Morphotag Reconciliation Invariants`](morphotag-invariants.md).
+A misalignment decline can carry a `MisalignmentDiagnostic`. Its
+`MisalignmentClass` names the observed stage. See
+[Morphotag Reconciliation Invariants](morphotag-invariants.md).
 
 ### Utterance segmentation
 
@@ -323,7 +290,6 @@ classDiagram
         Fa(FaStrategy)
         Utr(UtrStrategy)
         Monotonicity(MonotonicityStrategy)
-        Morphosyntax(MorphosyntaxStrategy)
         Coref(CorefStrategy)
         Utseg(UtsegStrategy)
         +module() DecisionModule
@@ -354,15 +320,6 @@ classDiagram
         KeptBulletLeftUnresolved
         YieldedToKeptBullet
     }
-    class MorphosyntaxStrategy {
-        <<enumeration>>
-        NotApplicable
-        MisalignmentBug
-        MappingFailed
-        RetokenizationFailed
-        InjectionFailed
-        NlpNoSentences
-    }
     class UtsegStrategy {
         <<enumeration>>
         NotApplicable
@@ -377,7 +334,6 @@ classDiagram
     DecisionStrategy ..> FaStrategy
     DecisionStrategy ..> UtrStrategy
     DecisionStrategy ..> MonotonicityStrategy
-    DecisionStrategy ..> MorphosyntaxStrategy
     DecisionStrategy ..> UtsegStrategy
     DecisionStrategy ..> CorefStrategy
 ```
@@ -396,66 +352,16 @@ Why this shape:
 - **Duplicates across modules are OK by construction.**
   `TimingStripped` exists under both `FaStrategy` and
   `MonotonicityStrategy` because both modules legitimately emit it;
-  the outer `DecisionStrategy` discriminator distinguishes them. Same
-  for `InjectionFailed` (Morphosyntax and Coref) and
-  `NotApplicable` / `MisalignmentBug` (Morphosyntax and Utseg).
+  the outer `DecisionStrategy` discriminator distinguishes them.
 - **Stable display format retained.** `DecisionRecord::evidence_summary()`
   formats `"{module}:{strategy} {reason}"` for evidence/reporting consumers;
   it no longer implies CHAT-tier generation.
 
-## Outcome → DecisionRecord lifecycle
-
-The per-task outcome is the pipeline-internal vocabulary; `DecisionRecord`
-is the cross-task reporting surface. One canonical flow, traced here
-for morphotag, applies by analogy to utseg and coref:
-
-```mermaid
-sequenceDiagram
-    participant U as "Utterance<br/>(main tier)"
-    participant E as "extract::collect_utterance_content<br/>(Mor domain)"
-    participant P as "morphosyntax/payloads.rs"
-    participant W as "Stanza worker<br/>(Python)"
-    participant I as "morphosyntax/inject.rs"
-    participant O as "MorOutcome"
-    participant D as "DecisionRecord"
-    participant T as "Structured tracing"
-
-    U->>E: walk_words(Some(Mor))
-    E-->>P: N alignable words
-    alt N == 0
-        P->>O: NotApplicable { classify_not_applicable() }
-    else N > 0
-        P->>W: dispatch batch item
-        W-->>I: UdResponse with M tokens
-        alt M == N (aligned after MWT reassembly)
-            I->>O: Aligned { n_words: N }
-        else M != N
-            I->>O: MisalignmentBug(diagnostic with suspected_class)
-        end
-    end
-    O->>D: to_decision_record() (None for Aligned)
-    D->>T: trace anomaly record
-```
-
-Aligned outcomes produce `None` from `to_decision_record()`: the happy
-path does not add a decision record. NotApplicable and MisalignmentBug both
-produce records, with `needs_review=false` and
-`true` respectively.
-
-This diagram ends at tracing on purpose. Morphotag's `InjectionResult` carries
-the records, but the command currently discards that collection after
-injection. It must gain a typed command result before this diagram may grow a
-durable-evidence participant.
-
 ## Eval harness observation model
 
-The 19-pair L2 morphotag eval extends this architecture by adding an
-external-observation variant
-(``UtteranceOutcome``)
-that reads a post-morphotag CHAT file and classifies every utterance
-without access to the pipeline's internal `MorOutcome`. This is
-deliberately asymmetric, the eval sees only what's written to the
-file:
+The L2 morphotag eval's `UtteranceOutcome` classifies each utterance
+from the written CHAT. The evaluation has no job record or decline cause
+available for that classification.
 
 ```mermaid
 flowchart TD
@@ -465,16 +371,13 @@ flowchart TD
     C2 -->|"yes, items == 0"| NA
     C2 -->|"yes, items > 0"| CM1["CountMismatchInFile<br/>(anomaly, %mor in empty utt)"]
     C1 -->|"no"| C3{"mor_tier present?"}
-    C3 -->|"no"| PAF["PipelineAbsorbedFailure<br/>(anomaly: MisalignmentBug absorbed)"]
+    C3 -->|"no"| PAF["PipelineAbsorbedFailure<br/>(alignable words without a MOR tier)"]
     C3 -->|"yes, items == N"| AL["Aligned<br/>(happy path)"]
     C3 -->|"yes, items != N"| CM2["CountMismatchInFile<br/>(anomaly, count mismatch in file)"]
 ```
 
-`PipelineAbsorbedFailure` is the most informative variant: it surfaces
-every utterance the pipeline received but silently produced nothing
-for. It is visible in the eval's `anomaly_rate` column per pair, so
-any systemic increase shows up as a corpus-wide regression signal
-rather than as a hard-to-spot drop in individual `@s`-word metrics.
+`PipelineAbsorbedFailure` counts utterances with alignable words but
+no morphology. The `anomaly_rate` includes those observations.
 
 `per-pair.csv` from the eval now includes five new columns:
 `outcome_not_applicable`, `outcome_aligned`, `outcome_count_mismatch_in_file`,
@@ -504,8 +407,8 @@ walker.
 
 Core outcome types:
 
-- `crates/batchalign-transform/src/morphosyntax/outcome.rs`: `MorOutcome`,
-  `MisalignmentDiagnostic`, `classify_not_applicable`
+- `crates/batchalign-transform/src/morphosyntax/payload.rs` and
+  `morphosyntax/injection.rs` define preparation and installation results.
 - `crates/batchalign-transform/src/utseg.rs`: `UtsegOutcome`,
   `validate_utseg_response`
 - `crates/batchalign-transform/src/coref.rs`: `CorefOutcome`,
@@ -534,8 +437,8 @@ Tests that pin the architecture:
   reference corpus, gated at the pinned Chatter release
 - `batchalign/tests/inference/test_morphosyntax_realignment_contract.py`
  , Python contract test pinning `tok_ctx.original_words` sequencing
-- `crates/batchalign-transform/src/morphosyntax/outcome.rs`
-  `#[cfg(test)]`: per-variant classification tests
+- `ca_analysis_declines_an_unterminated_utterance_before_the_model` covers
+  real payload selection, writeback, and the report in one transcript.
 - `crates/batchalign/src/cli/eval_cmd/l2_morphotag/tests.rs`
  , `UtteranceOutcome` classifier truth table
 

@@ -4,7 +4,7 @@
 //! and serialize evidence, but cannot fabricate cross-domain addresses or an
 //! empty matched-word population.
 
-use batchalign_transform::decisions::{DecisionRecord, LineIdx};
+use batchalign_transform::decisions::DecisionRecord;
 
 use super::anchors::AnchorIndex;
 
@@ -47,6 +47,7 @@ impl Eq for UtrResult {}
 
 impl UtrResult {
     /// Construct the only valid state in which UTR does not run.
+    #[cfg(test)]
     pub(crate) const fn not_run_no_untimed(skipped: usize) -> Self {
         Self {
             injected: 0,
@@ -106,43 +107,60 @@ impl UtrResult {
     pub const fn take_anchors(&mut self) -> AnchorIndex {
         std::mem::replace(&mut self.anchors, AnchorIndex::not_observed())
     }
+}
 
-    /// Remove the obsolete pass-1 decision for a pass-2 recovered utterance.
-    pub(super) fn discard_recovered_unmatched_decision(&mut self, line_idx: LineIdx) {
-        self.decisions
-            .retain(|decision| decision.line_idx != line_idx);
+/// Projection statistics, diagnostics and anchors migrate with a real
+/// global plan into the public result. No evidence placeholder is needed.
+pub(super) struct UtrProjectionSummary {
+    pub(super) injected: usize,
+    pub(super) skipped: usize,
+    pub(super) unmatched: usize,
+    pub(super) decisions: Vec<DecisionRecord>,
+    pub(super) anchors: AnchorIndex,
+}
+
+impl UtrProjectionSummary {
+    fn publish(self, alignment: UtrAlignmentEvidence) -> UtrResult {
+        UtrResult {
+            injected: self.injected,
+            skipped: self.skipped,
+            unmatched: self.unmatched,
+            alignment,
+            decisions: self.decisions,
+            anchors: self.anchors,
+        }
+    }
+}
+
+/// Completed global projection. Only this state can issue a local claim
+/// ledger or become the first pass of a two-pass result.
+pub(super) struct CompletedGlobalUtr {
+    pub(super) plan: UtrAlignmentPlan,
+    pub(super) summary: UtrProjectionSummary,
+}
+
+impl CompletedGlobalUtr {
+    pub(super) fn claimed_tokens(&self) -> ClaimedTokens {
+        ClaimedTokens(
+            self.plan
+                .utterances
+                .iter()
+                .flat_map(UtrUtteranceAlignmentEvidence::claimed_tokens)
+                .collect(),
+        )
     }
 
-    /// Attach local overlap recoveries to a completed global first pass.
-    pub(super) fn with_overlap_recoveries(self, recoveries: Vec<UtrOverlapRecovery>) -> Self {
-        let Self {
-            injected,
-            skipped,
-            unmatched,
-            alignment,
-            decisions,
-            anchors,
-        } = self;
-        let alignment = match alignment {
-            UtrAlignmentEvidence::Global { plan } => UtrAlignmentEvidence::TwoPass {
-                first_pass: plan,
-                overlap_recoveries: recoveries,
-            },
-            UtrAlignmentEvidence::NotRunNoUntimed => UtrAlignmentEvidence::NotRunNoUntimed,
-            UtrAlignmentEvidence::TwoPass { .. } => alignment,
-        };
-        Self {
-            injected,
-            skipped,
-            unmatched,
-            alignment,
-            decisions,
-            // Anchors come from the global pass only. Pass 2 does match the
-            // excluded overlap utterances' words against the stream, within
-            // local windows, but only to recover their bullets; those local
-            // matches are not read for anchors.
-            anchors,
-        }
+    pub(super) fn into_global(self) -> UtrResult {
+        self.summary
+            .publish(UtrAlignmentEvidence::Global { plan: self.plan })
+    }
+
+    pub(super) fn into_two_pass(self, overlap_recoveries: Vec<UtrOverlapRecovery>) -> UtrResult {
+        // Anchors remain exactly those established by the global pass.
+        self.summary.publish(UtrAlignmentEvidence::TwoPass {
+            first_pass: self.plan,
+            overlap_recoveries,
+        })
     }
 }
 
@@ -957,7 +975,7 @@ impl UtrUtteranceAlignmentEvidence {
 }
 
 /// The provider tokens already given to utterances: built only from a
-/// first pass's evidence ([`UtrAlignmentEvidence::claimed_tokens`]), grown
+/// first pass's evidence ([`CompletedGlobalUtr::claimed_tokens`]), grown
 /// only by [`Self::claim`], and required by the overlap pass's window, so no
 /// search can match a token another utterance already holds. Not `Clone`:
 /// one ledger per pass, so no search claims against a copy.
@@ -1009,23 +1027,6 @@ impl OverlapRecovery {
             }),
             UtrTimingProposal::NonPositive { .. } => None,
         }
-    }
-}
-
-impl UtrAlignmentEvidence {
-    /// The tokens this pass's admitted correspondences gave to utterances.
-    pub(super) fn claimed_tokens(&self) -> ClaimedTokens {
-        ClaimedTokens(match self {
-            Self::NotRunNoUntimed => std::collections::BTreeSet::new(),
-            Self::Global { plan }
-            | Self::TwoPass {
-                first_pass: plan, ..
-            } => plan
-                .utterances
-                .iter()
-                .flat_map(UtrUtteranceAlignmentEvidence::claimed_tokens)
-                .collect(),
-        })
     }
 }
 

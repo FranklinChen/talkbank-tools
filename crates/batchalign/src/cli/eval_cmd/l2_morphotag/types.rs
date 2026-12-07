@@ -403,34 +403,12 @@ pub struct FileAnalysis {
     pub languages: Vec<LanguageCode>,
     /// Per-`@s`-word analyses.
     pub analyses: Vec<AtSAnalysis>,
-    /// Per-utterance morphotag outcomes. One entry per `Utterance` line
-    /// in the file, observed post-hoc from the morphotag output (the
-    /// file has already been morphotagged; we cannot re-derive the
-    /// pipeline's internal [`MorOutcome`]). See
-    /// [`UtteranceOutcome`] for the observation model.
+    /// Per-utterance observations from the output CHAT. See [`UtteranceOutcome`].
     pub utterance_outcomes: Vec<UtteranceOutcome>,
 }
 
 // ---------------------------------------------------------------------------
 // Post-morphotag utterance outcomes
-//
-// The morphotag pipeline emits an internal `MorOutcome` per utterance (see
-// `crate::chat_ops::morphosyntax_ops::outcome::MorOutcome`). That outcome
-// is not serialized into the CHAT file, we cannot read it back. What we
-// CAN observe post-hoc is whether the utterance has a %mor tier, whether
-// its `%mor` item count matches the CHAT main-tier Mor-alignable count,
-// and whether the utterance had any alignable content to begin with.
-//
-// The four-variant classification below is the external-observation
-// equivalent of the internal MorOutcome. An idealized pipeline produces:
-//   - NotApplicable, when utt had zero alignable content
-//   - Aligned, when utt had N > 0 alignable words and got N %mor items
-//   - CountMismatchInFile: pipeline emitted %mor with wrong cardinality
-//                             (should never happen post-2026-04-21 fix;
-//                             presence indicates a new invariant leak)
-//   - PipelineAbsorbedFailure: alignable content present but no %mor tier
-//                             (pipeline absorbed a MisalignmentBug via the
-//                             file-level boundary and emitted no tier)
 //
 // Wave 4 of the morphotag reconciliation architecture. See
 // `book/src/batchalign/architecture/morphotag-invariants.md`.
@@ -441,8 +419,7 @@ pub struct FileAnalysis {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UtteranceOutcome {
     /// Utterance had zero Mor-alignable words and correctly produced no
-    /// `%mor` tier. Matches [`MorOutcomeKind::NotApplicable`] at the
-    /// pipeline layer.
+    /// `%mor` tier.
     NotApplicable,
     /// Utterance had N > 0 Mor-alignable words and produced N `%mor`
     /// items. Happy path.
@@ -453,12 +430,6 @@ pub enum UtteranceOutcome {
         n_words: MorAlignableWordCount,
     },
     /// `%mor` tier present but item count ≠ CHAT alignable-word count.
-    /// This is the external-observation equivalent of a
-    /// [`MorOutcomeKind::MisalignmentBug`] that somehow reached the
-    /// output file. Post-2026-04-21, `inject_morphosyntax`'s guard
-    /// prevents this from happening at all, if this variant fires in
-    /// the eval, either a new mismatch path exists or someone has
-    /// manually edited the file.
     CountMismatchInFile {
         /// CHAT-side Mor-alignable word count.
         n_alignable: MorAlignableWordCount,
@@ -466,11 +437,7 @@ pub enum UtteranceOutcome {
         n_mor: MorItemCount,
     },
     /// Utterance had N > 0 Mor-alignable words but no `%mor` tier.
-    /// Most commonly this is the pipeline having absorbed a
-    /// [`MorOutcomeKind::MisalignmentBug`] at the file-level boundary
-    /// and emitted no tier for this utterance. The companion
-    /// `DecisionRecord` evidence will tell us
-    /// which `MisalignmentClass` was involved.
+    /// The output alone cannot establish why morphology is absent.
     PipelineAbsorbedFailure {
         /// CHAT-side Mor-alignable word count (> 0).
         n_alignable: MorAlignableWordCount,

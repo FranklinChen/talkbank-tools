@@ -1,10 +1,103 @@
-use batchalign_types::domain::AudioPositionSeconds;
-
+use super::compounds::{CompoundPiece, compound_pieces};
 use super::han_script::{HanScriptNormalization, NormalizationChangedLength};
+use super::numeric_review::{ReviewPolicy, ReviewedElement};
 use super::{
-    AsrElement, AsrNormalizedText, AsrPipelineSnapshot, AsrTextLanguage, AsrWord,
-    UnwritableEndMark, cleanup, merge_compounds, num2text,
+    AsrElement, AsrNormalizedText, AsrPipelineSnapshot, AsrPreparationRevision, AsrTextLanguage,
+    AsrWord, PreparedTokenAncestry, RecognitionReviews, ResponseTokenOrdinal, UnwritableEndMark,
+    WordKind, WordTiming, cleanup, num2text,
 };
+
+/// The marked response positions that fall in one flat-conversion monologue.
+#[derive(Default)]
+pub(super) struct MonologueResponseTokens<'a> {
+    pub(super) start: usize,
+    pub(super) tokens: &'a [ResponseTokenOrdinal],
+}
+
+impl MonologueResponseTokens<'_> {
+    fn take_through(&mut self, source_end: usize) -> PreparedTokenAncestry {
+        if self.tokens.is_empty() {
+            return PreparedTokenAncestry::default();
+        }
+        let end = self.start + source_end;
+        let count = self.tokens.partition_point(|token| token.as_usize() < end);
+        let (matched, remaining) = self.tokens.split_at(count);
+        self.tokens = remaining;
+        PreparedTokenAncestry::from_response_tokens(matched.into())
+    }
+}
+
+struct SourceReview<'a> {
+    policy: ReviewPolicy,
+    monologue: usize,
+    evidence: &'a mut RecognitionReviews,
+}
+
+/// One piece of the lexical source, before the scanner admits written words.
+#[derive(Clone)]
+enum LexicalInput {
+    Word(AsrWord),
+    /// An observed hyphen stops fragment attachment. Its text and time live
+    /// in source evidence, and it owns no word or word timing.
+    WithheldHyphen,
+}
+
+impl LexicalInput {
+    fn normalization_unit(&self) -> &str {
+        match self {
+            Self::Word(word) => word.text.as_str(),
+            Self::WithheldHyphen => "-",
+        }
+    }
+
+    fn with_normalized_text(self, text: String) -> Self {
+        match self {
+            Self::Word(word) => Self::Word(AsrWord {
+                text: AsrNormalizedText::new(text),
+                ..word
+            }),
+            Self::WithheldHyphen => Self::WithheldHyphen,
+        }
+    }
+}
+
+/// The ordered source from which lexical words can be prepared. Punctuation
+/// which only serves as a join barrier has no lexical representation.
+#[derive(Clone)]
+pub(super) struct LexicalSource(Vec<LexicalInput>);
+
+impl LexicalSource {
+    pub(super) fn words(&self) -> impl Iterator<Item = &AsrWord> {
+        self.0.iter().filter_map(|piece| match piece {
+            LexicalInput::Word(word) => Some(word),
+            LexicalInput::WithheldHyphen => None,
+        })
+    }
+
+    pub(super) fn words_mut(&mut self) -> impl Iterator<Item = &mut AsrWord> {
+        self.0.iter_mut().filter_map(|piece| match piece {
+            LexicalInput::Word(word) => Some(word),
+            LexicalInput::WithheldHyphen => None,
+        })
+    }
+
+    fn into_words(self) -> impl Iterator<Item = AsrWord> {
+        self.0.into_iter().filter_map(|piece| match piece {
+            LexicalInput::Word(word) => Some(word),
+            LexicalInput::WithheldHyphen => None,
+        })
+    }
+
+    fn trim_word_punctuation(&mut self) {
+        self.0.retain_mut(|piece| match piece {
+            LexicalInput::Word(word) => {
+                trim_word_boundary(word, is_strippable_separator)
+                    && trim_word_boundary(word, cleanup::is_boundary_quote)
+            }
+            LexicalInput::WithheldHyphen => true,
+        });
+    }
+}
 
 /// Stages 1-3: compound merging, timed word extraction with separator strip,
 /// Han-script normalization, and multi-word token splitting.
@@ -36,42 +129,103 @@ pub fn prepare_words_pre_expansion<'a>(
 pub fn prepare_words_pre_expansion_with_snapshot<'a>(
     elements: &[AsrElement],
     language: impl Into<AsrTextLanguage<'a>>,
-    mut snapshot: Option<&mut AsrPipelineSnapshot>,
+    snapshot: Option<&mut AsrPipelineSnapshot>,
 ) -> Result<Vec<AsrWord>, NormalizationChangedLength> {
-    let language = language.into();
+    prepare_words_for_monologue(
+        elements,
+        language.into(),
+        snapshot,
+        AsrPreparationRevision::CURRENT,
+        0,
+        &mut RecognitionReviews::empty(),
+        MonologueResponseTokens::default(),
+    )
+}
+
+pub(super) fn prepare_words_for_monologue(
+    elements: &[AsrElement],
+    language: AsrTextLanguage<'_>,
+    mut snapshot: Option<&mut AsrPipelineSnapshot>,
+    revision: AsrPreparationRevision,
+    monologue: usize,
+    evidence: &mut RecognitionReviews,
+    response: MonologueResponseTokens<'_>,
+) -> Result<Vec<AsrWord>, NormalizationChangedLength> {
+    let source = prepare_lexical_prefix(
+        elements,
+        language,
+        snapshot.as_deref_mut(),
+        Some(SourceReview {
+            policy: ReviewPolicy::for_recognition(revision, language),
+            monologue,
+            evidence,
+        }),
+        response,
+    )?;
+    Ok(finish_lexical_source(source, language, snapshot, revision))
+}
+
+pub(super) fn prepare_lexical_source(
+    elements: &[AsrElement],
+    language: AsrTextLanguage<'_>,
+    snapshot: Option<&mut AsrPipelineSnapshot>,
+) -> Result<LexicalSource, NormalizationChangedLength> {
+    prepare_lexical_prefix(
+        elements,
+        language,
+        snapshot,
+        None,
+        MonologueResponseTokens::default(),
+    )
+}
+
+fn prepare_lexical_prefix(
+    elements: &[AsrElement],
+    language: AsrTextLanguage<'_>,
+    mut snapshot: Option<&mut AsrPipelineSnapshot>,
+    mut review: Option<SourceReview<'_>>,
+    mut response: MonologueResponseTokens<'_>,
+) -> Result<LexicalSource, NormalizationChangedLength> {
     let lang = language.rules();
-    // Stage 1: compound merging
-    let merged = merge_compounds(elements);
+    let mut words = Vec::with_capacity(elements.len());
     if let Some(ref mut s) = snapshot {
-        s.after_compound_merge = merged.clone();
+        s.after_compound_merge.clear();
+    }
+    for piece in compound_pieces(elements) {
+        if let Some(ref mut s) = snapshot {
+            s.after_compound_merge.push(piece.snapshot_element());
+        }
+        let ancestry = response.take_through(piece.source_end());
+        if let CompoundPiece::Original(original) = &piece
+            && let Some(review) = review.as_mut()
+            && let Some(reviewed) =
+                review
+                    .policy
+                    .observe(original, review.monologue, review.evidence)
+        {
+            match reviewed {
+                ReviewedElement::Number(number) => {
+                    let (word, terminator) = number.into_words(piece.timing(), ancestry);
+                    words.push(LexicalInput::Word(word));
+                    words.extend(terminator.map(LexicalInput::Word));
+                }
+                ReviewedElement::WithholdHyphen => words.push(LexicalInput::WithheldHyphen),
+            }
+        } else if let Some(word) =
+            extract_unreviewed_word(piece.surface(), lang, ancestry, || piece.timing())
+        {
+            words.push(LexicalInput::Word(word));
+        }
     }
 
-    // 2026-04-23 English title-period strip MUST fire here, before
-    // `extract_timed_words` and `split_multiword_tokens`: the
-    // latter splits on `.` (`normalized_split_separator`) and
-    // would slice `Dr.` into `Dr` + `.` before our rule sees the
-    // intact allowlisted surface. Operates on raw element text
-    // (pre-tokenization). English-gated.
-    let merged = cleanup::strip_english_title_periods_on_elements(merged, lang);
-
-    // Stage 2: extract words with ms timings, filter pauses
-    let mut words = extract_timed_words(&merged);
+    let mut words = LexicalSource(words);
     if let Some(ref mut s) = snapshot {
-        s.after_timing_extract = words.clone();
+        s.after_timing_extract = words.words().cloned().collect();
     }
 
-    // Stage 2b: strip MOR_PUNCT separators from the boundaries of each word.
-    // Case is preserved: downstream CHAT consumers need uppercase "I" and
-    // proper nouns intact; disfluency and retrace matching are case-insensitive
-    // internally.
-    words = strip_separator_words(words);
-
-    // Stage 2c: strip stray quote marks at word boundaries. ASR providers
-    // emit tokens like `"My` when transcribing quoted speech verbatim;
-    // tree-sitter rejects the literal `"` so these tokens otherwise
-    // tank the whole transcribe job. Silent strip rather than a CHAT
-    // annotation: pure orthographic noise, no information lost.
-    words = cleanup::strip_boundary_quotes(words);
+    // Trim MOR separators, then stray boundary quotes, per word. Keep case
+    // for downstream CHAT and keep every source-only join boundary in place.
+    words.trim_word_punctuation();
 
     // Stage 2d: Han-script normalization, once over the whole monologue, for
     // the languages that have one (Cantonese and Taiwanese; see
@@ -85,15 +239,25 @@ pub fn prepare_words_pre_expansion_with_snapshot<'a>(
         Some(normalization) => {
             let normalized = normalize_han_script_words(words, normalization)?;
             if let Some(ref mut s) = snapshot {
-                s.after_han_script_norm = Some(normalized.clone());
+                s.after_han_script_norm = Some(normalized.words().cloned().collect());
             }
             normalized
         }
         None => words,
     };
 
+    Ok(words)
+}
+
+pub(super) fn finish_lexical_source(
+    source: LexicalSource,
+    language: AsrTextLanguage<'_>,
+    snapshot: Option<&mut AsrPipelineSnapshot>,
+    revision: AsrPreparationRevision,
+) -> Vec<AsrWord> {
+    let lang = language.rules();
     // Stage 3: split multi-word tokens with timestamp interpolation
-    let words = split_multiword_tokens(words, lang);
+    let words = split_multiword_tokens_for(source, lang, revision);
 
     // Stage 3c: re-run boundary-quote strip AFTER Stage 3. Stage 3 splits
     // on whitespace and `.`/`?`/`!`/`,`, a single ASR element like
@@ -116,10 +280,10 @@ pub fn prepare_words_pre_expansion_with_snapshot<'a>(
     // `finalize_utterances`, not here, because Stage 4 number
     // expansion rewrites tokens like `$12` → "twelve dollars", the
     // raw forms don't validate as CHAT words on their own.
-    if let Some(ref mut s) = snapshot {
+    if let Some(s) = snapshot {
         s.after_multiword_split = result.clone();
     }
-    Ok(result)
+    result
 }
 
 /// Stage 2d: normalize one monologue's words as a single run.
@@ -131,40 +295,61 @@ pub fn prepare_words_pre_expansion_with_snapshot<'a>(
 /// timing. [`super::han_script::AlignedNormalization`] owns that proof, so the only thing left
 /// here is to put the characters back on the words they came from.
 fn normalize_han_script_words(
-    words: Vec<AsrWord>,
+    source: LexicalSource,
     normalization: HanScriptNormalization,
-) -> Result<Vec<AsrWord>, NormalizationChangedLength> {
-    let aligned = normalization.admit(words.iter().map(|word| word.text.as_str()))?;
-    // Total: `admit` returns exactly one surface per unit it was given, in the
-    // same order, so this zip drops nothing.
-    Ok(words
-        .into_iter()
-        .zip(aligned.into_units())
-        .map(|(word, text)| AsrWord {
-            text: AsrNormalizedText::new(text),
-            ..word
-        })
-        .collect())
+) -> Result<LexicalSource, NormalizationChangedLength> {
+    let aligned = normalization.admit(source.0.iter().map(LexicalInput::normalization_unit))?;
+    // The proof carries one replacement per supplied unit, in source order.
+    Ok(LexicalSource(
+        source
+            .0
+            .into_iter()
+            .zip(aligned.into_units())
+            .map(|(piece, text)| piece.with_normalized_text(text))
+            .collect(),
+    ))
 }
 
 /// Extract timed words from ASR elements, converting seconds to milliseconds.
 ///
 /// Filters out pause markers (like `<pause>`) and blank values.
+#[cfg(test)]
 pub(super) fn extract_timed_words(elements: &[AsrElement]) -> Vec<AsrWord> {
-    let mut words = Vec::new();
-    for elem in elements {
-        let value = elem.value.as_str().trim();
-        if value.is_empty() {
-            continue;
-        }
-        // Filter pause markers like <pause>, <inaudible>, etc.
-        if value.starts_with('<') && value.ends_with('>') {
-            continue;
-        }
-        let (start_ms, end_ms) = normalized_timing_range(elem.ts, elem.end_ts);
-        words.push(AsrWord::new(value, start_ms, end_ms));
+    elements
+        .iter()
+        .filter_map(|element| {
+            extract_unreviewed_word(
+                element.value.as_str(),
+                "",
+                PreparedTokenAncestry::default(),
+                || WordTiming::admit_positions_or_untimed(element.ts, element.end_ts),
+            )
+        })
+        .collect()
+}
+
+fn extract_unreviewed_word(
+    raw: &str,
+    lang: &str,
+    ancestry: PreparedTokenAncestry,
+    timing: impl FnOnce() -> WordTiming,
+) -> Option<AsrWord> {
+    let value = raw.trim();
+    if value.is_empty() || (value.starts_with('<') && value.ends_with('>')) {
+        return None;
     }
-    words
+    // Match the whole raw spelling before the lexical scanner sees a period.
+    let title = if lang == "eng" {
+        cleanup::without_english_title_periods(raw)
+    } else {
+        None
+    };
+    let text = title.unwrap_or_else(|| value.to_owned());
+    let (start_ms, end_ms) = timing().into_optional_millis();
+    Some(AsrWord {
+        ancestry,
+        ..AsrWord::new(text, start_ms, end_ms)
+    })
 }
 
 /// Strip `MOR_PUNCT` separators from the boundaries of each word token, and
@@ -179,23 +364,14 @@ pub(super) fn extract_timed_words(elements: &[AsrElement]) -> Vec<AsrWord> {
 /// capitals) survive unchanged. Downstream components that need
 /// case-insensitive comparison (disfluency lookup, retrace detection)
 /// lowercase at comparison time.
-fn strip_separator_words(words: Vec<AsrWord>) -> Vec<AsrWord> {
-    /// `MOR_PUNCT` separators (comma, tag, vocative) plus the Arabic /
-    /// RTL comma (U+060C) and semicolon (U+061B). Hardcoded as chars
-    /// rather than string slices because `trim_matches` takes
-    /// `FnMut(char) -> bool`; see [`super::MOR_PUNCT`] for the string-
-    /// slice equivalent used elsewhere.
-    const fn is_strippable(c: char) -> bool {
-        matches!(
-            c,
-            ',' | talkbank_model::chars::TAG_MARKER
-                | talkbank_model::chars::VOCATIVE_MARKER
-                | '\u{060C}' // ARABIC COMMA
-                | '\u{061B}' // ARABIC SEMICOLON
-        )
-    }
-
-    trim_word_boundaries(words, is_strippable)
+const fn is_strippable_separator(c: char) -> bool {
+    matches!(
+        c,
+        ',' | talkbank_model::chars::TAG_MARKER
+            | talkbank_model::chars::VOCATIVE_MARKER
+            | '\u{060C}' // ARABIC COMMA
+            | '\u{061B}' // ARABIC SEMICOLON
+    )
 }
 
 /// Trim characters matching `is_strip` from the boundaries of each word, and
@@ -211,71 +387,263 @@ pub(super) fn trim_word_boundaries(
 ) -> Vec<AsrWord> {
     words
         .into_iter()
-        .filter_map(|mut word| {
-            let stripped: &str = word.text.as_str().trim_matches(&is_strip);
-            if stripped.is_empty() {
-                return None;
-            }
-            if stripped.len() != word.text.as_str().len() {
-                word.text = AsrNormalizedText::new(stripped);
-            }
-            Some(word)
-        })
+        .filter_map(|mut word| trim_word_boundary(&mut word, &is_strip).then_some(word))
         .collect()
+}
+
+fn trim_word_boundary(word: &mut AsrWord, is_strip: impl Fn(char) -> bool) -> bool {
+    if word.kind == WordKind::UnresolvedNumeric {
+        return true;
+    }
+    let stripped = word.text.as_str().trim_matches(is_strip);
+    if stripped.is_empty() {
+        return false;
+    }
+    if stripped.len() != word.text.as_str().len() {
+        word.text = AsrNormalizedText::new(stripped);
+    }
+    true
 }
 
 /// Split tokens containing spaces into multiple words with interpolated timestamps.
 ///
 /// Also handles hyphen-prefixed words by joining them with the previous word.
+#[cfg(test)]
 pub(super) fn split_multiword_tokens(words: Vec<AsrWord>, lang: &str) -> Vec<AsrWord> {
-    let mut result: Vec<AsrWord> = Vec::new();
+    let source = LexicalSource(words.into_iter().map(LexicalInput::Word).collect());
+    split_multiword_tokens_for(source, lang, AsrPreparationRevision::CURRENT)
+}
 
-    for word in words {
-        // Join hyphen-prefixed words with previous
-        if word.text.starts_with('-') && !result.is_empty() {
-            // SAFETY: `!result.is_empty()` guard above ensures last_mut() succeeds.
-            #[allow(clippy::unwrap_used)]
-            let prev = result.last_mut().unwrap();
-            prev.text.push_str(word.text.as_str());
-            prev.end_ms = word.end_ms;
-            continue;
+fn split_multiword_tokens_for(
+    source: LexicalSource,
+    lang: &str,
+    revision: AsrPreparationRevision,
+) -> Vec<AsrWord> {
+    match revision {
+        AsrPreparationRevision::BeforeUnicodeEllipsis | AsrPreparationRevision::TypedEllipsisV1 => {
+            split_with_historical_hyphens(source.into_words(), lang, revision)
         }
-
-        result.extend(split_chunk_word(word, lang));
+        AsrPreparationRevision::LexicalHyphensV2
+        | AsrPreparationRevision::NumericObservationsV3
+        | AsrPreparationRevision::QuotedSentenceEndV4
+        | AsrPreparationRevision::StandaloneHyphenV5 => {
+            join_lexical_fragments(source, lang, revision)
+        }
     }
+}
 
+/// Reproduce archived prepared words under the revision that created them.
+fn split_with_historical_hyphens(
+    words: impl Iterator<Item = AsrWord>,
+    lang: &str,
+    revision: AsrPreparationRevision,
+) -> Vec<AsrWord> {
+    let mut result: Vec<AsrWord> = Vec::new();
+    for word in words {
+        if word.text.starts_with('-')
+            && let Some(previous) = result.last_mut()
+        {
+            previous.text.push_str(word.text.as_str());
+            previous.end_ms = word.end_ms;
+            previous.ancestry.append_lexical_source(&word.ancestry);
+        } else {
+            result.extend(
+                split_chunk_word(word, lang, revision)
+                    .into_iter()
+                    .map(TimedSplitPiece::into_word),
+            );
+        }
+    }
     result
 }
 
-/// Convert one element's audio positions into the pipeline's millisecond
-/// pair, through the one owner of rounding and range admission.
-///
-/// This function used to do the conversion itself, with `(seconds *
-/// 1000.0).round() as i64`. The rounding is unchanged (half away from zero), so
-/// every input the old expression handled correctly produces the same numbers.
-/// What changed is the inputs it handled INCORRECTLY: a negative bound with a
-/// later end used to reach a word as a negative millisecond time, and a value
-/// beyond `i64` saturated into a plausible one. A negative or non-finite bound
-/// can no longer reach this function at all, because an element time is an
-/// `AudioPositionSeconds`, refused where it is born. A value beyond the
-/// admitted range is refused by [`WordTiming`], and because this stage sits
-/// inside a total transform with no error channel, the refusal is recorded as
-/// a named untimed cause rather than a fabricated number. Absent, zero-width
-/// and inverted spans behave exactly as before: the word carries no timing.
-fn normalized_timing_range(
-    start: Option<AudioPositionSeconds>,
-    end: Option<AudioPositionSeconds>,
-) -> (Option<i64>, Option<i64>) {
-    super::WordTiming::admit_positions_or_untimed(start, end).into_optional_millis()
+/// Only an ordinary lexical piece may serve as the left side of a join.
+struct LexicalPredecessor(AsrWord);
+
+impl LexicalPredecessor {
+    fn admit(word: AsrWord) -> Result<Self, AsrWord> {
+        let surface = word.text.as_str();
+        if surface.starts_with(char::is_alphabetic) && surface.ends_with(char::is_alphabetic) {
+            Ok(Self(word))
+        } else {
+            Err(word)
+        }
+    }
 }
 
-fn split_chunk_word(word: AsrWord, lang: &str) -> Vec<AsrWord> {
-    let mut parts: Vec<(String, bool)> = Vec::new();
+/// A source spelling with a leading hyphen and phonological material.
+struct LeadingHyphen(AsrWord);
+
+impl LeadingHyphen {
+    fn admit(word: AsrWord) -> Result<Self, AsrWord> {
+        if word
+            .text
+            .as_str()
+            .strip_prefix('-')
+            .is_some_and(|tail| tail.starts_with(char::is_alphabetic))
+        {
+            Ok(Self(word))
+        } else {
+            Err(word)
+        }
+    }
+
+    fn attach_to(self, predecessor: &mut LexicalPredecessor) -> Result<(), Self> {
+        match (predecessor.0.timed_interval(), self.0.timed_interval()) {
+            (Some(left), Some(right))
+                if left.end_millis() == right.start_millis()
+                    && self.0.text.as_str().ends_with(char::is_alphabetic) =>
+            {
+                predecessor.0.text.push_str(self.0.text.as_str());
+                predecessor.0.end_ms = self.0.end_ms;
+                predecessor
+                    .0
+                    .ancestry
+                    .append_lexical_source(&self.0.ancestry);
+                Ok(())
+            }
+            _ => Err(self),
+        }
+    }
+
+    fn into_fragment(self) -> AsrWord {
+        let mut word = self.0;
+        // This spelling preserves the provider's fragment without treating
+        // it as a complete lexical word or moving its time to a neighbour.
+        word.text = AsrNormalizedText::new(format!("&+{}", &word.text.as_str()[1..]));
+        word
+    }
+}
+
+fn join_lexical_fragments(
+    source: LexicalSource,
+    lang: &str,
+    revision: AsrPreparationRevision,
+) -> Vec<AsrWord> {
+    let mut join = LexicalJoin::default();
+    for input in source.0 {
+        match input {
+            LexicalInput::Word(word) => {
+                for piece in split_chunk_word(word, lang, revision) {
+                    join.accept(piece);
+                }
+            }
+            LexicalInput::WithheldHyphen => join.close_predecessor(),
+        }
+    }
+    join.finish()
+}
+
+#[derive(Default)]
+struct LexicalJoin {
+    words: Vec<AsrWord>,
+    predecessor: Option<LexicalPredecessor>,
+}
+
+impl LexicalJoin {
+    fn close_predecessor(&mut self) {
+        self.words
+            .extend(self.predecessor.take().map(|word| word.0));
+    }
+
+    fn accept(&mut self, piece: TimedSplitPiece) {
+        match piece {
+            TimedSplitPiece::Boundary(mark) => {
+                self.close_predecessor();
+                self.words.push(mark);
+            }
+            TimedSplitPiece::Lexical(word) => match LeadingHyphen::admit(word) {
+                Ok(fragment) => {
+                    let unjoined = match self.predecessor.as_mut() {
+                        Some(previous) => fragment.attach_to(previous).err(),
+                        None => Some(fragment),
+                    };
+                    if let Some(fragment) = unjoined {
+                        self.close_predecessor();
+                        self.words.push(fragment.into_fragment());
+                    }
+                }
+                Err(word) => {
+                    self.close_predecessor();
+                    match LexicalPredecessor::admit(word) {
+                        Ok(candidate) => self.predecessor = Some(candidate),
+                        Err(nonlexical) => self.words.push(nonlexical),
+                    }
+                }
+            },
+        }
+    }
+
+    fn finish(mut self) -> Vec<AsrWord> {
+        self.close_predecessor();
+        self.words
+    }
+}
+
+/// Lexical pieces share the input word's clock. Marks carry no lexical time.
+enum SplitPiece {
+    Word(String),
+    Separator(&'static str),
+    UnwritableEnd(UnwritableEndMark),
+}
+
+/// The final ASCII apostrophe after a sentence mark in the same lexical
+/// element. This has no conversion to a lexical piece.
+enum QuotedSentenceEnd {
+    Period,
+    Question,
+    Exclamation,
+}
+
+impl QuotedSentenceEnd {
+    fn admit(remaining: &str, lexical_prefix: &str) -> Option<Self> {
+        let ending = match remaining {
+            ".'" => Self::Period,
+            "?'" => Self::Question,
+            "!'" => Self::Exclamation,
+            _ => return None,
+        };
+        lexical_prefix
+            .ends_with(char::is_alphabetic)
+            .then_some(ending)
+    }
+
+    fn into_boundary(self) -> SplitPiece {
+        SplitPiece::Separator(match self {
+            Self::Period => ".",
+            Self::Question => "?",
+            Self::Exclamation => "!",
+        })
+    }
+}
+
+enum TimedSplitPiece {
+    Lexical(AsrWord),
+    Boundary(AsrWord),
+}
+
+impl TimedSplitPiece {
+    fn into_word(self) -> AsrWord {
+        match self {
+            Self::Lexical(word) | Self::Boundary(word) => word,
+        }
+    }
+}
+
+fn split_chunk_word(
+    word: AsrWord,
+    lang: &str,
+    revision: AsrPreparationRevision,
+) -> Vec<TimedSplitPiece> {
+    if word.kind == WordKind::UnresolvedNumeric {
+        return vec![TimedSplitPiece::Lexical(word)];
+    }
+    let mut parts = Vec::new();
     let mut current = String::new();
 
-    let flush_current = |parts: &mut Vec<(String, bool)>, current: &mut String| {
+    let flush_current = |parts: &mut Vec<SplitPiece>, current: &mut String| {
         if !current.is_empty() {
-            parts.push((std::mem::take(current), false));
+            parts.push(SplitPiece::Word(std::mem::take(current)));
         }
     };
 
@@ -287,21 +655,34 @@ fn split_chunk_word(word: AsrWord, lang: &str) -> Vec<AsrWord> {
     // (`54.ª.`) is not part of it and still splits off as a terminator.
     let mut rest = word.text.as_str();
     while let Some(ch) = rest.chars().next() {
+        if revision.admits_quoted_sentence_end()
+            && let Some(end) = QuotedSentenceEnd::admit(rest, &current)
+        {
+            flush_current(&mut parts, &mut current);
+            parts.push(end.into_boundary());
+            break;
+        }
         if current.is_empty()
             && let Some(ordinal) = super::ordinal_por::protected_ordinal_prefix(rest, lang)
         {
-            parts.push((ordinal.to_owned(), false));
+            parts.push(SplitPiece::Word(ordinal.to_owned()));
             rest = &rest[ordinal.len()..];
             continue;
         }
-        // A run of periods (`...`) and a pause (`(.)`) end an utterance but
-        // are not CHAT terminators. Split per character, a run would reach
-        // retokenization as separate periods, the first of which closes the
-        // utterance as an observed `.` nobody wrote; so each is one token.
-        if let Some((mark, len)) = leading_unwritable_mark(rest) {
+        // An explicit CHAT trailing-off mark is observed as a whole.
+        if revision.preserves_ellipsis()
+            && let Some(tail) = rest.strip_prefix("+...")
+            && (tail.is_empty() || tail.starts_with(char::is_whitespace))
+        {
             flush_current(&mut parts, &mut current);
-            parts.push((mark.text().to_owned(), true));
-            rest = &rest[len..];
+            parts.push(SplitPiece::Separator("+..."));
+            rest = tail;
+            continue;
+        }
+        if let Some((mark, tail)) = UnwritableEndMark::split_leading(rest, revision) {
+            flush_current(&mut parts, &mut current);
+            parts.push(SplitPiece::UnwritableEnd(mark));
+            rest = tail;
             continue;
         }
         rest = &rest[ch.len_utf8()..];
@@ -314,7 +695,7 @@ fn split_chunk_word(word: AsrWord, lang: &str) -> Vec<AsrWord> {
         if let Some(separator) = normalized_split_separator(ch) {
             flush_current(&mut parts, &mut current);
             if let Some(text) = separator {
-                parts.push((text.to_string(), true));
+                parts.push(SplitPiece::Separator(text));
             }
             continue;
         }
@@ -323,24 +704,27 @@ fn split_chunk_word(word: AsrWord, lang: &str) -> Vec<AsrWord> {
     }
     flush_current(&mut parts, &mut current);
 
-    let mut expanded_parts: Vec<(String, bool)> = Vec::new();
-    for (text, is_separator) in parts {
-        if is_separator {
-            expanded_parts.push((text, true));
-            continue;
+    let mut expanded_parts = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            SplitPiece::Word(text) => expand_language_part(text, lang, &mut expanded_parts),
+            mark => expanded_parts.push(mark),
         }
-        expanded_parts.extend(expand_language_part(text, lang));
     }
     let parts = expanded_parts;
 
-    if parts.len() == 1 && !parts[0].1 && parts[0].0 == word.text.as_str() {
-        return vec![word];
+    if let [SplitPiece::Word(text)] = parts.as_slice()
+        && text == word.text.as_str()
+    {
+        return vec![TimedSplitPiece::Lexical(word)];
     }
 
     let total_text_chars: usize = parts
         .iter()
-        .filter(|(_, is_separator)| !*is_separator)
-        .map(|(text, _)| text.chars().count())
+        .map(|part| match part {
+            SplitPiece::Word(text) => text.chars().count(),
+            SplitPiece::Separator(_) | SplitPiece::UnwritableEnd(_) => 0,
+        })
         .sum();
 
     let mut consumed_chars = 0usize;
@@ -353,10 +737,22 @@ fn split_chunk_word(word: AsrWord, lang: &str) -> Vec<AsrWord> {
 
     parts
         .into_iter()
-        .map(|(text, is_separator)| {
-            if is_separator {
-                return AsrWord::new(text, None, None);
-            }
+        .map(|part| {
+            let text = match part {
+                SplitPiece::Word(text) => text,
+                SplitPiece::Separator(text) => {
+                    return TimedSplitPiece::Boundary(AsrWord {
+                        ancestry: word.ancestry.clone(),
+                        ..AsrWord::new(text, None, None)
+                    });
+                }
+                SplitPiece::UnwritableEnd(mark) => {
+                    return TimedSplitPiece::Boundary(AsrWord {
+                        ancestry: word.ancestry.clone(),
+                        ..AsrWord::new(mark.text(), None, None)
+                    });
+                }
+            };
 
             let timings = total_span.map(|(start, span)| {
                 let part_chars = text.chars().count();
@@ -367,35 +763,24 @@ fn split_chunk_word(word: AsrWord, lang: &str) -> Vec<AsrWord> {
             });
 
             let (start_ms, end_ms) = timings.unwrap_or((None, None));
-            AsrWord::new(text, start_ms, end_ms)
+            TimedSplitPiece::Lexical(AsrWord {
+                ancestry: word.ancestry.clone(),
+                ..AsrWord::new(text, start_ms, end_ms)
+            })
         })
         .collect()
 }
 
-/// The unwritable ending mark `rest` starts with, and how many bytes it
-/// spans: `(.)`, or the whole of a run of two or more periods.
-fn leading_unwritable_mark(rest: &str) -> Option<(UnwritableEndMark, usize)> {
-    let pause = UnwritableEndMark::Pause.text();
-    if rest.starts_with(pause) {
-        return Some((UnwritableEndMark::Pause, pause.len()));
+fn expand_language_part(text: String, lang: &str, parts: &mut Vec<SplitPiece>) {
+    // Cantonese character tokenization only splits text admitted as CJK.
+    if lang == "yue" && should_split_cantonese_chars(&text) {
+        let tokens = super::cantonese::cantonese_char_tokens(&text);
+        if tokens.len() > 1 {
+            parts.extend(tokens.into_iter().map(SplitPiece::Word));
+            return;
+        }
     }
-    let run = rest.len() - rest.trim_start_matches('.').len();
-    (run >= 2).then_some((UnwritableEndMark::Ellipsis, run))
-}
-
-fn expand_language_part(text: String, lang: &str) -> Vec<(String, bool)> {
-    // CANTONESE-SPECIFIC BOUNDARY: Cantonese character tokenization.
-    // This stage splits pure CJK text for Cantonese (yue) only.
-    // Non-Cantonese languages and mixed text pass through unchanged.
-    if lang != "yue" || !should_split_cantonese_chars(&text) {
-        return vec![(text, false)];
-    }
-
-    let tokens = super::cantonese::cantonese_char_tokens(&text);
-    if tokens.len() <= 1 {
-        return vec![(text, false)];
-    }
-    tokens.into_iter().map(|token| (token, false)).collect()
+    parts.push(SplitPiece::Word(text));
 }
 
 fn should_split_cantonese_chars(text: &str) -> bool {
@@ -509,11 +894,17 @@ fn split_percent_suffix_words(words: Vec<AsrWord>, language: AsrTextLanguage<'_>
                 _ => (word.start_ms, word.end_ms, None, None),
             };
 
-        let digit_word = AsrWord::new(digit_prefix, digit_start, digit_end);
+        let digit_word = AsrWord {
+            ancestry: word.ancestry.clone(),
+            ..AsrWord::new(digit_prefix, digit_start, digit_end)
+        };
         result.push(digit_word);
 
         if let Some(percent_word) = percent_word {
-            result.push(AsrWord::new(percent_word, percent_start, percent_end));
+            result.push(AsrWord {
+                ancestry: word.ancestry,
+                ..AsrWord::new(percent_word, percent_start, percent_end)
+            });
         }
         // If no mapped percent word: we've already dropped the `%` by
         // constructing digit_word without the suffix. The main-tier

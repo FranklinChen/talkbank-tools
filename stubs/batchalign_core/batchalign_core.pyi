@@ -45,6 +45,7 @@ __all__ = [
     "execute_speaker_embedding_request_v2",
     "execute_speaker_request_v2",
     "execute_translate_request_v2",
+    "execute_ud_pieces_request_v2",
     "execute_utseg_request_v2",
     "execute_word_segmentation_request_v2",
     "funaudio_segments_to_asr",
@@ -224,6 +225,10 @@ def execute_coref_request_v2(
 def execute_word_segmentation_request_v2(
     request: object,
     runner: Callable[[str, str], object],
+) -> str: ...
+def execute_ud_pieces_request_v2(
+    request: object,
+    runner: Callable[[str, str, str], object],
 ) -> str: ...
 
 @final

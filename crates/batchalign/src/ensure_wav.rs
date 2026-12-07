@@ -408,6 +408,55 @@ pub async fn ensure_wav(
     Ok(prepare_media(source_path, cache_dir).await?.into_path())
 }
 
+/// The observed source container calls for the production WAV conversion.
+pub(crate) struct ReplayConversion(ConversionSource);
+
+pub(crate) async fn plan_replay_conversion(
+    source: &Path,
+) -> Result<Option<ReplayConversion>, EnsureWavError> {
+    match MediaPreparation::inspect(source.to_owned()).await? {
+        MediaPreparation::Native(_) => Ok(None),
+        MediaPreparation::Convert(source) => Ok(Some(ReplayConversion(source))),
+    }
+}
+
+/// A regenerated WAV and its exact encoded bytes, owned until replay has
+/// bound both producer inputs.
+pub(crate) struct ReplayWav {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+    digest: blake3::Hash,
+}
+
+impl ReplayWav {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn digest(&self) -> &blake3::Hash {
+        &self.digest
+    }
+}
+
+impl ReplayConversion {
+    pub(crate) async fn regenerate(self) -> Result<ReplayWav, EnsureWavError> {
+        let ConversionSource(source) = self.0;
+        crate::blocking::spawn_in_span(move || {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("inference.wav");
+            Transcode::produce_observed_wav(source, &path)?;
+            let digest = hash_file(&path)?;
+            Ok(ReplayWav {
+                _directory: directory,
+                path,
+                digest,
+            })
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+}
+
 /// Prepare the path used by FA and settle its duration attempt exactly once.
 pub(crate) async fn prepare_measured_audio(source: &Path) -> Result<MeasuredAudio, EnsureWavError> {
     Ok(prepare_media(source, None).await?.measure().await)

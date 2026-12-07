@@ -453,15 +453,6 @@ pub struct EnabledUtsegEvidenceSink {
     dir: PathBuf,
 }
 
-/// Observable outcome of a write request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UtsegEvidenceWriteOutcome {
-    /// Evidence collection was not requested.
-    Disabled,
-    /// Complete evidence was durably written to this path.
-    Written(PathBuf),
-}
-
 /// Failures that prevent an enabled evidence request from being durable.
 #[derive(Debug, thiserror::Error)]
 pub enum UtsegEvidenceWriteError {
@@ -494,26 +485,15 @@ impl UtsegEvidenceSink {
             None => Self::Disabled,
         }
     }
+}
 
-    /// Durably publish a trace when evidence collection is enabled.
+impl EnabledUtsegEvidenceSink {
+    /// Durably publish a trace and return its written path.
     pub(crate) fn write(
         &self,
         filename: &str,
         trace: &UtsegEvidenceTrace,
-    ) -> Result<UtsegEvidenceWriteOutcome, UtsegEvidenceWriteError> {
-        match self {
-            Self::Disabled => Ok(UtsegEvidenceWriteOutcome::Disabled),
-            Self::Enabled(enabled) => enabled.write(filename, trace),
-        }
-    }
-}
-
-impl EnabledUtsegEvidenceSink {
-    fn write(
-        &self,
-        filename: &str,
-        trace: &UtsegEvidenceTrace,
-    ) -> Result<UtsegEvidenceWriteOutcome, UtsegEvidenceWriteError> {
+    ) -> Result<PathBuf, UtsegEvidenceWriteError> {
         std::fs::create_dir_all(&self.dir).map_err(|source| {
             UtsegEvidenceWriteError::CreateDirectory {
                 path: self.dir.clone(),
@@ -557,7 +537,7 @@ impl EnabledUtsegEvidenceSink {
                 path: path.clone(),
                 source,
             })?;
-        Ok(UtsegEvidenceWriteOutcome::Written(path))
+        Ok(path)
     }
 }
 
@@ -679,7 +659,9 @@ mod tests {
     #[test]
     fn enabled_sink_writes_a_versioned_artifact_atomically() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let sink = UtsegEvidenceSink::new(Some(dir.path()));
+        let sink = EnabledUtsegEvidenceSink {
+            dir: dir.path().to_owned(),
+        };
         let trace = UtsegEvidenceTrace::from_predictions(
             UtsegEvidencePhase::PreChat,
             "eng",
@@ -689,12 +671,9 @@ mod tests {
         .expect("trace");
         let expected = serde_json::to_value(&trace).expect("serialize expected trace");
 
-        let outcome = sink
+        let path = sink
             .write("sample.wav", &trace)
             .expect("enabled evidence request should be durable");
-        let UtsegEvidenceWriteOutcome::Written(path) = outcome else {
-            panic!("enabled sink should write");
-        };
         assert_eq!(path, dir.path().join("sample_pre_chat_utseg_evidence.json"));
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).expect("read persisted trace"))

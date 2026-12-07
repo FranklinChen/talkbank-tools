@@ -47,13 +47,13 @@ authentication, so expose it only on a network where every machine that can
 reach it is trusted.
 
 A server reads and writes files on its own disk by path (paths mode) for its
-own account anywhere that account can: the account's CLI and desktop app send
-a private key the server publishes in its state folder, so running commands as
-the account that runs the server needs no configuration. For anyone else,
+own account anywhere that account can: the account's CLI and desktop app
+prove each live request using the server's private handshake. For anyone else,
 paths mode works only in the folders the configuration lists under
 `paths_mode_roots`, and none by default; such a command is refused with a
 message naming this setting. The server always accepts transcripts sent as
-text from other machines.
+text from other machines. Configure these folders for any paths-mode job that
+must [resume after a server restart](server-mode.md#paths-mode-folders).
 
 Create `~/.batchalign3/server.yaml`:
 
@@ -62,9 +62,9 @@ port: 8001
 host: "0.0.0.0"   # serve other machines on a trusted network (see above)
 max_concurrent_jobs: 4
 
-# Folders the server may read and write in place (paths mode) for accounts
-# other than its own. Absolute; each must exist when the server starts.
-# Leave out unless another account on this machine uses this server.
+# Filesystem roots for automatic recovery and paths-mode requests without a
+# same-user proof. Include every input, output and comparison directory.
+# Each root must be absolute and exist when the server starts.
 paths_mode_roots:
   - /data/corpora
   - /data/results

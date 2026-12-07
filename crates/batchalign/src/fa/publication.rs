@@ -1,19 +1,18 @@
 //! The final CHAT document and its run evidence have one publication owner.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use batchalign_transform::AdmittedSourceChat;
 
 use super::completion::{DurableFaTimingCensus, FaCompletion, FinalFaOutput};
-use super::input::{ActiveInputSnapshots, RetainedUtrPass};
+use super::input::ActiveInputSnapshots;
 use crate::api::{LanguageCode3, ReleasedCommand};
 use crate::chat_ops::fa::KeptWordCuts;
 use crate::error::ServerError;
 use crate::pipeline::post_validate::{
     AppliedAlignOutput, Exclusion, PostValidated, Shortfall, StampedAlignOutput,
 };
-use crate::provenance::{AlignTiming, align_provenance};
+use crate::provenance::{AlignTiming, UtrContribution, align_provenance};
 use crate::types::results::{FaExecutionEvidence, FaRunEvidence};
 use crate::types::traces::FaTimelineTrace;
 
@@ -68,7 +67,7 @@ impl AdmittedFaResult {
                 let timing = match &evidence.execution {
                     FaExecutionEvidence::TranscriptOnly => AlignTiming::RefreshedFromWor,
                     FaExecutionEvidence::WithRecording(recording) => {
-                        let recovery = recording.recovery.contribution();
+                        let recovery = &recording.recovery;
                         shortfalls.extend(recovery.shortfalls());
                         AlignTiming::WithRecording {
                             engine: &recording.cache_namespace,
@@ -115,20 +114,8 @@ impl AdmittedFaResult {
 
     #[cfg(test)]
     pub(crate) fn into_document_and_timeline(self) -> (AlignedOutput, FaTimelineTrace) {
-        let (output, timeline, _) = self.into_document_timeline_and_recovery();
-        (output, timeline)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn into_document_timeline_and_recovery(
-        self,
-    ) -> (AlignedOutput, FaTimelineTrace, Vec<Arc<RetainedUtrPass>>) {
-        let FinalFaOutput {
-            output,
-            mut evidence,
-        } = self.into_unstamped();
-        let recovery = evidence.take_recovery();
-        (output, evidence.into_timeline_trace(), recovery)
+        let FinalFaOutput { output, evidence } = self.into_unstamped();
+        (output, evidence.into_timeline_trace())
     }
 }
 
@@ -195,12 +182,12 @@ impl StampedFaResult {
             output,
             mut evidence,
         } = self.0;
-        let recovery = evidence.take_recovery();
         let kept_word_cuts = std::mem::take(&mut evidence.kept_word_cuts);
         let boundary_origins = std::mem::take(&mut evidence.boundary_origins);
+        let (timeline, recovery) = evidence.into_timeline_and_recovery();
         RetainedFaOutput {
             output,
-            timeline: evidence.into_timeline_trace(),
+            timeline,
             recovery,
             kept_word_cuts,
             boundary_origins,
@@ -213,13 +200,13 @@ impl StampedFaResult {
 pub(crate) struct RetainedFaOutput {
     output: AlignedOutput<FinalFaDocument>,
     timeline: FaTimelineTrace,
-    recovery: Vec<Arc<RetainedUtrPass>>,
+    recovery: UtrContribution,
     kept_word_cuts: KeptWordCuts,
     boundary_origins: crate::chat_ops::fa::WrittenBoundaryOrigins,
 }
 
 impl RetainedFaOutput {
-    pub(crate) fn recovery(&self) -> &[Arc<RetainedUtrPass>] {
+    pub(crate) fn recovery(&self) -> &UtrContribution {
         &self.recovery
     }
 
@@ -227,11 +214,10 @@ impl RetainedFaOutput {
         self.output.document.as_str()
     }
 
-    pub(crate) fn into_parts(self) -> (AlignedOutput, FaTimelineTrace, Vec<Arc<RetainedUtrPass>>) {
+    pub(crate) fn into_parts(self) -> (AlignedOutput, FaTimelineTrace) {
         (
             self.output.map_document(FinalFaDocument::into_writable),
             self.timeline,
-            self.recovery,
         )
     }
 

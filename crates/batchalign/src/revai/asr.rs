@@ -395,6 +395,7 @@ fn transcript_to_asr_response(
         seam_ambiguities: Vec::new(),
         tokens,
         lang: lang.clone(),
+        whisper_onsets: Vec::new(),
         source_monologues: Some(transcript_to_asr_output(admitted).monologues),
         model: Some(crate::model_manifest::rev_loaded_identity()),
     }

@@ -36,6 +36,9 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct ClientPath(String);
 
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(ClientPath: AsRef<Path>);
+
 impl ClientPath {
     /// Create a new client path.
     pub fn new(s: impl Into<String>) -> Self {
@@ -155,6 +158,9 @@ impl From<&str> for ClientPath {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ServerPath(PathBuf);
+
+#[cfg(test)]
+static_assertions::assert_impl_all!(ServerPath: AsRef<Path>);
 
 impl ServerPath {
     /// Create from an absolute path on the server.
@@ -789,28 +795,12 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    #[test]
-    fn client_path_does_not_impl_as_ref_path() {
-        // This is a compile-time guarantee, ClientPath deliberately
-        // does NOT implement AsRef<Path>.  If this test compiles,
-        // the guarantee holds.  (We verify by using ServerPath's
-        // AsRef<Path> and NOT having a corresponding ClientPath call.)
-        let server = ServerPath::new("/tmp/test");
-        let _: &Path = server.as_ref(); // OK, ServerPath impls AsRef<Path>
-        // ClientPath does NOT have this, uncomment to verify compile error:
-        // let client = ClientPath::new("/tmp/test");
-        // let _: &Path = client.as_ref(); // Would not compile
-    }
-
-    #[test]
-    fn server_path_as_path() {
-        let sp = ServerPath::new("/Volumes/Other/slabank");
-        assert_eq!(sp.as_path(), Path::new("/Volumes/Other/slabank"));
-    }
-
-    /// SURVIVES: boundary. Client paths arrive over the wire and name files
-    /// on the server's disk; admission is the only route to using one, so
-    /// every refusal it makes is asserted here.
+    /// Guards: Configured roots admit contained paths and refuse relative inputs,
+    /// dot components and resolved paths outside those roots.
+    /// Kind: contract
+    /// Not a type: Containment and link resolution depend on filesystem contents.
+    /// State: A private temporary tree supplies existing, absent and aliased paths.
+    /// Concurrency: The fixture owns its roots and every path it creates.
     #[test]
     fn a_client_path_is_admitted_only_inside_an_allowed_root()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1120,14 +1110,6 @@ mod tests {
         let base = ClientPath::new("/some/path");
         let joined = base.join(Path::new(""));
         assert_eq!(joined.as_str(), "/some/path");
-    }
-
-    #[test]
-    fn client_path_join_result_is_client_path_not_server_path() {
-        // ClientPath::join returns ClientPath, not ServerPath, the type annotation
-        // below enforces that the compiler rejects any implicit widening.
-        let base = ClientPath::new("/Volumes/data-drive/talkbank-data");
-        let _joined: ClientPath = base.join(Path::new("aphasia-data/English"));
     }
 
     // -----------------------------------------------------------------------

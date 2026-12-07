@@ -67,6 +67,12 @@ rewrite leaves that utterance as it was rather than writing incomplete
 morphology. See
 [the retokenization contract](../../reference/morphotag-retokenization.md#scoped-annotations-and-complete-expansion).
 
+Japanese `--retokenize` [can divide beside independently tagged particles](../../reference/japanese-morphosyntax.md#particle-division-under---retokenize).
+An unsafe cut keeps the affected word whole, and morphology still runs.
+Check the job diagnostics or `%xbatchalign` for the reason. Use a full run
+for Japanese division. Combining `--retokenize` with `--before` refuses a
+file that requires this pass.
+
 When the model's analysis of one utterance cannot be used (no analysis came
 back, the worker could not analyse it, it does not map to `%mor`, it does not
 match the utterance's words, or its tokens cannot be placed on them), that
@@ -98,7 +104,9 @@ flowchart TD
     ca -->|Yes: all tiers valid| decline[Strip legacy decision tiers\nPreserve ordinary comments and morphology]
     decline --> done
     ca -->|No: MOR/GRA replaced| before_check{--before path?}
-    before_check -->|Yes| incremental[Admit before-file completely\nDiff and copy valid unchanged morphology]
+    before_check -->|Yes| combination{"Requires Japanese particle division?"}
+    combination -->|Yes| refused["File refused with flag guidance"]
+    combination -->|No| incremental["Admit prior file, diff, reuse valid tiers"]
     before_check -->|No| collect
     incremental --> collect[collect_payloads\nOnly material requiring analysis]
 
@@ -113,8 +121,12 @@ flowchart TD
     lang_check -->|Yes| skip_non_primary[MultilingualPolicy::SkipNonPrimary\nSkip utterances in non-primary language]
     lang_check -->|No: --multilang| process_all[MultilingualPolicy::ProcessAll\nProcess all utterances regardless of language]
 
-    skip_non_primary --> worker
-    process_all --> worker
+    skip_non_primary --> division
+    process_all --> division
+    division{"Japanese particle division selected?"}
+    division -->|Yes| prepared["Divide and refresh rewritten payloads"]
+    division -->|No| worker
+    prepared --> worker
 
     worker[execute_v2(task='morphosyntax')\nprepared_text batch → Stanza NLP pipeline\nper-language semaphore-bounded dispatch]
     worker --> inject_results[inject_results → insert %mor/%gra tiers]

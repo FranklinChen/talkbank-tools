@@ -49,6 +49,11 @@
       "const": "speaker_embedding"
     },
     {
+      "description": "Universal Dependencies pieces of transcriber words, hosted by the\nmorphosyntax worker.",
+      "type": "string",
+      "const": "ud_pieces"
+    },
+    {
       "description": "`OpenSMILE` feature extraction.",
       "type": "string",
       "const": "opensmile"

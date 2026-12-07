@@ -39,8 +39,8 @@ Rust: validate response → align with AST → inject results → serialize CHAT
 
 Two injection paths diverge based on `TokenizationMode`:
 
-- **Preserve** (default): the mapper (`map_tokens`, one item per token) merges MWT Range tokens into clitic MOR items (1 MOR per CHAT word). `inject_morphosyntax()` adds %mor/%gra tiers without modifying the main tier.
-- **StanzaRetokenize** (`--retokenize`): the mapper (one item per word) produces per-component MOR items, and the tokens are the walked words. `retokenize_utterance()` rewrites the main tier with Stanza's expanded tokens and injects per-component %mor/%gra.
+- **Preserve** (default): `map_preserved()` merges MWT ranges into clitic MOR items, one item per CHAT word. `inject_morphosyntax()` adds %mor/%gra tiers without modifying the main tier.
+- **StanzaRetokenize** (`--retokenize`): `map_retokenized()` carries per-component MOR items and their token ranges into the main-tier rewrite.
 
 Both paths map one walk of the sentence (`UdTokens::walk`) and share GRA
 generation via `build_gra_and_validate()`. Special forms and code-switched
@@ -50,20 +50,15 @@ text mapping that rebuilds the main tier; a word's relation is found at its
 item's own chunk.
 
 Steps:
-1. **Range rows and the terminator are not tokens**: the one walk of the rewritten sentence (`UdTokens::walk`, after step 2) skips them; in retokenize mode the tokens are the walked words.
-2. **Grammatical-invariant rewrites** (`apply_grammatical_invariants` at
-   `talkbank-transform/morphosyntax/invariants.rs:14`,
-   `talkbank-transform/morphosyntax/invariants/` for the per-rule modules):
-   operate on the typed `UdSentence` BEFORE `map_ud_sentence` runs. English
-   primary only today, dispatched via `lang2(&ctx.lang)` in
-   `talkbank-transform/morphosyntax/sentence_mapping.rs`. The only rule
-   shipped so far is `finite_verb_main_clause::rescue_english_copula_progressive`
-   (at `invariants/finite_verb_main_clause.rs:9`), detects `<noun>'s <-ing>`
-   patterns that Stanza mis-parses as possessive-gerund and rewrites them
-   into a coherent copula-progressive tree (PART → AUX `be`, root NOUN →
-   VERB VerbForm=Part, governor deprel → nsubj). See
-   [Stanza Limitations, Defect 1](../reference/stanza-limitations.md) for
-   the defect description and re-evaluation procedure.
+1. **English grammatical rewrites:** `EnglishGrammar::rewrite` consumes the
+   model sentence, expands contractions, resolves lexical readings, and
+   repairs the copula and progressive analysis when admitted. An eligible
+   communicator can request the utterance's isolation projection, and all
+   candidates share that projection.
+2. **Checked token walk:** `UdTokens::walk()` admits single words and complete
+   MWT groups. It skips the terminator and keeps the range parent as the
+   group's original spelling. English retokenization carries the original
+   surface spellings separately from the grammatically rewritten analysis.
 3. **UD → CHAT mapping:** Convert Universal Dependencies POS/features to TalkBank %mor format (category mappings, stem extraction, feature translation).
 4. **MWT handling:** In Preserve mode, multi-word tokens produce one clitic MOR (`pron|it~aux|be`). In Retokenize mode, each component gets its own MOR.
 5. **%gra construction:** Build dependency graph with chunk-based indexing (GRA indices are %mor chunk positions, not surface word positions).

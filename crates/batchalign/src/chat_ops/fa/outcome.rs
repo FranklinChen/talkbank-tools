@@ -65,7 +65,7 @@
 //!   protocol bug.
 //! - `IndexedCountMismatch`: worker returned the wrong number of
 //!   per-word timings. The FA equivalent of morphotag's
-//!   [`MisalignmentBug`](batchalign_transform::morphosyntax::MorOutcomeKind::MisalignmentBug).
+//!   [`DeclineCause::Misaligned`](batchalign_transform::morphosyntax::DeclineCause::Misaligned).
 //!
 //! Call sites that were string-matching on the error substring
 //! `"length mismatch"` now match on the variant directly, see

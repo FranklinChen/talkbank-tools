@@ -105,16 +105,14 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate"] }
 strsim = "0.11.1"
 batchalign-transform = { path = "crates/batchalign-transform" }
 
-# CHAT core crates consume immutable upstream source revisions via Git.
-# Release/distribution pins must be fetchable from the public origin.
-# Keep every CHAT crate on the same revision; never commit path overrides.
+# CHAT core crates use one published Chatter tag and one locked commit.
 # talkbank-transform is the GENERIC transform;
 # batchalign-transform (above) holds the ML accretion.
-talkbank-transform = { git = "https://github.com/TalkBank/chatter", rev = "844e88f39619dedc8f3d9a77c7479342bb35ac42", default-features = false }
+talkbank-transform = { git = "https://github.com/TalkBank/chatter", tag = "v0.39.0", default-features = false }
 # Stage 1 dedup: talkbank-tools no longer carries its own copies of these.
-talkbank-model = { git = "https://github.com/TalkBank/chatter", rev = "844e88f39619dedc8f3d9a77c7479342bb35ac42" }
-talkbank-parser = { git = "https://github.com/TalkBank/chatter", rev = "844e88f39619dedc8f3d9a77c7479342bb35ac42" }
-talkbank-parser-tests = { git = "https://github.com/TalkBank/chatter", rev = "844e88f39619dedc8f3d9a77c7479342bb35ac42" }
+talkbank-model = { git = "https://github.com/TalkBank/chatter", tag = "v0.39.0" }
+talkbank-parser = { git = "https://github.com/TalkBank/chatter", tag = "v0.39.0" }
+talkbank-parser-tests = { git = "https://github.com/TalkBank/chatter", tag = "v0.39.0" }
 
 tempfile = "3.27"
 thiserror = "^2.0.21"

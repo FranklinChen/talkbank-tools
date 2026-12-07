@@ -775,6 +775,11 @@ These tasks now share one batched text-V2 pattern:
 | translate | `translated` (`raw_translation` plus `engine`), `blank_input` (no identity), `provider_status` (`status`, optional `retry_after_s`, `error`: the provider answered a status; the control plane decides whether to wait it out), `no_response` (`error`: a transport failure before any reply), `failed` (`error`, final) |
 | coref | `resolved` (`annotations` plus `engine`), `no_sentences` (no identity), `failed` (`error`) |
 
+For morphosyntax, the prepared request keeps the exact input batch through
+transport and reply admission. The attachment serializer borrows the
+items and MWT lexicon. The pool and `doctor` use the same admission, with
+positional items on the existing wire. See [request ownership](../architecture/morphotag-invariants.md#request-ownership-through-reply-admission).
+
 `model` (`MorphosyntaxModelIdentityV2`) names the Stanza version, the language
 and the pipeline variant that ran: `standard`, `mandarin_retokenize`, or
 `cantonese_pycantonese_pos`. `engine` and `stanza_version` are
@@ -806,6 +811,41 @@ PyO3 executor (`worker_text_exec.rs::run_word_segmentation`) requires no host.
   they were computed from, and `PlannedSegmentation::new` returns
   `NothingToSegment` rather than a plan when there is no run, so an empty
   request is never sent
+
+### `ud_pieces`: dividing transcriber words before analysis
+
+Added 2026-12-04, for `morphotag --retokenize` on a language with a dividing
+model (`UdPiecesModelV2::for_language`; `stanza_japanese_combined` for `jpn`
+today). It returns, for each utterance, the Universal Dependencies words of
+its transcriber words; Rust decides where to cut and cuts the words itself.
+
+- the request (`UdPiecesRequestV2`) names its `model` and carries the
+  utterances inline (`InlineJsonRef`, `{"items": [{"words": [...]}, ...]}`)
+  with their `item_count`, one request per model
+- the worker joins each utterance's words without spaces, separates
+  utterances by a blank line (`tokenize_no_ssplit` keeps each one
+  sentence), and runs Stanza `tokenize,pos` with a `tokenize_postprocessor`
+  (`ForcedWordCuts` in `batchalign/inference/ud_pieces.py`) that cuts at
+  every transcriber word boundary, so no piece can span two words. It
+  reports `stanza_processing` progress per chunk of 64 utterances
+- the result (`ud_pieces_result`, `UdPiecesResultV2`) is the tokenizer's
+  identity (`stanza@<version>:<package>`) and one flat list of pieces
+  (`text`, `upos`, optional observed `xpos`) per utterance, in order. The PyO3 executor
+  (`worker_text_exec.rs::run_ud_pieces`) admits the wire shape and refuses a
+  count mismatch. The UPOS stays a string on the wire and is admitted into
+  `UniversalPos` in Rust, where an unknown tag withholds that utterance's
+  division. Rust uses XPOS to distinguish bound affixes and independent
+  particles within Japanese PART. An unclassified PART can keep its word
+  whole with a finding.
+- that each word's pieces re-spell it is checked once, by `UdPieces` in
+  `batchalign-transform/src/retokenize/particles.rs`; the worker never sees
+  CHAT
+
+**Worker-pool routing reuses `InferTask::Morphosyntax`,** as
+`speaker_embedding` reuses the speaker host: the division and the analysis
+run in the same worker process, which holds the `tokenize,pos` pipeline
+beside the analysis pipeline under its own cache key (`jpn:udpieces`),
+loaded only when a division is first asked for.
 
 ### `speaker_embedding`: many spans of ONE prepared decode
 

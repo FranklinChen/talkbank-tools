@@ -682,7 +682,6 @@ impl From<batchalign_transform::decisions::DecisionRecord> for FaDecisionTrace {
             )
             | DecisionStrategy::Utr(_)
             | DecisionStrategy::Monotonicity(_)
-            | DecisionStrategy::Morphosyntax(_)
             | DecisionStrategy::Coref(_)
             | DecisionStrategy::Utseg(_) => (None, None, None),
         };

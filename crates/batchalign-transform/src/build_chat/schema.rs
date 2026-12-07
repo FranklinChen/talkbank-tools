@@ -178,18 +178,17 @@ pub struct UtteranceDesc {
     /// is written as a `[- lang]` precode, and the primary needs none.
     pub lang: Option<LanguageCode>,
     /// Recognizer tokens the utterance lost to CHAT legality, each written as
-    /// a `%com` tier on its line, or as an `@Comment` in the utterance's
-    /// place when it kept no word to write a line from.
+    /// part of one generated `%com` on its line, or as an `@Comment` in
+    /// the utterance's place when it kept no word to write a line from.
     pub dropped_tokens: Vec<asr_postprocess::DroppedAsrToken>,
     /// Repetitions at a Whisper window seam whose kept copy is in this
-    /// utterance, each written as a `%com` tier on its line.
+    /// utterance, rendered together in its optional generated `%com`.
     pub seam_ambiguities: Vec<asr_postprocess::SeamAmbiguity>,
 }
 
 impl UtteranceDesc {
     /// Every comment this utterance carries, in writing order: lost tokens,
-    /// then seams. The same list [`asr_postprocess::Utterance::comment_texts`]
-    /// gives, built from the same records.
+    /// then seams.
     pub fn comment_texts(&self) -> Vec<String> {
         self.dropped_tokens
             .iter()

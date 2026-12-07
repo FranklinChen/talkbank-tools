@@ -1,7 +1,13 @@
 //! Local recovery shares the global proposal's checked timing producer.
 
+use super::tests::{expected_interval, make_asr_tokens};
 use super::*;
 
+/// Guards: Local recovery takes the hull of matched provider tokens, refuses nonpositive timing, and preserves the full interval of a multiword segment.
+/// Kind: policy
+/// Not a type: Actual token timings can nest, coincide or surround words that are not part of the match.
+/// State: Three lexical words, authored provider spans and one local search window.
+/// Concurrency: Every case uses only its local observations.
 #[test]
 fn local_overlap_hull_uses_the_same_matched_interval_admission() {
     let words = vec!["hello".to_owned(), "world".to_owned(), "again".to_owned()];
@@ -47,5 +53,17 @@ fn local_overlap_hull_uses_the_same_matched_interval_admission() {
             ("again", 400, 500)
         ]),
         Some((100, 500))
+    );
+    let coarse = make_asr_tokens(&[("outside", 0, 50), ("hello world", 100, 900)]);
+    let word = super::super::token_text::UtrChatUnits::spaced(&["world".to_owned()]);
+    assert_eq!(
+        recover_overlap_timing(
+            &word,
+            &super::super::PreparedUtrTokens::spaced(&coarse),
+            400,
+            600,
+            MatchMode::Exact,
+        ),
+        Some(expected_interval(100, 900))
     );
 }

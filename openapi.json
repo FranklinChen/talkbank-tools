@@ -2508,6 +2508,36 @@
             "type": "object"
           },
           {
+            "description": "Particle division kept some words whole or withheld an utterance's\nentire division. The preserved text still goes to morphology analysis.",
+            "properties": {
+              "findings": {
+                "description": "Number of reasons, counting individual words and utterance refusals.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "first_findings": {
+                "description": "The first reasons, in transcript order, at most\n[`FileOutputDiagnostics::FIRST_FINDINGS`].",
+                "items": {
+                  "$ref": "#/components/schemas/ParticleDivisionFinding"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "particle_division_incomplete"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "findings",
+              "first_findings",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
             "description": "`--retokenize` rewrote the words of some utterances that had a `%wor`\ntier, and the `%wor` of each was removed: its timings belonged to the\nold words, and timings for the new ones are unknown until align\nregenerates them. Each keeps its utterance bullet and its new `%mor`.",
             "properties": {
               "first_utterances": {
@@ -2839,6 +2869,40 @@
             "type": "object"
           }
         ]
+      },
+      "ParticleDivisionFinding": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/StoredUtteranceLocation",
+            "description": "Where the affected utterance is."
+          },
+          {
+            "properties": {
+              "detail": {
+                "description": "Bounded producer explanation, including the original word when known.",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/ParticleDivisionScope",
+                "description": "Whether the refusal concerns one word or the entire utterance."
+              }
+            },
+            "required": [
+              "scope",
+              "detail"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A localized particle-division decision in the written transcript."
+      },
+      "ParticleDivisionScope": {
+        "description": "How much text a particle-division decision kept as written.",
+        "enum": [
+          "word",
+          "utterance"
+        ],
+        "type": "string"
       },
       "PrimaryMorphologyDeclineCause": {
         "description": "Why an utterance's primary morphology was declined.",

@@ -535,6 +535,13 @@ fn full_fallback_candidate_refusal_never_returns_partial_inspection() {
     );
 }
 
+/// Guards: The packed producer respects the declared ASCII-only comparison
+/// and refuses a reference whose fixed storage alone exceeds the allowance.
+/// Kind: contract
+/// Not a type: Actual Unicode spellings determine the correspondence, and
+/// the length of the concrete reference determines whether storage fits.
+/// State: Authored turns and references go through graph and row admission.
+/// Concurrency: Graphs, relation inputs and proof state are local to the test.
 #[test]
 fn ascii_policy_and_budget_admission_remain_explicit() {
     let a = vec!["A".to_owned(), "é".to_owned()];
@@ -593,7 +600,7 @@ fn ascii_policy_and_budget_admission_remain_explicit() {
         &Uninterrupted,
     ))
     .expect("the graph survey fits");
-    let memory = prepared.project(Representation::Full);
+    let memory = uninterrupted(prepared.project(Representation::Full, &Uninterrupted));
     assert!(matches!(
         memory,
         Err(LocalInterleavingRefusal::Budget(

@@ -1,11 +1,14 @@
 //! ASR response conversion and speaker-track admission.
 
 use batchalign_transform::asr_postprocess::{
-    AsrElement, AsrElementKind, AsrMonologue, AsrOutput, AsrRawText, SpeakerIndex,
+    AsrElement, AsrElementKind, AsrMonologue, AsrOutput, AsrPipelineSnapshot,
+    AsrPreparationRevision, AsrRawText, AsrTextLanguage, GroupedFlatAsr,
+    NormalizationChangedLength, PreparedRecognition, SeamAmbiguity, SeamTokenOutsideResponse,
+    SpeakerIndex, TrackedFlatAsr, prepare_recognition, prepare_recognition_from_monologues,
 };
 use tracing::warn;
 
-use super::types::AsrResponse;
+use super::types::{AsrResponse, AsrToken};
 
 /// Put the response's window-seam records on the utterances built from it.
 ///
@@ -24,62 +27,115 @@ pub fn place_response_seams(
     )
 }
 
-/// Convert flat ASR tokens (with speaker labels) into speaker-grouped monologues.
-///
-/// Groups consecutive tokens by speaker. Adjacent tokens with the same speaker
-/// are combined into a single monologue. Speaker changes create new monologues.
-pub fn convert_asr_response(response: &AsrResponse) -> AsrOutput {
-    if let Some(monologues) = &response.source_monologues {
-        return AsrOutput {
-            monologues: monologues.clone(),
-        };
-    }
+enum RecognitionSource<'a> {
+    Provider(&'a [AsrMonologue]),
+    Flat(FlatResponse<'a>),
+}
 
-    if response.tokens.is_empty() {
-        return AsrOutput {
-            monologues: Vec::new(),
-        };
-    }
+struct FlatResponse<'a> {
+    tokens: &'a [AsrToken],
+    seams: &'a [SeamAmbiguity],
+}
 
-    let mut monologues: Vec<AsrMonologue> = Vec::new();
-    let mut current_speaker: Option<SpeakerIndex> = None;
-    let mut current_elements: Vec<AsrElement> = Vec::new();
-
-    for token in &response.tokens {
-        let speaker_idx = admit_token_speaker(token.speaker.as_deref(), &token.text);
-
-        if current_speaker != Some(speaker_idx) {
-            // Flush previous monologue
-            if let Some(spk) = current_speaker
-                && !current_elements.is_empty()
-            {
-                monologues.push(AsrMonologue {
-                    speaker: spk,
-                    elements: std::mem::take(&mut current_elements),
-                });
-            }
-            current_speaker = Some(speaker_idx);
+impl<'a> RecognitionSource<'a> {
+    fn of(response: &'a AsrResponse) -> Self {
+        match response.source_monologues.as_deref() {
+            Some(monologues) => Self::Provider(monologues),
+            None => Self::Flat(FlatResponse {
+                tokens: &response.tokens,
+                seams: &response.seam_ambiguities,
+            }),
         }
+    }
+}
 
-        current_elements.push(AsrElement {
-            value: AsrRawText::new(token.text.clone()),
-            ts: token.start_s,
-            end_ts: token.end_s,
-            kind: AsrElementKind::Text,
-        });
+impl FlatResponse<'_> {
+    fn group(&self) -> GroupedFlatAsr {
+        GroupedFlatAsr::from_tokens(self.tokens.iter().map(|token| {
+            let speaker = admit_token_speaker(token.speaker.as_deref(), &token.text);
+            let element = AsrElement {
+                value: AsrRawText::new(token.text.clone()),
+                ts: token.start_s,
+                end_ts: token.end_s,
+                kind: AsrElementKind::Text,
+            };
+            (speaker, element)
+        }))
+    }
+}
+
+/// Convert a response to owned monologues for replay or a standalone transform.
+pub fn convert_asr_response(response: &AsrResponse) -> AsrOutput {
+    match RecognitionSource::of(response) {
+        RecognitionSource::Provider(monologues) => AsrOutput {
+            monologues: monologues.to_vec(),
+        },
+        RecognitionSource::Flat(flat) => flat.group().into_output(),
+    }
+}
+
+/// Which fresh-recognition preparation retains the observed window seams.
+pub(crate) enum SeamEvidencePolicy {
+    Omit,
+    Retain,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ResponsePreparationRefusal {
+    #[error(transparent)]
+    Seam(#[from] SeamTokenOutsideResponse),
+    #[error(transparent)]
+    Normalization(#[from] NormalizationChangedLength),
+}
+
+/// The prepared words and the admitted seam records from the same response.
+pub(crate) struct PreparedAsrResponse {
+    recognition: PreparedRecognition,
+    observations: Vec<SeamAmbiguity>,
+}
+
+impl PreparedAsrResponse {
+    pub(crate) fn prepare(
+        response: &AsrResponse,
+        language: AsrTextLanguage<'_>,
+        snapshot: Option<&mut AsrPipelineSnapshot>,
+        revision: AsrPreparationRevision,
+        seams: SeamEvidencePolicy,
+    ) -> Result<Self, ResponsePreparationRefusal> {
+        let (recognition, observations) = match (RecognitionSource::of(response), seams) {
+            (
+                RecognitionSource::Provider(monologues),
+                SeamEvidencePolicy::Omit | SeamEvidencePolicy::Retain,
+            ) => (
+                prepare_recognition_from_monologues(monologues, language, snapshot, revision)?,
+                Vec::new(),
+            ),
+            (RecognitionSource::Flat(flat), SeamEvidencePolicy::Retain)
+                if !flat.seams.is_empty() =>
+            {
+                (
+                    TrackedFlatAsr::admit(flat.group(), flat.seams)?
+                        .prepare(language, snapshot, revision)?,
+                    flat.seams.to_vec(),
+                )
+            }
+            (
+                RecognitionSource::Flat(flat),
+                SeamEvidencePolicy::Omit | SeamEvidencePolicy::Retain,
+            ) => (
+                prepare_recognition(&flat.group().into_output(), language, snapshot, revision)?,
+                Vec::new(),
+            ),
+        };
+        Ok(Self {
+            recognition,
+            observations,
+        })
     }
 
-    // Flush last monologue
-    if let Some(spk) = current_speaker
-        && !current_elements.is_empty()
-    {
-        monologues.push(AsrMonologue {
-            speaker: spk,
-            elements: current_elements,
-        });
+    pub(crate) fn into_parts(self) -> (PreparedRecognition, Vec<SeamAmbiguity>) {
+        (self.recognition, self.observations)
     }
-
-    AsrOutput { monologues }
 }
 
 /// The track one flat ASR token belongs to.

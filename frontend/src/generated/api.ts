@@ -1627,6 +1627,19 @@ export interface components {
             utterances: number;
         } | {
             /**
+             * Format: int64
+             * @description Number of reasons, counting individual words and utterance refusals.
+             */
+            findings: number;
+            /**
+             * @description The first reasons, in transcript order, at most
+             *     [`FileOutputDiagnostics::FIRST_FINDINGS`].
+             */
+            first_findings: components["schemas"]["ParticleDivisionFinding"][];
+            /** @enum {string} */
+            kind: "particle_division_incomplete";
+        } | {
+            /**
              * @description The first of them, in transcript order, at most
              *     [`FileOutputDiagnostics::FIRST_FINDINGS`], each with its position
              *     among the file's utterances.
@@ -1758,6 +1771,18 @@ export interface components {
             /** @enum {string} */
             state: "counted";
         };
+        /** @description A localized particle-division decision in the written transcript. */
+        ParticleDivisionFinding: components["schemas"]["StoredUtteranceLocation"] & {
+            /** @description Bounded producer explanation, including the original word when known. */
+            detail: string;
+            /** @description Whether the refusal concerns one word or the entire utterance. */
+            scope: components["schemas"]["ParticleDivisionScope"];
+        };
+        /**
+         * @description How much text a particle-division decision kept as written.
+         * @enum {string}
+         */
+        ParticleDivisionScope: "word" | "utterance";
         /**
          * @description Why an utterance's primary morphology was declined.
          * @enum {string}

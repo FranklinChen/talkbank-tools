@@ -337,10 +337,76 @@ the job as the `window_seam_ambiguous` shortfall (the file finishes
 diagnosed); until 2026-11-03 such a match refused the whole response. Shared observations
 anchor the remaining word order, including untimed words between anchors. This is a
 conservative observation rule, not proof that model timestamps are acoustically
-correct. The Whisper UTR producer revision (`utr-asr-open-begin-v5`, see the
-[UTR ASR cache](../reference/forced-alignment.md#utr-asr-cache)) excludes all
-earlier, already-merged cache evidence. The frozen direct Python compatibility
-helper explicitly selects the old observation mode; managed inference does not.
+correct. The Whisper UTR producer revision (`utr-asr-word-onsets-v6`, see the
+[UTR ASR cache](../reference/forced-alignment.md#utr-asr-cache)) separates
+responses that can carry first-piece onset evidence from earlier responses.
+The frozen direct Python compatibility helper explicitly selects the old
+observation mode.
+
+#### Stock Whisper word-onset evidence
+
+The worker joins each independently collated word to consecutive generated
+pieces. The join must cover both sequences in order and match the exact word
+surfaces. Repeated spellings keep their own piece addresses. A word whose
+first-piece entry falls outside the decoded samples has no onset evidence.
+Zero is a possible observed entry. An unbound sequence has no onset evidence.
+
+```mermaid
+flowchart LR
+    raw["Owned decode window and piece entry times"] --> join["Bind ordered pieces to collated words"]
+    join -->|"exact"| onset["Local first-piece onset and piece range"]
+    join -->|"unavailable"| absent["Words without onset evidence"]
+    onset --> seam["Carry onset of each surviving observation"]
+    seam --> response["Bind response token and decode limit"]
+    response --> utr["Rebase into the admitted UTR excerpt"]
+    utr --> review["Onset and search limit in debug evidence"]
+```
+
+Rust separately carries the legacy tokenizer interval through the existing
+seam reconciliation. Only observed onsets that survive that reconciliation
+reach `AsrResponse.whisper_onsets`. In UTR, `observed_word_onsets` joins the
+response token to a file-clock onset and a decode limit. A decode limit can
+constrain a search. A complete new word interval requires independent end
+evidence for the same occurrence. The onset evidence is currently available
+for inspection. Existing matching and retry policy continue to use their
+current inputs.
+
+For a fresh ambiguous match, `AsrResponse.seam_ambiguities` carries
+`observation_support`. Raw coordinates are zero-based window and span
+positions. The support names the dropped observation, the selected review
+anchor, and any other compatible retained observations. The reconciler
+keeps their addresses through interleaving, then binds each retained
+observation to its zero-based response token as nonblank tokens are emitted.
+Older captures can carry a seam observation without this support. The
+response token position belongs to the ASR response before lexical
+preparation. The flat response keeps its seam records with the exact token
+sequence. Grouping forms consecutive speaker runs in order and carries the
+original token count into seam admission. Provider monologues prepare
+directly from their supplied structure. A fresh flat transcription that
+collects a donor receipt marks
+the admitted response positions. Compound merging carries
+the marked contributors of each merged element. Lexical splits copy their
+source, and joins keep the marked contributors from both sides. After word
+segmentation and chunking, BA3 consumes the marks as it assigns prepared
+addresses. The final writer reuses its prepared-token ancestry traversal to
+locate each surviving main-tier word, including a word inside a retrace.
+The CHAT comment still guides utterance-level review.
+
+```mermaid
+flowchart LR
+    raw["Window and span addresses"] --> choice["Ambiguous reconciliation"]
+    choice --> kept["Selected and other compatible observations"]
+    choice --> dropped["Dropped observation address"]
+    kept --> emit["Fit timings and emit nonblank tokens"]
+    emit --> bind["Bind exact response token positions"]
+    dropped --> support["ASR seam observation support"]
+    bind --> support
+    support --> grouped["Group flat tokens in order and admit seam positions"]
+    grouped --> lexical["Carry marked sources through splits and joins"]
+    lexical --> prepared["Assign prepared addresses once"]
+    prepared --> writer["Project final main-tier word slots"]
+    writer --> receipt["Bind seam evidence to the exact CHAT render"]
+```
 
 **What crosses the boundary at all.** `py_to_json_value`
 (`crates/batchalign-pyo3/src/py_json_bridge.rs`) dispatches on EXACT Python

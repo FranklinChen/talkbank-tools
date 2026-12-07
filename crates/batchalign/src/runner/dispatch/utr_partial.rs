@@ -1,127 +1,372 @@
 //! A partial recognizer request owns its window until its response is converted.
 
 use super::*;
+use crate::runner::util::{FileStage, ProgressSender, ProgressUpdate};
 
 struct RecognizedWindows {
-    first: UtrTokenConversion,
-    remaining: Vec<UtrTokenConversion>,
+    first: ProjectedRecognitionWindow,
+    remaining: Vec<ProjectedRecognitionWindow>,
 }
 
 impl RecognizedWindows {
-    fn push(&mut self, conversion: UtrTokenConversion) {
-        self.remaining.push(conversion);
+    fn report_progress(&self, progress: Option<&ProgressSender>, total: i64) {
+        if let Some(tx) = progress {
+            let _ = tx.send(ProgressUpdate::new(
+                FileStage::RecoveringUtteranceTiming,
+                Some(1 + self.remaining.len() as i64),
+                Some(total),
+            ));
+        }
     }
 
-    fn into_iter(self) -> impl Iterator<Item = UtrTokenConversion> {
+    fn into_iter(self) -> impl Iterator<Item = ProjectedRecognitionWindow> {
         std::iter::once(self.first).chain(self.remaining)
     }
 }
 
-struct Attempt {
-    planned: Vec<UtrWindowBounds>,
-    remaining: std::vec::IntoIter<FaWindow>,
-    completed: Option<RecognizedWindows>,
-}
-
-pub(super) struct PendingWindow<'a> {
-    attempt: Attempt,
-    window: FaWindow,
-    context: UtrPassContext<'a>,
-    /// The worker-hosted backend the route was admitted with; windows are
-    /// cut from the prepared WAV and recognized by it alone.
-    backend: crate::transcribe::NonRevAsrBackend,
+/// One consuming attempt borrows its immutable nonempty schedule. Its
+/// completed responses and progress belong only to this execution.
+pub(super) struct PartialRecognitionAttempt<'run, 'input> {
+    first: FaWindow,
+    rest: &'run [FaWindow],
+    run: &'run RecognitionRun<'input>,
+    backend: NonRevAsrBackend,
 }
 
 pub(super) struct CompletedPartialRecognition<'a> {
-    windows: RecognizedWindows,
-    context: UtrPassContext<'a>,
+    windows: Box<RecognizedWindows>,
+    language: &'a LanguageCode3,
+    engine: &'a UtrEngine,
+    region_retry: Option<UtrRegionRetryEvidence>,
 }
 
 impl<'a> CompletedPartialRecognition<'a> {
     pub(super) fn into_parts(
         self,
     ) -> (
-        UtrTokenConversion,
-        Vec<UtrTokenConversion>,
-        UtrPassContext<'a>,
+        ProjectedRecognitionWindow,
+        Vec<ProjectedRecognitionWindow>,
+        &'a LanguageCode3,
+        &'a UtrEngine,
+        Option<UtrRegionRetryEvidence>,
     ) {
-        (self.windows.first, self.windows.remaining, self.context)
+        (
+            self.windows.first,
+            self.windows.remaining,
+            self.language,
+            self.engine,
+            self.region_retry,
+        )
     }
 }
 
-pub(super) enum WindowResult<'a> {
-    Recognized(Box<RecognizedWindow<'a>>),
+pub(super) enum PartialRecognitionOutcome<'a> {
+    Completed(CompletedPartialRecognition<'a>),
     Abandoned(UtrFullRoute),
 }
 
-pub(super) enum RecognizedWindow<'a> {
-    Next(PendingWindow<'a>),
-    Completed(CompletedPartialRecognition<'a>),
-}
-
-impl<'a> PendingWindow<'a> {
-    /// Start on the first window of a plan that has one: a plan with no
-    /// window never reaches here (it is
-    /// [`UntimedWindowPlan::WholeRecording`](super::UntimedWindowPlan)).
-    pub(super) fn start(
-        first: FaWindow,
-        rest: Vec<FaWindow>,
-        context: UtrPassContext<'a>,
-        backend: crate::transcribe::NonRevAsrBackend,
-    ) -> Self {
-        let planned = std::iter::once(first)
-            .chain(rest.iter().copied())
-            .map(UtrWindowBounds::from)
-            .collect();
+impl<'run, 'input> PartialRecognitionAttempt<'run, 'input> {
+    pub(super) fn new(plan: &'run WindowedUtrPlan, run: &'run RecognitionRun<'input>) -> Self {
+        let (backend, first, rest) = plan.requests();
         Self {
-            attempt: Attempt {
-                planned,
-                remaining: rest.into_iter(),
-                completed: None,
-            },
-            window: first,
-            context,
+            first,
+            rest,
+            run,
             backend,
         }
     }
 
-    pub(super) async fn run(self) -> Result<WindowResult<'a>, crate::error::ServerError> {
-        let context = self.context;
+    pub(super) async fn run(
+        self,
+        progress: Option<&ProgressSender>,
+    ) -> Result<PartialRecognitionOutcome<'input>, crate::error::ServerError> {
+        let total = 1 + self.rest.len() as i64;
+        info!(
+            self.run.input.filename,
+            windows = total,
+            "Partial UTR: running ASR on untimed windows only"
+        );
+        let mut recognized = match self
+            .request(self.first)
+            .recognize(|first| {
+                Box::new(RecognizedWindows {
+                    first,
+                    remaining: Vec::new(),
+                })
+            })
+            .await?
+        {
+            WindowOutcome::Recognized(windows) => windows,
+            WindowOutcome::Stopped(reason) => {
+                return Ok(self.abandon(reason, std::iter::empty()));
+            }
+        };
+        recognized.report_progress(progress, total);
+
+        for &window in self.rest {
+            match self
+                .request(window)
+                .recognize(|conversion| recognized.remaining.push(conversion))
+                .await?
+            {
+                WindowOutcome::Recognized(()) => recognized.report_progress(progress, total),
+                WindowOutcome::Stopped(reason) => {
+                    return Ok(self.abandon(reason, (*recognized).into_iter()));
+                }
+            }
+        }
+
+        Ok(PartialRecognitionOutcome::Completed(
+            CompletedPartialRecognition {
+                windows: recognized,
+                language: self.run.input.lang,
+                engine: self.run.input.recognizer.engine(),
+                region_retry: None,
+            },
+        ))
+    }
+
+    fn request(&self, window: FaWindow) -> PendingWindow<'run, 'input> {
+        PendingWindow {
+            window,
+            run: self.run,
+            backend: self.backend,
+        }
+    }
+
+    fn abandon(
+        self,
+        reason: PartialExecutionStop,
+        recognized: impl Iterator<Item = ProjectedRecognitionWindow>,
+    ) -> PartialRecognitionOutcome<'input> {
+        let completed_windows = recognized.collect();
+        PartialRecognitionOutcome::Abandoned(UtrFullRoute::AfterPartial(std::sync::Arc::new(
+            AbandonedPartialAttempt::ExecutionStopped {
+                planned_windows: std::iter::once(self.first)
+                    .chain(self.rest.iter().copied())
+                    .map(UtrWindowBounds::from)
+                    .collect(),
+                reason,
+                completed_windows,
+            },
+        )))
+    }
+}
+
+/// One original local request may be replaced by a strictly wider, bounded
+/// request. This state grants cache reads only and cannot run inference.
+pub(super) struct RegionRetry {
+    before: Vec<FaWindow>,
+    expanded: FaWindow,
+    after: Vec<FaWindow>,
+    evidence: UtrRegionRetryEvidence,
+}
+
+impl RegionRetry {
+    pub(super) fn plan(
+        scheduled: &LocalUtrWindows,
+        source: &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
+        prior: &RetainedUtrPass,
+        recording: Recording,
+    ) -> Option<Self> {
+        use crate::chat_ops::fa::utr::{
+            UtrAlignmentEvidence, UtrOrderModel, UtrUtteranceAlignmentEvidence,
+        };
+        use talkbank_model::UtteranceIdx;
+
+        let observation = prior.observation();
+        if !observation.belongs_to(source.identity()) {
+            return None;
+        }
+        let UtrAlignmentEvidence::Global { plan } = observation.result().alignment() else {
+            return None;
+        };
+        if plan.order_model() != UtrOrderModel::Monotonic {
+            return None;
+        }
+        let (first, rest) = scheduled.bounds();
+        let schedule = std::iter::once(first).chain(rest.iter().copied());
+        if !prior.initial_windows()?.eq(schedule.clone()) {
+            return None;
+        }
+        let mut windows: Vec<_> = schedule.collect();
+        let mut candidates = plan.regions().iter().filter_map(|summary| {
+            let region = summary.span();
+            let indices = region.first_utterance().index()..=region.last_utterance().index();
+            if !indices.into_iter().any(|index| {
+                source.needs_recovery_at(UtteranceIdx::new(index))
+                    && matches!(
+                        plan.utterances().get(index),
+                        Some(
+                            UtrUtteranceAlignmentEvidence::InteriorOnly { .. }
+                                | UtrUtteranceAlignmentEvidence::Unmatched { .. }
+                        )
+                    )
+            }) {
+                return None;
+            }
+            let scope = region.bounded_audio(&recording)?;
+            let index =
+                windows.partition_point(|window| window.audio_start() < scope.audio_start());
+            let initial = *windows.get(index)?;
+            let after = windows.get(index + 1);
+            if initial.end() > scope.end()
+                || after.is_some_and(|window| window.end() <= scope.end())
+            {
+                return None;
+            }
+            let start = index
+                .checked_sub(1)
+                .and_then(|previous| windows.get(previous))
+                .map_or(scope.audio_start(), |before| {
+                    scope.audio_start().max(before.end())
+                });
+            let end = after.map_or(scope.end(), |after| scope.end().min(after.audio_start()));
+            let expanded = FaWindow::within(&recording, start, end).ok()?;
+            if expanded.len() <= initial.len() || expanded == recording.whole_window() {
+                return None;
+            }
+            Some((index, initial, expanded, region))
+        });
+        let (index, initial, expanded, region) = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        // Partition the admitted schedule at the exact response slot once.
+        // Replay carries these positions even though the replacement has a
+        // different audio extent.
+        let after = windows.split_off(index + 1);
+        windows.truncate(index);
+        Some(Self {
+            before: windows,
+            expanded,
+            after,
+            evidence: UtrRegionRetryEvidence {
+                region,
+                replaced_response_index: index,
+                initial_window: initial.into(),
+                retry_window: expanded.into(),
+            },
+        })
+    }
+
+    pub(super) async fn replay<'input>(
+        self,
+        run: &RecognitionRun<'input>,
+    ) -> Result<Option<CompletedPartialRecognition<'input>>, crate::error::ServerError> {
+        let read = |window| run.replay_cached(window_key(run.input, window));
+        let expanded = match read(self.expanded).await {
+            Ok(Some(response)) => response,
+            Ok(None) => return Ok(None),
+            // This is an optional request. Decline its evidence and keep
+            // the ordinary schedule's normal cache error handling.
+            Err(crate::error::ServerError::Persistence(error)) => {
+                warn!(run.input.filename, %error, "Wider UTR cache row could not be admitted");
+                return Ok(None);
+            }
+            Err(other) => return Err(other),
+        };
+        let read_unchanged = |windows: Vec<FaWindow>| async move {
+            let mut responses = Vec::with_capacity(windows.len());
+            for window in windows {
+                let Some(response) = read(window).await? else {
+                    return Ok(None);
+                };
+                responses.push((window, response));
+            }
+            Ok::<_, crate::error::ServerError>(Some(responses))
+        };
+        let Some(before) = read_unchanged(self.before).await? else {
+            return Ok(None);
+        };
+        let Some(after) = read_unchanged(self.after).await? else {
+            return Ok(None);
+        };
+        let mut before = before.into_iter();
+        let replacement = (self.expanded, expanded);
+        let ((first_window, first_response), replacement_after_first) = match before.next() {
+            Some(first) => (first, Some(replacement)),
+            None => (replacement, None),
+        };
+        let remaining = before
+            .chain(replacement_after_first)
+            .chain(after)
+            .map(|(window, response)| run.convert(response, window))
+            .collect();
+        info!(
+            run.input.filename,
+            replacement = self.evidence.replaced_response_index,
+            "Replaying a wider cached UTR window for one unresolved region"
+        );
+        Ok(Some(CompletedPartialRecognition {
+            windows: Box::new(RecognizedWindows {
+                first: run.convert(first_response, first_window),
+                remaining,
+            }),
+            language: run.input.lang,
+            engine: run.input.recognizer.engine(),
+            region_retry: Some(self.evidence),
+        }))
+    }
+}
+
+fn window_key(
+    recognition: UtrRecognition<'_>,
+    window: FaWindow,
+) -> crate::chat_ops::fa::RecordingKey {
+    recognition.audio.identity().utr_window_key(
+        recognition.recognizer.engine(),
+        &window,
+        recognition.lang,
+    )
+}
+
+/// A single window request owns the window used for both cache admission
+/// and response conversion. It cannot advance the attempt.
+struct PendingWindow<'run, 'input> {
+    window: FaWindow,
+    run: &'run RecognitionRun<'input>,
+    backend: NonRevAsrBackend,
+}
+
+enum WindowOutcome<T> {
+    Recognized(T),
+    Stopped(PartialExecutionStop),
+}
+
+impl PendingWindow<'_, '_> {
+    /// Transfer the converted response directly to the attempt's ledger.
+    /// The request returns a small acknowledgement or the typed stop.
+    async fn recognize<T>(
+        self,
+        record: impl FnOnce(ProjectedRecognitionWindow) -> T,
+    ) -> Result<WindowOutcome<T>, crate::error::ServerError> {
+        let recognition = self.run.input;
         let window = self.window;
         // The window's edges, for the log lines below.
         let (start_ms, end_ms) = (window.audio_start().get(), window.end().get());
-        let key = context.recognition.audio.identity().utr_window_key(
-            context.recognition.recognizer.engine(),
-            &window,
-            context.recognition.lang,
-        );
-        let cached = lookup_utr_asr_cache(
-            context.recognition.services.recording_cache,
-            key,
-            &utr_cache_eligibility(context.recognition),
-            UtrCacheAccess::for_recognition(context.recognition),
-        )
-        .await?;
+        let key = window_key(recognition, window);
+        let cached = self.run.lookup(key).await?;
         let response = match cached {
             UtrAsrCacheLookup::Hit(cached) => {
                 info!(
-                    context.recognition.filename,
+                    recognition.filename,
                     start_ms, end_ms, "UTR segment cache hit"
                 );
                 *cached
             }
             // The full-recording route may still replay a whole-recording row.
             UtrAsrCacheLookup::Refused(missing) => {
-                return Ok(WindowResult::Abandoned(self.attempt.abandon(
+                return Ok(WindowOutcome::Stopped(
                     PartialExecutionStop::RequiredCacheMiss {
                         window: window.into(),
                         missing,
                     },
-                )));
+                ));
             }
             UtrAsrCacheLookup::Miss(miss) => {
                 let path = match crate::ensure_wav::extract_audio_segment(
-                    context.recognition.audio.audio_path(),
+                    recognition.audio.audio_path(),
                     window,
                 )
                 .await
@@ -129,120 +374,38 @@ impl<'a> PendingWindow<'a> {
                     Ok(path) => path,
                     Err(error) => {
                         warn!(
-                            context.recognition.filename, error = %error, start_ms, end_ms,
+                            recognition.filename, error = %error, start_ms, end_ms,
                             "Failed to extract audio segment, falling back to full UTR"
                         );
                         drop(miss);
-                        return Ok(WindowResult::Abandoned(self.attempt.abandon(
+                        return Ok(WindowOutcome::Stopped(
                             PartialExecutionStop::SegmentExtraction {
                                 window: window.into(),
                                 error: error.to_string(),
                             },
-                        )));
+                        ));
                     }
                 };
                 let budget = Some(DecodeBudgetSeconds::for_duration_ms(window.len().0));
                 match miss
-                    .infer_segment(self.backend, &path, budget, context.recognition)
+                    .infer_segment(self.backend, &path, budget, self.run)
                     .await
                 {
-                    Ok(inferred) => inferred.commit(context.recognition.filename).await,
+                    Ok(inferred) => inferred.commit(recognition.filename).await,
                     Err(error) => {
                         warn!(
-                            context.recognition.filename, error = %error,
+                            recognition.filename, error = %error,
                             "UTR segment ASR failed, falling back to full-file recovery"
                         );
-                        return Ok(WindowResult::Abandoned(self.attempt.abandon(
-                            PartialExecutionStop::Recognition {
-                                window: window.into(),
-                                error: error.to_string(),
-                            },
-                        )));
+                        return Ok(WindowOutcome::Stopped(PartialExecutionStop::Recognition {
+                            window: window.into(),
+                            error: error.to_string(),
+                        }));
                     }
                 }
             }
         };
-        Ok(WindowResult::Recognized(Box::new(
-            self.recognized(response),
-        )))
+        let conversion = self.run.convert(response, window);
+        Ok(WindowOutcome::Recognized(record(conversion)))
     }
-
-    fn recognized(self, response: crate::transcribe::AsrResponse) -> RecognizedWindow<'a> {
-        let conversion = asr_response_to_utr_tokens(
-            response,
-            self.window,
-            &EngineId::new(self.context.recognition.recognizer.engine().as_wire_name()),
-        );
-        conversion.warn_if_lossy(&self.context.recognition);
-        let mut attempt = self.attempt;
-        let completed = match attempt.completed.take() {
-            Some(mut completed) => {
-                completed.push(conversion);
-                completed
-            }
-            None => RecognizedWindows {
-                first: conversion,
-                remaining: Vec::new(),
-            },
-        };
-        match attempt.remaining.next() {
-            Some(window) => {
-                attempt.completed = Some(completed);
-                RecognizedWindow::Next(Self {
-                    attempt,
-                    window,
-                    context: self.context,
-                    backend: self.backend,
-                })
-            }
-            None => RecognizedWindow::Completed(CompletedPartialRecognition {
-                windows: completed,
-                context: self.context,
-            }),
-        }
-    }
-}
-
-impl Attempt {
-    fn abandon(self, reason: PartialExecutionStop) -> UtrFullRoute {
-        let completed_windows = self
-            .completed
-            .into_iter()
-            .flat_map(RecognizedWindows::into_iter)
-            .map(|conversion| {
-                let (accepted_tokens, evidence) = conversion.into_evidence();
-                AbandonedRecognitionWindow {
-                    accepted_tokens,
-                    evidence,
-                }
-            })
-            .collect();
-        UtrFullRoute::AfterPartial(std::sync::Arc::new(
-            AbandonedPartialAttempt::ExecutionStopped {
-                planned_windows: self.planned,
-                reason,
-                completed_windows,
-            },
-        ))
-    }
-}
-
-#[cfg(test)]
-pub(super) fn abandon_for_test(
-    windows: &[FaWindow],
-    completed: UtrTokenConversion,
-    failed_window: FaWindow,
-) -> UtrFullRoute {
-    Attempt {
-        planned: windows.iter().copied().map(UtrWindowBounds::from).collect(),
-        remaining: Vec::new().into_iter(),
-        completed: Some(RecognizedWindows {
-            first: completed,
-            remaining: Vec::new(),
-        }),
-    }
-    .abandon(PartialExecutionStop::Recognition {
-        window: failed_window.into(),
-        error: "recognition failed".into(),
-    })
 }

@@ -5,8 +5,8 @@ use crate::revai::FetchedRevAsrEvidence;
 
 use crate::chat_ops::morphosyntax_ops::{MultilingualPolicy, TokenizationMode};
 use crate::chat_ops::speaker::{
-    AdmittedSpeakerProjectionEvidence, SpeakerProjectionPolicy,
-    SpeakerSegment as ChatSpeakerSegment, project_speakers_onto_chunks,
+    AdmittedSpeakerProjectionEvidence, PreparedSpeakerInput, SpeakerProjectionPolicy,
+    SpeakerSegment as ChatSpeakerSegment, project_prepared_speakers,
 };
 use batchalign_transform::asr_postprocess::{
     self, AsrPipelineSnapshot, PreparedMonologueChunk, Utterance,
@@ -36,10 +36,13 @@ use crate::revai::{
 };
 use crate::runner::debug_dumper::DebugDumper;
 use crate::runner::util::{FileStage, ProgressSender, ProgressUpdate};
+#[cfg(test)]
+use crate::transcribe::convert_asr_response;
 use crate::transcribe::replay::AdmittedLegacyTranscribeReplay;
 use crate::transcribe::{
-    AsrInferParams, AsrResponse, NonRevAsrBackend, SpeakerEvidenceRunParams, SpeakerEvidenceSource,
-    TranscribeOptions, convert_asr_response, infer_asr, resolve_speaker_evidence_for_audio,
+    AsrInferParams, AsrResponse, NonRevAsrBackend, PreparedAsrResponse, ResponsePreparationRefusal,
+    SeamEvidencePolicy, SpeakerEvidenceRunParams, SpeakerEvidenceSource, TranscribeOptions,
+    infer_asr, resolve_speaker_evidence_for_audio,
 };
 use crate::transcribe::{ReplayAsrPlan, TranscribeAsrPlan, TranscribePlan};
 use crate::types::worker_v2::{DecodeBudgetSeconds, SpeakerBackendV2, SpeakerSegmentV2};
@@ -47,6 +50,10 @@ use crate::utseg::TranscribeUtsegExecution;
 use crate::utseg_evidence::{UtsegEvidencePhase, UtsegEvidenceSink, UtsegEvidenceTrace};
 
 static PRODUCTION_REV_INFERENCE: RevAsrService = RevAsrService;
+
+use crate::transcribe::whisper_reprojection::{
+    PendingWhisperInput, WhisperReplay, WhisperReplayAttribution, WhisperReplayParts,
+};
 
 struct PendingAsr;
 
@@ -56,6 +63,7 @@ struct Recognized {
     language: TranscriptLanguage,
     segmentation: Option<crate::transcribe::segmentation::TranscribeSegmentation>,
     identity: crate::transcribe::types::AsrIdentity,
+    pending_whisper_replay: Option<PendingWhisperInput>,
 }
 
 impl Recognized {
@@ -73,6 +81,7 @@ impl Recognized {
             language,
             segmentation,
             identity,
+            pending_whisper_replay: None,
         })
     }
 }
@@ -249,8 +258,30 @@ struct TranscribePipelineContext<'a, S, P: TranscribePlan = TranscribeAsrPlan> {
     utseg: UtsegStage,
     evidence: RunEvidence,
     debug_identity: Option<&'a str>,
-    asr_pipeline_snapshot: Option<AsrPipelineSnapshot>,
+    asr_pipeline_snapshot: Option<Box<AsrPipelineCapture>>,
+    provenance_clock: crate::provenance::ProvenanceClock,
     state: S,
+}
+
+/// The optional diagnostic owns its destination and observations. Keep the
+/// payload off the inline stage futures, including when capture is disabled.
+struct AsrPipelineCapture {
+    path: std::path::PathBuf,
+    snapshot: AsrPipelineSnapshot,
+}
+
+impl AsrPipelineCapture {
+    fn from_environment() -> Option<Box<Self>> {
+        let path = std::env::var("BA3_DUMP_ASR_PIPELINE").ok()?;
+        Some(Box::new(Self {
+            path: path.into(),
+            snapshot: AsrPipelineSnapshot::default(),
+        }))
+    }
+
+    fn snapshot_mut(&mut self) -> &mut AsrPipelineSnapshot {
+        &mut self.snapshot
+    }
 }
 
 /// The utterance segmentation stage's two handles: how it runs and where its
@@ -272,6 +303,9 @@ struct RunEvidence {
     emitted_ancestry: Option<build_chat::EmittedWordAncestry>,
     /// The audio the recogniser decoded, where that could be observed.
     asr_audio: crate::transcribe::donor::AsrAudioObservation,
+    whisper_replay: Option<WhisperReplayAttribution>,
+    recognition_reviews: asr_postprocess::RecognitionReviews,
+    window_seams: Option<Box<crate::transcribe::donor::PreparedWindowSeams>>,
 }
 
 impl RunEvidence {
@@ -281,6 +315,9 @@ impl RunEvidence {
             speaker: None,
             emitted_ancestry: None,
             asr_audio: crate::transcribe::donor::AsrAudioObservation::NotCollected,
+            whisper_replay: None,
+            recognition_reviews: asr_postprocess::RecognitionReviews::empty(),
+            window_seams: None,
         }
     }
 }
@@ -306,6 +343,7 @@ impl<'a, S, P: TranscribePlan> TranscribePipelineContext<'a, S, P> {
             evidence,
             debug_identity,
             asr_pipeline_snapshot,
+            provenance_clock,
             state,
         } = self;
         (
@@ -320,6 +358,7 @@ impl<'a, S, P: TranscribePlan> TranscribePipelineContext<'a, S, P> {
                 evidence,
                 debug_identity,
                 asr_pipeline_snapshot,
+                provenance_clock,
                 state: (),
             },
         )
@@ -336,6 +375,7 @@ impl<'a, S, P: TranscribePlan> TranscribePipelineContext<'a, S, P> {
             evidence,
             debug_identity,
             asr_pipeline_snapshot,
+            provenance_clock,
             state,
         } = self;
         TranscribePipelineContext {
@@ -348,6 +388,7 @@ impl<'a, S, P: TranscribePlan> TranscribePipelineContext<'a, S, P> {
             evidence,
             debug_identity,
             asr_pipeline_snapshot,
+            provenance_clock,
             state: transition(state),
         }
     }
@@ -373,9 +414,10 @@ impl<'a, S, P: TranscribePlan> TranscribePipelineContext<'a, S, P> {
             },
             evidence: RunEvidence::none_yet(),
             debug_identity: None,
-            asr_pipeline_snapshot: std::env::var("BA3_DUMP_ASR_PIPELINE")
-                .ok()
-                .map(|_| AsrPipelineSnapshot::default()),
+            asr_pipeline_snapshot: AsrPipelineCapture::from_environment(),
+            // A cold system-zone lookup can parse a TZif file. Resolve it
+            // before nesting the worker and writer futures.
+            provenance_clock: crate::provenance::ProvenanceClock::admit_system_zone(),
             state,
         }
     }
@@ -606,6 +648,80 @@ pub async fn run_transcribe_pipeline_with_legacy_replay<'a>(
     Box::pin(finish_transcribe(ctx, tail, progress)).await
 }
 
+/// Reproject a verified English Whisper result with retained Precision-2
+/// turns. This lane owns no ASR, speaker inference or text-model invocation.
+pub(crate) async fn run_whisper_reprojection(
+    replay: WhisperReplay,
+    services: PipelineServices<'_>,
+    receipt_directory: &Path,
+) -> Result<TranscribeDonorOutput, ServerError> {
+    use crate::transcribe::{SpeakerPlan, SpeakerSeparation, TranscribeCachePolicies};
+    let WhisperReplayParts {
+        recording,
+        anchor,
+        response,
+        observed_model,
+        audio,
+        speaker,
+        count,
+    } = replay.into_parts();
+    let lang = crate::api::LanguageSpec::try_from("eng")
+        .map_err(|error| ServerError::Validation(error.to_string()))?;
+    let plan = crate::transcribe::types::AdmittedTranscribePlan::admit(
+        ReplayAsrPlan::for_legacy_replay(&lang)
+            .map_err(|error| ServerError::Validation(error.to_string()))?,
+        false,
+        crate::params::UtsegFallbackPolicy::Refuse,
+    )
+    .map_err(|error| ServerError::Validation(error.to_string()))?;
+    let media_name =
+        crate::runner::preserved_media_name_for_chat(recording.path(), recording.path())
+            .map(|name| talkbank_model::model::MediaFilename::parse(&name))
+            .transpose()
+            .map_err(|error| ServerError::Validation(error.to_string()))?;
+    let opts = TranscribeOptions {
+        plan,
+        speakers: SpeakerPlan::admit(
+            count,
+            SpeakerSeparation::Dedicated(SpeakerBackendV2::PyannoteAi),
+            None,
+        )
+        .map_err(|error| ServerError::Validation(error.to_string()))?,
+        with_morphosyntax: false,
+        cache_policies: TranscribeCachePolicies::uniform(crate::params::CachePolicy::RequireCache),
+        write_wor: true,
+        merge_abbrev: crate::params::MergeAbbrevPolicy::Keep,
+        media_name,
+        engine_extras: Default::default(),
+    };
+    let language = resolved_asr_language(&opts, &response)?;
+    let identity =
+        crate::transcribe::types::AsrIdentity::of_prepared_whisper_replay(observed_model);
+    let mut recognized = Recognized::admit(response, language, identity, &opts.plan)?;
+    recognized.pending_whisper_replay = Some(anchor);
+    let execution = TranscribeUtsegExecution::production(false);
+    let (tail, progress) = prepare_tail(&services, &opts, execution, None);
+    let mut ctx = TranscribePipelineContext::new(
+        recording.path(),
+        services,
+        &opts,
+        DebugDumper::new(None),
+        UtsegEvidenceSink::new(None),
+        execution,
+        recognized,
+    );
+    ctx.evidence.speaker = Some(speaker);
+    ctx.evidence.asr_audio = audio;
+    let written = Box::pin(finish_with_speaker_observation(
+        ctx,
+        tail,
+        progress,
+        SpeakerNaming::Numbered,
+    ))
+    .await?;
+    written.retain_donor(recording, receipt_directory)
+}
+
 async fn finish_transcribe<P: TranscribePlan>(
     mut ctx: TranscribePipelineContext<'_, Recognized, P>,
     tail: TranscribeTail,
@@ -806,19 +922,27 @@ fn transcribe_output(
         speaker,
         emitted_ancestry,
         asr_audio,
+        whisper_replay,
+        recognition_reviews,
+        window_seams,
     } = evidence;
     let donor = emitted_ancestry.map(|ancestry| {
         Box::new(
             crate::transcribe::donor::TranscribeDonorEvidence::of_output(
                 ancestry,
                 &document,
-                asr,
-                asr_audio,
-                rev,
-                speaker,
-                match assignments {
-                    SpeakerAssignmentOutcome::AsrOnly => None,
-                    SpeakerAssignmentOutcome::Dedicated(evidence) => Some(evidence),
+                crate::transcribe::donor::DonorProducerEvidence {
+                    asr,
+                    asr_audio,
+                    rev,
+                    speaker_producer: speaker,
+                    speaker_projection: match assignments {
+                        SpeakerAssignmentOutcome::AsrOnly => None,
+                        SpeakerAssignmentOutcome::Dedicated(evidence) => Some(evidence),
+                    },
+                    whisper_replay,
+                    recognition_reviews,
+                    window_seams: window_seams.map(|seams| *seams),
                 },
             ),
         )
@@ -1331,7 +1455,7 @@ use inference::{stage_asr_infer, stage_speaker_diarization};
 use preprocessing::prepare_asr_chunks_with_snapshot;
 use preprocessing::stage_asr_postprocess;
 pub use preprocessing::{
-    apply_prechat_segmentations, build_prechat_utseg_items, prepare_asr_chunks,
+    apply_prechat_segmentations, build_prechat_utseg_requests, prepare_asr_chunks,
     resolve_abbreviations,
 };
 #[cfg(test)]

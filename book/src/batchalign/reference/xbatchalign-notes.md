@@ -1,11 +1,11 @@
 # `%xbatchalign` notes
 
 **Status:** Current
-**Last updated:** 2026-11-12
+**Last modified:** {{git-dates:page}}
 
 A localized problem never fails a whole file. When Batchalign cannot finish
-its work on one utterance, it leaves that utterance as it was written, goes on
-with the rest of the file, and says where and why in two places:
+part of its work on an utterance, it keeps the affected material and continues
+the rest of the work. The reason appears in two places:
 
 - a warning in the job record (the file is reported as written with
   diagnostics), and
@@ -22,13 +22,11 @@ with the rest of the file, and says where and why in two places:
 `%xbatchalign` is a user-defined (`%x`) tier: CHAT treats its content as
 unparsed text, so it never affects validation or analysis by CLAN.
 
-- One tier label for every command. The text begins with the command that
-  wrote it (`morphotag:`, `align:`), then what happened, then the producer's
-  reason in parentheses.
-- One line. A reason that contained line breaks is written with spaces, and a
-  note longer than 500 characters is cut with `…`; the job record keeps the
-  bounded detail too.
-- At most one note per command per utterance.
+- One `%xbatchalign` tier per utterance. Each command labels its own
+  section, such as `morphotag:`. When two commands have findings, their
+  sections are separated by ` || `.
+- Each command's section is limited to 500 characters of detail. The job
+  record reports individual findings and how many it counted.
 
 ## Reruns
 
@@ -41,22 +39,19 @@ all notes by hand, delete the `%xbatchalign` lines.
 
 | Command | Note | Meaning |
 |---|---|---|
-| `morphotag` | `not analysed; <cause> (<detail>)` | The utterance was declined: it has no new `%mor` or `%gra`. The causes are the job record's `PrimaryMorphologyDeclineCause`s. |
+| `morphotag` | `not analysed; <cause> (<detail>)` | The utterance has no new `%mor` or `%gra`. |
+| `morphotag` | `word kept whole during particle division` | This word keeps its boundaries. Eligible words can still divide, and morphology is still attempted. |
+| `morphotag` | `particle division withheld` | The utterance keeps its original boundaries for morphology. |
 
 ## Not the same as decision tiers
 
 Older versions wrote `%xalign` and `%xrev` tiers recording routine pipeline
 decisions. Those are provenance; Batchalign now keeps them in run evidence and
-strips them from output. `%xbatchalign` marks only an utterance whose work
-could not be done.
+strips them from output. `%xbatchalign` marks an utterance for which some requested work could not be done.
 
 ## Implementation
 
-`batchalign_transform::notes::replace_notes` is the one writer: it takes the
-command and every note for this run, removes that command's earlier notes, and
-writes the new ones through the typed CHAT model (Chatter's
-`DependentTier::UserDefined` with a checked label). For morphotag,
-`PrimaryReport::annotate` builds the notes from the same declined-utterance
-list that becomes the job record's `PrimaryMorphologyIncomplete` shortfall, so
-the note and the warning cannot disagree; it runs on every morphotag output,
-after every write and before output admission.
+`batchalign_transform::notes::replace_notes` admits the report addresses
+and groups findings by utterance before editing the CHAT model. It writes a
+single tier and replaces only the current command's section. Morphotag
+builds its notes and job records from the same division and analysis reports.

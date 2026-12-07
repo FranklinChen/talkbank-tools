@@ -3,12 +3,15 @@
 //! or complete attribution.
 
 use crate::api::{
-    OutputExclusionRecord, OutputShortfallRecord, PrimaryMorphologyDeclineCause,
-    PrimaryMorphologyDeclinedUtterance, SecondaryExtractionFailure, SecondaryMorphologyFailure,
-    SecondaryMorphologyFailureKind, SecondaryMorphologySpan, SecondaryMorphologyUnplacedUtterance,
-    UtteranceLocator, UtteranceNotInDocument,
+    OutputExclusionRecord, OutputShortfallRecord, ParticleDivisionFinding, ParticleDivisionScope,
+    PrimaryMorphologyDeclineCause, PrimaryMorphologyDeclinedUtterance, SecondaryExtractionFailure,
+    SecondaryMorphologyFailure, SecondaryMorphologyFailureKind, SecondaryMorphologySpan,
+    SecondaryMorphologyUnplacedUtterance, UtteranceLocator, UtteranceNotInDocument,
 };
 use crate::pipeline::post_validate::PostValidated;
+use batchalign_transform::inject::RewrittenWordTiming;
+use batchalign_transform::morphosyntax::UtteranceAddress;
+use batchalign_transform::retokenize::{Division, DivisionWithheld, WordKeptWhole};
 use talkbank_model::UtteranceIdx;
 
 /// Where a secondary-language span is, by utterance index in the document
@@ -37,6 +40,18 @@ impl SpanAddress {
         }
     }
 
+    /// Use the coordinates retained by writeback after a failed splice.
+    pub(super) fn of_failed_splice(
+        target: batchalign_transform::morphosyntax::l2::SpliceTarget,
+    ) -> Self {
+        Self {
+            utterance: target.address().utterance(),
+            first_word: target.first_word().as_usize() as u64 + 1,
+            words: target.words() as u64,
+            language: target.target_lang().as_str().to_owned(),
+        }
+    }
+
     /// An address from its parts, for tests of the report.
     #[cfg(test)]
     pub(crate) fn for_test(utterance: usize, first_word: u64, words: u64, language: &str) -> Self {
@@ -49,7 +64,7 @@ impl SpanAddress {
     }
 
     /// Transcript order: by utterance, then by first word.
-    pub(super) const fn order(&self) -> (UtteranceIdx, u64) {
+    const fn order(&self) -> (UtteranceIdx, u64) {
         (self.utterance, self.first_word)
     }
 
@@ -66,14 +81,21 @@ impl SpanAddress {
     }
 }
 
-/// What primary injection left owing, by index in the document the report
-/// describes: utterances whose morphology was declined (each left exactly as
-/// it was), and utterances whose `--retokenize` rewrite removed their `%wor`
-/// (each owing align its word timing). The report is what says so.
+/// What primary preparation and injection left owing, by utterance index.
+/// Division refusals, declined morphology, and removed word timing have
+/// independent reasons and consequences.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrimaryReport {
     declined: Vec<DeclinedPrimary>,
+    // Clean outputs are the usual case. Allocate only when the rewrite
+    // actually leaves timing or division findings to report.
+    tokenization: Option<Box<TokenizationFindings>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TokenizationFindings {
     align_owed: Vec<UtteranceIdx>,
+    division: Vec<LocatedDivisionNotice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,12 +105,48 @@ struct DeclinedPrimary {
     detail: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocatedDivisionNotice {
+    utterance: UtteranceIdx,
+    decision: DivisionNotice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DivisionNotice {
+    Word(WordKeptWhole),
+    Utterance(DivisionWithheld),
+}
+
+impl DivisionNotice {
+    const fn scope(&self) -> ParticleDivisionScope {
+        match self {
+            Self::Word(_) => ParticleDivisionScope::Word,
+            Self::Utterance(_) => ParticleDivisionScope::Utterance,
+        }
+    }
+
+    fn detail(&self) -> String {
+        let detail = match self {
+            Self::Word(reason) => reason.to_string(),
+            Self::Utterance(reason) => reason.to_string(),
+        };
+        detail.chars().take(500).collect()
+    }
+
+    const fn note(&self) -> &'static str {
+        match self {
+            Self::Word(_) => "word kept whole during particle division",
+            Self::Utterance(_) => "particle division withheld",
+        }
+    }
+}
+
 impl PrimaryReport {
-    /// No utterance was declined.
+    /// No primary preparation or analysis findings.
     pub(crate) const fn none() -> Self {
         Self {
             declined: Vec::new(),
-            align_owed: Vec::new(),
+            tokenization: None,
         }
     }
 
@@ -105,25 +163,71 @@ impl PrimaryReport {
                 cause: utterance.cause.into(),
                 detail: utterance.reason.chars().take(500).collect(),
             }));
-        self.align_owed
-            .extend(align_owed.into_iter().map(|address| address.utterance()));
+        if !align_owed.is_empty() {
+            self.tokenization
+                .get_or_insert_default()
+                .align_owed
+                .extend(align_owed.into_iter().map(|address| address.utterance()));
+        }
+    }
+
+    /// Record division separately from morphology, which still receives the
+    /// preserved words. Only an actual rewrite can remove word timing.
+    pub(crate) fn record_division(&mut self, address: UtteranceAddress, outcome: Division) {
+        let utterance = address.utterance();
+        let kept_whole = match outcome {
+            Division::Divided { timing, kept_whole } => {
+                if timing == RewrittenWordTiming::Removed {
+                    self.tokenization
+                        .get_or_insert_default()
+                        .align_owed
+                        .push(utterance);
+                }
+                kept_whole
+            }
+            Division::Unchanged { kept_whole } => kept_whole,
+            Division::Withheld(reason) => {
+                self.tokenization
+                    .get_or_insert_default()
+                    .division
+                    .push(LocatedDivisionNotice {
+                        utterance,
+                        decision: DivisionNotice::Utterance(reason),
+                    });
+                return;
+            }
+        };
+        if !kept_whole.is_empty() {
+            self.tokenization
+                .get_or_insert_default()
+                .division
+                .extend(kept_whole.into_iter().map(|word| LocatedDivisionNotice {
+                    utterance,
+                    decision: DivisionNotice::Word(word),
+                }));
+        }
     }
 
     pub(crate) fn extend(&mut self, other: Self) {
         self.declined.extend(other.declined);
-        self.align_owed.extend(other.align_owed);
+        if let Some(other) = other.tokenization {
+            if let Some(current) = &mut self.tokenization {
+                current.align_owed.extend(other.align_owed);
+                current.division.extend(other.division);
+            } else {
+                self.tokenization = Some(other);
+            }
+        }
     }
 
-    /// Nothing is owing: no utterance was declined and no `%wor` removed.
+    /// The primary path left no findings to report.
     const fn is_complete(&self) -> bool {
-        self.declined.is_empty() && self.align_owed.is_empty()
+        self.declined.is_empty() && self.tokenization.is_none()
     }
 
-    /// Write a `%xbatchalign` note on every declined utterance of `chat`,
-    /// replacing morphotag's notes from earlier runs: the notes and the
-    /// job record's shortfall are read from this one list, so they cannot
-    /// disagree. Runs on every morphotag output, so a rerun with nothing
-    /// declined clears the old notes.
+    /// Write current division and analysis findings as `%xbatchalign` notes.
+    /// The job report uses the same findings. Each run replaces its previous
+    /// notes, including when there are no findings.
     pub(crate) fn annotate(
         &self,
         chat: &mut crate::chat_ops::ChatFile,
@@ -141,12 +245,20 @@ impl PrimaryReport {
                 ),
             )
         });
-        replace_notes(chat, NoteCommand::Morphotag, notes)
+        let division = self
+            .tokenization
+            .iter()
+            .flat_map(|findings| &findings.division)
+            .map(|notice| {
+                UtteranceNote::new(
+                    notice.utterance,
+                    format!("{}; {}", notice.decision.note(), notice.decision.detail()),
+                )
+            });
+        replace_notes(chat, NoteCommand::Morphotag, notes.chain(division))
     }
 
-    /// The shortfalls, located against `chat`: one for the declined
-    /// utterances and one for the utterances owing align, each only when it
-    /// has any.
+    /// Locate each populated shortfall against the output CHAT.
     fn into_records(
         mut self,
         chat: &crate::chat_ops::ChatFile,
@@ -171,11 +283,32 @@ impl PrimaryReport {
                     .collect::<Result<_, UtteranceNotInDocument>>()?,
             });
         }
-        if !self.align_owed.is_empty() {
-            self.align_owed.sort_unstable();
+        let Some(mut tokenization) = self.tokenization else {
+            return Ok(records);
+        };
+        if !tokenization.division.is_empty() {
+            tokenization.division.sort_by_key(|notice| notice.utterance);
+            records.push(OutputShortfallRecord::ParticleDivisionIncomplete {
+                findings: tokenization.division.len() as u64,
+                first_findings: tokenization
+                    .division
+                    .iter()
+                    .take(limit)
+                    .map(|notice| {
+                        Ok(ParticleDivisionFinding {
+                            location: UtteranceLocator::of(chat, notice.utterance)?.into(),
+                            scope: notice.decision.scope(),
+                            detail: notice.decision.detail(),
+                        })
+                    })
+                    .collect::<Result<_, UtteranceNotInDocument>>()?,
+            });
+        }
+        if !tokenization.align_owed.is_empty() {
+            tokenization.align_owed.sort_unstable();
             records.push(OutputShortfallRecord::WordTimingRemoved {
-                utterances: self.align_owed.len() as u64,
-                first_utterances: self
+                utterances: tokenization.align_owed.len() as u64,
+                first_utterances: tokenization
                     .align_owed
                     .iter()
                     .take(limit)
@@ -190,7 +323,7 @@ impl PrimaryReport {
 /// The analysis reports an output carries: primary declines and secondary
 /// outcomes, each its own domain. One value, required by
 /// [`MorphosyntaxOutput::new`], so no path can drop one by forgetting it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AnalysisReports {
     pub(crate) primary: PrimaryReport,
     pub(crate) secondary: SecondaryReport,

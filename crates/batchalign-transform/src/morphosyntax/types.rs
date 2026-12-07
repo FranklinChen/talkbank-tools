@@ -112,6 +112,15 @@ pub enum MappingError {
     #[error("assemble_mors called with empty components, structural bug in caller")]
     EmptyRangeComponents,
 
+    /// Special-form synthesis can replace one mapped chunk at a time.
+    #[error("special form at MOR item {item:?} maps to {chunks} chunks; expected one")]
+    SpecialFormChunkCount {
+        /// The zero-based item in the mapped sentence.
+        item: talkbank_model::alignment::MorItemIndex,
+        /// How many chunks the model mapping assigned to it.
+        chunks: usize,
+    },
+
     /// A tag-marker separator (`‡`, `„`) arrived as a component of a
     /// multi-word token. A marker is a separator between words and cannot be
     /// a clitic of one; the generic word path cannot be given a marker at all
@@ -135,6 +144,37 @@ pub enum TokenizationMode {
     Preserve,
     /// Allow Stanza retokenization to rewrite CHAT words.
     StanzaRetokenize,
+}
+
+impl TokenizationMode {
+    /// The model that divides an utterance in the ISO 639-3 language `code`
+    /// at particles BEFORE analysis, if this mode divides it: under
+    /// `StanzaRetokenize`, a language with a dividing model
+    /// ([`UdPiecesModelV2::for_language`], the one table) is divided rather
+    /// than retokenized by the analysis.
+    ///
+    /// [`UdPiecesModelV2::for_language`]: batchalign_types::worker_v2::UdPiecesModelV2::for_language
+    #[must_use]
+    pub fn divides(self, code: &str) -> Option<batchalign_types::worker_v2::UdPiecesModelV2> {
+        match self {
+            Self::Preserve => None,
+            Self::StanzaRetokenize => {
+                batchalign_types::worker_v2::UdPiecesModelV2::for_language(code)
+            }
+        }
+    }
+
+    /// The tokenization the ANALYSIS of an utterance in `code` runs under:
+    /// a divided language's words were already divided, so its analysis
+    /// preserves them; every other language keeps this mode. The worker
+    /// request and the injection both ask this, so they cannot disagree.
+    #[must_use]
+    pub fn for_analysis(self, code: &str) -> Self {
+        match self.divides(code) {
+            Some(_) => Self::Preserve,
+            None => self,
+        }
+    }
 }
 
 impl From<bool> for TokenizationMode {

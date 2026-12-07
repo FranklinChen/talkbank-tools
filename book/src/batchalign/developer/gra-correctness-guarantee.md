@@ -1,102 +1,94 @@
 # %gra Structural Safeguards
 
-**Status:** Current implementation behavior
-**Last updated:** 2026-05-19 22:51 EDT
+**Last updated:** 2026-12-06
 
-This page describes the current structural safeguards around generated `%gra`
-tiers in `batchalign3 morphotag`.
+Primary morphology builds the relations while mapping UD into CHAT. The
+secondary-language path offers the exact proposed relations of a prepared
+Chatter splice. Both call `validate_generated_gra` before publishing the
+generated grammar. A mapping refusal leaves the affected utterance unchanged.
+A secondary refusal retains the primary analysis.
 
-The important implementation fact is narrower than a blanket linguistic
-"guarantee":
+## Generated relation admission
 
-- generated `%gra` relations are validated before they are returned from
-  `map_ud_sentence()`
-- invalid generated structures return `MappingError`
-- the caller skips that utterance instead of serializing the invalid `%gra`
+One scan of a nonempty relation list checks for a single structural root
+outside the terminator and records the numbering and first head beyond the
+list length. A cycle takes precedence over the recorded range violation.
+A head-zero relation or a self-headed relation labelled ROOT can
+be a structural root. A different self-headed label is a cycle when the walk
+reaches it. The mapper also checks the `%mor` chunk count against the number
+of grammatical relations.
 
-That protects against known structural failures such as missing roots, multiple
-roots, cycles, invalid head references, and `%mor`/`%gra` chunk-count mismatch.
-
-It does **not** claim that every utterance will successfully map, or that every
-successful `%gra` is linguistically correct. The safeguard is structural.
-
-## Where the validation happens
-
-Current implementation (post crate-split):
-
-- `crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs`:
-  `map_ud_sentence()` at line 81 builds `%mor` and `%gra`.
-- `crates/batchalign-transform/src/morphosyntax/gra_validate.rs`:
-  `validate_generated_gra(&gras)?` at line 20 runs before the mapping
-  is returned.
-- The chunk-count alignment check happens in the same module before
-  `Ok((mors, gras))` is returned.
-- `MappingError` (with `InvalidRoot`, `CircularDependency`,
-  `InvalidHeadReference` variants) is the error type, defined in the
-  parent `talkbank_transform::morphosyntax` module.
-
-If validation fails, the function returns `Err(MappingError)` and the
-caller can log and skip the utterance rather than writing broken
-output. The batchalign side only carries the focused validation
-tests at
-`crates/batchalign/src/chat_ops/nlp/mapping/tests/core_mapping.rs`.
-
-## What is validated
-
-`validate_generated_gra()` currently checks:
-
-1. there is exactly one non-terminator root
-2. the generated graph is acyclic
-3. every head reference points to an existing relation or root
-
-`map_ud_sentence()` also checks:
-
-4. `%mor` chunk count matches `%gra` relation count
-
-These checks are aimed at structural correctness of generated output, not at
-rating the underlying dependency parse.
-
-## Failure behavior
-
-The current contract is:
-
-- valid generated relations continue through injection and serialization
-- invalid generated relations fail early with `MappingError`
-- the utterance can be skipped without writing a malformed `%gra` tier
-
-This is intentionally different from silently emitting structurally broken
-relations.
-
-## Focused test coverage
-
-The current crate has six focused validation tests for generated `%gra`
-structures:
-
-- `test_validate_generated_gra_accepts_valid`
-- `test_validate_generated_gra_accepts_head_zero`
-- `test_validate_generated_gra_rejects_no_root`
-- `test_validate_generated_gra_rejects_multiple_roots`
-- `test_validate_generated_gra_rejects_cycle`
-- `test_validate_generated_gra_rejects_invalid_head`
-
-You can list or run that group with:
-
-```bash
-cargo test -p batchalign validate_generated_gra
+```mermaid
+flowchart TD
+    Primary["Primary mapper relations"] --> Root["Observe roots, numbering and first out-of-range head"]
+    Secondary["Prepared secondary splice"] --> Root
+    Root -->|"One non-terminator root"| Order{"Consecutive relation indices?"}
+    Order -->|"Yes"| Direct["Admit direct slot lookup"]
+    Order -->|"Reordered or repeated within range"| Table["Build slot table sized to the relation list"]
+    Order -->|"Word index beyond range"| Sparse["Map observed word numbers to first slots"]
+    Direct --> Walk["Walk each dependency path"]
+    Table --> Walk
+    Sparse --> Walk
+    Walk -->|"Acyclic"| Range["Consume recorded head-range finding"]
+    Range -->|"Admitted"| Write["Release mapping or commit splice"]
+    Root -->|"Refused"| Decline["Return mapping error"]
+    Walk -->|"Cycle"| Decline
+    Range -->|"Refused"| Decline
 ```
 
-## Scope
+Only a list with one non-terminator root produces an index. That index
+owns a borrow of the exact relation slice and keeps the first out-of-range
+head from admission. Each head resolves to a slot in that slice and its
+parallel visit state. Consecutive indices use direct lookup without an
+index allocation. Reordered or repeated numbers within the relation count
+use a table with one optional slot per possible word. A number beyond
+that range selects a sparse lookup whose allocation depends on the row
+count. Both lookups retain the first occurrence of a repeated number and
+preserve an absent entry. The lookup strategy is selected before the cycle
+walk. Indexed paths resolve their seeds and heads through the same lookup.
+The walk starts paths in supplied order.
 
-These safeguards cover the `%gra` structures generated by the current Rust
-mapping code.
+The visit states distinguish a slot that has never been reached, a slot
+active on the current path, and a resolved slot. A repeated active slot
+provides the cycle witness. A path ending at a root, a resolved slot, or
+a missing lookup is resolved at the cycle stage. The saved first head-range
+finding determines the range refusal afterward. The walk skips resolved
+rows before looking up the next seed and reuses its path buffer. An unvisited
+duplicate still looks up its first occurrence.
 
-They do not by themselves guarantee:
+This is the generated-grammar check. Chatter's authored CHAT validator
+has a separate policy for repeated indices and observes every authored
+edge. These structural checks leave linguistic judgments to the
+annotation and its review.
 
-- that an utterance will always produce output
-- that upstream NLP parses are linguistically correct
-- that pre-existing `%gra` tiers in old data are valid
+## Verification
 
-For release-facing documentation, the accurate claim is:
+The validator's tests cover refusal precedence, the first cycle witness,
+the first out-of-range head, self-headed roots, and reordered duplicate
+indices. The mapper and L2
+splice tests exercise the callers that install the resulting tiers.
 
-`batchalign3` validates generated `%gra` structure before emission and skips
-invalid generated relations instead of serializing them.
+```bash
+cargo test --locked -p batchalign-transform --lib -- morphosyntax::gra_validate morphosyntax::l2
+```
+
+## Repeatable validator measurement
+
+The morphology render harness can time the production validator on
+authored dependency chains. The same graph runs in consecutive and
+reversed order. The harness prepares and validates each chain before
+timing it.
+
+```bash
+cargo run --locked --release -p batchalign-transform --example mor_render_harness -- bench-gra 1000
+```
+
+The JSON report gives the fixture revision, relation counts, order,
+iterations per sample, seven raw elapsed samples per case, and median
+nanoseconds per validation. It also records BLAKE3 fingerprints for
+the validator source and the lockfile and reports whether debug
+assertions were enabled. For a before-and-after comparison, use the
+same host, profile, fixture revision, and iteration count. Changes
+elsewhere in the build may still affect timing, so record the build
+revision with the report. The mode exercises only generated grammar
+validation.

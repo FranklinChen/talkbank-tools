@@ -18,12 +18,14 @@ mod producer;
 mod trace;
 pub use producer::SpeakerInferenceReply;
 use producer::{SpeakerEvidenceProducer, SpeakerWorkerInvocation};
+pub(crate) use trace::RetainedSpeakerWitness;
 #[cfg(test)]
 use trace::SPEAKER_SEGMENT_DIGEST_REVISION;
 #[cfg(test)]
 pub use trace::SpeakerEvidenceCacheOutcome;
+use trace::SpeakerEvidenceTraceSeed;
+pub(super) use trace::SpeakerSegmentsDigest;
 pub use trace::{SpeakerEvidenceTrace, SpeakerProjectionRevision};
-use trace::{SpeakerEvidenceTraceSeed, SpeakerSegmentsDigest};
 
 const RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION: u32 = 1;
 const DERIVED_SPEAKER_EVIDENCE_SCHEMA_VERSION: u32 = 1;
@@ -198,6 +200,34 @@ impl SpeakerEvidenceRequest {
         model_revision: &SpeakerEvidenceModelRevision,
     ) -> Result<Self, SpeakerEvidenceCacheError> {
         let provider_media = PreparedSpeakerProviderMedia::from_source(audio_path).await?;
+        Self::for_media(provider_media, backend, expected_speakers, model_revision)
+    }
+
+    /// Use the exact realized media passed to the speaker producer. For
+    /// converted input the cache keys the intermediate WAV, not its source.
+    pub(crate) fn for_reprojection(
+        inference_path: &Path,
+        inference_digest: String,
+        expected_speakers: Option<NumSpeakers>,
+    ) -> Result<Self, SpeakerEvidenceCacheError> {
+        let backend = SpeakerBackendV2::PyannoteAi;
+        Self::for_media(
+            PreparedSpeakerProviderMedia {
+                source_path: inference_path.to_owned(),
+                source_digest: SpeakerAudioSourceDigest(inference_digest),
+            },
+            backend,
+            expected_speakers,
+            &SpeakerEvidenceModelRevision::for_backend(backend),
+        )
+    }
+
+    fn for_media(
+        provider_media: PreparedSpeakerProviderMedia,
+        backend: SpeakerBackendV2,
+        expected_speakers: Option<NumSpeakers>,
+        model_revision: &SpeakerEvidenceModelRevision,
+    ) -> Result<Self, SpeakerEvidenceCacheError> {
         let key_material = SpeakerEvidenceKeyMaterial {
             schema_version: RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION,
             audio_source_blake3: &provider_media.source_digest,
@@ -266,36 +296,15 @@ impl SpeakerEvidenceRequest {
             CachePolicy::UseCache | CachePolicy::RequireCache | CachePolicy::SkipCache => {}
         }
 
-        let stored_derived = cache
-            .get(
-                self.derived_cache_key.as_str(),
-                tasks::SPEAKER_DIARIZATION_SEGMENTS,
-                &self.normalization_revision,
-            )
-            .await?;
-        if let Some(stored) = stored_derived {
-            let envelope: StoredDerivedSpeakerEvidence =
-                serde_json::from_value(stored).map_err(|error| {
-                    SpeakerEvidenceCacheError::InvalidCachedEvidence(error.to_string())
-                })?;
-            return Ok(SpeakerEvidenceLookup::DerivedHit(envelope.admit_for(self)?));
-        }
-
-        let stored_raw = cache
-            .get(
-                self.raw_cache_key.as_str(),
-                tasks::SPEAKER_DIARIZATION_RAW_EVIDENCE,
-                &self.model_revision,
-            )
-            .await?;
-        if let Some(stored) = stored_raw {
-            let envelope: StoredRawSpeakerEvidence =
-                serde_json::from_value(stored).map_err(|error| {
-                    SpeakerEvidenceCacheError::InvalidCachedEvidence(error.to_string())
-                })?;
-            let evidence = envelope.admit_for(self)?;
-            store_derived_evidence(self, cache, &evidence).await?;
-            return Ok(SpeakerEvidenceLookup::RawHit(evidence));
+        match self.retained(cache).await? {
+            Some(RetainedSpeakerEvidence::Derived(evidence)) => {
+                return Ok(SpeakerEvidenceLookup::DerivedHit(evidence));
+            }
+            Some(RetainedSpeakerEvidence::Raw(evidence)) => {
+                store_derived_evidence(self, cache, &evidence).await?;
+                return Ok(SpeakerEvidenceLookup::RawHit(evidence));
+            }
+            None => {}
         }
 
         match policy {
@@ -315,8 +324,199 @@ impl SpeakerEvidenceRequest {
         }))
     }
 
+    async fn cached_derived(
+        &self,
+        cache: &UtteranceCache,
+    ) -> Result<Option<ValidatedSpeakerEvidence>, SpeakerEvidenceCacheError> {
+        let stored = cache
+            .get(
+                self.derived_cache_key.as_str(),
+                tasks::SPEAKER_DIARIZATION_SEGMENTS,
+                &self.normalization_revision,
+            )
+            .await?;
+        stored
+            .map(|value| {
+                let envelope: StoredDerivedSpeakerEvidence = serde_json::from_value(value)
+                    .map_err(|error| {
+                        SpeakerEvidenceCacheError::InvalidCachedEvidence(error.to_string())
+                    })?;
+                envelope.admit_for(self)
+            })
+            .transpose()
+    }
+
+    async fn cached_raw(
+        &self,
+        cache: &UtteranceCache,
+    ) -> Result<Option<ValidatedSpeakerEvidence>, SpeakerEvidenceCacheError> {
+        let stored = cache
+            .get(
+                self.raw_cache_key.as_str(),
+                tasks::SPEAKER_DIARIZATION_RAW_EVIDENCE,
+                &self.model_revision,
+            )
+            .await?;
+        stored
+            .map(|value| {
+                let envelope: StoredRawSpeakerEvidence =
+                    serde_json::from_value(value).map_err(|error| {
+                        SpeakerEvidenceCacheError::InvalidCachedEvidence(error.to_string())
+                    })?;
+                envelope.admit_for(self)
+            })
+            .transpose()
+    }
+
+    async fn retained(
+        &self,
+        cache: &UtteranceCache,
+    ) -> Result<Option<RetainedSpeakerEvidence>, SpeakerEvidenceCacheError> {
+        if let Some(evidence) = self.cached_derived(cache).await? {
+            return Ok(Some(RetainedSpeakerEvidence::Derived(evidence)));
+        }
+        Ok(self
+            .cached_raw(cache)
+            .await?
+            .map(RetainedSpeakerEvidence::Raw))
+    }
+
+    /// Replay only. Neither branch holds inference authority or can fill a
+    /// cache entry. Comparison admission requires both existing rows.
+    pub(crate) async fn replay(
+        &self,
+        cache: &UtteranceCache,
+        witness: RetainedSpeakerWitness,
+        policy: SpeakerReplayPolicy,
+    ) -> Result<VerifiedSpeakerReplay, SpeakerEvidenceCacheError> {
+        let request = self.trace_seed();
+        if !witness.matches_request(&request) {
+            return Err(replay_refusal(
+                "speaker witness differs from the prepared input or request key",
+            ));
+        }
+        let (evidence, source, qualification) = match policy {
+            SpeakerReplayPolicy::ProducerWitnessed => {
+                let (evidence, source) = match self.retained(cache).await? {
+                    Some(RetainedSpeakerEvidence::Derived(evidence)) => {
+                        (evidence, SpeakerEvidenceSource::ReplayedDerived)
+                    }
+                    Some(RetainedSpeakerEvidence::Raw(evidence)) => {
+                        (evidence, SpeakerEvidenceSource::DerivedFromRaw)
+                    }
+                    None => return Err(self.required_replay_missing()),
+                };
+                if matches!(witness.producer(), SpeakerEvidenceProducer::Unrecorded)
+                    || witness.producer() != &evidence.producer
+                    || !witness.matches_turns(&evidence)
+                {
+                    return Err(replay_refusal(
+                        "cached Precision-2 turns or producer differ from the supplied witness",
+                    ));
+                }
+                (
+                    evidence,
+                    source,
+                    SpeakerReplayQualification::ProducerWitnessed,
+                )
+            }
+            SpeakerReplayPolicy::LegacyComparison => {
+                let witness = LegacyTurnWitness::admit(witness)?;
+                let derived = self
+                    .cached_derived(cache)
+                    .await?
+                    .ok_or_else(|| self.required_replay_missing())?;
+                if !matches!(derived.producer, SpeakerEvidenceProducer::Unrecorded)
+                    || !witness.0.matches_turns(&derived)
+                {
+                    return Err(replay_refusal(
+                        "legacy derived turns or producer differ from the supplied witness",
+                    ));
+                }
+                let raw = self
+                    .cached_raw(cache)
+                    .await?
+                    .ok_or_else(|| self.required_replay_missing())?;
+                if !witness.0.matches_turns(&raw) {
+                    return Err(replay_refusal(
+                        "legacy raw normalization differs from the witnessed turns",
+                    ));
+                }
+                (
+                    derived,
+                    SpeakerEvidenceSource::ReplayedDerived,
+                    SpeakerReplayQualification::VerifiedLegacyTurnsComparisonOnly,
+                )
+            }
+        };
+        Ok(VerifiedSpeakerReplay {
+            resolution: SpeakerEvidenceResolution {
+                evidence,
+                source,
+                trace_seed: request,
+            },
+            qualification,
+        })
+    }
+
+    fn required_replay_missing(&self) -> SpeakerEvidenceCacheError {
+        SpeakerEvidenceCacheError::RequiredEvidenceMissing(self.raw_cache_key.clone())
+    }
+
+    /// Fixture of the retained pre-provenance format, written only after
+    /// the normal fake inference has created matching source-bound rows.
     #[cfg(test)]
-    async fn store_unchecked_raw_for_test(
+    pub(crate) async fn keep_legacy_fixture(
+        &self,
+        cache: &UtteranceCache,
+    ) -> (SpeakerEvidenceTrace, serde_json::Value) {
+        let mut raw = cache
+            .get(
+                self.raw_cache_key.as_str(),
+                tasks::SPEAKER_DIARIZATION_RAW_EVIDENCE,
+                &self.model_revision,
+            )
+            .await
+            .expect("fixture cache")
+            .expect("seeded raw row");
+        raw.as_object_mut()
+            .expect("raw envelope")
+            .remove("invocation");
+        self.store_unchecked_raw_for_test(cache, raw.clone())
+            .await
+            .expect("write legacy raw row");
+        let mut derived = cache
+            .get(
+                self.derived_cache_key.as_str(),
+                tasks::SPEAKER_DIARIZATION_SEGMENTS,
+                &self.normalization_revision,
+            )
+            .await
+            .expect("fixture cache")
+            .expect("seeded derived row");
+        derived
+            .as_object_mut()
+            .expect("derived envelope")
+            .remove("producer");
+        self.store_unchecked_derived_for_test(cache, derived)
+            .await
+            .expect("write legacy derived row");
+        let evidence = self
+            .cached_derived(cache)
+            .await
+            .expect("admit fixture row")
+            .expect("legacy row");
+        let trace = SpeakerEvidenceResolution {
+            evidence,
+            source: SpeakerEvidenceSource::ReplayedDerived,
+            trace_seed: self.trace_seed(),
+        }
+        .trace(SpeakerProjectionRevision::SegmentsV1);
+        (trace, raw)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn store_unchecked_raw_for_test(
         &self,
         cache: &UtteranceCache,
         value: serde_json::Value,
@@ -417,6 +617,62 @@ impl SpeakerEvidenceResolution {
     pub(crate) fn into_segments(self) -> Vec<SpeakerSegmentV2> {
         self.evidence.into_segments()
     }
+}
+
+/// The caller explicitly chooses the comparison path when history lacks a
+/// speaker producer observation.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub(crate) enum SpeakerReplayPolicy {
+    ProducerWitnessed,
+    #[value(name = "comparison-only-legacy-turns")]
+    LegacyComparison,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SpeakerReplayQualification {
+    ProducerWitnessed,
+    VerifiedLegacyTurnsComparisonOnly,
+}
+
+struct LegacyTurnWitness(RetainedSpeakerWitness);
+
+impl LegacyTurnWitness {
+    fn admit(witness: RetainedSpeakerWitness) -> Result<Self, SpeakerEvidenceCacheError> {
+        if !matches!(witness.producer(), SpeakerEvidenceProducer::Unrecorded) {
+            return Err(replay_refusal(
+                "legacy comparison requires an unrecorded historical producer",
+            ));
+        }
+        Ok(Self(witness))
+    }
+}
+
+pub(crate) struct VerifiedSpeakerReplay {
+    resolution: SpeakerEvidenceResolution,
+    qualification: SpeakerReplayQualification,
+}
+
+impl VerifiedSpeakerReplay {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<SpeakerSegmentV2>,
+        SpeakerEvidenceTrace,
+        SpeakerReplayQualification,
+    ) {
+        let trace = self.resolution.trace(SpeakerProjectionRevision::SegmentsV1);
+        (self.resolution.into_segments(), trace, self.qualification)
+    }
+}
+
+fn replay_refusal(reason: &str) -> SpeakerEvidenceCacheError {
+    SpeakerEvidenceCacheError::InvalidCachedEvidence(reason.to_owned())
+}
+
+enum RetainedSpeakerEvidence {
+    Derived(ValidatedSpeakerEvidence),
+    Raw(ValidatedSpeakerEvidence),
 }
 
 /// Resolve evidence through the same cache-or-infer state machine in tests and

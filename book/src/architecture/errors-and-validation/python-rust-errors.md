@@ -244,10 +244,8 @@ from their own private patterns file.
   `batchalign/errors.py`. The legacy `classify_error` helper that
   matches on substrings of `str(exc)` is a fallback for non-PyO3
   code paths only; it is not the contract for typed exceptions.
-- **Re-using `talkbank-transform`'s `MorphosyntaxStrategy` /
-  `DecisionRecord` types directly across the boundary.** These
-  have richer structure than the Python side wants today; they're
-  flattened to `ValidationErrorEntry` at the boundary.
+- **Passing the Rust pipeline's internal types directly across the boundary.**
+  Validation failures cross as `ValidationErrorEntry`.
 - **Rust-side panics.** The no-panic standard from `AGENTS.md`
   applies; this contract assumes panics never cross the boundary.
 

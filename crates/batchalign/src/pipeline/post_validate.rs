@@ -1745,6 +1745,44 @@ mod tests {
             .into_document()
     }
 
+    /// Guards: The align writer refuses a later edit that moves or retimes a
+    /// written stretch while leaving all lexical word timings intact.
+    /// Kind: transcript
+    /// Not a type: Chatter admits both legal placements. Whether a later
+    /// candidate still has the same timed marker in the same lexical gap is a
+    /// correspondence claim about two concrete typed documents.
+    /// State: Three independently authored CHAT documents reach the actual
+    /// construction and alignment-preservation gates.
+    /// Concurrency: Documents and checks are local to the test.
+    #[test]
+    fn final_align_gate_preserves_the_position_and_timing_of_written_stretches() {
+        let transcript = |wor: &str| {
+            parse(&format!(
+                "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n\
+                 @ID:\teng|test|CHI|||||Target_Child|||\n@Media:\tsample, audio\n\
+                 *CHI:\tone xxx two xxx three . \u{15}100_400\u{15}\n%wor:\t{wor} .\n@End\n"
+            ))
+        };
+        let original = transcript(
+            "one \u{15}100_200\u{15} xxx \u{15}200_300\u{15} two three \u{15}300_400\u{15}",
+        );
+        let applied = AppliedAlignOutput::gate(&original).expect("admitted source timing");
+        let judgement = Judgement::Aligned(applied.timing_census().clone());
+        PostValidated::judge_document(original, &judgement, ReleasedCommand::Align)
+            .expect("unchanged timing is writable");
+        for wor in [
+            "one \u{15}100_200\u{15} two xxx \u{15}200_300\u{15} three \u{15}300_400\u{15}",
+            "one \u{15}100_200\u{15} xxx \u{15}210_290\u{15} two three \u{15}300_400\u{15}",
+        ] {
+            let edited = transcript(wor);
+            AppliedAlignOutput::gate(&edited).expect("the edited CHAT independently constructs");
+            assert!(
+                PostValidated::judge_document(edited, &judgement, ReleasedCommand::Align).is_err(),
+                "stretch changed after timing admission: {wor:?}",
+            );
+        }
+    }
+
     /// Guards: The output proof stays within its native handle size budget.
     /// Kind: measurement
     /// Not a type: Rust types do not guarantee byte layout remains below the documented budget.

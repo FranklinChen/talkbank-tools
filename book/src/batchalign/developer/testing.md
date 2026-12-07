@@ -10,6 +10,46 @@ an `Option` before asserting success. A failed fixture should show the producer'
 refusal, especially for source-bound retokenization and alignment. Formatting
 or lint success is not model-quality evidence or a replacement for these tests.
 
+## Synthetic speech for alignment tests
+
+Choose the audio source according to the claim the test needs to support.
+
+| Source | What it can establish |
+| --- | --- |
+| Separately synthesized words, such as eSpeak NG, and exact digital edits | The input contains a known repeat, clipped word, muted region, or sample-identical overlap. These controls exercise matching and timing behavior under a deliberate perturbation. |
+| Whole turns synthesized with neural text-to-speech (TTS) | An acoustic experiment with more natural rhythm and transitions between words. Have a speaker of the language check whether the audio actually preserves the intended fillers, repeats, cutoffs, and repairs. Record what they hear separately from the synthesis prompt. |
+| Permitted natural recordings with human annotation | A reference for whether an algorithm improvement transfers to the speech it will process. Record ambiguous words and boundaries as uncertain. |
+
+For a window comparison, generate the source once and crop all conditions from
+that WAV. Require identical PCM on their shared interval so a timing change
+can be attributed to the window or the recognizer's response to it. Retain the
+model and voice identifiers, exact text or markup, synthesis settings, WAV
+digest, sample rate, and crop offsets on the source clock. Retain the original
+WAV for a hosted run so a provider update or a fresh synthesis cannot change
+the inputs to a replay.
+
+A track's insertion point includes any leading silence in the track. Measure
+the actual samples for clipping and muting controls. Provider word offsets
+describe the synthesis and can guide inspection. A listener's annotation is
+the independent reference for what was spoken and where its boundaries can be
+placed. An ASR match establishes textual correspondence within its evidence,
+and a forced fit reports how the requested text maps to the audio. A fit can
+span competing occurrences or assign timings to a word absent from the audio.
+
+```mermaid
+flowchart LR
+    request["Authored text, voice and settings"] --> retained["Retain exact source WAV"]
+    retained --> crop["Derive windows and verify shared samples"]
+    retained --> review["Verify sample edits or record listening annotations"]
+    crop --> measure["Run ASR and forced alignment"]
+    review --> compare["Compare on the source clock"]
+    measure --> compare
+```
+
+Run hosted synthesis ahead of time using authored text and stock voices.
+Model and CLI tests can replay the resulting pinned bytes offline. Use a live
+hosted call only for a test of the provider interface itself.
+
 ## Worker policy and native-effect fixtures
 
 Queue mutation and return require private actual capacity owners. Retained

@@ -200,7 +200,7 @@ pub async fn write_chat_output_artifact_with_provenance_gate(
 
 /// Whether a destination now contains the exact current producer buffer.
 /// An older provenance-equivalent file has no claim on this run's evidence.
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ChatPublication {
     WrittenCurrent,
@@ -210,11 +210,22 @@ enum ChatPublication {
 
 /// One writeback decision per destination, with a hash if that destination
 /// contains precisely the bytes produced by this invocation.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WrittenChatFingerprints {
     current_chat_blake3: String,
     primary: ChatPublication,
     staged: ChatPublication,
+}
+
+impl WrittenChatFingerprints {
+    /// Verify a saved CHAT against a retained receipt whose writer admitted
+    /// an exact publication in either destination role.
+    pub(crate) fn admits(&self, digest: &blake3::Hash) -> bool {
+        (!matches!(self.primary, ChatPublication::RetainedDifferent)
+            || !matches!(self.staged, ChatPublication::RetainedDifferent))
+            && blake3::Hash::from_hex(&self.current_chat_blake3)
+                .is_ok_and(|recorded| recorded == *digest)
+    }
 }
 
 /// The exact render and destination decisions from one writer invocation.
@@ -233,13 +244,22 @@ pub(crate) async fn write_chat_with_fingerprints<'a>(
     target: OutputTarget<'_, super::materialize::PrimaryArtifact>,
     document: &'a impl crate::pipeline::post_validate::WritableChat,
 ) -> std::io::Result<FingerprintedChat<'a>> {
+    write_fingerprinted_chat(target.primary_path(), target.staged_path(), document).await
+}
+
+/// The writer also accepts an isolated single-destination replay package.
+pub(crate) async fn write_fingerprinted_chat<'a>(
+    primary_path: &Path,
+    staged_path: &Path,
+    document: &'a impl crate::pipeline::post_validate::WritableChat,
+) -> std::io::Result<FingerprintedChat<'a>> {
     let content = document.chat_text();
     let command = document.chat_command();
-    let primary = write_chat_if_meaningful_diff(target.primary_path(), content, command).await?;
-    let staged = if target.staged_path() == target.primary_path() {
+    let primary = write_chat_if_meaningful_diff(primary_path, content, command).await?;
+    let staged = if staged_path == primary_path {
         primary
     } else {
-        write_chat_if_meaningful_diff(target.staged_path(), content, command).await?
+        write_chat_if_meaningful_diff(staged_path, content, command).await?
     };
     Ok(FingerprintedChat {
         render: content,

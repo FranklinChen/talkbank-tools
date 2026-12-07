@@ -46,6 +46,11 @@ These are implemented choices, not guarantees of acoustic accuracy.
 | Output construction | Construct and validate CHAT; count required timing from its durable output projection | Serialization and coverage describe the written artifact, not timing accuracy |
 | Incomplete work | Report missing required timings as `timing_incomplete`; unavailable required replacement evidence can prevent writing | Even complete coverage does not mean acoustic acceptance; missing coverage alone does not detect false placements |
 
+MMS forced-alignment scores describe a fit conditional on the submitted
+words. When a word is spoken twice, one requested copy can acquire a span
+that starts in the first occurrence and ends in the second. An apparently
+stable endpoint does not resolve which occurrence the transcript refers to.
+
 See [Proportional FA Estimation](../../architecture/alignment/proportional-fa-estimation.md)
 for the former failure mechanism and repaired request boundary, and
 [Bullet and Word-Timing Policies](bullet-policies.md) for policy precedence.
@@ -123,9 +128,11 @@ For a completed UTR pass, the following boundary is implemented.
 For partial recovery, each `PendingWindow` owns its planned window and the
 same execution context across cache lookup or inference and conversion.
 Only exhausting that plan after at least one recognized window constructs
-`CompletedPartialRecognition`, which `PreparedRecognition` consumes. It
-normalizes the accepted tokens and retains their windows; its consuming search constructs
-`CompletedRecognition`. Production callers cannot assemble that outcome from
+`CompletedPartialRecognition`. It carries the observed responses and their
+language, engine and optional regional replay evidence into
+`PreparedRecognition`. Cache and worker access end with execution.
+Preparation normalizes the accepted tokens and retains their windows. The
+consuming search constructs `CompletedRecognition`. Production callers cannot assemble that outcome from
 independently supplied correspondence and window evidence. The
 partial path binds each conversion to the window used for its cache key or
 segment extraction. A full-file request proves its recording bounds before
@@ -482,13 +489,14 @@ durable first-class timing bullets. The server therefore:
 4. removes parsed `InternalBullet` tokens, and
 5. refreshes utterance bullets and optionally regenerates `%wor`.
 
-A stretch is not a word slot and is never aligned, but a `%wor` may write
-its optional slot with a time (`one 0_100 xxx 100_200 two 250_300 .`).
-Chatter binds each written marker to the main-tier marker it is, and
-`generate_wor_tier` writes a stretch's slot only when that main-tier marker
-carries a time, so step 3 places each bound stretch's time on its own
-marker, matched by identity rather than by count. The regenerated `%wor` keeps every timed stretch where it was; a stretch whose
-slot was omitted or written without a time stays untimed and is not written.
+A `%wor` tier can record an optional time for a stretch
+(`one 0_100 xxx 100_200 two 250_300 .`). Chatter's completed placement
+enumerates every main-tier stretch in order, including markers omitted
+from `%wor`. BA3 carries one update per marker to the writeback walk of
+that same main tier. The regenerated `%wor` keeps each recorded stretch
+interval at its own marker. An omission or an untimed slot clears the
+marker time. Generated `%wor` leaves the utterance language precode on
+the main tier.
 
 If that verifier succeeds, `align` retains the source and admitted slots as
 one refresh capability. It skips audio resolution and applies those same
@@ -503,7 +511,7 @@ through planning and skip cache lookup and worker inference.
 ```mermaid
 flowchart TD
     start["Admit source CHAT"] --> verify{"Main tier and %wor admit complete reuse?"}
-    verify -->|Complete| retained["Retain source and exact admitted slots"]
+    verify -->|Complete| retained["Retain source, word intervals and ordered stretch updates"]
     retained --> refresh["Refresh each CHAT word without audio"] --> finalize["Enforce ordering and write %wor"]
     verify -->|Incomplete or refresh overridden| audio["Resolve audio and run UTR if needed"]
     audio --> partial["Admit and refresh eligible CHAT slots"]
@@ -528,18 +536,21 @@ production CHAT files from CLAN).
 **Recovery:** When untimed utterances exist and a UTR engine is configured
 (`--utr`, the default), the `run_utr_pass()` helper:
 
-1. Checks the **ASR cache** for a prior result (key includes audio identity + lang).
-   On an admitted hit, skips ASR inference; correspondence search and any
-   required FA still run. A cache hit does not certify timing accuracy.
-2. Chooses **partial-window** or **full-file** mode:
-   - **Partial-window** (when >50% timed and audio >60s): `find_untimed_windows()`
-     identifies time regions covering only the untimed utterances (with 500ms
-     padding). Each window is extracted via `extract_audio_segment()` (ffmpeg
-     `-ss`/`-to` → cached WAV) and ASR runs only on those segments. Token
-     timestamps are offset by the window start time. Each segment's result is
-     cached independently.
-   - **Full-file** (mostly-untimed or short audio): ASR runs on the full audio
-     and the result is cached as a single entry.
+1. Plans recognition from the source and the measured recording:
+   - **Local Whisper** admits a partial schedule only when every missing run
+     has ordered bounds inside the recording, no explicit overlap involves an
+     untimed turn, and the union of the padded windows covers less than the full
+     recording. The recording edges bound leading and trailing runs where there
+     is no neighboring timed turn.
+   - **Tencent** uses windows when more than half the utterances are timed
+     and audio exceeds 60 seconds. Its paid-work estimate uses this same
+     schedule. **Rev.AI** always recognizes the whole recording.
+2. Resolves exact ASR cache evidence. Before cutting local windows, Whisper
+   replays an eligible whole-recording cache hit if reads are allowed. Otherwise
+   each partial request has its own cache key, and a miss may cut a WAV segment
+   and run ASR. Segment token times are offset by their window starts. Windows
+   allow 500 ms of surrounding context and are merged if they touch or overlap.
+   If no partial schedule is admitted, recovery uses the whole recording.
 3. Converts ASR response tokens to `AsrTimingToken` (text + start_ms + end_ms).
 4. Computes `inject_utr_timing()` on a private candidate, not on the admitted
    source. That function first partitions the transcript
@@ -644,7 +655,11 @@ them (`chat_ops/fa/utr/regions.rs`):
   planned again with that correspondence withdrawn (the first pass finds the
   contest; only the regions involved are planned twice); both utterances keep
   their other evidence, and each region's summary lists the token in
-  `withdrawn_claims`. In a monotonic file hint projection also crops a second
+  `withdrawn_claims`. Reconciliation happens before deriving measured
+  neighbours. If a required word has a contested candidate, its full
+  candidate set cannot supply an order-corridor bound. Candidate search
+  envelopes can still describe where disputed speech may be searched.
+  In a monotonic file hint projection also crops a second
   claim away (an utterance before the anchor and one after it cannot both be
   bounded inside it).
 - The **order model** (monotonic, or interleaved when adjacent participating
@@ -655,6 +670,17 @@ them (`chat_ops/fa/utr/regions.rs`):
   file plan only through `UtrAlignmentPlan::assemble`, which places every
   utterance and word address with `UtrUtteranceOrdinal::placed_after` and
   drops the trailing context's evidence (its own region publishes it).
+
+```mermaid
+flowchart LR
+    proof[Regional correspondence evidence] --> claims[Reconcile shared token claims]
+    claims --> withdrawn[Withdrawal receipt]
+    claims --> retained[Retained common matches]
+    retained --> measured[Measured neighbours and timing proposals]
+    proof --> candidates[Required-word candidate set]
+    candidates -->|Every candidate usable after reconciliation| corridor[Order corridor bound]
+    candidates -->|Contains a contested candidate| withhold[Withhold this bound]
+```
 
 A region whose proof work still exceeds a budget is refused **as that region**.
 Each untimed utterance it owns is `refused` with
@@ -1073,8 +1099,11 @@ flowchart TD
 | `TwoPassOverlapUtr` | Explicit `two-pass` | Configured global participation followed by bounded local overlap recovery; compared with a global candidate using the same configured relation |
 
 The two-pass approach prevents overlap utterances from desynchronizing the
-global alignment. Pass 2 uses CA markers (`⌈⌉⌊⌋`) when present to narrow the
-search window further (±`tight_buffer_ms` around the CA onset position).
+global alignment. Pass 2 uses CA markers (`⌈⌉⌊⌋`) when present to place the
+lower edge of the initial search near the estimated overlap onset.
+Retries can only enlarge that window. Before proving correspondence again,
+BA3 requires at least one additional unclaimed lexical unit. Repeated
+occurrences stay in the proof population when the search grows.
 
 When overlap density exceeds `max_exclusion_density` (default 30%), excluding
 overlaps would starve the global DP of context, so all utterances are included
@@ -1090,7 +1119,7 @@ This comparison is a strategy heuristic, not an acoustic-accuracy certificate.
 | `--utr-strategy auto\|global\|two-pass` | `auto` | `auto` and `global` both use global; `two-pass` is explicit opt-in |
 | `--utr-ca-markers enabled\|disabled` | `enabled` | Whether Pass 2 uses CA markers for window narrowing |
 | `--utr-density-threshold <0.0-1.0>` | `0.30` | Overlap fraction above which two-pass falls back to global |
-| `--utr-tight-buffer <ms>` | `500` | Buffer around previous utterance for Pass 2 recovery window |
+| `--utr-tight-buffer <ms>` | `500` | Initial Pass 2 buffer. A retry may increase it when more lexical evidence is available. |
 | `--utr-fuzzy <threshold>` | `0.85` | Two-pass only: Jaro-Winkler similarity threshold |
 
 The fuzzy threshold and overlap-density threshold are finite closed-interval
@@ -1190,12 +1219,39 @@ its token in the response from the same bounded window. Initial and fallback
 passes remain separate. Failure to write the requested artifact fails the file
 rather than silently discarding it.
 
+In new schema-3 artifacts, the optional `inputs.token_sources` array is in
+the same order as `tokens`. Use a match's `token.token_index` to look up that
+entry in the **same pass**. `response_index` is zero-based over `inputs.first`
+followed by `inputs.remaining`. `response_token_index` is the zero-based
+position in the retained `AsrResponse.tokens` before UTR rejection, timing sort
+or script normalization. An absent field in earlier artifacts means lineage is
+unrecorded. An empty array means no timing token was admitted in this pass.
+The address identifies one response token, which can supply several lexical
+units. It does not provide an acoustic boundary inside that token.
+
+```mermaid
+flowchart LR
+    raw[Raw response and recorded window] --> project[Project timing with raw token ordinal]
+    project --> rejected[Rejected span with raw ordinal]
+    project --> accepted[Admitted timing with raw ordinal]
+    accepted --> bind[Bind response ordinal before sorting]
+    bind --> normalize[Prepare script and retain source addresses]
+    normalize --> tokens[Prepared timing tokens]
+    normalize --> sources[Token source addresses]
+    tokens --> match[Correspondence with prepared token index]
+    match --> resolve[Resolve in the same pass]
+    sources --> resolve
+    resolve --> raw
+```
+
 The completed-pass artifact covers completed passes only: an empty list does
 not distinguish no recognition from a failed pass. When an abandoned partial attempt is followed
 by successful full-file recovery, the completed pass retains its window plan,
 completed window responses, admitted tokens, refusals, and the reason and
-location of abandonment. Those partial tokens do not become full-file
-correspondence. If full-file recovery also fails, a requested debug directory
+location of abandonment. An abandoned window's `accepted_tokens` carry
+`response_token_index` within that window's own response. Those tokens do not
+enter the full-file correspondence or its token-source array. If full-file
+recovery also fails, a requested debug directory
 receives a separate schema-1 `<stem>_utr_<pass>_failed_evidence.json` with the
 abandoned partial attempt and the full-file failure and category. If this
 artifact cannot be written, recovery stops with a system file failure carrying
@@ -1209,11 +1265,44 @@ reported identities. Without a debug directory this evidence is not durably
 recorded; dashboard timeline capture alone does not include it. These
 observations and correspondences do not establish acoustic accuracy.
 
-**Fallback UTR:** When the initial UTR pre-pass fails (ASR error) or is skipped
-(`--no-utr`) and FA subsequently fails with a retryable error, the retry handler
-attempts UTR once before the next retry. This recovers files where bad
-interpolated timing caused FA failure. The `utr_fallback_attempted` flag ensures
-at most one extra ASR call across all retries.
+**Fallback UTR:** A retryable FA failure can spend one fallback permit when
+the initial recovery had unmatched utterances or an eligible failure. This
+opens a fresh recognition pass against the same source and retains its own
+observations. The permit is consumed when the fallback starts. A run with
+`--no-utr` uses the no-engine route below.
+
+Local Whisper can use a wider **cached** request on this fallback. The
+initial pass must have completed a partial schedule with monotonic global
+correspondence. The planner requires exactly one eligible unresolved region
+bounded by submitted bullets, with one original recognition window inside
+it. The wider request stays inside the region and stops at neighbouring
+request edges. The fallback independently reads the wider row and every
+unchanged row. A missing row or a wider response that fails cache admission
+leaves the original fallback schedule available. Forced refresh follows its
+ordinary inference policy.
+
+The retry plan carries the exact response slot and the scheduled requests
+before and after it. The wider response takes that slot, preserving the
+response order even though its audio extent changed. The complete
+correspondence proof runs again, so a neighbouring region can
+withdraw a claim if both regions now see a competing observation. The
+optional `inputs.region_retry` field names the region, original and retry
+windows, and the replaced response index in the pass. The original pass stays
+in the same artifact for comparison.
+
+```mermaid
+flowchart TD
+    permit[Spend the FA fallback permit] --> prior{Admitted initial partial Whisper evidence?}
+    prior -->|Yes| scope{One eligible anchored region can grow?}
+    prior -->|No| ordinary[Ordinary fallback schedule]
+    scope -->|Yes| schedule[Carry exact replacement slot and neighbouring requests]
+    schedule --> lookup{Wider and unchanged cache rows available?}
+    scope -->|No| ordinary
+    lookup -->|Yes| replace[Replace one response and retain both passes]
+    lookup -->|No| ordinary
+    replace --> prove[Run correspondence and reconcile shared claims]
+    ordinary --> prove
+```
 
 **No engine fallback:** When no UTR engine is configured (`--no-utr`), untimed
 utterances without source-bound search evidence receive no FA request and are
@@ -2201,9 +2290,16 @@ flowchart TD
     start{Untimed<br/>utterances?} -->|No| done([All timed: skip UTR])
     start -->|Yes| engine{UTR engine<br/>configured?}
 
-    engine -->|Yes| ratio{">50% timed<br/>+ audio >60s?"}
-    ratio -->|Yes| partial["Tier 1a: Partial-window ASR<br/>ASR only on untimed regions<br/>(saves time on first run)"]
-    ratio -->|No| full["Tier 1b: Full-file ASR<br/>ASR on entire audio"]
+    engine -->|Yes| backend{Recognition engine}
+    backend -->|Whisper| gaps{Every missing run bounded and padded union shorter?}
+    gaps -->|Yes| replay{Eligible whole cache hit?}
+    gaps -->|No| full[Whole-recording ASR evidence]
+    replay -->|Yes| full
+    replay -->|No| partial[Window ASR evidence]
+    backend -->|Tencent| ratio{More than half timed and audio over 60 s?}
+    ratio -->|Yes| partial
+    ratio -->|No| full
+    backend -->|Rev.AI| full
 
     partial --> inject["inject_utr_timing()<br/>Common endpoint hints only"]
     full --> inject
@@ -2221,14 +2317,14 @@ flowchart TD
     fa_fail -->|No| output([Output])
 ```
 
-1. **UTR with partial-window (default, mostly-timed files):** When >50% of
-   utterances are timed and audio exceeds 60 seconds, ASR runs only on the
-   untimed windows. Each window is extracted via ffmpeg and cached independently.
-   First run saves time proportional to the untimed fraction; repeat runs hit
-   cache.
-2. **UTR full-file (default, mostly-untimed files):** ASR runs on the full
-   audio. Cached ASR evidence avoids repeated inference, not correspondence
-   search or final FA work.
+1. **UTR with local partial windows:** Source-bounded gaps and measured audio
+   determine whether recognition can cover less audio. An untimed overlap,
+   unbounded gap, or whole-recording padded coverage uses the whole recording.
+   The schedule is carried into execution. Geometry bounds the amount of audio
+   submitted and does not predict inference time or matching accuracy.
+2. **Whole-recording UTR:** Rev.AI, ineligible partial plans, and admitted
+   local whole-recording replays use whole-recording evidence. Cache hits
+   avoid inference while correspondence search and any required FA still run.
 3. **Explicit localization refusal:** When UTR is disabled (`--no-utr`) or
    unavailable, an untimed utterance without source-bound search evidence
    receives no request. Word counts and neighbouring bullets do not authorize
@@ -2618,9 +2714,31 @@ is given for the language (`WhisperDecodeLanguageV2`, serialized as on the
 wire), so a change to that decision for a language moves exactly that
 language's rows; Rev.AI and Tencent take no client-side decoding decision.
 
-Full-file keys are used for mostly-untimed files. Segment keys are used when
-partial-window mode activates (>50% timed, audio >60s). Full-file and segment
-entries are separate: a full-file entry does not guarantee a segment hit.
+One recognition pass resolves its language, cache access and producer namespace
+before executing its requests. A windowed attempt gets its backend and bounds
+from the same admitted plan. The optional local whole-cache probe, each window,
+and any whole-recording fallback share that pass's immutable preparation. A
+later FA retry opens a new pass and reads the rows available at that time.
+
+```mermaid
+flowchart TD
+    prepare[Bind measured recording and resolve recognition configuration]
+    prepare --> whole[Whole-recording request]
+    prepare --> partial[Admitted window plan with its backend]
+    partial -->|Local engine| probe{Eligible whole response available?}
+    probe -->|Yes| converted[Convert response against its own window]
+    probe -->|No| requests[Read or recognize each admitted window]
+    partial -->|Paid engine| requests
+    requests -->|Completed| converted
+    requests -->|Stopped with fallback| whole
+    whole --> converted
+    converted --> proof[Search against the bound transcript]
+```
+
+Whole-recording and window keys identify distinct requests. A local Whisper
+pass with an admitted window schedule can consume an eligible whole-recording
+row directly, preserving the full request and the response actually observed.
+Each window still requires its own key when using partial recognition.
 Provider identity is mandatory in both key constructors. Old normalized entries
 without provider identity are retained on disk but are not automatically replayed;
 they cannot establish which ASR backend produced their tokens. Separately retained

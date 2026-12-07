@@ -52,12 +52,11 @@ The module provides:
 - **Per-command builders**: `morphotag_provenance()`, `align_provenance()`,
   `transcribe_provenance()` and `result_named_provenance()` (one builder for
   translate and coref, chosen by `ResultNamedCommand`) cannot fail, because
-  every value they write is already stamp-safe text. Two builders can fail,
-  each for its own reason: `utseg_provenance()` admits a boundary model's id
+  every value they write is already stamp-safe text. `utseg_provenance()` admits a boundary model's id
   and revision, which come from worker evidence, when it builds the stamp
-  (`InvalidStampSafeText`), and `incremental_morphotag_provenance()` reads the
-  `--before` document's stamp back (`IncrementalMorphotagStampError`, see
-  [Engine identity sources](#engine-identity-sources))
+  (`InvalidStampSafeText`). Incremental morphotag reads the
+  `--before` attribution and preserves incomplete evidence with a shortfall.
+  See [engine identity sources](#engine-identity-sources).
 - **`extract_provenance(&str) -> Result<Vec<ProvenanceEntry>, UnparseableStamp>`**:
   reads stamps back for the job results API, which returns each file's
   outcome as a `FileProvenance` state
@@ -91,6 +90,12 @@ the field existed lack it and read back unchanged; `extract_provenance`
 reports it among the entry's `fields` when present. A stamp with no other
 field is `[fc-ba3 <command> | build=<build identity> | <timestamp>]`; an older
 one may be `[ba3 <command> | <timestamp>]`.
+
+Transcription admits the host time zone when the file enters the pipeline.
+That is where Jiff resolves the zone data, which can require parsing a TZif
+file on a cold process. CHAT assembly reads the clock at stamping time and
+applies the admitted zone's offset for that instant. The bounded-stack
+replay test exercises this path from a fresh process when run by itself.
 
 ### Grammar owner: `StampCodec`
 
@@ -327,7 +332,7 @@ Each pipeline injects provenance right before serialization:
 | Command | File | Injection site |
 |---------|------|---------------|
 | morphotag | `pipeline/morphosyntax/states.rs` | `Analysis::<Applied>::postcheck()`: before the post-validation gate |
-| morphotag (incremental, `--before`) | `morphosyntax/mod.rs` | `process_morphosyntax_incremental()`: before its gate, only on the path where utterances were reanalyzed |
+| morphotag (incremental, `--before`) | `morphosyntax/mod.rs` | `finalize_incremental_morphology()`: after writeback, before its post-validation gate |
 | utseg | `pipeline/text_infer.rs` | `run_text_batch_pipeline()` per file, and `run_admitted_text_pipeline()` for the checked per-file pipeline transcribe uses: after `apply()`, before the gate |
 | translate | `pipeline/text_infer.rs` | Same as utseg (shared generic pipeline) |
 | coref | `coref.rs` | `run_coref_batch_impl()`: per file, after the annotations are applied and before that file's gate |
@@ -366,13 +371,34 @@ then keep that text. Each stage now names its own engine:
 
 | Command | Field | Source |
 |---|---|---|
-| morphotag | `engine=`, `ud_repairs=` | The model identity every analyzed morphosyntax item carries (`MorphosyntaxModelIdentityV2`: Stanza version, the language whose pipeline ran, and the pipeline variant), collected over the responses the file applied, secondary-language re-analysis included (`AppliedAnalyses`). Rendered `stanza-<version>:<lang>:<pipeline>`, where the pipeline is its wire name (`MorphosyntaxPipelineV2::wire_name`): `standard`, `mandarin_retokenize` or `cantonese_pycantonese_pos`. Distinct identities are joined with `+` in text (byte) order by `EngineNames`, for example `stanza-1.11.1:cmn:mandarin_retokenize+stanza-1.11.1:cmn:standard`. Absent when no model analyzed anything: a wordless item (`no_words`) and an unsupported-language placeholder carry no identity. `ud_repairs=` counts every repair the workers made inside those responses, of every kind: a Universal Dependencies relation rewritten, a padding feature value removed, a misspelled feature name respelled, a punctuation-only lemma replaced by the surface form (one `UdRepairV2` list per analyzed item, tagged by the field repaired, collected whole by `AppliedAnalyses` beside the models). Stanza does not guarantee UD-conformant labels, so a relation can arrive as padding (`<PAD>`), in the wrong case, under a known non-UD spelling (`iob` for `iobj`), or as no relation at all; each rewrite is reported by the worker that made it, and the count is what the file records. The server repairs nothing itself: it refuses an analysis that still carries a value the worker should have repaired. The field is ABSENT when nothing was repaired: absence is how the grammar states "none", so `ud_repairs=0` has no representation. A file stamped by a build older than the field states nothing about repairs and is indistinguishable from one that repaired nothing. |
-| morphotag (incremental) | `engine=`, `incremental=true` | Built by `incremental_morphotag_provenance(&before_file, lang, &engines, retokenize)` in `morphosyntax/mod.rs`. When no model ran (nothing needed reanalysis, or every reanalyzed utterance was wordless or in an unsupported language), no stamp is written and the document keeps the stamp it already carries. Otherwise the output holds tiers from both runs, so `engine=` names the models the `--before` document's morphotag stamps name (read back through `StampCodec` and split on `+`) together with the models that ran now, distinct and in text order. The job fails with `IncrementalMorphotagStampError` when the prior stamp does not parse (`UnparseablePriorStamp`), a prior engine name is not stamp-safe text (`UnwritablePriorEngine`), or a model that ran now has a name containing `+` (`SeparatorInModelName`), because such a list could not be read back. `ud_repairs=` is likewise the sum of the `--before` document's count and this run's, because the output holds tiers from both runs; a prior stamp whose `ud_repairs=` is not a count fails the job with `UnreadablePriorRepairCount` rather than being read as none, which would undercount the written file. |
+| morphotag | `engine=`, `ud_repairs=` | Models that contributed morphology actually installed in the output, including successful secondary-language splices. Each model is rendered as `stanza-<version>:<lang>:<pipeline>`. Distinct names are joined with `+` in text order. `ud_repairs=` counts the worker-reported repairs carried by those installed analyses. Declined replies and primary morphology synthesized directly from CHAT contribute neither field. Fields with no contribution are omitted. |
+| morphotag (incremental) | `engine=`, `ud_repairs=`, `incremental=true` | `finish_incremental_morphotag_provenance` combines the recorded models and repair count of an admitted source of prior tiers with newly installed model evidence. When a prior supplied tiers and the current run has no model contribution, the writer preserves the readable prior stamps. Incomplete prior attribution preserves the raw prior lines and records a provenance shortfall. |
 | utseg | `engine=` | The inference sources behind the predictions it applied (`UtsegEngineIdentities`): a boundary model as `model_id@revision`, or `stanza-constituency`; distinct names joined with `+` in text order (`EngineNames`), for example `stanza-constituency+talkbank/CHATUtterance-en@764ec3f762c2e24df2def8df98b5fe34940085c6`. A boundary model is ALWAYS written with its revision: it is loaded from a pinned snapshot whose commit is read off the directory on disk, so the revision is a required part of its identity and the id-only form has no representation to render. A source that names nothing contributes no name, and a file with no named source gets no stamp and a recorded `SourceNotNamed`: there is no `unobserved-worker` or `@unrecorded-revision` placeholder. |
 | translate | `engine=` | The engine each `translated` item named (`AdmittedTranslation`), distinct names joined with `+` in text order. No stamp when nothing was translated. |
 | coref | `engine=` | The engine the `resolved` result named (`ResolvedCoref`). No stamp when nothing was resolved. |
 | align | `fa=`, `timing=`, `utr=`, `utr_model=` | `fa=` names the worker-reported FA cache namespace for recording-backed alignment. Transcript-only refresh instead writes `timing=refreshed_from_wor`, and `NoAlign` preserves the source bytes. `utr=` names a completed timing-recovery engine. `utr_model=` renders the agreed ASR model identity using the same formatter as transcribe's `asr_model=`. It is omitted if a response had no report or if reports disagreed. |
 | transcribe | `asr=`, `asr_model=` | Direct backend enum matching, plus `asr_model=` naming every model the run LOADED, each at the revision it was observed at (`AsrModelIdentityV2::stamp_value`, carried on the ASR response). The primary model is written `<id>@<revision>`, and each auxiliary is appended as `+<role>:<id>@<revision>`, so a Qwen run records its forced aligner beside its recognizer and a Paraformer run records its voice-activity and punctuation models. Where a hub exposed no revision the id is written alone. Every engine records one now, including a default SenseVoice run, which previously recorded nothing because it selected no checkpoint through an override key. A replayed legacy projection reports no models and so still records no `asr_model`. |
+
+Incremental morphotag keeps ownership of diagnostic notes separate from the
+evidence for model attribution. A run that declines an utterance can own its
+note without installing any model output. Writeback takes the installed model
+names and repair count together, or an explicit absence of model evidence.
+It carries the admitted tokenization mode to the stamp formatter.
+
+```mermaid
+flowchart TD
+    reused["Reuse only"] --> noModel["No current model evidence"]
+    reused --> keepNotes["Keep submitted notes"]
+    analyzed["Analysis or declines"] --> reports["Write this run's notes"]
+    analyzed --> evidence{"Any installed model output?"}
+    evidence -->|No| noModel
+    evidence -->|Yes| models["Installed model names and repairs"]
+    noModel --> stamp["Settle stamp against contributed prior"]
+    models --> stamp
+    stamp --> gate["Validate output CHAT"]
+    keepNotes --> gate
+    reports --> gate
+```
 
 Forced alignment derives `fa=`, `main_bullets=` and `incremental=true` from
 the completed execution evidence and input admission. The compared prior
@@ -561,8 +587,9 @@ damaged stamp of another command, and one naming no command, where they are.
 Builder tests pin that morphotag names the models and pipeline variants it
 applied, that translate and coref name the
 engines on their results (and stamp nothing without one), that incremental
-morphotag leaves the existing stamp when no model ran, names the prior and the
-new models together, and refuses what it cannot read back, that a checkpoint
+morphotag retains readable prior stamps when the current run has no model
+contribution, combines prior and newly installed model identities, and
+preserves evidence it cannot read back, that a checkpoint
 containing a stamp character is refused at plan admission, that align records
 `utr=` only when recovery ran, and that a long stamp is written on one line and
 reads back. `stamp_safe_text_tests` in `batchalign-types` pin the

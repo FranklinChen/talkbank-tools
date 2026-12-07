@@ -14,7 +14,7 @@
 use crate::error::ServerError;
 use crate::types::worker_v2::{
     CorefResultV2, ExecuteResponseV2, MorphosyntaxResultV2, TaskResultV2, TranslationResultV2,
-    UtsegResultV2, WordSegmentationResultV2,
+    UdPiecesResultV2, UtsegResultV2, WordSegmentationResultV2,
 };
 use crate::worker::error::WorkerError;
 use crate::worker::execute_result_v2::{
@@ -110,6 +110,17 @@ pub fn parse_word_segmentation_result_v2(
         _ => Err(TextResultRefusal::WrongResult {
             task: "word segmentation",
         }),
+    }
+}
+
+/// Take the typed result out of one V2 UD-pieces execute response. By value,
+/// so the pieces move rather than clone.
+pub fn parse_ud_pieces_result_v2(
+    response: ExecuteResponseV2,
+) -> Result<UdPiecesResultV2, TextResultRefusal> {
+    match take_success_result(response, "UD pieces")? {
+        TaskResultV2::UdPiecesResult(result) => Ok(result),
+        _ => Err(TextResultRefusal::WrongResult { task: "UD pieces" }),
     }
 }
 

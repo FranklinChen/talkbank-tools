@@ -136,11 +136,11 @@ exclusions beside the shortfalls. The writer retains them in both private
 `WrittenOutcome` variants inside its `WrittenOutput` receipt.
 `OutputReport::of` decides clean versus diagnosed from findings and shortfalls
 alone. The receipt carries its actual input name through consuming completion.
-`AlignmentCompletionFailure::SourceChanged` (the aligned document's words no
-longer match the source) remains an internal producer fault (HTTP 500) that
-refuses the file, and so does `OffRecordUtteranceTimed`: an utterance not in
-the recording came out with a timed word, or with a bullet the policy does
-not keep (see
+`AlignmentCompletionFailure::SourceChanged` refuses output whose speaker,
+recording designation or lexical slots no longer match the submitted
+utterance. It remains an internal producer fault (HTTP 500). The same
+applies to `OffRecordUtteranceTimed` when an utterance outside the recording
+comes out with a timed word or a bullet the policy does not keep (see
 [Utterances not in the recording](../../reference/forced-alignment.md#utterances-not-in-the-recording)). Complete timing does not prove acoustic identity or
 accuracy: UTR missing/misplaced counts, FA assumptions and review decisions
 remain evidence.
@@ -568,24 +568,86 @@ probability.
 
 ### Source-bound recovery and retry
 
+The recording route retains its admitted CHAT model and counts timed and
+untimed utterances from the submitted census. The paid-work pre-pass, initial
+recovery and fallback reuse those counts from the same source. Only a source with an
+untimed utterance in the recording can supply `SourceBoundUtrInput` to the
+recognizer. A fully timed source with untimed diary notes can still be
+force-aligned, but its recovery step never calls recognition. FA attempts
+edit copies of the retained source.
+
+Recovery prepares one request plan from the source, measured recording, engine
+and language. For a windowed plan, a forward scan of the submitted spoken
+bullets opens an untimed run and closes it at the next timed utterance or
+recording edge. It pads, merges, and admits the windows against the measured
+recording. The executable window plan requires a first bounded window.
+Collapsed windows leave the whole-recording fallback available.
+
+The paid-work pre-pass borrows the plan to count whole recordings
+or windows. Initial recognition and an authorized fallback borrow the same plan
+and check its input identities before cache or inference work. A partial
+attempt consumes its execution authority and borrows the admitted windows in
+order. The first successful response opens the completed-window ledger.
+Each pending window owns its cache key and response coordinates. Progress
+comes from the responses this attempt actually completed. If a window stops
+the attempt, whole-recording recovery carries the planned bounds, stop
+reason, and only the completed responses from that attempt.
+If duration measurement failed, the pre-pass counts an unavailable recording
+and recovery reports the retained probe refusal. If window planning chooses
+whole-recording recovery, the plan carries the reason into both passes.
+
+Evidence preparation consumes either one whole-recording response or the
+completed window ledger. A whole-recording pass preserves provider token order
+and owns one current response. A whole-recording fallback can also carry the
+abandoned attempt. A completed windowed pass keeps its responses in request
+order and sorts their accepted tokens by recording time before normalization.
+Both derive the model summary from the responses used by that pass. These
+transitions construct the existing schema-3 sidecar shape.
+
 An audio-backed source becomes `ReadyAlignment` when it either finishes the
 initial recovery decision or explicitly skips it. The ready state owns the
-current anchors, retained recognizer passes and recovery report for that
-source. A fallback consumes the same source's permit and borrows it until
-the observation is recorded. This prevents issuing another attempt while
-the fallback is in flight. A successful attempt retains the report and its
-recognizer passes together. Publication uses that report for both the stamp
-and file diagnostics, and the recognizer sidecar uses the retained passes.
+current anchors and one recovery history for that source. Each successful
+slot owns the exact source-checked observation, producer and input responses.
+The recovery branch carries the plan with that ready state. A
+fallback consumes the source's one permit and holds an exclusive borrow until
+the observation is recorded in the fallback slot. An observed history always
+has an initial slot. Publication takes the latest successful producer and
+emits failures in initial-then-fallback order, deriving their labels from
+the slots. A successful fallback therefore keeps any initial failure in
+the diagnostics. Cancellation and internal faults stop recovery at admission.
+Each FA attempt takes a snapshot of that history, sharing the retained
+observations. The schema-3 sidecar serializes only successful slots and
+uses each slot's role. If only the fallback completed, its entry still says
+`fallback` even though it is the first element of `completed_passes`.
 
 ```mermaid
 flowchart LR
-    input["Admitted audio-backed source"] --> decision{"Initial UTR needed?"}
-    decision -->|Skip| ready["ReadyAlignment owns source and recovery"]
-    decision -->|Run| initial["Observe and record initial recovery"] --> ready
-    ready --> attempt["Issue an FA attempt from this source"]
-    attempt -->|Retry with permit| fallback["Consume source-bound fallback permit"] --> ready
-    attempt -->|Success| result["Retain the attempt's recovery report and passes"]
-    result --> publish["Publish stamp, diagnostics and requested evidence"]
+    input["Admitted audio-backed source"] --> frozen["Carry the submitted bullet census and timing count"]
+    frozen --> decision{"Untimed speech and a recovery engine?"}
+    decision -->|Skip| skipped["Ready without recovery"]
+    decision -->|Run| measure["Use measured duration and engine policy"]
+    measure -->|Windowed| windows["Scan spoken bullets, pad and merge, then admit bounded windows"]
+    windows --> plan["Retain request geometry or the planning refusal"]
+    measure -->|Whole or duration refused| plan
+    plan --> count["Borrow the plan for the paid-work count"]
+    plan --> initial["Spend initial recovery authority on the plan"]
+    initial --> partial["For windowed recovery, count completed responses in this attempt"]
+    partial -->|All windows complete| windowEvidence["Keep responses in request order and sort accepted tokens by recording time"]
+    partial -->|Window stops| full["Retain partial evidence and try whole-recording recovery"]
+    initial -->|Whole recording| full
+    full --> wholeEvidence["Keep one current response and its provider token order"]
+    windowEvidence --> ready["Ready with the plan and source-checked recovery history"]
+    wholeEvidence --> ready
+    skipped --> attempt["Issue an editable FA attempt from the retained source"]
+    ready --> attempt
+    attempt -->|Retry with permit| fallback["Consume fallback permit and run the same plan with a fresh cursor"]
+    fallback -->|Observed| report["Fill the sole fallback slot beside the initial outcome"]
+    fallback -->|Cancelled or internal fault| stop["Stop the file"]
+    report --> ready
+    attempt -->|Success| result["Carry the attempt's recovery history to publication"]
+    result --> stamp["Stamp the latest successful producer"]
+    result --> diagnostics["Report failed slots in attempt order"]
+    result --> sidecar["Write requested evidence from successful slots with their labels"]
 ```
 
 ### Checked timing projection
@@ -705,6 +767,28 @@ unpadded candidate. The target cannot authorize a model refusal. The historical
 values are retained as aggregation preferences, with no claim that they were
 measured model capacities.
 
+The working alignment attempt shares its immutable submitted census with
+other attempts from the same source. The census retains one cleaned form
+and its model-word treatment per CHAT lexical slot, as well as speaker,
+recording designation, utterance location and original bullet. Before grouping, BA3 checks the
+working utterance against that record. Adding or removing `[+ diary]`
+refuses binding before BA3 can form a request. Once the utterance is
+admitted, grouping uses the submitted recording designation for inclusion.
+Splitting a compound filler also refuses binding, even when its FA labels
+are identical. Completion shares the same census and checks the written
+utterance before crediting its intervals.
+
+```mermaid
+flowchart TD
+    Submitted["Admitted submitted CHAT"] --> Census["Retain speakers, recording designations, word slots and original bullets"]
+    Submitted --> Working["Create a working timing attempt"]
+    Census --> Check{"Working speaker, location, recording designation and word slots agree?"}
+    Working --> Check
+    Check -->|Refused| Error["Report the differing utterance"]
+    Check -->|Admitted| Group["Group bound utterances marked as speech in the recording"]
+    Group --> Labels["Expand compound fillers into FA labels"]
+```
+
 The 448-byte `LabelBytes` rule is also a merge preference. It neither discards
 nor arbitrarily cuts a single utterance. Actual model labels are produced by
 that loaded backend's tokenizer/shaping operation and checked against its own
@@ -809,7 +893,38 @@ assessment as well. When incremental adoption edits the working CHAT, it
 consumes that attempt and proceeds with its own retained timing entries.
 
 
+For an utterance with a submitted `%wor`, the main-tier projection decides
+whether lexical timing is in scope and then goes directly into binding the
+sidecar. A complete binding supplies its own main-tier source for matching
+optional stretch markers. Without a submitted tier, a streaming walk stops
+as soon as it finds a lexical word that needs timing. An utterance made up
+only of stretch markers incurs no lexical timing obligation.
+
+```mermaid
+flowchart TD
+    Speech["Utterance in the recording"] --> Tier{"Submitted word tier present?"}
+    Tier -->|Yes| Projection["Project the lexical slots once"]
+    Projection -->|No lexical slots| Skip["Skip the utterance"]
+    Projection -->|Lexical slots| Binding["Consume the projection into sidecar binding"]
+    Binding -->|Corroborated and reusable| Refresh["Retain intervals and their source"]
+    Binding -->|Refused| Audio["Require audio for lexical timing"]
+    Tier -->|No| ScanWords["Stream until the first lexical word"]
+    ScanWords -->|No lexical word| Skip
+    ScanWords -->|Lexical word found| Audio
+```
+
 ### Durable alignment evidence
+
+The writer joins main-tier leaf coordinates to corroborated lexical slots.
+It carries the lexical slot order for completion and the corresponding
+position in the written `WorTier::words()` iterator for the debug receipt.
+The main-tier leaf walk includes `xxx`, `yyy` and `www`. The write gate
+retains each written stretch's kind, interval and position among words in
+the same ordered projection it uses for word timings. Later output edits
+must preserve that projection. Moving a stretch across a word or changing
+its interval invalidates admission even when every lexical word is
+unchanged. The receipt and completion account read the lexical view of
+that projection, so stretches do not shift their word indexes.
 
 CHAT decision tiers are no longer a projection surface. With `--debug-dir`,
 `FaResult::into_timeline_trace` produces the authoritative research record in
@@ -1118,17 +1233,22 @@ flowchart TD
     origins --> edits
     repair --> edits
     edits --> writtenorigins["Bind origins to the final WOR slots"]
-    repair --> admitted["Check CHAT construction and capture final timing census"]
-    admitted --> completion["Complete or partial with diagnostics from the same census"]
+    repair --> admitted["Check CHAT and retain ordered written words and stretches"]
+    submitted --> census["Share submitted speakers, recording designations and word slots"]
+    census --> sourcecheck{"Written utterances match their source?"}
+    admitted --> sourcecheck
+    sourcecheck -->|Matched| completion["Complete or partial with diagnostics from the written timings"]
+    sourcecheck -->|Changed| refused
     fit -.-> leaf["Bind fit drops to their original main words"]
     leaf --> loss["Match to required slots still untimed on written WOR"]
-    admitted --> loss --> completion
+    sourcecheck -->|Matched| loss --> completion
     completion --> facts["Keep execution facts and compared input snapshots"]
-    facts --> stamp["Build the align stamp and verify the same timing census"]
+    facts --> stamp["Build the align stamp and check the retained word and stretch timings"]
+    stamp -->|Timing changed| refused["Refuse the changed output"]
     recovery["Recovery report retained by this FA attempt"] --> stamp
     recovery --> diagnostic["Report UTR shortfalls on the written file"]
     diagnostic --> output
-    stamp --> owner["Stamped alignment owns checked census and final bytes"]
+    stamp -->|Timing preserved| owner["Stamped alignment owns checked census and final bytes"]
     owner --> output["Final CHAT proof"]
     output --> write["Primary output writer"]
     output --> debug["Requested FA debug sidecar"]

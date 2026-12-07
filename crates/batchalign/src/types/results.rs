@@ -80,7 +80,7 @@ pub(crate) struct FaRecordingEvidence {
     /// Retry observations, absent on routes that did not collect retries.
     pub(crate) supplied_retries: Option<Vec<super::traces::FaSuppliedRetryTrace>>,
     /// Source-bound recognizer observations retained for this alignment.
-    pub(crate) recovery: crate::fa::FaUtrEvidence,
+    pub(crate) recovery: crate::provenance::UtrContribution,
 }
 
 impl FaRecordingEvidence {
@@ -88,7 +88,7 @@ impl FaRecordingEvidence {
     /// while still retaining observations from earlier timing recovery.
     pub(crate) fn without_groups(
         cache_namespace: &FaCacheNamespace,
-        recovery: crate::fa::FaUtrEvidence,
+        recovery: crate::provenance::UtrContribution,
     ) -> Self {
         Self {
             cache_namespace: cache_namespace.clone(),
@@ -103,7 +103,7 @@ impl FaRecordingEvidence {
 impl FaExecutionEvidence {
     pub(crate) fn recording_without_groups(
         cache_namespace: &FaCacheNamespace,
-        recovery: crate::fa::FaUtrEvidence,
+        recovery: crate::provenance::UtrContribution,
     ) -> Self {
         Self::WithRecording(FaRecordingEvidence::without_groups(
             cache_namespace,
@@ -203,13 +203,6 @@ impl FaRunEvidence {
             FaExecutionEvidence::WithRecording(recording) => &recording.group_evidence,
         }
     }
-
-    pub(crate) fn take_recovery(&mut self) -> Vec<std::sync::Arc<crate::fa::RetainedUtrPass>> {
-        match &mut self.execution {
-            FaExecutionEvidence::TranscriptOnly => Vec::new(),
-            FaExecutionEvidence::WithRecording(recording) => recording.recovery.take_passes(),
-        }
-    }
 }
 
 impl<O> FaResult<O> {
@@ -244,16 +237,31 @@ impl<O> FaResult<O> {
 }
 
 impl FaRunEvidence {
-    /// Convert into a [`FaTimelineTrace`] for dashboard visualization.
+    #[cfg(test)]
     pub(crate) fn into_timeline_trace(self) -> FaTimelineTrace {
-        let (engine_version, group_evidence, fallback_events, supplied_retries) =
+        self.into_timeline_and_recovery().0
+    }
+
+    /// Consume the execution evidence once, carrying its history beside the
+    /// dashboard timeline to the debug writer.
+    pub(crate) fn into_timeline_and_recovery(
+        self,
+    ) -> (FaTimelineTrace, crate::provenance::UtrContribution) {
+        let (engine_version, group_evidence, fallback_events, supplied_retries, recovery) =
             match self.execution {
-                FaExecutionEvidence::TranscriptOnly => (None, Vec::new(), Vec::new(), None),
+                FaExecutionEvidence::TranscriptOnly => (
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    crate::provenance::UtrContribution::NotRun,
+                ),
                 FaExecutionEvidence::WithRecording(recording) => (
                     Some(recording.cache_namespace.name().to_string()),
                     recording.group_evidence,
                     recording.fallback_events,
                     recording.supplied_retries,
+                    recording.recovery,
                 ),
             };
         let mut groups = Vec::with_capacity(group_evidence.len());
@@ -262,7 +270,7 @@ impl FaRunEvidence {
             groups.push(evidence.group.into_trace());
             pre_injection_timings.push(evidence.pre_injection_timings);
         }
-        FaTimelineTrace {
+        let trace = FaTimelineTrace {
             evidence_schema_version: crate::types::traces::CURRENT_FA_EVIDENCE_SCHEMA_VERSION,
             engine: self.engine,
             engine_version,
@@ -288,7 +296,8 @@ impl FaRunEvidence {
             violations: Vec::new(),
             fallback_events,
             supplied_retries,
-        }
+        };
+        (trace, recovery)
     }
 }
 
@@ -396,11 +405,15 @@ impl MorphosyntaxResult {
     pub fn into_retokenization_traces(self) -> Vec<RetokenizationTrace> {
         self.retokenizations
             .into_iter()
-            .map(|info| RetokenizationTrace {
-                utterance_index: info.utterance_ordinal,
-                original_words: info.original_words,
-                stanza_tokens: info.stanza_tokens,
-                mapping: info.mapping,
+            .map(|info| {
+                let (utterance_index, original_words, stanza_tokens, mapping) =
+                    info.into_debug_parts();
+                RetokenizationTrace {
+                    utterance_index,
+                    original_words,
+                    stanza_tokens,
+                    mapping,
+                }
             })
             .collect()
     }

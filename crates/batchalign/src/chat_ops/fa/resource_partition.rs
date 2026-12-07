@@ -11,7 +11,7 @@ use talkbank_model::{UtteranceIdx, WordIdx};
 use super::FaWord;
 use super::coordinates::{FaWindow, FileMs};
 use super::grouping::{Localization, SourceUtterance};
-use super::split::{AnchoredPiece, NonEmptyWords};
+use super::split::{AnchoredPiece, NonEmptyWords, TrailingContext};
 use super::utr::AnchorLookup;
 use super::{FaGroup, GroupSpan, GroupUnit};
 use crate::types::worker_v2::FaResourceConstraintV2;
@@ -788,24 +788,36 @@ async fn plan_before<P: ResourceProbe>(
 ) -> Result<PreparedResourceSplit<P::Prepared>, ResourcePlanError<P::Error>> {
     let mut split = plan_core(request, anchors, probe).await?;
     if let PreparedResourcePart::Request(last) = &split.last
-        && let Some(proposal) = last.source.trailing_proposal(following)
+        && let Some(extended) = prepare_trailing_context(&last.source, following, probe).await?
     {
+        split.last = PreparedResourcePart::Request(extended);
+    }
+    Ok(split)
+}
+
+async fn prepare_trailing_context<P: ResourceProbe>(
+    source: &AnchoredPiece,
+    following: FileMs,
+    probe: &mut P,
+) -> Result<Option<PreparedPiece<P::Prepared>>, ResourcePlanError<P::Error>> {
+    let mut pending = TrailingContext::bind(source, following);
+    while let Some(context) = pending {
+        let (proposal, offered) = context.offer();
         match probe
             .prepare(GroupUnit::from_piece(&proposal))
             .await
             .map_err(ResourcePlanError::Probe)?
         {
             ResourceProbeOutcome::Prepared(prepared) => {
-                split.last = PreparedResourcePart::Request(PreparedPiece {
+                return Ok(Some(PreparedPiece {
                     source: proposal,
                     prepared,
-                })
+                }));
             }
-            // The unextended request already has its matching proof.
-            ResourceProbeOutcome::Limited(_) => {}
+            ResourceProbeOutcome::Limited(constraint) => pending = offered.refine(constraint),
         }
     }
-    Ok(split)
+    Ok(None)
 }
 
 #[cfg(test)]

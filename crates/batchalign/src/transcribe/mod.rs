@@ -16,6 +16,7 @@ mod infer;
 pub(crate) mod replay;
 pub(crate) mod segmentation;
 pub mod types;
+pub(crate) mod whisper_reprojection;
 
 // Re-export the public API so callers don't need to know about the split.
 pub(crate) use asr_output::*;
@@ -155,119 +156,62 @@ mod tests {
         }
     }
 
+    /// Guards: A returning speaker begins a new run in flat ASR token order.
+    /// Kind: boundary
+    /// Not a type: Run boundaries are computed from the sequence of labels
+    ///   received from the recognizer, including adjacent repeated labels.
+    /// State: Four authored flat tokens with explicit speaker labels.
+    /// Concurrency: All source data and grouping are local to this test.
     #[test]
-    fn test_convert_asr_response_groups_by_speaker() {
+    fn flat_asr_groups_only_consecutive_words_on_the_same_track() {
         let response = AsrResponse {
             seam_ambiguities: Vec::new(),
-            tokens: vec![
-                AsrToken {
-                    text: "hello".into(),
-                    start_s: at(0.0),
-                    end_s: at(0.5),
-                    speaker: Some("0".into()),
+            tokens: [("a", "0"), ("b", "0"), ("c", "1"), ("d", "0")]
+                .into_iter()
+                .map(|(text, speaker)| AsrToken {
+                    text: text.into(),
+                    start_s: None,
+                    end_s: None,
+                    speaker: Some(speaker.into()),
                     confidence: None,
-                },
-                AsrToken {
-                    text: "world".into(),
-                    start_s: at(0.5),
-                    end_s: at(1.0),
-                    speaker: Some("0".into()),
-                    confidence: None,
-                },
-                AsrToken {
-                    text: "hi".into(),
-                    start_s: at(1.0),
-                    end_s: at(1.5),
-                    speaker: Some("1".into()),
-                    confidence: None,
-                },
+                })
+                .collect(),
+            lang: LanguageCode3::eng(),
+            model: None,
+            whisper_onsets: Vec::new(),
+            source_monologues: None,
+        };
+
+        let output = convert_asr_response(&response);
+        let runs: Vec<_> = output
+            .monologues
+            .iter()
+            .map(|run| {
+                (
+                    run.speaker,
+                    run.elements
+                        .iter()
+                        .map(|item| item.value.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (SpeakerIndex(0), vec!["a", "b"]),
+                (SpeakerIndex(1), vec!["c"]),
+                (SpeakerIndex(0), vec!["d"])
             ],
-            lang: LanguageCode3::eng(),
-            model: None,
-            source_monologues: None,
-        };
-
-        let output = convert_asr_response(&response);
-        assert_eq!(output.monologues.len(), 2);
-        assert_eq!(output.monologues[0].speaker, SpeakerIndex(0));
-        assert_eq!(output.monologues[0].elements.len(), 2);
-        assert_eq!(output.monologues[1].speaker, SpeakerIndex(1));
-        assert_eq!(output.monologues[1].elements.len(), 1);
+        );
     }
 
-    #[test]
-    fn test_convert_asr_response_handles_speaker_change_and_back() {
-        let response = AsrResponse {
-            seam_ambiguities: Vec::new(),
-            tokens: vec![
-                AsrToken {
-                    text: "a".into(),
-                    start_s: at(0.0),
-                    end_s: at(0.3),
-                    speaker: Some("0".into()),
-                    confidence: None,
-                },
-                AsrToken {
-                    text: "b".into(),
-                    start_s: at(0.3),
-                    end_s: at(0.6),
-                    speaker: Some("1".into()),
-                    confidence: None,
-                },
-                AsrToken {
-                    text: "c".into(),
-                    start_s: at(0.6),
-                    end_s: at(0.9),
-                    speaker: Some("0".into()),
-                    confidence: None,
-                },
-            ],
-            lang: LanguageCode3::eng(),
-            model: None,
-            source_monologues: None,
-        };
-
-        let output = convert_asr_response(&response);
-        assert_eq!(output.monologues.len(), 3);
-        assert_eq!(output.monologues[0].speaker, 0);
-        assert_eq!(output.monologues[1].speaker, 1);
-        assert_eq!(output.monologues[2].speaker, 0);
-    }
-
-    #[test]
-    fn test_convert_asr_response_empty() {
-        let response = AsrResponse {
-            seam_ambiguities: Vec::new(),
-            tokens: vec![],
-            lang: LanguageCode3::eng(),
-            model: None,
-            source_monologues: None,
-        };
-        let output = convert_asr_response(&response);
-        assert!(output.monologues.is_empty());
-    }
-
-    #[test]
-    fn test_convert_asr_response_no_speaker_defaults_to_zero() {
-        let response = AsrResponse {
-            seam_ambiguities: Vec::new(),
-            tokens: vec![AsrToken {
-                text: "hello".into(),
-                start_s: at(0.0),
-                end_s: at(0.5),
-                speaker: None,
-                confidence: None,
-            }],
-            lang: LanguageCode3::eng(),
-            model: None,
-            source_monologues: None,
-        };
-
-        let output = convert_asr_response(&response);
-        assert_eq!(output.monologues.len(), 1);
-        assert_eq!(output.monologues[0].speaker, 0);
-    }
-
+    /// Guards: A missing start stays missing while the observed end survives.
+    /// Kind: boundary
+    /// Not a type: The adapter could discard the observed end while still
+    ///   returning a well-typed element with optional timing.
+    /// State: One authored ASR token with only its end present.
+    /// Concurrency: The conversion uses no shared state.
     #[test]
     fn flat_asr_missing_timestamp_is_preserved() {
         let response = AsrResponse {
@@ -281,6 +225,7 @@ mod tests {
             }],
             lang: LanguageCode3::eng(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         };
         let output = convert_asr_response(&response);
@@ -291,55 +236,6 @@ mod tests {
                 .map(AudioPositionSeconds::get),
             Some(2.0)
         );
-    }
-
-    /// Regression test for an operator's bug report (2026-03-18): bare
-    /// `batchalign3 transcribe` with no `--diarization` flag must still
-    /// produce multi-speaker output when the ASR engine (Rev.AI) returns
-    /// speaker-labeled monologues.
-    ///
-    /// In batchalign2, `process_generation()` unconditionally reads
-    /// `utterance["speaker"]` from Rev.AI monologues. The `--diarize` flag
-    /// only controls whether a *separate* Pyannote stage runs. BA3 must
-    /// match this: speaker labels from the ASR engine are always used.
-    #[test]
-    fn test_convert_asr_response_always_uses_speaker_labels() {
-        let response = AsrResponse {
-            seam_ambiguities: Vec::new(),
-            tokens: vec![
-                AsrToken {
-                    text: "hello".into(),
-                    start_s: at(0.0),
-                    end_s: at(0.5),
-                    speaker: Some("0".into()),
-                    confidence: None,
-                },
-                AsrToken {
-                    text: "world".into(),
-                    start_s: at(0.5),
-                    end_s: at(1.0),
-                    speaker: Some("1".into()),
-                    confidence: None,
-                },
-            ],
-            lang: LanguageCode3::eng(),
-            model: None,
-            source_monologues: None,
-        };
-
-        // Speaker labels must be respected regardless of any diarization flag.
-        // Previously this test asserted the opposite (1 monologue, speaker 0),
-        // which enshrined the bug.
-        let output = convert_asr_response(&response);
-        assert_eq!(
-            output.monologues.len(),
-            2,
-            "each speaker change must start a new monologue"
-        );
-        assert_eq!(output.monologues[0].speaker, 0);
-        assert_eq!(output.monologues[0].elements.len(), 1);
-        assert_eq!(output.monologues[1].speaker, 1);
-        assert_eq!(output.monologues[1].elements.len(), 1);
     }
 
     /// Legacy token speakers are admitted as NUMBERS, and nothing else.
@@ -662,6 +558,7 @@ mod tests {
             ],
             lang: LanguageCode3::eng(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         }
     }
@@ -766,6 +663,7 @@ mod tests {
             ],
             lang: LanguageCode3::eng(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         }
     }
@@ -908,10 +806,8 @@ mod tests {
     /// Regression test: Rev.AI response with speaker labels must produce
     /// multi-speaker output regardless of the diarization flag.
     ///
-    /// This is the end-to-end version of the
-    /// `test_convert_asr_response_always_uses_speaker_labels` unit test.
-    /// It exercises the full chain through CHAT serialization to catch
-    /// any stage that might collapse speakers.
+    /// Exercises CHAT serialization to catch any stage that collapses the
+    /// recognition's speaker tracks.
     #[test]
     fn canned_revai_speaker_labels_produce_multi_speaker_regardless_of_diarize_flag() {
         let response = canned_revai_two_speaker_response();
@@ -1052,6 +948,7 @@ mod tests {
             ],
             lang: LanguageCode3::eng(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         };
         let asr_output = convert_asr_response(&response);

@@ -39,8 +39,8 @@ fn tokens(text: &str) -> Vec<AsrTimingToken> {
 /// Guards: When a 524,289-token reference exceeds the inspection score-storage cap, a unique common match still injects and anchors, existing timing is kept, and an ambiguous needle is reported Uninspected with an InspectionBudgetExhausted decision, never unmatched.
 /// Kind: measurement
 /// Not a type: The cap is a byte budget compared with the table size this input demands; whether it is crossed depends on the reference length, and the JSON refusal fields are read by other tools.
-/// State: none
-/// Concurrency: none
+/// State: An in-memory reference large enough to refuse inspection and a snapshot of its observed evidence.
+/// Concurrency: Each projection owns its CHAT and all token data is local to the test.
 #[test]
 fn inspection_storage_refusal_preserves_proof_projection_and_honest_unknowns() {
     // A one-word full table would exceed the inspection score-storage cap.
@@ -55,13 +55,12 @@ fn inspection_storage_refusal_preserves_proof_projection_and_honest_unknowns() {
     ];
     reference[10].text = "needle".to_owned();
     let mut document = admitted_chat("needle");
-    let result = PreparedGlobalUtr::plan(
+    let result = run_global_utr(
         &mut document,
         &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&reference),
         GlobalUtrParticipation::AllUtterances,
         MatchMode::Exact,
-    )
-    .project();
+    );
     assert_eq!((result.injected(), result.unmatched()), (1, 0));
     let UtrAlignmentEvidence::Global { plan } = result.alignment() else {
         panic!("global evidence")
@@ -105,13 +104,12 @@ fn inspection_storage_refusal_preserves_proof_projection_and_honest_unknowns() {
     "###);
     // Existing timing is not refused by the independent diagnostic cap.
     let before = document.unvalidated_text().into_unvalidated_string();
-    let kept = PreparedGlobalUtr::plan(
+    let kept = run_global_utr(
         &mut document,
         &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&reference),
         GlobalUtrParticipation::AllUtterances,
         MatchMode::Exact,
-    )
-    .project();
+    );
     assert_eq!((kept.injected(), kept.skipped()), (0, 1));
     assert_eq!(
         document.unvalidated_text().into_unvalidated_string(),
@@ -122,13 +120,12 @@ fn inspection_storage_refusal_preserves_proof_projection_and_honest_unknowns() {
     // not become `unmatched`, `selected_only`, or a lexical-absence decision.
     reference[20].text = "needle".to_owned();
     let mut document = admitted_chat("needle");
-    let result = PreparedGlobalUtr::plan(
+    let result = run_global_utr(
         &mut document,
         &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&reference),
         GlobalUtrParticipation::AllUtterances,
         MatchMode::Exact,
-    )
-    .project();
+    );
     assert_eq!((result.injected(), result.unmatched()), (0, 1));
     let UtrAlignmentEvidence::Global { plan } = result.alignment() else {
         panic!("global evidence")

@@ -641,23 +641,27 @@ fn test_group_utterances_requests_only_localized_words() {
     );
 }
 
-/// Guards: Rebuilding a complete reusable transcript uses its actual word hull to replace prior outer coverage.
+/// Guards: Rebuilding a complete reusable transcript uses its word hull
+/// despite adjoining stretch-only utterances with or without a word tier.
 /// Kind: transcript
-/// Not a type: The submitted word tier can disagree with a positive prior main bullet. The output hull depends on the exact admitted intervals.
+/// Not a type: Actual CHAT slots determine scope, and a prior main bullet
+/// can disagree with the hull of its submitted lexical intervals.
 /// State: An authored CHAT model passes the no-audio reuse admission and supplies the words that determine its new bullet.
 /// Concurrency: Uses one test-owned transcript and no audio or model.
 #[test]
 fn rebuild_policy_reconstructs_reused_utterance_bullet_from_wor_hull() {
-    let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world . \u{15}300_1500\u{15}\n%wor:\thello \u{15}100_500\u{15} world \u{15}600_1000\u{15} .\n@End\n";
+    let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n\
+*CHI:\txxx .\n\
+*CHI:\tyyy . \u{15}20_80\u{15}\n%wor:\tyyy \u{15}20_80\u{15} .\n\
+*CHI:\thello world . \u{15}300_1500\u{15}\n%wor:\thello \u{15}100_500\u{15} world \u{15}600_1000\u{15} .\n@End\n";
     let source = SourceBoundDocument::capture(crate::fixture_edit(&parse_chat(input)));
     let CompleteWorAdmission::Complete(complete) = CompleteWorDocument::admit(source) else {
         panic!("the source can refresh without audio");
     };
-    let chat = complete
-        .refresh(ExistingWorBoundaryPolicy::RebuildFromEvidence)
-        .file;
+    let refreshed = complete.refresh(ExistingWorBoundaryPolicy::RebuildFromEvidence);
+    assert_eq!(refreshed.touched, [UtteranceIdx::new(2)]);
 
-    let bullet = get_utterance(&chat, 0)
+    let bullet = get_utterance(&refreshed.file, 2)
         .main
         .content
         .bullet

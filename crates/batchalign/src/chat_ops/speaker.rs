@@ -177,3 +177,6 @@ impl DiarizationLabelCoordinates {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) use evidence::PreparedSpeakerInput;
+pub(crate) use projection::project_prepared_speakers;

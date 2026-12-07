@@ -133,6 +133,7 @@ Its schema version is **2**:
 | `needs_review` | Derived from assignments; true if any token slot is not supported by overlap with exactly one label |
 | `summary` | Derived counts: `words`, `directly_supported`, `contested`, `inferred`, `defaulted`, `retained_asr` |
 | `evidence.input_chunks_blake3` | Domain-separated fingerprint of exact prepared chunks, ASR indices, text, timing presence/values and word kinds |
+| `evidence.preparation_revision` | Rules that produced the prepared token stream. Older receipts predate this field. |
 | `evidence.segments_blake3` | Domain-separated fingerprint of the exact ordered admitted intervals and model labels |
 | `evidence.speaker_boundaries` | Chunk boundaries introduced by a change of projected speaker |
 | `evidence.assignments[]` | One record per original prepared token slot, before speaker/utterance splitting |
@@ -241,6 +242,8 @@ flowchart TD
 | `slots[]` | Zero-based main-tier utterance index and zero-based word index within that utterance, in CHAT model traversal order. Count words inside retraces, including their original word in replacements, and exclude separators and terminators. The coordinates are independent of `%wor`. A slot has `one_to_one` with one local `source`, `many_to_one` with ordered `sources`, or `no_correspondence`. One source can contribute to more than one written slot. |
 | `utterance_speakers[]` | One row per final main tier in write order. Each row contains the same zero-based `utterance` coordinate used by `slots[]`, the exact `speaker_code` without the CHAT tier delimiters, and `source`. An observed source has `{"kind":"observed","coordinate":{"space":"diarization","index":0}}` (or `"space":"asr"`). If no carried index survives, source is `{"kind":"unobserved"}`. If surviving words carry different source coordinates, source is `{"kind":"conflicting"}`. |
 | `speaker_projection` | The original admitted speaker projection when performed. Join slot contributors to `evidence.assignments[]` by exact `{chunk, word}`. Each observation keeps its original support and fallback, including neighbor witnesses. A join supplies no aggregate speaker assignment. |
+| `withheld_standalone_hyphens[]` | Optional observations with zero-based `monologue` and `element`, original `raw` text, and nullable `start_s` and `end_s` in seconds. The positions identify the input to lexical preparation. On windowed Whisper, these are elements of the reconciled response. The observations supply no written word slots. |
+| `whisper_window_seams[]` | Optional review evidence from fresh Whisper reconciliation. Each record has `seam_ms` and `support`. A `tracked` record has the dropped raw `{window, span}`, a `selected_anchor` and `other_compatible` observations, each carrying the raw address and zero-based `response_token`. A retained observation's `mapping` is `written_main_words` with one or more `descendants` in the same coordinates as `slots[]`, or `no_surviving_main_word`. A seam without recorded correspondence has `support: unlocalized` and the original `dropped_from_window`. |
 
 Verify a destination's disposition and both byte digests before joining slots.
 A retained file with differing bytes cannot acquire a new binding even when
@@ -259,6 +262,21 @@ Schema 1 receipts retain the slot contract. Schema 2 adds
 schema-2 speaker projection. The earlier nested projection schema supplies
 aggregate overlap counts. Consumers need schema 3 to read the individual
 label and segment contributions.
+
+The selected seam anchor supplies the review interval. The other compatible
+observations remain possible matches. One observation can lead to several
+written words, and several observations can lead to the same word. A receipt
+without seam evidence supplies no correspondence. The recorded coordinates
+refer to main-tier words, including untimed words. Locating a corresponding
+`%wor` word requires separate corroboration.
+
+The authored Whisper seam writer journey checks both output modes against the
+same recognition. Two same-time seam events reference A/B and B/C among
+three `go` words. Both display in the same generated `%com` while the shortfall
+and receipt retain separate events. The timed export corroborates all three
+intervals at the same main-tier addresses as the export without `%wor`. When
+`BA3_DONOR_FIXTURE_DIR` is set for the test, it writes each CHAT, WAV, and receipt
+under `whisper-seam-wor/` or `whisper-seam/`.
 
 The authored `fbi_rev.json` and
 `rev_cold_and_replayed_transcribe_bind_the_fbi_donor_receipt` journey exercise
@@ -280,17 +298,293 @@ the `other.wav` and `retained-different.cha` rejection controls.
 
 ---
 
+### Reprojecting retained English Whisper words
+
+`batchalign3 eval transcribe-replay reproject-whisper` is a model-free
+reprojection of a previously written English stock Whisper result. It
+uses the exact submitted recording, source CHAT and its schema-3 donor
+receipt, the saved ASR response, and a SQLite speaker cache with a prior
+Precision-2 donor receipt or its saved `speaker_producer` object. The output
+directory is new. It contains the reprojected CHAT and the donor receipt
+from the same writer.
+
+```text
+batchalign3 eval transcribe-replay reproject-whisper \
+  --media recording.mp3 \
+  --source-chat original.cha --source-receipt original_transcribe_donor.json \
+  --asr-response recording_asr_response.json \
+  --speaker-cache cache.db --speaker-witness precision2_speaker_trace.json \
+  --output reprojected
+```
+
+Omit `--num-speakers` when the retained Precision-2 request estimated the
+count. Give the original requested count when the cache was populated
+with a fixed count. Export the entire `speaker_producer` object when using
+a saved trace. BA3 reads the cache without an inference permit.
+
+The default, `--speaker-evidence producer-witnessed`, matches the saved
+request, producer and ordered turn digest. It can use a validated derived
+row or normalize a retained raw row in memory.
+
+For historical traces with an `unrecorded` producer, explicitly select
+`--speaker-evidence comparison-only-legacy-turns`. This requires both
+rows under the recorded request. The derived turns and the independently
+normalized raw turns must both match the prior ordered segment digest.
+The receipt records `speaker_qualification: verified_legacy_turns_comparison_only`
+and retains the historical producer as `unrecorded`. These artifacts can
+compare timing and assignment. A job ID present in the current raw cache
+does not establish its historical producer binding or speaker identity.
+
+For an explicitly approved legacy comparison, use
+`--clip-terminal-speaker-turn ORDINAL` with the zero-based ordinal of the
+archived final turn. BA3 checks both original cache rows against the witness
+before changing the projection. The named turn must extend beyond the
+enclosing clock millisecond and leave a positive interval when its end is
+clipped to the last whole millisecond inside the exact PCM clock. Earlier
+turns must fit the clock. A wholly outside turn, a wrong ordinal, or an
+overrun on any earlier turn causes refusal.
+
+`whisper_replay.terminal_speaker_turn_clip` records the original ordinal
+and intervals plus the archived and projected ordered-turn BLAKE3 digests.
+Both digests use the segment digest revision in `speaker_producer`. That
+earlier trace still identifies the unchanged archived turn population.
+The comparison does not write the cache or change the earlier donor.
+
+```mermaid
+flowchart TD
+    Recording["Capture and hash exact submitted recording"] --> Container["Admit the observed container"]
+    Container --> Native["Use the captured audio"]
+    Container --> Conversion["Regenerate or capture the retained intermediate WAV"]
+    Native --> Prepare["Match Whisper PCM and clock"]
+    Conversion --> Prepare
+    Native --> Request["Match the historical speaker request and input digest"]
+    Conversion --> Request
+    Witness["Earlier Precision-2 receipt or trace"] --> Request
+    Request --> Strict["Match historical producer and turns"]
+    Request --> Legacy["Match legacy derived turns and independently normalized raw turns"]
+    Words["Prepare timed words under the receipt's revision"] --> Digest["Match ordered prepared-word digest"]
+    Authority["Match exact captures against correction authority"] --> Words
+    Prepare --> Write["Project speakers and bind exact CHAT bytes"]
+    Digest --> Unchanged["Carry historical words into unchanged replay"]
+    Unchanged --> Write
+    Digest --> Correct["Apply the named lexical repairs to approved captures"]
+    Correct --> Lineage["Bind changed words and timing to the captured pieces"]
+    Lineage --> Write
+    Strict --> Write
+    Legacy --> Clock["Verify the clock or clip the explicitly named final turn"]
+    Clock --> Write
+```
+
+The new receipt labels its `whisper_replay` qualification
+`verified_prepared_words`. It carries the earlier writer's build,
+receipt digest, CHAT digest, and prepared-word digest, plus the earlier
+Precision-2 witness kind and digest. The observed
+Whisper model and actual source PCM evidence follow it into the new
+writer. The former worker invocation is recorded as `unrecorded` because
+the prior receipt did not bind that ID or the debug response bytes.
+Unbound diagnostics from the saved dump are excluded from this replay.
+The current writer records its own build, exact output digest and
+speaker projection evidence, including competing tracks and fallback
+assignments.
+
+Replay uses the same observed-container route as managed transcribe.
+WAV and MP3 can pass through. An MP4 uses a temporary WAV without publishing
+a conversion cache entry. If the current conversion cannot reproduce the
+previous WAV bytes or prepared PCM, pass `--retained-wav original-conversion.wav`
+along with the exact original MP4 as `--media`. BA3 verifies that the source
+requires conversion, captures the retained WAV read-only, and independently
+matches its bytes to the historical speaker request and its decoded PCM to
+the Whisper receipt. A matching PCM digest alone cannot satisfy the speaker
+request. The receipt records the converted WAV digest and whether BA3
+regenerated or retained it.
+
+A receipt with no `preparation_revision` uses the historical preparation
+rules. Receipts that name a preparation revision replay under that revision.
+Fresh speaker projection receipts record `standalone_hyphen_v5`.
+Unchanged replay matches the original prepared-input digest, including any
+numeric and standalone hyphen observations collected by that revision. Historical words can
+still produce a diagnosed transcript. Replay omits optional text models.
+
+#### Corrected comparison from an approved capture
+
+Add `--correction-authority FILE` to produce a separate comparison from an
+explicitly authorized saved response. The JSON object must have
+`correction_authority.sources` containing an array of records. Each record
+provides all four identities for one approved input:
+
+| Field | Scope |
+| --- | --- |
+| `historical_chat_sha256` | Exact source CHAT bytes |
+| `original_writer_receipt_sha256` | Exact source donor receipt bytes |
+| `retained_asr_response_sha256` | Exact saved ASR response bytes, including its JSON serialization |
+| `historical_prepared_words_blake3` | Ordered prepared-word digest in the original writer receipt |
+
+The authority file is supplied by the operator. Keep it with the comparison's
+evidence. BA3 checks for one matching record, then verifies the historical
+prepared words under the revision that wrote them. Only then can it apply
+the Unicode ellipsis and leading-hyphen repairs under `lexical_hyphens_v2`.
+Both preparations share the ordered normalized pieces from before the
+lexical split. A different capture can reproduce the old prepared-word
+digest while changing timing that the old rules discarded. The exact
+capture check prevents it from supplying corrected timing.
+
+The receipt labels this route
+`comparison_corrected_from_captured_response`. It keeps the historical
+preparation revision and digest in `whisper_replay` and records the new
+revision and digest in `speaker_projection.evidence`. Its
+`whisper_replay.lexical_correction` records the SHA-256 of the authority
+file and captured response, the corrected BLAKE3 digest, and a ledger of
+changed groups. Each group names the repair and identifies its normalized
+pre-split pieces by zero-based address. It lists the historical and
+corrected prepared coordinates, text, and optional start and end times in
+milliseconds. Those coordinates are pairs of chunk and word indices. Use
+the written slot's source records to join the pieces that survived CHAT
+construction, including slots with no emitted word timing. A prepared mark
+or fragment can remain in the ledger even when no written slot refers to
+it. Its captured timing stays evidence about that piece.
+
+Timing in the ledger is marked `derived_from_capture`. The original
+worker invocation remains `unrecorded`. The writer binds the new receipt
+to the new CHAT. The original recording, CHAT, receipt, and response
+stay available as captured evidence. Use the same speaker and media
+qualification options as for unchanged replay. The correction cannot
+change the diarization clock policy or authenticate ancillary seam
+diagnostics, and its CHAT can still have construction diagnostics.
+
 ## ASR post-processing chain
 
 All ASR post-processing runs in Rust (`crates/batchalign-transform/src/asr_postprocess/`). The pipeline is deterministic and language-aware.
 
+### English numeric observations
+
+For single-language English, `numeric_observations_v3` and later revisions
+classify a whole leading-hyphen number or apostrophe-number shape before
+boundary-quote cleanup. Its raw input identifies the monologue and element by zero-based
+ordinals and retains the exact token and each observed position in seconds.
+A preceding plain cardinal is context only when it is the immediately
+preceding element in the same monologue and the two admitted positive
+intervals share their observed boundary. Missing timing, a gap, an overlap,
+or an intervening element leaves the marked token standalone.
+
+An intact provider token such as `12-34` can use the existing number reader.
+Separate elements such as `12` and `-34.` retain their own clocks and an
+unresolved relation. An apostrophe, digits and straight double quote carry
+the potential measurement notation. The standalone and adjoining forms are
+distinct observations. The display word can omit the straight quote
+because the original character remains in the source observation. The
+sentence mark is handled separately and contributes no lexical timing.
+The numeric fragment is held for review, so later number expansion cannot
+supply a guessed reading. Normal cardinal, decade and compound readings
+still use the existing generator.
+
+```mermaid
+flowchart TD
+    Elements["Ordered ASR elements and optional times"] --> Classify["Classify before quote cleanup"]
+    Classify --> Ordinary["Ordinary lexical pieces"]
+    Ordinary --> Expand["Use the existing number reader"]
+    Classify --> Marked["Admit unresolved marked digits"]
+    Marked --> Context["Carry original marks, component times and numeric context"]
+    Marked --> Review["Carry a review word and a separate sentence mark"]
+    Expand --> Build["Prepare and write CHAT"]
+    Review --> Build
+    Context --> Build
+    Context --> Fingerprint["Bind observations to the dedicated speaker input"]
+    Build --> Receipt["Bind optional donor receipt to written CHAT bytes"]
+    Fingerprint --> Receipt
+```
+
+Opening `@Comment` lines display these observations even without a debug
+directory. The CHAT still reports unresolved word forms as construction
+findings. A donor receipt adds `unresolved_numeric_observations` in raw ASR
+order. Those coordinates address the source elements, while the receipt's
+word slots address the final written CHAT. The original preparation
+fingerprint includes the numeric evidence when present. A replay that
+changes raw marks while reproducing the same review spelling therefore
+fails admission. Authorized lexical-only corrections still use
+`lexical_hyphens_v2`.
+
+### Quoted sentence endings
+
+`quoted_sentence_end_v4` recognizes a final ASCII apostrophe immediately
+after a period, question mark, or exclamation mark in the same ASR element
+as the preceding lexical material. For example, `Q.'` supplies the letter
+and a period. The closing mark creates no lexical piece. The letter keeps
+the full observed interval and the period is untimed. A contraction,
+elision, or possessive stays in the lexical path. The rule also leaves an
+apostrophe in a separate element for ordinary processing. Earlier prepared
+word fingerprints replay under their recorded scanner.
+
+### Standalone hyphens and generated comments
+
+`standalone_hyphen_v5` admits a recognizer element containing just the ASCII
+hyphen as source punctuation. The supplied spelling, element address and
+optional times enter `withheld_standalone_hyphens` and an opening `@Comment`.
+The boundary stays in order through text normalization. It closes any pending
+lexical predecessor before the next fragment and allocates no word, timing
+or sentence terminator. Neighboring lexical intervals keep their own bounds.
+Older preparations use their recorded revision and digest domain.
+
+The CHAT writer admits at most one generated `%com` per spoken utterance.
+Display puts dropped-token messages first and seam messages second, in each
+list's original order. Both lists remain separate records, and one seam's
+word lineage can overlap another's. If no main
+tier survives, the records appear as speaker-attributed `@Comment` lines.
+
 ### 8-stage pipeline
+
+```mermaid
+flowchart LR
+    Raw["Raw ASR token and timing"] -->|Standalone ASCII hyphen| Barrier["Keep a fragment-join boundary"]
+    Raw -->|Other element| Split["Separate words from marks"]
+    Barrier --> Source["Retain the original source position and optional times"]
+    Barrier --> Hyphens
+    Source --> Prepared
+    Source --> Header["Write an opening comment"]
+    Header --> Write
+    Split --> Words["Interpolate lexical timing"]
+    Split --> Quote["Admit a closing apostrophe after a sentence mark"]
+    Quote --> Mark["Carry an untimed ellipsis or observed terminator"]
+    Split --> Mark
+    Words --> Hyphens["Admit lexical joins at shared timing boundaries"]
+    Mark --> Hyphens
+    Hyphens --> Prepared["Prepare and fingerprint the ordered speaker input"]
+    Prepared --> Write["Project speakers and build CHAT"]
+    Reviews["Dropped-token and seam records"] --> Write
+    Write --> Comments["Admit one generated comment tier per utterance"]
+    Write --> Receipt["Bind individual observations to the written CHAT"]
+```
+
+The prepared-input digest covers the normalized pieces, their timing and
+any admitted source observations before speaker projection. Changing this
+preparation can change the
+digest and addresses of affected chunks. The earlier donor receipt
+identifies its original BA3 build and original digest.
+
+```mermaid
+flowchart LR
+    source["Ordered recognizer elements"] --> walk["Walk once with one-element lookahead"]
+    walk -->|Unchanged| original["Borrow original element and its position"]
+    walk -->|Admitted timed pair| merged["Own the compound covering both positions"]
+    original --> review["Apply the revision's source review"]
+    review --> extraction["Emit timed lexical input or a join barrier"]
+    merged --> extraction
+    tracked["Sparse response observations"] --> extraction
+    extraction --> script["Normalize the monologue and split lexical words"]
+```
 
 1. **Compound merging**: rejoin compound words split by ASR
    - One English list (`data/compounds.json`, 3,584 pairs); the merged word
      is timed from the first word's start to the second word's end, and a
      pair with an untimed word is kept as two words
-   - Implemented: `compounds::merge_compounds()`
+   - The compound walk emits either a borrowed original element with its
+     raw position or one timed pair covering two original positions. The
+     pair carries its admitted millisecond interval into lexical extraction.
+     Only the diagnostic snapshot projects that interval back to seconds. Lexical
+     extraction consumes each piece in order. Only an original element can
+     supply a verbatim numeric or punctuation observation. Sparse Whisper
+     lineage follows all covered response positions through the same walk.
+   - Diagnostic snapshots can retain the intermediate compound output before
+     lexical cleanup. Ordinary preparation needs no intermediate copy.
 
 2. **Han-script normalization** (`yue`: simplified→HK traditional + domain replacements; `nan`: simplified→Taiwan traditional)
    - One pass over the whole monologue, before anything splits it: the engines
@@ -305,6 +599,15 @@ All ASR post-processing runs in Rust (`crates/batchalign-transform/src/asr_postp
 3. **Multi-word token splitting**: split tokens containing spaces, interpolate timestamps
    - Normalizes ASR outputs that glue multiple words together
    - Distributes timing proportionally by text length
+   - ASCII `...` and Unicode `…` become the same untimed ending mark.
+     A mark inside an ASR token separates its spoken pieces. Only their
+     characters divide the original interval. An explicit CHAT `+...`
+     remains an observed terminator.
+   - A leading hyphen followed by letters can join an immediately preceding
+     lexical piece when the two positive intervals share a millisecond
+     boundary. A sentence mark clears the predecessor. Without an admitted
+     join, the recognizer's fragment is written as `&+...` with its own
+     prepared timing. The provider dump still holds the original spelling.
 
 4. **Number expansion**: convert digit strings to word form
    - Cardinals, CJK numerals, English ordinals/decades, currency and
@@ -394,6 +697,11 @@ Changing the first pass can change the contexts seen by the second. A result
 from a one-pass replay is therefore not a clean measurement of a decoder
 policy against production.
 
+The pre-CHAT pass indexes its prepared requests once. Dispatch and evidence
+use those same words, text and ordinals. Offline replay reconstructs its
+requests with the same builder. Each pass builds a trace only when evidence
+was requested and its destination is available through the enabled sink.
+
 ```mermaid
 flowchart TD
     E["Retained ASR + speaker evidence"] --> C["Prepared timed chunks"]
@@ -401,12 +709,12 @@ flowchart TD
     X -->|"Disabled"| H["Build CHAT"]
     X -->|"PreChatOnly<br/>offline experiment"| P1["Pre-CHAT model + policy"]
     X -->|"PreAndPostChat<br/>production"| P2["Pre-CHAT model + policy"]
-    P1 --> PE1["Persist pre_chat evidence"]
+    P1 --> PE1["Persist pre_chat evidence when requested"]
     PE1 --> H
-    P2 --> PE2["Persist pre_chat evidence"]
+    P2 --> PE2["Persist pre_chat evidence when requested"]
     PE2 --> H2["Build CHAT"]
     H2 --> Q["Post-CHAT model + independently selected policy"]
-    Q --> PE3["Persist post_chat evidence"]
+    Q --> PE3["Persist post_chat evidence when requested"]
     PE3 --> O["Final CHAT"]
     H --> O
 ```

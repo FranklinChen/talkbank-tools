@@ -52,19 +52,7 @@ pub(super) fn build_utterance_lines(
                 unwritten_utterance_comments(utterance.speaker.as_str(), &comments)?
             }
             UtteranceBody::Words { words, end } => {
-                // Admit every comment as a `%com` tier before building the
-                // line, so a refused one is this file's error, not a panic.
-                let com_tiers = comments
-                    .iter()
-                    .map(|comment| {
-                        ComTier::from_text(Location::Unlocated, comment.clone()).map_err(|reason| {
-                            BuildChatError::UnwritableComment {
-                                comment: comment.clone(),
-                                reason,
-                            }
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let comment = admit_generated_comment(comments)?;
                 let mut sources = UtteranceWordRecorder {
                     speaker: utterance.speaker.source(),
                     output: &mut ancestry,
@@ -74,7 +62,7 @@ pub(super) fn build_utterance_lines(
                     words,
                     end,
                     desc.write_wor,
-                    com_tiers,
+                    comment,
                     &mut sources,
                 );
                 match built {
@@ -276,7 +264,7 @@ fn build_word_utterance(
     words: &[WordDesc],
     end: &asr_postprocess::UtteranceEnd,
     write_wor: bool,
-    comments: Vec<ComTier>,
+    comment: Option<ComTier>,
     sources: &mut UtteranceWordRecorder<'_>,
 ) -> Option<Utterance> {
     let mut content: Vec<UtteranceContent> = Vec::new();
@@ -333,10 +321,7 @@ fn build_word_utterance(
             .dependent_tiers
             .push(DependentTier::Wor(wor_tier).into());
     }
-    // One `%com` per record the utterance carries (a token it lost, a window
-    // seam whose copy it keeps), each rendered by the record itself, so the
-    // file says what the log said and where.
-    for comment in comments {
+    if let Some(comment) = comment {
         utterance
             .edit_tiers()
             .dependent_tiers
@@ -344,6 +329,25 @@ fn build_word_utterance(
     }
 
     Some(utterance)
+}
+
+/// A spoken line has one optional generated comment tier. The observations
+/// remain separate for receipts and shortfalls; only their display is joined.
+fn admit_generated_comment(comments: Vec<String>) -> Result<Option<ComTier>, BuildChatError> {
+    let mut records = comments.into_iter();
+    let Some(mut text) = records.next() else {
+        return Ok(None);
+    };
+    for record in records {
+        text.push_str(" | ");
+        text.push_str(&record);
+    }
+    ComTier::from_text(Location::Unlocated, text.as_str())
+        .map(Some)
+        .map_err(|reason| BuildChatError::UnwritableComment {
+            comment: text,
+            reason,
+        })
 }
 
 /// The comments that stand in for an utterance that kept no word: one

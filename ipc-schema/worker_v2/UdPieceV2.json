@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UdPieceV2",
+  "description": "One Universal Dependencies word as the dividing model reported it.",
+  "type": "object",
+  "properties": {
+    "text": {
+      "description": "The piece's surface text, a contiguous run of one transcriber word.",
+      "type": "string"
+    },
+    "upos": {
+      "description": "The piece's Universal POS tag as Stanza spells it (`ADP`, `NOUN`, ...).\nThe control plane admits it into its closed UPOS set and refuses any\nother spelling.",
+      "type": "string"
+    },
+    "xpos": {
+      "description": "The treebank-specific POS tag reported by Stanza, when available.\nMissing fine-grained evidence can leave a PART piece ambiguous.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "text",
+    "upos"
+  ]
+}

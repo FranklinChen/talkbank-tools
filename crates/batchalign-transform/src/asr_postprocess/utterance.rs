@@ -2,11 +2,12 @@ use std::borrow::Cow;
 
 use super::chunking::SegmentedChunk;
 use super::han_script::NormalizationChangedLength;
+use super::prepare::{MonologueResponseTokens, prepare_words_for_monologue};
 use super::{
-    AsrNormalizedText, AsrOutput, AsrPipelineSnapshot, AsrTextLanguage, AsrWord, ENDING_PUNCT,
-    MOR_PUNCT, MonologueWords, PreparedMonologueChunk, RTL_PUNCT, SpeakerIndex, SynthesisCause,
-    UnwritableEndMark, Utterance, UtteranceEnd, cleanup, finalize_words_to_chunks_with_snapshot,
-    prepare_words_pre_expansion_with_snapshot, write_word_forms,
+    AsrElement, AsrMonologue, AsrNormalizedText, AsrOutput, AsrPipelineSnapshot, AsrTextLanguage,
+    AsrWord, ENDING_PUNCT, MOR_PUNCT, MonologueWords, PreparedMonologueChunk, RTL_PUNCT,
+    ResponseTokenOrdinal, SeamAmbiguity, SpeakerIndex, SynthesisCause, UnwritableEndMark,
+    Utterance, UtteranceEnd, cleanup, finalize_words_to_chunks_with_snapshot, write_word_forms,
 };
 use talkbank_model::Location;
 use talkbank_model::model::Terminator;
@@ -64,15 +65,182 @@ pub fn prepare_monologue_words<'a>(
 pub fn prepare_monologue_words_with_snapshot(
     output: &AsrOutput,
     language: AsrTextLanguage<'_>,
-    mut snapshot: Option<&mut AsrPipelineSnapshot>,
+    snapshot: Option<&mut AsrPipelineSnapshot>,
 ) -> Result<Vec<MonologueWords>, NormalizationChangedLength> {
-    let mut monologues = Vec::with_capacity(output.monologues.len());
-    for monologue in &output.monologues {
+    prepare_monologue_words_with_revision(
+        output,
+        language,
+        snapshot,
+        super::AsrPreparationRevision::CURRENT,
+    )
+}
+
+/// Prepare the ordered words with the rules named by a source receipt.
+pub fn prepare_monologue_words_with_revision(
+    output: &AsrOutput,
+    language: AsrTextLanguage<'_>,
+    snapshot: Option<&mut AsrPipelineSnapshot>,
+    revision: super::AsrPreparationRevision,
+) -> Result<Vec<MonologueWords>, NormalizationChangedLength> {
+    let prepared = prepare_recognition(output, language, snapshot, revision)?;
+    Ok(prepared.into_parts().0)
+}
+
+/// Carries the prepared words together with the source observations they
+/// replaced for review. The postprocessor hands both to the writer.
+pub struct PreparedRecognition {
+    monologues: Vec<MonologueWords>,
+    recognition_reviews: super::RecognitionReviews,
+}
+
+impl PreparedRecognition {
+    /// Hand the prepared words to the chunker and the reviews to the same
+    /// transcription's publication path.
+    pub fn into_parts(self) -> (Vec<MonologueWords>, super::RecognitionReviews) {
+        (self.monologues, self.recognition_reviews)
+    }
+}
+
+/// Prepare the ordered recognition and capture English numeric review evidence.
+pub fn prepare_recognition(
+    output: &AsrOutput,
+    language: AsrTextLanguage<'_>,
+    snapshot: Option<&mut AsrPipelineSnapshot>,
+    revision: super::AsrPreparationRevision,
+) -> Result<PreparedRecognition, NormalizationChangedLength> {
+    prepare_recognition_from_monologues(&output.monologues, language, snapshot, revision)
+}
+
+/// Prepare borrowed provider monologues in their supplied order.
+pub fn prepare_recognition_from_monologues(
+    monologues: &[AsrMonologue],
+    language: AsrTextLanguage<'_>,
+    snapshot: Option<&mut AsrPipelineSnapshot>,
+    revision: super::AsrPreparationRevision,
+) -> Result<PreparedRecognition, NormalizationChangedLength> {
+    prepare_recognition_with_sources(monologues, language, snapshot, revision, &[])
+}
+
+/// Adjacent same-speaker runs over the ordered flat token stream. Grouping
+/// leaves every input token in order and stores the original count.
+pub struct GroupedFlatAsr {
+    output: AsrOutput,
+    count: usize,
+}
+
+impl GroupedFlatAsr {
+    /// Build consecutive speaker runs while consuming the ordered stream.
+    pub fn from_tokens(tokens: impl IntoIterator<Item = (SpeakerIndex, AsrElement)>) -> Self {
+        let mut monologues: Vec<AsrMonologue> = Vec::new();
+        let mut count = 0;
+        for (speaker, element) in tokens {
+            match monologues.last_mut() {
+                Some(run) if run.speaker == speaker => run.elements.push(element),
+                _ => monologues.push(AsrMonologue {
+                    speaker,
+                    elements: vec![element],
+                }),
+            }
+            count += 1;
+        }
+        Self {
+            output: AsrOutput { monologues },
+            count,
+        }
+    }
+
+    /// Hand the grouped output to a caller that uses no flat token addresses.
+    #[must_use]
+    pub fn into_output(self) -> AsrOutput {
+        self.output
+    }
+}
+
+/// A freshly produced flat response grouped without reordering, paired with
+/// the response positions to track. Provider-shaped monologues have their own
+/// source order and use ordinary preparation.
+pub struct TrackedFlatAsr {
+    output: AsrOutput,
+    tokens: Vec<ResponseTokenOrdinal>,
+}
+
+/// A recorded seam points outside the corresponding flat response.
+#[derive(Debug, thiserror::Error)]
+#[error("Whisper seam token {token:?} is outside the {count}-token response")]
+pub struct SeamTokenOutsideResponse {
+    token: ResponseTokenOrdinal,
+    count: usize,
+}
+
+impl TrackedFlatAsr {
+    /// Enroll the producer's retained tokens in the flat conversion.
+    pub fn admit(
+        grouped: GroupedFlatAsr,
+        seams: &[SeamAmbiguity],
+    ) -> Result<Self, SeamTokenOutsideResponse> {
+        let mut tokens: Vec<_> = seams
+            .iter()
+            .filter_map(SeamAmbiguity::observation_support)
+            .flat_map(super::WindowSeamSupport::retained_tokens)
+            .collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        let GroupedFlatAsr { output, count } = grouped;
+        if let Some(&token) = tokens.last().filter(|token| token.as_usize() >= count) {
+            return Err(SeamTokenOutsideResponse { token, count });
+        }
+        Ok(Self { output, tokens })
+    }
+
+    /// Prepare the enrolled source once, carrying the token positions through
+    /// the same lexical rules as ordinary preparation.
+    pub fn prepare(
+        self,
+        language: AsrTextLanguage<'_>,
+        snapshot: Option<&mut AsrPipelineSnapshot>,
+        revision: super::AsrPreparationRevision,
+    ) -> Result<PreparedRecognition, NormalizationChangedLength> {
+        prepare_recognition_with_sources(
+            &self.output.monologues,
+            language,
+            snapshot,
+            revision,
+            &self.tokens,
+        )
+    }
+}
+
+fn prepare_recognition_with_sources(
+    source: &[AsrMonologue],
+    language: AsrTextLanguage<'_>,
+    mut snapshot: Option<&mut AsrPipelineSnapshot>,
+    revision: super::AsrPreparationRevision,
+    mut response_tokens: &[ResponseTokenOrdinal],
+) -> Result<PreparedRecognition, NormalizationChangedLength> {
+    let mut monologues = Vec::with_capacity(source.len());
+    let mut recognition_reviews = super::RecognitionReviews::empty();
+    let mut response_start = 0;
+    for (index, monologue) in source.iter().enumerate() {
         // The preparation step SETS its snapshot fields, so each monologue
         // records into its own and is appended here.
         let mut sub = snapshot.is_some().then(AsrPipelineSnapshot::default);
-        let words =
-            prepare_words_pre_expansion_with_snapshot(&monologue.elements, language, sub.as_mut())?;
+        let response_end = response_start + monologue.elements.len();
+        let count = response_tokens.partition_point(|token| token.as_usize() < response_end);
+        let (local_tokens, remaining) = response_tokens.split_at(count);
+        let words = prepare_words_for_monologue(
+            &monologue.elements,
+            language,
+            sub.as_mut(),
+            revision,
+            index,
+            &mut recognition_reviews,
+            MonologueResponseTokens {
+                start: response_start,
+                tokens: local_tokens,
+            },
+        )?;
+        response_start = response_end;
+        response_tokens = remaining;
         // Stage 4: CHAT word forms (number words, alphanumeric linkages,
         // letter strings)
         let words = write_word_forms(words, language);
@@ -93,7 +261,10 @@ pub fn prepare_monologue_words_with_snapshot(
             words,
         });
     }
-    Ok(monologues)
+    Ok(PreparedRecognition {
+        monologues,
+        recognition_reviews,
+    })
 }
 
 /// Stages 5-5b for every monologue: long-turn and pause splitting into

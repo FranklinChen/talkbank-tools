@@ -10,10 +10,9 @@
 //! ## Outcome model
 //!
 //! Every utterance visited by `collect_coref_payloads` + `apply_coref_results`
-//! produces exactly one [`CorefOutcome`]. Sibling to morphotag's
-//! [`MorOutcome`](crate::morphosyntax::outcome::MorOutcome) and utseg's
-//! [`UtsegOutcome`](crate::utseg::UtsegOutcome), but with a different
-//! shape because coref is **sparse by design**: most utterances in a
+//! produces exactly one [`CorefOutcome`]. Like utterance segmentation, it
+//! distinguishes expected absence from a worker contract violation. Coref
+//! is **sparse by design**: most utterances in a
 //! document have no coreference chains at all, and that is correct, not
 //! an anomaly.
 //!
@@ -218,8 +217,6 @@ pub struct CorefOutcome {
 #[derive(Debug, Clone)]
 pub enum CorefOutcomeKind {
     /// Utterance had zero Mor-alignable words and was not dispatched.
-    /// Correct behavior. Parallel to
-    /// [`MorOutcomeKind::NotApplicable`](crate::morphosyntax::outcome::MorOutcomeKind::NotApplicable).
     NotApplicable,
     /// Utterance was dispatched but the worker returned no coreference
     /// chains for it. This is the **common expected case**, most

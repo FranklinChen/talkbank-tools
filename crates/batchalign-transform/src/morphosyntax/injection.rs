@@ -1,40 +1,30 @@
 //! Result injection, clearing, and alignment validation.
 
+use std::cell::OnceCell;
 use std::ops::Range;
 
-use talkbank_model::alignment::GraHeadRef;
-use talkbank_model::alignment::MorItemIndex;
+use talkbank_model::alignment::{GraHeadRef, MorItemIndex, SemanticWordIndex1};
 use talkbank_model::model::dependent_tier::GrammaticalRelation;
-use talkbank_model::model::dependent_tier::mor::Mor;
-use talkbank_model::model::{GrammaticalRelationType, LanguageCode};
+use talkbank_model::model::dependent_tier::mor::{Mor, MorWord};
+use talkbank_model::model::{FormType, GrammaticalRelationType, LanguageCode, NonEmptyVec};
 
-use super::alignment::{UdAlignment, UdAlignmentError, UdTokens};
-use super::l2::{ItemPlacement, L2Extraction, RetokenizedItems};
-use super::responses::{AdmittedUdResponse, BoundMorphosyntaxResponses, ResponseAdmissionError};
-use super::synthesis::synthesize_special_form_mor;
-use super::{
-    BatchWord, CollectedUtterance, ItemLayout, MappedTokens, MappingContext, MappingError,
-    MatchedMorphosyntaxResponses, MisalignmentDiagnostic, MwtDict, TokenizationMode, UdResponse,
-    WordRole, apply_grammatical_invariants, map_tokens,
+use crate::retokenize::{
+    ExpandedTokenPositions, MappedTokenText, PendingTokenExpansion, Retokenization,
+    RetokenizationInfo, TokenExpansion,
 };
 
-/// Fill in the Stanza tokens an inner [`MisalignmentDiagnostic`] did not
-/// have.
-///
-/// The class is never guessed here. This used to label every retokenize
-/// refusal `mwt_reassembly_bug`, so a token merged across a retrace reached
-/// the user as a multi-word-token defect; the producer now sets the class
-/// from what actually happened (`retokenize::refusal`), and `Unknown`
-/// stays `Unknown`.
-fn enrich_diagnostic(
-    mut diag: MisalignmentDiagnostic,
-    stanza_tokens: &[String],
-) -> MisalignmentDiagnostic {
-    if diag.stanza_tokens_after_mapping.is_empty() && !stanza_tokens.is_empty() {
-        diag.stanza_tokens_after_mapping = stanza_tokens.to_vec();
-    }
-    diag
-}
+use super::alignment::{AlignedUd, UdAlignment, UdAlignmentError, UdSentenceError, UdTokens};
+use super::invariants::EnglishGrammar;
+use super::l2::{ItemPlacement, L2Extraction, RetokenizedItems};
+use super::responses::{AdmittedUdResponse, BoundMorphosyntaxResponses, ResponseAdmissionError};
+use super::sentence_mapping::{
+    MappedTiers, RetokenizedMapping, TokenItems, map_preserved, map_retokenized,
+};
+use super::synthesis::synthesize_special_form_mor;
+use super::{
+    BatchWord, CollectedUtterance, MappingContext, MappingError, MatchedMorphosyntaxResponses,
+    MwtDict, TokenizationMode, UdResponse, UdSentence, WordRole,
+};
 
 /// Completed injection of every requested utterance. Only the injector can
 /// construct this value; incomplete analysis returns an [`InjectionError`].
@@ -49,8 +39,9 @@ fn enrich_diagnostic(
 ///     align_owed: Vec::new(),
 /// };
 /// ```
-#[derive(Debug, Clone)]
-pub struct InjectionResult {
+#[derive(Debug)]
+pub struct InjectionResult<E = ()> {
+    written: Vec<WrittenPrimary<E>>,
     /// Per-utterance retokenization traces for debugging.
     pub retokenization_traces: Vec<RetokenizationInfo>,
     /// The `@s` positions of the injected utterances, read from the same
@@ -64,9 +55,22 @@ pub struct InjectionResult {
     align_owed: Vec<super::payload::UtteranceAddress>,
 }
 
+/// Producer evidence released only when the model supplied written morphology.
+#[derive(Debug)]
+pub struct WrittenPrimary<E>(E);
+
+impl<E> WrittenPrimary<E> {
+    /// Consume the installation to recover its producer evidence.
+    pub fn into_evidence(self) -> E {
+        self.0
+    }
+}
+
 /// A completed injection's parts, by name.
 #[derive(Debug)]
-pub struct InjectionParts {
+pub struct InjectionParts<E = ()> {
+    /// Evidence from the model analyses installed in the document.
+    pub written: Vec<WrittenPrimary<E>>,
     /// Per-utterance retokenization traces for debugging.
     pub retokenization_traces: Vec<RetokenizationInfo>,
     /// The `@s` positions of the injected utterances.
@@ -145,7 +149,7 @@ impl DeclinedUtterance {
     }
 }
 
-impl InjectionResult {
+impl<E> InjectionResult<E> {
     /// Inspect the secondary-language evidence produced by completed injection.
     /// ```
     /// use batchalign_transform::morphosyntax::InjectionResult;
@@ -161,8 +165,9 @@ impl InjectionResult {
     /// Consume completed injection into its traces, secondary-language data
     /// and declined utterances.
     #[must_use]
-    pub fn into_parts(self) -> InjectionParts {
+    pub fn into_parts(self) -> InjectionParts<E> {
         InjectionParts {
+            written: self.written,
             retokenization_traces: self.retokenization_traces,
             l2: self.l2,
             declined: self.declined,
@@ -215,27 +220,10 @@ impl From<ResponseAdmissionError> for InjectionError {
     }
 }
 
-/// One utterance's injection: written, or declined with the utterance left
-/// as it was.
-type UtteranceCompletion = Result<(), Declined>;
-
 /// Why one utterance was declined, before it is placed in the batch.
 struct Declined {
     cause: DeclineCause,
     reason: String,
-}
-
-/// Retokenization info collected during injection, for trace visualization.
-#[derive(Debug, Clone)]
-pub struct RetokenizationInfo {
-    /// Utterance ordinal (0-based, among processed utterances).
-    pub utterance_ordinal: usize,
-    /// Original CHAT words.
-    pub original_words: Vec<String>,
-    /// Stanza tokens after retokenization.
-    pub stanza_tokens: Vec<String>,
-    /// Word→token index mapping: `mapping[word_idx]` = list of token indices.
-    pub mapping: Vec<Vec<usize>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -248,9 +236,6 @@ pub struct RetokenizationInfo {
 /// keep `ROOT` instead: the joint invariant `(head == 0) ⟺ (deprel ==
 /// "ROOT")` is enforced by the validator (E722/E723).
 const DEP_RELATION_LABEL: &str = "DEP";
-/// Deprel label written when the form-marker token is the syntactic root of
-/// the utterance (head=0), as the joint root invariant requires.
-const ROOT_RELATION_LABEL: &str = "ROOT";
 /// Deprel label written for the terminator's relation in synthetic (no
 /// model) `%gra`.
 const PUNCT_RELATION_LABEL: &str = "PUNCT";
@@ -310,6 +295,46 @@ fn star_gras(mors: &[Mor]) -> Result<Vec<GrammaticalRelation>, MappingError> {
     Ok(gras)
 }
 
+/// The single chunk that can receive a synthesized special form. The slot
+/// exposes only that chunk's main word and existing relation, so writing it
+/// cannot remove clitics or change the admitted grammar's coordinates.
+struct SpecialFormSlot<'a> {
+    main: &'a mut MorWord,
+    gra: &'a mut GrammaticalRelation,
+}
+
+impl<'a> SpecialFormSlot<'a> {
+    fn admit(
+        item: MorItemIndex,
+        mor: &'a mut Mor,
+        gra: &'a mut GrammaticalRelation,
+    ) -> Result<Self, MappingError> {
+        let chunks = mor.count_chunks();
+        if chunks != 1 {
+            return Err(MappingError::SpecialFormChunkCount { item, chunks });
+        }
+        Ok(Self {
+            main: &mut mor.main,
+            gra,
+        })
+    }
+
+    fn write(self, form: &FormType, surface: &str) -> Result<(), MappingError> {
+        let mor = synthesize_special_form_mor(form, surface)?;
+        let relation = match self.gra.head() {
+            GraHeadRef::Root => GrammaticalRelationType::root(),
+            GraHeadRef::Word(_) => {
+                super::mapping_helpers::normalize_deprel(DEP_RELATION_LABEL, || {
+                    "special-form attachment".to_owned()
+                })?
+            }
+        };
+        *self.main = mor.main;
+        *self.gra = GrammaticalRelation::new(self.gra.index(), self.gra.head(), relation);
+        Ok(())
+    }
+}
+
 /// Relabel the items of special-form and code-switched words, in place.
 ///
 /// `items_of` gives, for each CHAT word, the `%mor` items it was written as;
@@ -320,41 +345,43 @@ fn star_gras(mors: &[Mor]) -> Result<Vec<GrammaticalRelation>, MappingError> {
 /// keep their relations for the L2 splice); a special form's item is
 /// synthesized from its form type, and its relation becomes `DEP`, or stays
 /// `ROOT` where the word is the root.
-fn relabel_special_forms<'w>(
+fn relabel_special_forms<'w, Items>(
     mors: &mut [Mor],
     gras: &mut [GrammaticalRelation],
-    words: impl Iterator<Item = (&'w BatchWord, &'w crate::extract::ExtractedWord, Vec<usize>)>,
-) -> Result<(), MappingError> {
-    // The chunk each item starts at, before any item is replaced.
-    let first_chunks: Vec<usize> = mors
-        .iter()
-        .scan(0, |chunks, mor| {
-            let first = *chunks;
-            *chunks += mor.count_chunks();
-            Some(first)
-        })
-        .collect();
-    for (batch_word, word, items) in words {
-        for item in items {
-            let (Some(mor), Some(&first_chunk)) = (mors.get_mut(item), first_chunks.get(item))
-            else {
-                continue;
-            };
-            match batch_word.role() {
-                WordRole::Analysed => {}
-                WordRole::CodeSwitched(pending) => mor.main = pending.staged_mor(),
-                WordRole::SpecialForm(form_type) => {
-                    *mor = synthesize_special_form_mor(form_type, word.text.as_str())?;
-                    if let Some(gra) = gras.get_mut(first_chunk) {
-                        let label = match gra.head() {
-                            GraHeadRef::Root => ROOT_RELATION_LABEL,
-                            GraHeadRef::Word(_) => DEP_RELATION_LABEL,
-                        };
-                        let relation = super::mapping_helpers::normalize_deprel(label, || {
-                            "special-form attachment".to_owned()
-                        })?;
-                        *gra = GrammaticalRelation::new(gra.index(), gra.head(), relation);
-                    }
+    words: impl Iterator<Item = (&'w BatchWord, &'w crate::extract::ExtractedWord)>,
+    items_of: impl Fn(usize) -> Items,
+) -> Result<(), MappingError>
+where
+    Items: IntoIterator<Item = usize>,
+{
+    let first_chunks = OnceCell::<Vec<usize>>::new();
+    for (index, (batch_word, word)) in words.enumerate() {
+        match batch_word.role() {
+            WordRole::Analysed => {}
+            WordRole::CodeSwitched(pending) => {
+                for item in items_of(index) {
+                    mors[item].main = pending.staged_mor();
+                }
+            }
+            WordRole::SpecialForm(form_type) => {
+                // Only special forms touch GRA. Every relabel leaves chunk
+                // counts intact, so these offsets can be reused.
+                let starts = first_chunks.get_or_init(|| {
+                    mors.iter()
+                        .scan(0, |chunks, mor| {
+                            let first = *chunks;
+                            *chunks += mor.count_chunks();
+                            Some(first)
+                        })
+                        .collect()
+                });
+                for item in items_of(index) {
+                    SpecialFormSlot::admit(
+                        MorItemIndex::new(item),
+                        &mut mors[item],
+                        &mut gras[starts[item]],
+                    )?
+                    .write(form_type, word.text.as_str())?;
                 }
             }
         }
@@ -390,7 +417,7 @@ pub fn inject_results(
     )
 }
 
-impl MatchedMorphosyntaxResponses {
+impl<E> MatchedMorphosyntaxResponses<E> {
     /// Inject an admitted response batch, consuming its payload/response ownership.
     ///
     /// An utterance whose morphology cannot be admitted is declined, left
@@ -404,21 +431,22 @@ impl MatchedMorphosyntaxResponses {
         chat_file: &mut talkbank_model::model::ChatFile,
         tokenization_mode: TokenizationMode,
         mwt: &MwtDict,
-    ) -> Result<InjectionResult, InjectionError> {
+    ) -> Result<InjectionResult<E>, InjectionError> {
         self.bind(chat_file)
             .map_err(|error| InjectionError::InvalidPosition { index: error.index })?
             .inject(parser, tokenization_mode, mwt)
     }
 }
 
-impl BoundMorphosyntaxResponses<'_> {
+impl<E> BoundMorphosyntaxResponses<'_, E> {
     fn inject(
         self,
         parser: &talkbank_parser::TreeSitterParser,
         tokenization_mode: TokenizationMode,
         mwt: &MwtDict,
-    ) -> Result<InjectionResult, InjectionError> {
+    ) -> Result<InjectionResult<E>, InjectionError> {
         let mut result = InjectionProgress::default();
+        let mut written = Vec::new();
         for bound in self.into_pairs() {
             let super::responses::BoundUtterance {
                 utterance: utt,
@@ -433,26 +461,32 @@ impl BoundMorphosyntaxResponses<'_> {
                 item: collected.item(),
                 words: collected.words(),
                 terminator: collected.terminator(),
+                isolation: collected.isolation(),
                 result: &mut result,
             }
             .inject(ud_resp, tokenization_mode, mwt);
             // A declined utterance is left exactly as it was; the rest of the
             // batch is still injected.
-            if let Err(Declined { cause, reason }) = outcome {
-                tracing::warn!(
-                    line = address.line().raw(),
-                    cause = cause.as_str(),
-                    %reason,
-                    "morphology declined for one utterance; it is left as it was"
-                );
-                result.declined.push(DeclinedUtterance {
-                    address,
-                    cause,
-                    reason,
-                });
+            match outcome {
+                Ok(Some(analysis)) => written.push(analysis),
+                Ok(None) => {}
+                Err(Declined { cause, reason }) => {
+                    tracing::warn!(
+                        line = address.line().raw(),
+                        cause = cause.as_str(),
+                        %reason,
+                        "morphology declined for one utterance; it is left as it was"
+                    );
+                    result.declined.push(DeclinedUtterance {
+                        address,
+                        cause,
+                        reason,
+                    });
+                }
             }
         }
         Ok(InjectionResult {
+            written,
             retokenization_traces: result.retokenization_traces,
             l2: result.l2,
             declined: result.declined,
@@ -474,7 +508,28 @@ struct UtteranceInjection<'a, 'u> {
     /// The utterance's own main-tier terminator, admitted at collection: the
     /// only terminator the `%mor` and `%gra` written here can end with.
     terminator: &'a crate::inject::MainTierTerminator,
+    isolation: Option<&'a super::evidence::UtteranceEvidence>,
     result: &'a mut InjectionProgress,
+}
+
+/// The owned analysis to map, with the source of any retokenization surface
+/// fixed before grammatical rewrites can change its rows.
+struct PreparedAnalysis {
+    sentence: UdSentence,
+    placement: PrimaryPlacement,
+}
+
+enum PrimaryPlacement {
+    Preserve,
+    Retokenize(SurfaceSource),
+}
+
+enum SurfaceSource {
+    /// Capture before consuming the original English analysis. Keep its
+    /// refusal until after morphology so that mapping is diagnosed first.
+    BeforeGrammar(Result<ModelSurface, UdSentenceError>),
+    /// No grammatical rewrite ran. The mapping walk also owns the surface.
+    MappingWalk,
 }
 
 impl UtteranceInjection<'_, '_> {
@@ -485,52 +540,69 @@ impl UtteranceInjection<'_, '_> {
         }
     }
 
-    /// Inject one response: rewrite the analysis by the grammatical
-    /// invariants once, walk it once, map the walk, place the special forms
-    /// through the alignment, inject, and defer the `@s` words from the same
-    /// walk.
-    fn inject(
+    /// Apply grammatical invariants using the observed pauses of this utterance.
+    fn rewrite_analysis(&self, raw: UdSentence, grammar: Option<EnglishGrammar>) -> UdSentence {
+        use std::borrow::Cow;
+
+        let Some(grammar) = grammar else {
+            return raw;
+        };
+        grammar.rewrite(raw, || match self.isolation {
+            Some(observed) => Cow::Borrowed(observed),
+            None => Cow::Owned(super::evidence::UtteranceEvidence::from_utterance(
+                &self.utt.main.content.content,
+                self.words,
+            )),
+        })
+    }
+
+    fn prepare_analysis(
+        &self,
+        raw: UdSentence,
+        ctx: &MappingContext,
+        mode: TokenizationMode,
+    ) -> PreparedAnalysis {
+        let grammar = EnglishGrammar::for_context(ctx);
+        // Divided languages keep their pre-analysis word divisions.
+        let placement = match (mode.for_analysis(self.item.lang.as_str()), &grammar) {
+            (TokenizationMode::Preserve, _) => PrimaryPlacement::Preserve,
+            (TokenizationMode::StanzaRetokenize, Some(_)) => {
+                let original = UdTokens::walk(&raw).map(|tokens| ModelSurface::read(&tokens));
+                PrimaryPlacement::Retokenize(SurfaceSource::BeforeGrammar(original))
+            }
+            (TokenizationMode::StanzaRetokenize, None) => {
+                PrimaryPlacement::Retokenize(SurfaceSource::MappingWalk)
+            }
+        };
+        let sentence = self.rewrite_analysis(raw, grammar);
+        PreparedAnalysis {
+            sentence,
+            placement,
+        }
+    }
+
+    /// Only an installed model sentence can release its producer evidence.
+    fn inject<E>(
         self,
-        ud_resp: AdmittedUdResponse,
+        ud_resp: AdmittedUdResponse<E>,
         mode: TokenizationMode,
         mwt: &MwtDict,
-    ) -> UtteranceCompletion {
+    ) -> Result<Option<WrittenPrimary<E>>, Declined> {
+        use super::UdAnalysis;
+
         let ctx = MappingContext {
             lang: self.item.lang.clone(),
         };
-        // Apply grammatical-invariant rewrites to correct known Stanza
-        // defects (e.g., English copula 's + progressive misanalyzed as
-        // possessive-gerund). The rewrite returns the input unchanged when
-        // no rule fires. See `crate::morphosyntax` for the current rule set
-        // and `book/src/batchalign/reference/stanza-limitations.md` for the
-        // versioned defect registry. This is the one analysis both the
-        // `%mor` mapping and the `@s` deferral read.
-        // The analysis as the model returned it, beside its rewrite: the
-        // retokenizing path rebuilds the main tier from the model's own
-        // tokens, never from words a rewrite added.
-        let raw = match ud_resp.analysis() {
-            super::UdAnalysis::Sentence(raw) => Some(raw),
-            super::UdAnalysis::Empty => None,
-            // The worker answered for this utterance with a failure: it is
-            // declined with that reason, and the rest of the file goes on.
-            super::UdAnalysis::WorkerFailed(reason) => {
+        let analysis = match ud_resp.into_analysis() {
+            UdAnalysis::Sentence { sentence, evidence } => Some((sentence, evidence)),
+            UdAnalysis::Empty => None,
+            UdAnalysis::WorkerFailed(reason) => {
                 return Err(Declined {
                     cause: DeclineCause::WorkerFailed,
                     reason: format!("worker_failed={reason}"),
                 });
             }
         };
-        let analysed = raw.map(|raw| {
-            // What the transcriber wrote that Stanza never saw: the pauses,
-            // aligned to the payload's words. Read only by a chain that
-            // uses it.
-            let content = &self.utt.main.content.content;
-            let words = self.words;
-            let rescued = apply_grammatical_invariants(raw, &ctx, || {
-                super::evidence::UtteranceEvidence::from_utterance(content, words)
-            });
-            (raw, rescued)
-        });
 
         // Utterances whose every word is a special form or a code-switch
         // do not need the model's analysis (see `synthesize_all_special_forms`).
@@ -539,17 +611,20 @@ impl UtteranceInjection<'_, '_> {
         {
             let gras = star_gras(&mors).map_err(|error| self.mapping_failure(error))?;
             let item_count = mors.len();
+            let l2_analysis = analysis.map(|(sentence, _)| {
+                self.rewrite_analysis(sentence, EnglishGrammar::for_context(&ctx))
+            });
             return match crate::inject::inject_morphosyntax(
                 self.utt,
                 mors,
                 self.terminator.clone(),
                 gras,
             ) {
-                Err(diag) => self.misalignment(diag, &[], DeclineCause::Misaligned),
+                Err(diag) => self.misalignment(diag, DeclineCause::Misaligned),
                 Ok(()) => {
                     // The `@s` words still take their primary structure from
                     // the model's analysis, when there is one.
-                    if let Some((_, rescued)) = &analysed {
+                    if let Some(rescued) = &l2_analysis {
                         let alignment = UdAlignment::<MorItemIndex>::new(rescued, item_count);
                         self.result.l2.defer_utterance(
                             self.address,
@@ -558,12 +633,12 @@ impl UtteranceInjection<'_, '_> {
                             &ItemPlacement::PerChatWord,
                         );
                     }
-                    Ok(())
+                    Ok(None)
                 }
             };
         }
 
-        let Some((raw, rescued)) = analysed else {
+        let Some((raw, evidence)) = analysis else {
             // The model returned nothing for an utterance with words it
             // must analyse: record it and leave the utterance untouched.
             return Err(Declined {
@@ -572,64 +647,49 @@ impl UtteranceInjection<'_, '_> {
             });
         };
 
-        // The one walk. A malformed analysis, or one that does not map, is
-        // recorded and the utterance left untouched: Stanza occasionally
-        // returns structurally invalid UD (e.g. multiple heads=0).
-        let layout = match mode {
-            // One item per CHAT word: a contraction's components join as
-            // clitics (`verb|go~part|to`).
-            TokenizationMode::Preserve => ItemLayout::PerToken,
-            // One item per model word: the main tier is rewritten to them.
-            TokenizationMode::StanzaRetokenize => ItemLayout::PerWord,
-        };
-        let walked = UdTokens::walk(&rescued)
+        let PreparedAnalysis {
+            sentence,
+            placement,
+        } = self.prepare_analysis(raw, &ctx, mode);
+        let tokens = UdTokens::walk(&sentence)
             .map_err(MappingError::from)
-            .and_then(|tokens| map_tokens(&tokens, &ctx, layout).map(|mapped| (tokens, mapped)));
-        let (tokens, mapped) = match walked {
-            Ok(walked) => walked,
-            Err(e) => {
-                return Err(Declined {
-                    cause: DeclineCause::MappingFailed,
-                    reason: format!("ud_to_chat_error={e}"),
-                });
-            }
-        };
-        match mode {
-            TokenizationMode::Preserve => {
+            .map_err(|error| self.mapping_failure(error))?;
+        match placement {
+            PrimaryPlacement::Preserve => {
+                let mapped =
+                    map_preserved(&tokens, &ctx).map_err(|error| self.mapping_failure(error))?;
                 let alignment = tokens.align::<MorItemIndex>(self.words.len());
                 self.inject_preserved(mapped, alignment)
             }
-            TokenizationMode::StanzaRetokenize => {
-                let surface = match surface_tokens(raw, self.item, self.words) {
-                    Ok(surface) => surface,
-                    Err(SurfaceError::Walk(e)) => {
-                        return Err(Declined {
-                            cause: DeclineCause::MappingFailed,
-                            reason: format!("ud_to_chat_error={e}"),
-                        });
-                    }
-                    Err(SurfaceError::Unplaced(refused)) => {
-                        let tokens = refused.stanza_tokens_after_mapping.clone();
-                        return self.misalignment(
-                            refused,
-                            &tokens,
-                            DeclineCause::RetokenizationFailed,
-                        );
+            PrimaryPlacement::Retokenize(source) => {
+                let mapped =
+                    map_retokenized(&tokens, &ctx).map_err(|error| self.mapping_failure(error))?;
+                let surface = match source {
+                    SurfaceSource::BeforeGrammar(original) => original
+                        .map_err(MappingError::from)
+                        .map_err(|error| self.mapping_failure(error))?,
+                    SurfaceSource::MappingWalk => ModelSurface::read(&tokens),
+                };
+                let surface = match surface.place(self.item, self.words) {
+                    Ok(placed) => placed,
+                    Err(refused) => {
+                        return self.misalignment(refused, DeclineCause::RetokenizationFailed);
                     }
                 };
                 let alignment = tokens.align::<MorItemIndex>(self.words.len());
                 self.inject_retokenized(surface, mapped, alignment, mwt)
             }
-        }
+        }?;
+        Ok(Some(WrittenPrimary(evidence)))
     }
 
     /// Preserve mode: one item per CHAT word, so a word's item is its own
     /// index once the walk aligns to the words.
     fn inject_preserved(
         self,
-        mapped: MappedTokens,
+        mapped: MappedTiers,
         alignment: Result<UdAlignment<'_, MorItemIndex>, UdAlignmentError>,
-    ) -> UtteranceCompletion {
+    ) -> Result<(), Declined> {
         let (mut mors, mut gras) = mapped.into_parts();
         // Without an alignment the item count differs from the word count,
         // and injection below reports the utterance; nothing can be placed.
@@ -637,12 +697,8 @@ impl UtteranceInjection<'_, '_> {
             relabel_special_forms(
                 &mut mors,
                 &mut gras,
-                self.item
-                    .words()
-                    .iter()
-                    .zip(self.words)
-                    .enumerate()
-                    .map(|(word, (batch_word, extracted))| (batch_word, extracted, vec![word])),
+                self.item.words().iter().zip(self.words),
+                std::iter::once,
             )
             .map_err(|error| self.mapping_failure(error))?;
         }
@@ -650,7 +706,7 @@ impl UtteranceInjection<'_, '_> {
             // Per-utterance injection failure: the 1-to-1 invariant (CHAT
             // alignable-word count == Mor count after mapping) was violated.
             // Refuse the file rather than publishing missing annotations.
-            Err(diag) => self.misalignment(diag, &[], DeclineCause::Misaligned),
+            Err(diag) => self.misalignment(diag, DeclineCause::Misaligned),
             Ok(()) => {
                 self.result.l2.defer_utterance(
                     self.address,
@@ -670,28 +726,26 @@ impl UtteranceInjection<'_, '_> {
     /// rebuilds the main tier.
     fn inject_retokenized(
         self,
-        surface: GroupedSurface,
-        mapped: MappedTokens,
+        surface: MappedTokenText<'_>,
+        mapped: RetokenizedMapping,
         alignment: Result<UdAlignment<'_, MorItemIndex>, UdAlignmentError>,
         mwt: &MwtDict,
-    ) -> UtteranceCompletion {
-        let (mors, gras, token_items) = mapped.into_indexed();
-        let expanded = SurfaceItems::pair(surface, mors, gras, self.words)
+    ) -> Result<(), Declined> {
+        let expanded = SurfaceItems::pair(surface, mapped)
             .map_err(ExpansionFailure::Geometry)
             .and_then(|paired| paired.expand(mwt));
         let Expanded {
-            tokens,
+            text,
             mut mors,
             mut gras,
+            token_items,
             expansion,
-            by_text,
         } = match expanded {
             Ok(expanded) => expanded,
             // The utterance is left as it was, and the failure reported.
             Err(ExpansionFailure::Relation(error)) => return Err(self.mapping_failure(error)),
             Err(ExpansionFailure::Geometry(refused)) => {
-                let tokens = refused.stanza_tokens_after_mapping.clone();
-                return self.misalignment(refused, &tokens, DeclineCause::RetokenizationFailed);
+                return self.misalignment(refused, DeclineCause::RetokenizationFailed);
             }
         };
 
@@ -702,51 +756,26 @@ impl UtteranceInjection<'_, '_> {
         relabel_special_forms(
             &mut mors,
             &mut gras,
-            self.item.words().iter().zip(self.words).enumerate().map(
-                |(word, (batch_word, extracted))| {
-                    (
-                        batch_word,
-                        extracted,
-                        by_text.tokens_for_word(word).to_vec(),
-                    )
-                },
-            ),
+            self.item.words().iter().zip(text.source_words()),
+            |word| text.mapping().tokens_for_word(word).iter().copied(),
         )
         .map_err(|error| self.mapping_failure(error))?;
 
-        // The trace describes the rewrite, so it is read from the original
-        // words before the utterance changes and kept only if the rewrite
-        // lands: a refused utterance leaves no trace of a retokenization that
-        // never happened.
-        let trace = RetokenizationInfo {
-            utterance_ordinal: self.address.utterance().raw(),
-            original_words: self
-                .words
-                .iter()
-                .map(|w| w.text.as_str().to_string())
-                .collect(),
-            stanza_tokens: tokens.clone(),
-            mapping: (0..self.words.len())
-                .map(|i| by_text.tokens_for_word(i).to_vec())
-                .collect(),
+        let retokenization = Retokenization {
+            address: self.address,
+            text,
         };
-
-        match crate::retokenize::retokenize_utterance(
-            self.parser,
-            self.utt,
-            self.words,
-            &tokens,
-            &by_text,
-            mors,
-            self.terminator.clone(),
-            gras,
-        ) {
+        match retokenization.write(self.parser, self.utt, mors, self.terminator.clone(), gras) {
             // File-level absorption: the typed diagnostic becomes a
             // `MisalignmentBug` outcome with its own strategy label, loud
             // rather than silently absorbed.
             Err(crate::inject::RewriteRefused::Misaligned(diag)) => {
-                self.misalignment(diag, &tokens, DeclineCause::RetokenizationFailed)
+                self.misalignment(diag, DeclineCause::RetokenizationFailed)
             }
+            Err(crate::inject::RewriteRefused::UnsafeSplit(refused)) => Err(Declined {
+                cause: DeclineCause::RetokenizationFailed,
+                reason: refused.to_string(),
+            }),
             // The rewrite is legitimate only if every word-aligned tier can
             // follow it, and an authored one cannot: the utterance is
             // declined and keeps its transcript and its tiers.
@@ -754,7 +783,7 @@ impl UtteranceInjection<'_, '_> {
                 cause: DeclineCause::AuthoredTierBlocksRewrite,
                 reason: stale.to_string(),
             }),
-            Ok(word_timing) => {
+            Ok((word_timing, trace)) => {
                 match word_timing {
                     crate::inject::RewrittenWordTiming::Unaffected => {}
                     crate::inject::RewrittenWordTiming::Removed => {
@@ -766,11 +795,10 @@ impl UtteranceInjection<'_, '_> {
                         self.result.align_owed.push(self.address);
                     }
                 }
-                self.result.retokenization_traces.push(trace);
                 let placement = ItemPlacement::Retokenized(RetokenizedItems {
                     mapped: &token_items,
                     expansion: &expansion,
-                    by_text: &by_text,
+                    by_text: trace.mapping(),
                 });
                 self.result.l2.defer_utterance(
                     self.address,
@@ -778,20 +806,18 @@ impl UtteranceInjection<'_, '_> {
                     alignment.as_ref(),
                     &placement,
                 );
+                self.result.retokenization_traces.push(trace);
                 Ok(())
             }
         }
     }
 
-    /// Decline the utterance for a misalignment the injector reported, with
-    /// the model's tokens where the caller has them.
-    fn misalignment(
+    /// Decline the utterance using the diagnostic made by the failing stage.
+    fn misalignment<T>(
         self,
         diag: crate::inject::MisalignmentDiagnostic,
-        tokens: &[String],
         cause: DeclineCause,
-    ) -> UtteranceCompletion {
-        let diag = enrich_diagnostic(diag, tokens);
+    ) -> Result<T, Declined> {
         Err(Declined {
             cause,
             reason: format!(
@@ -806,98 +832,141 @@ impl UtteranceInjection<'_, '_> {
     }
 }
 
-/// Why a retokenized utterance has no surface tokens.
-enum SurfaceError {
-    /// The analysis as returned does not walk.
-    Walk(MappingError),
-    /// A special form cannot be written back: the model's tokens do not stand
-    /// one per CHAT word.
-    Unplaced(Refused),
+/// Only a range row has separate parent and component spellings.
+enum SurfaceToken {
+    Word(String),
+    Group {
+        spelling: String,
+        words: Vec<String>,
+    },
 }
 
-/// The model's tokens of a retokenized utterance: its words as the model
-/// returned them, before any grammatical-invariant rewrite. Range rows and
-/// the terminator are not tokens (the terminator travels as the typed
-/// `Terminator`), exactly as in the walk the items were mapped from.
-///
-/// A special form was sent to the model as its placeholder, so its token is
-/// written back as the CHAT word: the text mapping then holds, and the
-/// rebuild keeps the word as written (`gumma@c`). That needs the model's
-/// tokens to stand one per CHAT word; when they do not, the utterance is
-/// refused.
-/// Component spellings and their source ownership travel together. Only the
-/// admitted UD walk can construct this boundary payload.
-struct GroupedSurface {
-    tokens: Vec<String>,
-    mapping: crate::retokenize::WordTokenMapping,
-}
-
-fn surface_tokens(
-    raw: &super::UdSentence,
-    item: &super::payload::MorphosyntaxBatchItem,
-    words: &[crate::extract::ExtractedWord],
-) -> Result<GroupedSurface, SurfaceError> {
-    let tokens = UdTokens::walk(raw).map_err(|e| SurfaceError::Walk(MappingError::from(e)))?;
-    let per_token: Vec<Vec<String>> = tokens
-        .iter()
-        .map(|(_, token)| {
-            token
-                .words()
-                .iter()
-                .map(|word| word.text.chars().filter(|c| !c.is_whitespace()).collect())
-                .collect()
-        })
-        .collect();
-    let has_special_form = item
-        .words()
-        .iter()
-        .any(|word| matches!(word.role(), WordRole::SpecialForm(_)));
-    if has_special_form && per_token.len() != words.len() {
-        let surface: Vec<String> = per_token.into_iter().flatten().collect();
-        return Err(SurfaceError::Unplaced(
-            crate::inject::MisalignmentDiagnostic::unplaced(words, surface),
-        ));
+impl SurfaceToken {
+    fn read(token: AlignedUd<'_>) -> Self {
+        match token {
+            AlignedUd::Word(word) => Self::Word(model_spelling(&word.text)),
+            AlignedUd::Mwt { range, components } => Self::Group {
+                spelling: model_spelling(&range.text),
+                words: components
+                    .iter()
+                    .map(|word| model_spelling(&word.text))
+                    .collect(),
+            },
+        }
     }
-    let mut surfaces = Vec::with_capacity(per_token.len());
-    let mut flattened = Vec::new();
-    let mut ranges = Vec::with_capacity(per_token.len());
-    for ((at, token), mut components) in tokens.iter().zip(per_token) {
-        let mut surface = match token.ud() {
-            super::alignment::AlignedUd::Word(word) => word.text.clone(),
-            super::alignment::AlignedUd::Mwt { range, .. } => range.text.clone(),
+}
+
+fn model_spelling(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Text carried from the admitted original model walk. Grammatical
+/// rewrites may replace the analysis without changing this evidence.
+enum ModelSurface {
+    Plain(Vec<String>),
+    Grouped(Vec<SurfaceToken>),
+}
+
+impl ModelSurface {
+    fn read(tokens: &UdTokens<'_>) -> Self {
+        let mut remaining = tokens.iter().map(|(_, token)| token.ud());
+        let mut plain = Vec::with_capacity(tokens.len());
+        let first_group = loop {
+            match remaining.next() {
+                Some(AlignedUd::Word(word)) => plain.push(model_spelling(&word.text)),
+                Some(group @ AlignedUd::Mwt { .. }) => break group,
+                None => return Self::Plain(plain),
+            }
         };
-        if has_special_form
-            && matches!(item.words()[at.as_usize()].role(), WordRole::SpecialForm(_))
-        {
-            surface = words[at.as_usize()].text.as_str().to_owned();
-            components = vec![surface.clone()];
-        }
-        surfaces.push(surface.chars().filter(|c| !c.is_whitespace()).collect());
-        let start = flattened.len();
-        flattened.extend(components);
-        ranges.push(start..flattened.len());
+        let mut grouped = Vec::with_capacity(tokens.len());
+        grouped.extend(plain.into_iter().map(SurfaceToken::Word));
+        grouped.extend(
+            std::iter::once(first_group)
+                .chain(remaining)
+                .map(SurfaceToken::read),
+        );
+        Self::Grouped(grouped)
     }
-    let unplaced = |tokens: &[String]| {
-        SurfaceError::Unplaced(crate::inject::MisalignmentDiagnostic::unplaced(
-            words,
-            tokens.to_vec(),
-        ))
-    };
-    let mapping = match crate::retokenize::build_word_token_mapping(words, &surfaces) {
-        Ok(by_surface) => by_surface
-            .expanded(&ranges)
-            .ok_or_else(|| unplaced(&flattened))?,
-        // A model may omit/change a range surface while its components still
-        // spell the source exactly; failing that too, nothing spells it.
-        Err(crate::retokenize::TextDiverged) => {
-            crate::retokenize::build_word_token_mapping(words, &flattened)
-                .map_err(|crate::retokenize::TextDiverged| unplaced(&flattened))?
+
+    /// A model placeholder for a special form takes the original CHAT
+    /// spelling. That substitution requires one model token per CHAT word.
+    /// A retokenization without placeholders is aligned by text alone.
+    fn place<'source>(
+        self,
+        item: &super::payload::MorphosyntaxBatchItem,
+        words: &'source [crate::extract::ExtractedWord],
+    ) -> Result<MappedTokenText<'source>, Refused> {
+        let has_special_form = item
+            .words()
+            .iter()
+            .any(|word| matches!(word.role(), WordRole::SpecialForm(_)));
+        match self {
+            Self::Plain(spellings) if !has_special_form => MappedTokenText::admit(words, spellings)
+                .map_err(|tokens| crate::inject::MisalignmentDiagnostic::unplaced(words, tokens)),
+            Self::Plain(spellings) => Self::place_groups(
+                spellings.into_iter().map(SurfaceToken::Word),
+                Some(item),
+                words,
+            ),
+            Self::Grouped(tokens) => {
+                Self::place_groups(tokens.into_iter(), has_special_form.then_some(item), words)
+            }
         }
-    };
-    Ok(GroupedSurface {
-        tokens: flattened,
-        mapping,
-    })
+    }
+
+    fn place_groups<'source>(
+        tokens: impl ExactSizeIterator<Item = SurfaceToken>,
+        special_forms: Option<&super::payload::MorphosyntaxBatchItem>,
+        words: &'source [crate::extract::ExtractedWord],
+    ) -> Result<MappedTokenText<'source>, Refused> {
+        let unplaced = |tokens| crate::inject::MisalignmentDiagnostic::unplaced(words, tokens);
+        if special_forms.is_some() && tokens.len() != words.len() {
+            let mut originals = Vec::new();
+            for token in tokens {
+                match token {
+                    SurfaceToken::Word(word) => originals.push(word),
+                    SurfaceToken::Group { words, .. } => originals.extend(words),
+                }
+            }
+            return Err(unplaced(originals));
+        }
+
+        let mut surfaces = Vec::with_capacity(tokens.len());
+        let mut components = TokenExpansion::with_capacity(tokens.len(), tokens.len());
+        for (index, token) in tokens.enumerate() {
+            if let Some(item) = special_forms
+                && matches!(item.words()[index].role(), WordRole::SpecialForm(_))
+            {
+                let spelling = words[index].text.as_str();
+                surfaces.push(model_spelling(spelling));
+                components.push(spelling.to_owned(), std::iter::empty());
+                continue;
+            }
+            match token {
+                SurfaceToken::Word(word) => {
+                    surfaces.push(word.clone());
+                    components.push(word, std::iter::empty());
+                }
+                SurfaceToken::Group { spelling, words } => {
+                    surfaces.push(spelling);
+                    match NonEmptyVec::try_from(words) {
+                        Ok(group) => components.push_group(group),
+                        Err(_) => return Err(unplaced(components.into_tokens())),
+                    }
+                }
+            }
+        }
+        match MappedTokenText::admit(words, surfaces) {
+            Ok(by_surface) => {
+                let (_, expansion) = by_surface.begin_expansion();
+                expansion.finish(components).map(|(text, _)| text)
+            }
+            // A model may change a range surface while its components still
+            // spell the source.
+            Err(_) => MappedTokenText::admit(words, components.into_tokens()),
+        }
+        .map_err(unplaced)
+    }
 }
 
 /// Deprel label of a later piece of an MWT lexicon expansion: the pieces
@@ -913,11 +982,9 @@ const LEXICON_PIECE_RELATION_LABEL: &str = "FIXED";
 /// `to` for a `hafta` the model left whole) has no token of the model's to
 /// be written as, and the main tier never gains a word the transcriber did
 /// not write.
-struct SurfaceItems {
-    tokens: Vec<String>,
-    mors: Vec<Mor>,
-    gras: Vec<GrammaticalRelation>,
-    mapping: crate::retokenize::WordTokenMapping,
+struct SurfaceItems<'source> {
+    text: MappedTokenText<'source>,
+    mapped: RetokenizedMapping,
 }
 
 /// A refused retokenization: the diagnostic the utterance is reported with.
@@ -938,28 +1005,63 @@ impl From<Refused> for ExpansionFailure {
     }
 }
 
-impl SurfaceItems {
+/// A lexicon entry with at least two output pieces.
+struct SplitPieces<'a> {
+    first: &'a String,
+    second: &'a String,
+    rest: &'a [String],
+}
+
+/// Apply the lexicon once. A single replacement keeps the item's position.
+fn lexicon_split<'a>(token: &mut String, mwt: &'a MwtDict) -> Option<SplitPieces<'a>> {
+    let entry = mwt
+        .get(&token.to_lowercase())
+        .or_else(|| mwt.get(token.as_str()));
+    match entry.map(Vec::as_slice) {
+        None | Some([]) => None,
+        Some([replacement]) => {
+            token.clone_from(replacement);
+            None
+        }
+        Some([first, second, rest @ ..]) => Some(SplitPieces {
+            first,
+            second,
+            rest,
+        }),
+    }
+}
+
+enum LexiconPieces<'a> {
+    Whole(String),
+    Split(SplitPieces<'a>),
+}
+
+impl LexiconPieces<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Whole(_) => 1,
+            Self::Split(split) => 2 + split.rest.len(),
+        }
+    }
+}
+
+impl<'source> SurfaceItems<'source> {
     /// Pair each item with its token, or refuse.
-    fn pair(
-        surface: GroupedSurface,
-        mors: Vec<Mor>,
-        gras: Vec<GrammaticalRelation>,
-        words: &[crate::extract::ExtractedWord],
-    ) -> Result<Self, Refused> {
-        let GroupedSurface { tokens, mapping } = surface;
-        if tokens.len() == mors.len() {
-            return Ok(Self {
-                tokens,
-                mors,
-                gras,
-                mapping,
-            });
+    fn pair(text: MappedTokenText<'source>, mapped: RetokenizedMapping) -> Result<Self, Refused> {
+        if text.tokens().len() == mapped.mors().len() {
+            return Ok(Self { text, mapped });
         }
         Err(crate::inject::MisalignmentDiagnostic {
-            chat_words: words.iter().map(|w| w.text.as_str().to_string()).collect(),
-            expected: talkbank_model::alignment::helpers::MorAlignableWordCount::new(tokens.len()),
-            actual: talkbank_model::alignment::helpers::MorItemCount::new(mors.len()),
-            stanza_tokens_after_mapping: tokens,
+            chat_words: text
+                .source_words()
+                .iter()
+                .map(|w| w.text.as_str().to_string())
+                .collect(),
+            expected: talkbank_model::alignment::helpers::MorAlignableWordCount::new(
+                text.tokens().len(),
+            ),
+            actual: talkbank_model::alignment::helpers::MorItemCount::new(mapped.mors().len()),
+            stanza_tokens_after_mapping: text.into_tokens(),
             suspected_class: crate::inject::MisalignmentClass::Unknown,
         })
     }
@@ -970,159 +1072,221 @@ impl SurfaceItems {
     /// first (`FIXED`). Every chunk index and head is renumbered, the
     /// terminator's relation included, so the relations stay one per chunk
     /// and form the tree the analysis did.
-    fn expand(self, mwt: &MwtDict) -> Result<Expanded, ExpansionFailure> {
-        let piece_relation =
-            super::mapping_helpers::normalize_deprel(LEXICON_PIECE_RELATION_LABEL, || {
-                "MWT lexicon piece attachment".to_owned()
-            })?;
+    fn expand(self, mwt: &MwtDict) -> Result<Expanded<'source>, ExpansionFailure> {
+        let Self { mut text, mapped } = self;
+        let first_split = if mwt.is_empty() {
+            None
+        } else {
+            text.rewrite_until_split(|token| lexicon_split(token, mwt))
+        };
+        let Some((index, first)) = first_split else {
+            let (mors, gras, token_items) = mapped.into_indexed();
+            return Ok(Expanded {
+                expansion: ItemExpansion(ExpansionLayout::Identity { count: mors.len() }),
+                text,
+                mors,
+                gras,
+                token_items,
+            });
+        };
+
+        let (tokens, pending) = text.begin_expansion();
+        let mut pieces = Vec::with_capacity(tokens.len());
+        let mut tokens = tokens.into_iter();
+        // The prefix has already been through the lexicon. The first split
+        // carries its pieces, so discard the original token at that position.
+        pieces.extend(tokens.by_ref().take(index).map(LexiconPieces::Whole));
+        pieces.push(LexiconPieces::Split(first));
+        pieces.extend(
+            tokens
+                .skip(1)
+                .map(|mut token| match lexicon_split(&mut token, mwt) {
+                    Some(split) => LexiconPieces::Split(split),
+                    None => LexiconPieces::Whole(token),
+                }),
+        );
+        SplitPlan::prepare(pending, mapped, pieces)?.write()
+    }
+}
+
+/// The original MOR item and lexicon pieces, with the exact source-chunk
+/// interval in the plan's relation and relocation tables.
+struct PlannedItem<'lexicon> {
+    mor: Mor,
+    pieces: LexiconPieces<'lexicon>,
+    chunks: Range<usize>,
+}
+
+/// Keeps the checked source grammar with its typed written positions and the
+/// corresponding text expansion. Only the split path needs this table.
+struct SplitPlan<'source, 'lexicon> {
+    text: PendingTokenExpansion<'source>,
+    items: Vec<PlannedItem<'lexicon>>,
+    relations: Vec<GrammaticalRelation>,
+    token_items: TokenItems,
+    targets: Vec<SemanticWordIndex1>,
+    written_items: usize,
+    terminator: SemanticWordIndex1,
+}
+
+impl<'source, 'lexicon> SplitPlan<'source, 'lexicon> {
+    fn prepare(
+        text: PendingTokenExpansion<'source>,
+        mapped: RetokenizedMapping,
+        pieces: Vec<LexiconPieces<'lexicon>>,
+    ) -> Result<Self, MappingError> {
+        use super::mapping_helpers::chunk_position;
+
+        let (mors, relations, token_items) = mapped.into_indexed();
+        let mut items = Vec::with_capacity(mors.len());
+        let mut targets = Vec::with_capacity(relations.len());
+        let mut next_chunk = 1usize;
+        let mut written_items = 0;
+        for (mor, pieces) in mors.into_iter().zip(pieces) {
+            let count = mor.count_chunks();
+            let first = next_chunk;
+            let piece_count = pieces.len();
+            next_chunk = count
+                .checked_mul(piece_count)
+                .and_then(|width| first.checked_add(width))
+                .ok_or_else(|| MappingError::InvalidHeadReference {
+                    details: "expanded %gra positions overflow the index space".into(),
+                })?;
+            let start = targets.len();
+            for offset in 0..count {
+                targets.push(chunk_position(first + offset)?);
+            }
+            items.push(PlannedItem {
+                mor,
+                pieces,
+                chunks: start..targets.len(),
+            });
+            written_items += piece_count;
+        }
+        let terminator = chunk_position(next_chunk)?;
+        targets.push(terminator);
+
+        Ok(Self {
+            text,
+            items,
+            relations,
+            token_items,
+            targets,
+            written_items,
+            terminator,
+        })
+    }
+
+    fn write(self) -> Result<Expanded<'source>, ExpansionFailure> {
+        use super::mapping_helpers::{chunk_position, normalize_deprel};
+
         let Self {
-            tokens,
-            mors,
-            gras,
-            mapping,
+            text,
+            items,
+            relations,
+            token_items,
+            targets,
+            written_items,
+            terminator,
         } = self;
-        let pieces: Vec<Vec<String>> = tokens
-            .into_iter()
-            .map(|token| {
-                match mwt
-                    .get(&token.to_lowercase())
-                    .or_else(|| mwt.get(token.as_str()))
-                {
-                    Some(expansion) if !expansion.is_empty() => expansion.clone(),
-                    // A token the lexicon does not name (or names with no
-                    // pieces) is its own one piece.
-                    Some(_) | None => vec![token],
-                }
-            })
-            .collect();
-        let chunks: Vec<usize> = mors.iter().map(Mor::count_chunks).collect();
-        let chunk_total: usize = chunks.iter().sum();
-        // The relations must be the mapper's: one per chunk, in order, then
-        // the terminator's. Anything else cannot be renumbered.
-        let in_order = gras.len() == chunk_total + 1
-            && gras
-                .iter()
-                .enumerate()
-                .all(|(at, gra)| gra.index().as_usize() == at + 1);
-        if !in_order {
-            return Err(crate::inject::MisalignmentDiagnostic {
-                chat_words: Vec::new(),
-                stanza_tokens_after_mapping: pieces.into_iter().flatten().collect(),
-                expected: talkbank_model::alignment::helpers::MorAlignableWordCount::new(
-                    chunk_total + 1,
-                ),
-                actual: talkbank_model::alignment::helpers::MorItemCount::new(gras.len()),
-                suspected_class: crate::inject::MisalignmentClass::MorGraCountMismatch,
-            }
-            .into());
-        }
-
-        // Per item: its first chunk before (1-based) and its first piece's
-        // first chunk after.
-        let mut old_first = Vec::with_capacity(chunks.len());
-        let mut new_first = Vec::with_capacity(chunks.len());
-        let (mut old_next, mut new_next) = (1usize, 1usize);
-        for (count, item_pieces) in chunks.iter().zip(&pieces) {
-            old_first.push(old_next);
-            new_first.push(new_next);
-            old_next += count;
-            new_next += count * item_pieces.len();
-        }
-        let (old_terminator, new_terminator) = (old_next, new_next);
-        // A position's new number: the terminator moves to the new terminator,
-        // any other chunk keeps its offset inside its item.
-        let renumber_chunk = |c: usize| -> usize {
-            if c == old_terminator {
-                new_terminator
-            } else {
-                // The item whose chunks hold `c`: the last one starting at or
-                // before it.
-                let item = old_first.partition_point(|&first| first <= c) - 1;
-                new_first[item] + (c - old_first[item])
-            }
-        };
-        let renumber =
-            |relation: GrammaticalRelation| -> Result<GrammaticalRelation, MappingError> {
-                let index = super::mapping_helpers::chunk_position(renumber_chunk(
-                    relation.index().as_usize(),
-                ))?;
-                let head = match relation.head() {
-                    GraHeadRef::Root => GraHeadRef::Root,
-                    GraHeadRef::Word(word) => GraHeadRef::Word(
-                        super::mapping_helpers::chunk_position(renumber_chunk(word.as_usize()))?,
-                    ),
-                };
-                Ok(GrammaticalRelation::new(
-                    index,
-                    head,
-                    relation.into_relation(),
-                ))
-            };
-
-        let mut next = 0;
-        let expansion: Vec<_> = pieces
-            .iter()
-            .map(|parts| {
-                let start = next;
-                next += parts.len();
-                start..next
-            })
-            .collect();
-        let by_text = mapping.expanded(&expansion).ok_or_else(|| Refused {
-            chat_words: Vec::new(),
-            expected: talkbank_model::alignment::helpers::MorAlignableWordCount::new(
-                expansion.len(),
-            ),
-            actual: talkbank_model::alignment::helpers::MorItemCount::new(next),
-            stanza_tokens_after_mapping: pieces.iter().flatten().cloned().collect(),
-            suspected_class: crate::inject::MisalignmentClass::Unknown,
+        let piece_relation = normalize_deprel(LEXICON_PIECE_RELATION_LABEL, || {
+            "MWT lexicon piece attachment".to_owned()
         })?;
-        let mut out = Expanded {
-            tokens: Vec::with_capacity(new_terminator),
-            mors: Vec::with_capacity(new_terminator),
-            gras: Vec::with_capacity(new_terminator),
-            expansion,
-            by_text,
-        };
-        let mut relations = gras.into_iter();
-        for (item, (mor, item_pieces)) in mors.into_iter().zip(pieces).enumerate() {
-            let count = chunks[item];
-            for relation in relations.by_ref().take(count) {
-                out.gras.push(renumber(relation)?);
-            }
-            for (piece_at, piece) in item_pieces.into_iter().enumerate() {
-                if piece_at > 0 {
-                    for offset in 0..count {
-                        out.gras.push(GrammaticalRelation::new(
-                            super::mapping_helpers::chunk_position(
-                                new_first[item] + piece_at * count + offset,
-                            )?,
-                            GraHeadRef::Word(super::mapping_helpers::chunk_position(
-                                new_first[item] + offset,
-                            )?),
-                            piece_relation.clone(),
-                        ));
+        let lookup = |source: SemanticWordIndex1| targets[source.to_chunk_index().as_usize()];
+        let mut relations = relations.into_iter().map(|relation| {
+            let index = lookup(relation.index());
+            let head = match relation.head() {
+                GraHeadRef::Root => GraHeadRef::Root,
+                GraHeadRef::Word(word) => GraHeadRef::Word(lookup(word)),
+            };
+            GrammaticalRelation::new(index, head, relation.into_relation())
+        });
+
+        let mapped_items = items.len();
+        let mut expansion = TokenExpansion::with_capacity(mapped_items, written_items);
+        let mut written_mors = Vec::with_capacity(written_items);
+        let mut written_gras = Vec::with_capacity(terminator.as_usize());
+        for PlannedItem {
+            mor,
+            pieces,
+            chunks,
+        } in items
+        {
+            let count = chunks.len();
+            written_gras.extend(relations.by_ref().take(count));
+            match pieces {
+                LexiconPieces::Whole(token) => expansion.push(token, std::iter::empty()),
+                LexiconPieces::Split(split) => {
+                    expansion.push(
+                        split.first.clone(),
+                        std::iter::once(split.second).chain(split.rest).cloned(),
+                    );
+                    for piece_at in 1..=split.rest.len() + 1 {
+                        for &head in &targets[chunks.clone()] {
+                            written_gras.push(GrammaticalRelation::new(
+                                chunk_position(head.as_usize() + piece_at * count)?,
+                                GraHeadRef::Word(head),
+                                piece_relation.clone(),
+                            ));
+                        }
+                        written_mors.push(mor.clone());
                     }
                 }
-                out.tokens.push(piece);
-                out.mors.push(mor.clone());
             }
+            written_mors.push(mor);
         }
-        // The terminator's relation, the one left.
-        for relation in relations {
-            out.gras.push(renumber(relation)?);
+        // The terminator travels through the same relocation as every chunk.
+        written_gras.extend(relations);
+        let (text, positions) = text.finish(expansion).map_err(|tokens| Refused {
+            chat_words: Vec::new(),
+            expected: talkbank_model::alignment::helpers::MorAlignableWordCount::new(mapped_items),
+            actual: talkbank_model::alignment::helpers::MorItemCount::new(tokens.len()),
+            stanza_tokens_after_mapping: tokens,
+            suspected_class: crate::inject::MisalignmentClass::Unknown,
+        })?;
+        Ok(Expanded {
+            text,
+            mors: written_mors,
+            gras: written_gras,
+            token_items,
+            expansion: ItemExpansion(ExpansionLayout::Split(positions)),
+        })
+    }
+}
+
+/// Where a pre-lexicon item appears in the written item space.
+pub(super) struct ItemExpansion(ExpansionLayout);
+
+enum ExpansionLayout {
+    Identity { count: usize },
+    Split(ExpandedTokenPositions),
+}
+
+impl ItemExpansion {
+    pub(super) fn first_item_of(&self, mapped: usize) -> Option<MorItemIndex> {
+        let written = self.items_for(mapped..mapped.checked_add(1)?)?;
+        Some(MorItemIndex::new(written.start))
+    }
+
+    /// Relocate an entire consecutive run through the installed expansion.
+    pub(super) fn items_for(&self, mapped: Range<usize>) -> Option<Range<usize>> {
+        match &self.0 {
+            ExpansionLayout::Identity { count } => {
+                (!mapped.is_empty() && mapped.end <= *count).then_some(mapped)
+            }
+            ExpansionLayout::Split(positions) => positions.items_for(mapped),
         }
-        Ok(out)
     }
 }
 
 /// The items of a retokenized utterance after the MWT lexicon expanded its
 /// tokens, with where each mapped item went.
-struct Expanded {
-    tokens: Vec<String>,
+struct Expanded<'source> {
+    text: MappedTokenText<'source>,
     mors: Vec<Mor>,
     gras: Vec<GrammaticalRelation>,
+    /// The original mapper's index, before lexicon expansion.
+    token_items: TokenItems,
     /// Per mapped item, the items it became.
-    expansion: Vec<Range<usize>>,
-    by_text: crate::retokenize::WordTokenMapping,
+    expansion: ItemExpansion,
 }

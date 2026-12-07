@@ -1,6 +1,9 @@
+use std::sync::LazyLock;
+
 use clap::{ArgAction, Args};
 
 use super::parse_engine_overrides_json;
+use crate::chat_ops::cache_key::CacheTaskName;
 use crate::options::EngineOverrides;
 
 /// Global options that apply to every command.
@@ -140,6 +143,26 @@ impl DryRunFlag {
     }
 }
 
+static CACHE_TASK_NAMES: LazyLock<String> = LazyLock::new(|| {
+    CacheTaskName::OVERRIDE_SELECTABLE
+        .map(|task| task.as_str())
+        .join(", ")
+});
+
+static REQUIRE_CACHE_TASKS_HELP: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "Require existing evidence for selected tasks (comma-separated). Supported task names are {}. Other tasks retain their own policy. For example, require utr_asr while refreshing forced_alignment.",
+        CACHE_TASK_NAMES.as_str()
+    )
+});
+
+static OVERRIDE_CACHE_TASKS_HELP: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "Bypass the cache for selected tasks (comma-separated). Supported task names are {}. Naming forced_alignment also asks align to re-align a complete-%wor transcript from its recording. The legacy names morphosyntax, utterance_segmentation and translation are accepted as no-ops.",
+        CACHE_TASK_NAMES.as_str()
+    )
+});
+
 /// Mutually constrained media-evidence cache flags at the Clap boundary.
 ///
 /// Keeping these inputs together prevents unrelated global-option growth and
@@ -168,24 +191,19 @@ pub struct MediaCacheOpts {
     )]
     pub require_media_cache: bool,
 
-    /// Require existing evidence only for listed cache-backed tasks. Other
-    /// tasks retain their own policy; e.g. require `utr_asr` while refreshing FA.
+    /// Require existing evidence for selected tasks (comma-separated).
     #[arg(long, global = true, value_name = "TASKS", value_delimiter = ',',
+        long_help = REQUIRE_CACHE_TASKS_HELP.as_str(),
         conflicts_with_all = ["override_media_cache", "require_media_cache"])]
     pub require_media_cache_tasks: Vec<String>,
 
-    /// Bypass cache only for specific tasks (comma-separated).
-    /// Honored for audio tasks: `forced_alignment`, `utr_asr`. Naming
-    /// `forced_alignment` also asks `align` to re-align a complete-`%wor`
-    /// transcript from its recording, as `--override-media-cache` does.
-    /// Batchalign3 does not cache text-NLP tasks, so
-    /// `morphosyntax`/`utterance_segmentation`/`translation` are
-    /// accepted but are no-ops.
+    /// Bypass the cache for selected tasks (comma-separated).
     #[arg(
         long,
         value_name = "TASKS",
         global = true,
         value_delimiter = ',',
+        long_help = OVERRIDE_CACHE_TASKS_HELP.as_str(),
         conflicts_with_all = ["override_media_cache", "require_media_cache"]
     )]
     pub override_media_cache_tasks: Vec<String>,

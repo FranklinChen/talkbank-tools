@@ -68,11 +68,7 @@ pub mod speaker_identity_pipeline;
 mod transcribe_pipeline;
 mod transcript_input;
 mod utr;
-pub use utr::{
-    AbandonedPartialAttempt, CompletedRecognition, UtrRecognitionRoute, UtrTokenConversion,
-};
-#[cfg(test)]
-pub use utr::{PreparedRecognition, convert_utr_for_test, prepare_after_partial_failure_for_test};
+pub use utr::{AbandonedPartialAttempt, CompletedRecognition, UtrRegionRetryEvidence};
 
 pub use benchmark_pipeline::{BenchmarkDispatchRuntime, dispatch_benchmark_infer};
 pub use fa_admission::FaWorkerAdmission;

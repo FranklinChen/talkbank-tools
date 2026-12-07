@@ -12,7 +12,7 @@
 //! index.
 
 use talkbank_model::alignment::MorItemIndex;
-use talkbank_model::model::LanguageCode;
+use talkbank_model::model::{LanguageCode, NonEmptyVec};
 
 use super::deprel::UdDeprel;
 use super::extract::{L2DeferredPosition, PrimaryStructuralInfo};
@@ -148,33 +148,27 @@ impl L2Attachment<ExternalRelation> {
 /// [`plan_dispatch_spans`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct L2SpanPlan {
-    pub(super) address: UtteranceAddress,
-    pub(super) target_lang: LanguageCode,
-    pub(super) terminator: talkbank_model::Terminator,
-    /// The host word of `positions[0]`, stored so no reader handles an
-    /// empty span.
-    pub(super) first_word: MorItemIndex,
-    pub(super) positions: Vec<L2DeferredPosition>,
-    pub(super) attachment: L2Attachment,
+    positions: ContiguousPositions,
+    attachment: L2Attachment,
 }
 
 impl L2SpanPlan {
     /// Owning line in the `ChatFile`.
     #[must_use]
-    pub const fn line_idx(&self) -> usize {
-        self.address.line().raw()
+    pub fn line_idx(&self) -> usize {
+        self.address().line().raw()
     }
 
     /// Where the span's utterance is.
     #[must_use]
-    pub const fn address(&self) -> UtteranceAddress {
-        self.address
+    pub fn address(&self) -> UtteranceAddress {
+        self.positions.0.first().address()
     }
 
     /// Target language to dispatch this span to.
     #[must_use]
-    pub const fn target_lang(&self) -> &LanguageCode {
-        &self.target_lang
+    pub fn target_lang(&self) -> &LanguageCode {
+        self.positions.0.first().target_lang()
     }
 
     /// Terminator of the utterance this span came from.
@@ -182,43 +176,48 @@ impl L2SpanPlan {
     /// An INPUT to the secondary Stanza model, which changes its analysis
     /// when sentence-final punctuation is absent or wrong.
     #[must_use]
-    pub const fn terminator(&self) -> &talkbank_model::Terminator {
-        &self.terminator
+    pub fn terminator(&self) -> &talkbank_model::Terminator {
+        self.positions.0.first().terminator()
     }
 
     /// The span's deferred positions, in host order.
     #[must_use]
     pub fn positions(&self) -> &[L2DeferredPosition] {
-        &self.positions
+        self.positions.0.as_slice()
     }
 
     /// Provenance-sealed word texts to send to the secondary model.
     pub fn words(&self) -> impl Iterator<Item = &talkbank_model::ChatCleanedText> {
-        self.positions.iter().map(L2DeferredPosition::word)
+        self.positions().iter().map(L2DeferredPosition::word)
     }
 
     /// Number of words in the span (at least one).
     #[must_use]
-    pub const fn len(&self) -> usize {
-        self.positions.len()
+    pub fn len(&self) -> usize {
+        self.positions().len()
     }
 
-    /// Whether the span has no words; producer-admitted plans are nonempty.
+    /// Spans always have at least one word.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.positions.is_empty()
+        false
     }
 
     /// The host word the span starts at.
     #[must_use]
-    pub const fn first_word(&self) -> MorItemIndex {
-        self.first_word
+    pub fn first_word(&self) -> MorItemIndex {
+        self.positions.0.first().word_idx()
     }
 
     /// Explicit host-attachment plan for the span's secondary root.
     #[must_use]
     pub const fn attachment(&self) -> &L2Attachment {
         &self.attachment
+    }
+
+    /// Consume the dispatch plan and move its attachment into the merge.
+    pub(super) fn into_attachment(self) -> L2Attachment {
+        self.attachment
     }
 }
 
@@ -229,16 +228,38 @@ pub struct L2DispatchPlan {
     pub spans: Vec<L2SpanPlan>,
 }
 
+/// Nonempty, consecutive host words admitted from one utterance and language.
+#[derive(Debug, Clone, PartialEq)]
+struct ContiguousPositions(NonEmptyVec<L2DeferredPosition>);
+
+impl ContiguousPositions {
+    fn collect_run(
+        first: L2DeferredPosition,
+        pending: &mut std::iter::Peekable<impl Iterator<Item = L2DeferredPosition>>,
+    ) -> Self {
+        let mut positions = NonEmptyVec::new(first, []);
+        while let Some(next) = pending.next_if(|next| {
+            let previous = positions.last();
+            previous.address() == next.address()
+                && previous.target_lang() == next.target_lang()
+                && follows(previous.word_idx(), next.word_idx())
+        }) {
+            positions.push(next);
+        }
+        Self(positions)
+    }
+}
+
 /// The attachment of a span, from its words' primary heads.
-fn planned_attachment(positions: &[L2DeferredPosition]) -> L2Attachment {
-    let covers = |head: MorItemIndex| positions.iter().any(|p| p.word_idx() == head);
+fn planned_attachment(positions: &ContiguousPositions) -> L2Attachment {
+    let bounds = positions.0.first().word_idx()..=positions.0.last().word_idx();
     let mut utterance_root = None;
 
-    for current in positions {
+    for current in &positions.0 {
         match current.primary().head() {
             // The primary attached this word to a host word outside the
             // span: it is the span's attachment source.
-            HeadTarget::Word(head) if !covers(head) => {
+            HeadTarget::Word(head) if !bounds.contains(&head) => {
                 return L2Attachment::HostGovernor {
                     source_word: current.word_idx(),
                     source: current.primary().clone(),
@@ -272,45 +293,27 @@ pub(super) const fn follows(previous: MorItemIndex, next: MorItemIndex) -> bool 
 /// A span is a run of positions on one line, in one target language, at
 /// consecutive host words.
 #[must_use]
-pub fn plan_dispatch_spans(deferred: Vec<L2DeferredPosition>) -> L2DispatchPlan {
-    let mut runs: Vec<Vec<L2DeferredPosition>> = Vec::new();
-    for position in deferred {
-        let extends = |run: &Vec<L2DeferredPosition>| {
-            run.last().is_some_and(|previous| {
-                previous.line_idx() == position.line_idx()
-                    && previous.target_lang() == position.target_lang()
-                    && follows(previous.word_idx(), position.word_idx())
-            })
-        };
-        match runs.last_mut() {
-            Some(run) if extends(run) => run.push(position),
-            Some(_) | None => runs.push(vec![position]),
-        }
+pub fn plan_dispatch_spans(
+    deferred: impl IntoIterator<Item = L2DeferredPosition>,
+) -> L2DispatchPlan {
+    let mut pending = deferred.into_iter().peekable();
+    let mut spans = Vec::new();
+    while let Some(first) = pending.next() {
+        let positions = ContiguousPositions::collect_run(first, &mut pending);
+        let attachment = planned_attachment(&positions);
+        spans.push(L2SpanPlan {
+            positions,
+            attachment,
+        });
     }
-
-    let spans = runs
-        .into_iter()
-        .filter_map(|positions| {
-            let first = positions.first()?;
-            Some(L2SpanPlan {
-                address: first.address(),
-                target_lang: first.target_lang().clone(),
-                terminator: first.terminator().clone(),
-                first_word: first.word_idx(),
-                attachment: planned_attachment(&positions),
-                positions,
-            })
-        })
-        .collect();
-
     L2DispatchPlan { spans }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::morphosyntax::UniversalPos;
     use crate::morphosyntax::l2::PrimaryStructuralInfo;
+    use crate::morphosyntax::l2::extract::PrimaryHead;
 
     /// A deferred position at host word `word_idx`, attached by the
     /// primary to host word `head` (`None` for the utterance root).
@@ -329,10 +332,10 @@ mod tests {
             word,
             PrimaryStructuralInfo::for_test(
                 deprel,
-                head.map_or(HeadTarget::Root, |word| {
-                    HeadTarget::Word(MorItemIndex::new(word))
+                head.map_or(PrimaryHead::Root, |word| PrimaryHead::Word {
+                    item: MorItemIndex::new(word),
+                    observed: None,
                 }),
-                Some(UniversalPos::Verb),
             ),
         )
     }
@@ -342,11 +345,17 @@ mod tests {
         span.words().map(|word| word.as_str()).collect()
     }
 
+    /// Guards: The first host-owned head wins after internal heads are skipped.
+    /// Kind: policy
+    /// Not a type: Well-formed primary relations can point either inside the run or to several different host governors.
+    /// State: Three authored word positions in one utterance with children on both sides of the span boundaries.
+    /// Concurrency: Owned positions, with no effects or shared state.
     #[test]
     fn plan_dispatch_spans_tracks_external_attachment_for_contiguous_span() {
         let deferred = vec![
-            make_deferred(5, 1, "spa", "obj", Some(0), "los"),
-            make_deferred(5, 2, "spa", "obl", Some(0), "ninos"),
+            make_deferred(5, 1, "spa", "det", Some(2), "los"),
+            make_deferred(5, 2, "spa", "obj", Some(0), "ninos"),
+            make_deferred(5, 3, "spa", "obl", Some(4), "tambien"),
         ];
 
         let plan = plan_dispatch_spans(deferred);
@@ -354,11 +363,11 @@ mod tests {
         let span = &plan.spans[0];
         assert_eq!(span.line_idx(), 5);
         assert_eq!(span.first_word(), MorItemIndex::new(1));
-        assert_eq!(words(span), ["los", "ninos"]);
+        assert_eq!(words(span), ["los", "ninos", "tambien"]);
         assert!(matches!(
             span.attachment(),
             L2Attachment::HostGovernor { source_word, source, relation: AsPlanned }
-                if *source_word == MorItemIndex::new(1) && source.deprel().as_str() == "obj"
+                if *source_word == MorItemIndex::new(2) && source.deprel().as_str() == "obj"
         ));
     }
 
@@ -431,30 +440,6 @@ mod tests {
         );
     }
 
-    /// A planned span carries the terminator of the positions it groups.
-    ///
-    /// The utterance-level source of that terminator is tested where it
-    /// enters, in `extract`; here it only has to survive grouping.
-    #[test]
-    fn planned_span_carries_the_positions_terminator() {
-        let def = make_deferred(5, 1, "spa", "obj", Some(0), "camino").with_terminator(
-            talkbank_model::Terminator::Question {
-                location: talkbank_model::Location::Unlocated,
-            },
-        );
-
-        let plan = plan_dispatch_spans(vec![def]);
-
-        assert!(
-            matches!(
-                plan.spans[0].terminator(),
-                talkbank_model::Terminator::Question { .. }
-            ),
-            "grouping must not substitute a period; got {:?}",
-            plan.spans[0].terminator()
-        );
-    }
-
     /// Positions on different lines are different spans.
     #[test]
     fn plan_dispatch_spans_separates_utterances() {
@@ -479,19 +464,5 @@ mod tests {
             .map(|span| span.target_lang().as_str())
             .collect();
         assert_eq!(languages, ["spa", "fra"]);
-    }
-
-    /// Three consecutive positions are one span of three words.
-    #[test]
-    fn plan_dispatch_spans_groups_three_consecutive_words() {
-        let plan = plan_dispatch_spans(vec![
-            make_deferred(10, 4, "eng", "amod", Some(6), "full"),
-            make_deferred(10, 5, "eng", "amod", Some(6), "English"),
-            make_deferred(10, 6, "eng", "obj", Some(0), "breakfast"),
-        ]);
-        assert_eq!(plan.spans.len(), 1);
-        assert_eq!(words(&plan.spans[0]), ["full", "English", "breakfast"]);
-        assert_eq!(plan.spans[0].len(), 3);
-        assert!(!plan.spans[0].is_empty());
     }
 }

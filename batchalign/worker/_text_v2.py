@@ -233,6 +233,37 @@ def execute_coref_request_v2(
     )
 
 
+def execute_ud_pieces_request_v2(
+    request: ExecuteRequestV2,
+    host: LoadedMorphosyntax,
+) -> ExecuteResponseV2:
+    """Execute one batched UD-pieces V2 request through the Rust control plane.
+
+    Hosted by the morphosyntax load: the pieces pipeline is one more Stanza
+    model in that host's cache. The adapter adds the request's own throttled
+    progress callback, as for morphosyntax.
+    """
+
+    import batchalign_core
+    from batchalign.inference.ud_pieces import throttled_progress
+    from batchalign.worker._protocol import write_request_progress
+    from batchalign.worker._types_v2 import UnitProgressV2
+
+    def _run(request_id: str, model: str, batch_json: str) -> object:
+        def _report(completed: int, total: int) -> None:
+            write_request_progress(
+                request_id,
+                "stanza_processing",
+                UnitProgressV2(completed=completed, total=total),
+            )
+
+        return host.divide(model, batch_json, throttled_progress(_report))
+
+    return ExecuteResponseV2.model_validate_json(
+        batchalign_core.execute_ud_pieces_request_v2(request, _run)
+    )
+
+
 def execute_word_segmentation_request_v2(
     request: ExecuteRequestV2,
     host: LoadedWordSegmentation,
@@ -254,6 +285,7 @@ __all__ = [
     "execute_coref_request_v2",
     "execute_morphosyntax_request_v2",
     "execute_translate_request_v2",
+    "execute_ud_pieces_request_v2",
     "execute_utseg_request_v2",
     "execute_word_segmentation_request_v2",
 ]

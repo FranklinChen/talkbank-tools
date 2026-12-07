@@ -12,6 +12,8 @@
 //! the morphosyntax payload was built from, so a rewrite at the post-depparse
 //! stage can use it without re-walking the tree.
 
+use std::ops::ControlFlow;
+
 use talkbank_model::WriteChat;
 use talkbank_model::alignment::helpers::{
     ContentItem, TierDomain, TierWord, is_tag_marker_separator, walk_content,
@@ -38,18 +40,26 @@ impl WordIsolation {
 }
 
 /// Per-word transcriber evidence for one utterance, in payload word order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct UtteranceEvidence {
-    isolation: Vec<WordIsolation>,
+    projection: IsolationProjection,
+}
+
+#[derive(Debug, Clone)]
+enum IsolationProjection {
+    Complete(Vec<WordIsolation>),
+    Refused,
+    #[cfg(test)]
+    Unobserved,
 }
 
 impl UtteranceEvidence {
-    /// No evidence at all: every word reads as unbroken on both sides, so no
-    /// evidence-driven rewrite can fire. For callers that have no utterance.
+    /// Exercise the rewrite chain without supplying a source observation.
+    #[cfg(test)]
     #[must_use]
-    pub fn none(word_count: usize) -> Self {
+    pub const fn none() -> Self {
         Self {
-            isolation: vec![WordIsolation::default(); word_count],
+            projection: IsolationProjection::Unobserved,
         }
     }
 
@@ -63,39 +73,81 @@ impl UtteranceEvidence {
     /// annotation) still occupies a slot in the speech: it is not a break,
     /// and a word next to it is not at the utterance edge. A separator the
     /// payload did keep (a comma or a CHAT tag marker) is a break by
-    /// definition. A genuine mismatch leaves every later word unbroken,
-    /// which is the safe direction: no rewrite fires on words whose evidence
-    /// could not be placed.
+    /// definition. Isolation is usable only after the whole walk matches
+    /// the payload. A mismatch cannot resume at a repeated word.
     #[must_use]
     pub fn from_utterance(content: &[UtteranceContent], words: &[ExtractedWord]) -> Self {
-        let mut placer = Placer {
-            isolation: vec![WordIsolation::default(); words.len()],
+        let mut projection = Some(Placer {
+            isolation: Vec::with_capacity(words.len()),
             words,
-            next: 0,
             pending_break: true, // the utterance edge precedes word 0
             slot_after_last: false,
-        };
-        walk_content(content, Some(TierDomain::Mor), &mut |item| match item {
-            ContentItem::Word(word) => placer.place(Kept::from_word(word)),
+        });
+        walk_content(content, Some(TierDomain::Mor), &mut |item| {
+            let Some(placer) = projection.as_mut() else {
+                return;
+            };
+            if placer.observe(item).is_break() {
+                projection = None;
+            }
+        });
+        Self {
+            projection: projection.map_or(IsolationProjection::Refused, Placer::finish),
+        }
+    }
+
+    /// Assemble the known breaks of an authored model double.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn from_isolation(isolation: Vec<WordIsolation>) -> Self {
+        Self {
+            projection: IsolationProjection::Complete(isolation),
+        }
+    }
+
+    /// The isolation observed at a payload slot, after complete projection.
+    #[must_use]
+    pub fn isolation(&self, index: usize) -> Option<WordIsolation> {
+        match &self.projection {
+            IsolationProjection::Complete(words) => words.get(index).copied(),
+            IsolationProjection::Refused => None,
+            #[cfg(test)]
+            IsolationProjection::Unobserved => None,
+        }
+    }
+
+    /// Both walks must have observed matching isolation to justify reuse.
+    pub(super) fn corroborates(&self, prior: &Self) -> bool {
+        matches!(
+            (&self.projection, &prior.projection),
+            (IsolationProjection::Complete(current), IsolationProjection::Complete(old))
+                if current == old
+        )
+    }
+}
+
+impl Placer<'_> {
+    /// Continue this projection while source content agrees with the payload.
+    fn observe(&mut self, item: ContentItem<'_>) -> ControlFlow<()> {
+        match item {
+            ContentItem::Word(word) => return self.place(Kept::from_word(word)),
             ContentItem::ReplacedWord(replaced) => {
                 if replaced.replacement.words.is_empty() {
-                    placer.place(Kept::from_word(&replaced.word));
-                } else {
-                    for word in &replaced.replacement.words {
-                        placer.place(Kept::from_word(word));
-                    }
+                    return self.place(Kept::from_word(&replaced.word));
+                }
+                for word in &replaced.replacement.words {
+                    self.place(Kept::from_word(word))?;
                 }
             }
             ContentItem::Separator(separator) => {
                 // A separator is a break. The extractor keeps the tag-marker
                 // kinds as `%mor` items, so those also occupy a payload slot.
                 if is_tag_marker_separator(separator) {
-                    placer.place(Kept::Separator(separator.to_chat_string()));
-                } else {
-                    placer.pending_break = true;
+                    return self.place(Kept::Separator(separator.to_chat_string()));
                 }
+                self.pending_break = true;
             }
-            ContentItem::Pause(_) => placer.pending_break = true,
+            ContentItem::Pause(_) => self.pending_break = true,
             ContentItem::OrphanAnnotation(_)
             | ContentItem::Event(_)
             | ContentItem::Action(_)
@@ -112,44 +164,28 @@ impl UtteranceEvidence {
             | ContentItem::NonvocalSimple(_) => {}
             // Unreadable material holds no word, and the extractor yields
             // none for it; it is a break like any non-word.
-            ContentItem::Unreadable(_) => placer.pending_break = true,
-        });
+            ContentItem::Unreadable(_) => self.pending_break = true,
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn finish(mut self) -> IsolationProjection {
+        if self.isolation.len() != self.words.len() {
+            tracing::warn!(
+                matched = self.isolation.len(),
+                expected = self.words.len(),
+                "utterance evidence: walk ended before the payload"
+            );
+            return IsolationProjection::Refused;
+        }
         // The utterance edge follows the last payload word only if nothing
         // word-like came after it.
-        if placer.next == words.len()
-            && !placer.slot_after_last
-            && let Some(last) = placer.isolation.last_mut()
+        if !self.slot_after_last
+            && let Some(last) = self.isolation.last_mut()
         {
             last.break_after = true;
         }
-        Self {
-            isolation: placer.isolation,
-        }
-    }
-
-    /// Evidence assembled by a caller that already knows the breaks (tests,
-    /// or a producer that read them another way).
-    #[must_use]
-    pub const fn from_isolation(isolation: Vec<WordIsolation>) -> Self {
-        Self { isolation }
-    }
-
-    /// The evidence for payload word `index`, if the utterance has that many.
-    #[must_use]
-    pub fn isolation(&self, index: usize) -> Option<WordIsolation> {
-        self.isolation.get(index).copied()
-    }
-
-    /// Number of words the evidence covers.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.isolation.len()
-    }
-
-    /// Whether the evidence covers no words.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.isolation.is_empty()
+        IsolationProjection::Complete(self.isolation)
     }
 }
 
@@ -180,8 +216,6 @@ impl<'a> Kept<'a> {
 struct Placer<'w> {
     isolation: Vec<WordIsolation>,
     words: &'w [ExtractedWord],
-    /// Index of the next payload word to place.
-    next: usize,
     /// A break (pause, separator or the utterance edge) has been seen since
     /// the last placed word.
     pending_break: bool,
@@ -192,14 +226,14 @@ struct Placer<'w> {
 
 impl Placer<'_> {
     /// Consume one word-like item of the walk.
-    fn place(&mut self, item: Kept<'_>) {
+    fn place(&mut self, item: Kept<'_>) -> ControlFlow<()> {
         let is_break = matches!(item, Kept::Separator(_));
         // A break seen since the last placed word (or this item being one)
         // closes that word off, whatever this item turns out to be.
         if (self.pending_break || is_break)
-            && let Some(previous) = self.next.checked_sub(1)
+            && let Some(previous) = self.isolation.last_mut()
         {
-            self.isolation[previous].break_after = true;
+            previous.break_after = true;
         }
         let text = match &item {
             Kept::Word(text) => *text,
@@ -208,30 +242,29 @@ impl Placer<'_> {
                 // Speech, not silence: nothing before it is at the edge.
                 self.pending_break = false;
                 self.slot_after_last = true;
-                return;
+                return ControlFlow::Continue(());
             }
         };
-        let expected = self.words.get(self.next);
+        let index = self.isolation.len();
+        let expected = self.words.get(index);
         if !expected.is_some_and(|word| word.text == text) {
             // The extractor and this walk disagree about what the payload
-            // holds. Fail closed (no later word gets evidence) and say so:
-            // this is a defect, not a data condition.
+            // holds. The observer discards the partial projection.
             tracing::warn!(
                 item = text,
                 expected = expected.map(|w| w.text.as_str()),
-                index = self.next,
+                index,
                 "utterance evidence: walk does not align with the payload"
             );
-            self.pending_break = false;
-            self.slot_after_last = true;
-            return;
+            return ControlFlow::Break(());
         }
-        if self.pending_break || is_break {
-            self.isolation[self.next].break_before = true;
-        }
+        self.isolation.push(WordIsolation {
+            break_before: self.pending_break || is_break,
+            break_after: false,
+        });
         self.pending_break = is_break;
         self.slot_after_last = false;
-        self.next += 1;
+        ControlFlow::Continue(())
     }
 }
 
@@ -274,13 +307,13 @@ mod tests {
     }
 
     fn isolated(evidence: &UtteranceEvidence) -> Vec<bool> {
-        (0..evidence.len())
-            .map(|i| {
-                evidence
-                    .isolation(i)
-                    .map(WordIsolation::is_isolated)
-                    .expect("an index below len has its isolation")
-            })
+        let IsolationProjection::Complete(words) = &evidence.projection else {
+            panic!("authored fixture should admit complete isolation");
+        };
+        words
+            .iter()
+            .copied()
+            .map(WordIsolation::is_isolated)
             .collect()
     }
 
@@ -362,10 +395,38 @@ mod tests {
         assert_eq!(isolated(&evidence), [false, false, false, true, true]);
     }
 
+    /// Guards: A divergent source walk cannot resume when a later word
+    /// happens to match, and an incomplete walk cannot authorize isolation.
+    /// Kind: transcript
+    /// Not a type: The real CHAT walker can encounter a different word or
+    /// stop early before admitting correspondence to the extracted sequence.
+    /// State: Independently parsed authored CHAT supplies expected and observed words.
+    /// Concurrency: The fixture owns every document and runs no model.
     #[test]
-    fn none_has_no_breaks() {
-        let evidence = UtteranceEvidence::none(3);
-        assert_eq!(evidence.len(), 3);
-        assert!(!isolated(&evidence).iter().any(|b| *b));
+    fn isolation_projection_refuses_a_matching_word_after_divergence() {
+        use crate::morphosyntax::tests::{first_utterance, one_utterance_in, parse_chat};
+
+        let expected = parse_chat(&one_utterance_in("eng", "well (.) okay ."));
+        let expected = &first_utterance(&expected).main.content.content;
+        let runs = talkbank_transform::extract::collect_mor_runs(expected);
+        let words: Vec<_> = runs.words().cloned().collect();
+        let complete = UtteranceEvidence::from_utterance(expected, &words);
+        assert!(
+            complete
+                .isolation(1)
+                .is_some_and(WordIsolation::is_isolated)
+        );
+
+        for main in ["well (.) there (.) okay .", "well ."] {
+            let observed = parse_chat(&one_utterance_in("eng", main));
+            let projection = UtteranceEvidence::from_utterance(
+                &first_utterance(&observed).main.content.content,
+                &words,
+            );
+            assert_eq!(projection.isolation(1), None, "{main}");
+            assert_eq!(projection.isolation(0), None, "{main}");
+            assert!(!projection.corroborates(&complete), "{main}");
+            assert!(!projection.corroborates(&projection), "{main}");
+        }
     }
 }

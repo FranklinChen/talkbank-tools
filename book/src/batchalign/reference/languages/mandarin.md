@@ -90,23 +90,25 @@ lazily on first `--retokenize` request and cached in worker state under key
 
 ```mermaid
 flowchart TD
-    input["CHAT input\n(per-character tokens)"]
-    retok{"--retokenize?"}
-    lazy{"Retok pipeline\nloaded?"}
-    load["load_stanza_retokenize_model()\n(_stanza_loading.py)"]
-    stanza_retok["Stanza zh tokenizer\n(pretokenized=False)"]
-    stanza_std["Stanza zh\n(pretokenized=True)"]
-    rust["Rust retokenize module\n(retokenize/mod.rs)"]
-    out_word["CHAT output\n(word-level tokens)"]
-    out_char["CHAT output\n(per-char tokens)"]
-
-    input --> retok
-    retok -->|yes| lazy
-    retok -->|no| stanza_std --> out_char
-    lazy -->|no| load --> stanza_retok
-    lazy -->|yes| stanza_retok
-    stanza_retok --> rust --> out_word
+    source["CHAT and its original words"] --> mode{"Retokenize?"}
+    mode -->|"No"| preserve["Analyze the original boundaries"]
+    mode -->|"Yes"| tokens["Stanza tokens and analysis"]
+    tokens --> bind["Bind tokens to their source words"]
+    bind --> ownership{"Does one word own the split?"}
+    ownership -->|"Yes"| cut["Admit cuts against the typed word"]
+    ownership -->|"Shared tokens or unchanged word"| rewrite["Apply the governed rewrite"]
+    cut -->|"Admitted"| rewrite
+    cut -->|"Would lose authored content"| refuse["Preserve the utterance and report the refusal"]
+    rewrite --> finish["Admit and write the main tier and morphology together"]
 ```
+
+An exact split carries the original content into the new words. For example,
+`他们 去(看)电影` becomes `他们 去(看) 电影`, with the shortening retained.
+If Stanza would split a word that carries its own language or form marker,
+BA3 preserves the utterance and reports why that split analysis was declined.
+Use the default keep-tokens mode to analyze the utterance with its source
+boundaries. An established Stanza or lexicon multiword expansion can still
+change the spelling of a plain unmarked word.
 
 ### Segmentation Quality
 

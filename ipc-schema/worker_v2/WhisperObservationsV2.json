@@ -97,6 +97,23 @@
         "start_sample": {
           "description": "First source sample observed by this decode.",
           "$ref": "#/$defs/FrameCountV2"
+        },
+        "word_onsets": {
+          "description": "Source piece entries aligned to the word sequence by the tokenizer.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WhisperWordOnsetV2"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
         }
       },
       "additionalProperties": false,
@@ -126,6 +143,31 @@
       "required": [
         "sample_rate_hz",
         "windows"
+      ]
+    },
+    "WhisperWordOnsetV2": {
+      "description": "Entry into the first piece of a word, on this decode window's clock.",
+      "type": "object",
+      "properties": {
+        "at_s": {
+          "$ref": "#/$defs/AudioPositionSeconds"
+        },
+        "first_token": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "last_token": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "first_token",
+        "last_token",
+        "at_s"
       ]
     }
   }

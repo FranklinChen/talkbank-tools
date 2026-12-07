@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
-use talkbank_model::model::{ChatFile, DependentTier, GraTier, LanguageCode, MorTier, Utterance};
+use talkbank_model::model::{
+    ChatFile, DependentTier, GraTier, LanguageCode, MorTier, NonEmptyVec, Utterance,
+};
 use talkbank_model::{DeclaredLanguagesRef, LanguageDeclarationError};
 
 use super::{
@@ -14,8 +16,8 @@ use crate::AdmittedSourceChat;
 use crate::dependent_tiers::replace_or_add_tier;
 use crate::diff::UtteranceDelta;
 use crate::morphosyntax::{
-    AdmittedUdResponse, DeclinedUtterance, InjectionError, InjectionResult,
-    MatchedMorphosyntaxResponses, MwtDict, TokenizationMode,
+    DeclinedUtterance, InjectionError, InjectionResult, MatchedMorphosyntaxResponses, MwtDict,
+    PrimaryResponse, TokenizationMode,
 };
 
 /// The exact admitted prior that contributed installed morphology.
@@ -38,15 +40,10 @@ impl<'prior> PriorMorphologyUse<'prior> {
     }
 }
 
-/// What one incremental selection walk decided: the prior that contributed
-/// reused morphology, the plan for the rest, and the utterances declined
-/// because their main tier has no terminator. Named, because the three come
-/// from one walk and each has its own consumer.
+/// The working document and collection declines from one selection walk.
 pub struct IncrementalSelection<'prior> {
-    /// The admitted prior, when at least one utterance reused its tiers.
-    pub reused: Option<PriorMorphologyUse<'prior>>,
     /// The working document, ready or with work outstanding.
-    pub plan: IncrementalMorphology,
+    pub plan: IncrementalMorphology<'prior>,
     /// Utterances with words but no main-tier terminator. Neither reused nor
     /// sent to a model: a `%mor` on such an utterance is invalid, whatever
     /// produced it. In utterance order.
@@ -54,44 +51,67 @@ pub struct IncrementalSelection<'prior> {
 }
 
 /// Reuse selection over an owned working document.
-pub enum IncrementalMorphology {
+pub enum IncrementalMorphology<'prior> {
     /// No worker is needed: every owed analysis was reused from the prior,
     /// or declined ([`IncrementalSelection::declined`]).
-    Ready(ChatFile),
+    Ready(ReadyIncrementalMorphology<'prior>),
     /// Work is outstanding and still owns its collected document.
-    Inference(PendingIncrementalMorphology),
+    Inference(PendingIncrementalMorphology<'prior>),
+}
+
+/// The selected document and evidence of the populated prior pairs it carries.
+pub struct ReadyIncrementalMorphology<'prior> {
+    document: ChatFile,
+    reused: Option<PriorMorphologyUse<'prior>>,
+}
+
+impl<'prior> ReadyIncrementalMorphology<'prior> {
+    /// Read the document and reuse evidence without breaking their association.
+    pub const fn inspect(&self) -> (&ChatFile, Option<&PriorMorphologyUse<'prior>>) {
+        (&self.document, self.reused.as_ref())
+    }
+
+    /// Release the document and prior attribution for final writeback.
+    pub fn into_parts(self) -> (ChatFile, Option<PriorMorphologyUse<'prior>>) {
+        (self.document, self.reused)
+    }
 }
 
 /// The collected line addresses remain coupled to their unmodified document
 /// until response binding and primary injection consume the plan.
-pub struct PendingIncrementalMorphology {
+pub struct PendingIncrementalMorphology<'prior> {
     document: ChatFile,
-    work: Vec<CollectedUtterance>,
+    reused: Option<PriorMorphologyUse<'prior>>,
+    work: NonEmptyVec<CollectedUtterance>,
 }
 
-impl PendingIncrementalMorphology {
-    /// Read the source document for auxiliary evidence without changing its layout.
-    pub const fn document(&self) -> &ChatFile {
-        &self.document
+impl<'prior> PendingIncrementalMorphology<'prior> {
+    /// Read the source document and reuse evidence without changing its layout.
+    pub const fn inspect(&self) -> (&ChatFile, Option<&PriorMorphologyUse<'prior>>) {
+        (&self.document, self.reused.as_ref())
     }
 
     /// Borrow the nonempty inputs to dispatch.
     pub fn work(&self) -> &[CollectedUtterance] {
-        &self.work
+        self.work.as_slice()
     }
 
     /// Consume the plan and bind responses to the document that supplied it.
-    pub fn inject(
+    pub fn inject<E>(
         self,
         parser: &talkbank_parser::TreeSitterParser,
-        responses: Vec<AdmittedUdResponse>,
+        responses: Vec<PrimaryResponse<E>>,
         tokenization: TokenizationMode,
         mwt: &MwtDict,
-    ) -> Result<(ChatFile, InjectionResult), InjectionError> {
-        let Self { mut document, work } = self;
-        let batch = MatchedMorphosyntaxResponses::from_admitted(work, responses)?;
+    ) -> Result<(ReadyIncrementalMorphology<'prior>, InjectionResult<E>), InjectionError> {
+        let Self {
+            mut document,
+            reused,
+            work,
+        } = self;
+        let batch = MatchedMorphosyntaxResponses::from_admitted(work.into_vec(), responses)?;
         let outcome = batch.inject(parser, &mut document, tokenization, mwt)?;
-        Ok((document, outcome))
+        Ok((ReadyIncrementalMorphology { document, reused }, outcome))
     }
 }
 
@@ -107,7 +127,7 @@ impl<'a> PriorPair<'a> {
             .dependent_tiers
             .iter()
             .find_map(|entry| match &entry.tier {
-                DependentTier::Mor(tier) => Some(tier),
+                DependentTier::Mor(tier) if !tier.items().is_empty() => Some(tier),
                 _ => None,
             })?;
         let gra = utterance
@@ -124,6 +144,36 @@ impl<'a> PriorPair<'a> {
         })
     }
 
+    fn compare<'current>(
+        self,
+        mut current: MorphologyInput<'current>,
+        prior_languages: DeclaredLanguagesRef<'_>,
+    ) -> PriorComparison<'a, 'current> {
+        if let MorphologyPreparation::Ready(previous) =
+            MorphologyInput::from_utterance(self.utterance, prior_languages)
+            && current.matches_prior(&previous)
+        {
+            PriorComparison::Compatible(CompatiblePair {
+                mor: self.mor,
+                gra: self.gra,
+            })
+        } else {
+            PriorComparison::Fresh(current)
+        }
+    }
+}
+
+enum PriorComparison<'prior, 'current> {
+    Compatible(CompatiblePair<'prior>),
+    Fresh(MorphologyInput<'current>),
+}
+
+struct CompatiblePair<'prior> {
+    mor: &'prior MorTier,
+    gra: &'prior GraTier,
+}
+
+impl CompatiblePair<'_> {
     fn install(self, destination: &mut Utterance) {
         replace_or_add_tier(
             &mut destination.edit_tiers().dependent_tiers,
@@ -139,7 +189,6 @@ impl<'a> PriorPair<'a> {
 enum Selection {
     Reused,
     NeedsAnalysis(CollectedUtterance),
-    ReusedWhileOwed(CollectedUtterance),
     NoAnalysis,
     /// Morphology is owed, but the main tier has no terminator: declined,
     /// and no prior pair is installed either.
@@ -162,23 +211,17 @@ fn select(
         MorphologyPreparation::NoWords => return Selection::NoAnalysis,
         MorphologyPreparation::Unterminated => return Selection::Unterminated,
     };
-    if let Some(prior) = prior
-        && let MorphologyPreparation::Ready(previous) =
-            MorphologyInput::from_utterance(prior.utterance, prior_languages)
-        && previous.equivalent_to(&input)
-    {
-        let has_morphology = !prior.mor.items().is_empty();
-        if !needs_payload || has_morphology {
-            prior.install(current);
-            return Selection::Reused;
+    let input = if let Some(prior) = prior {
+        match prior.compare(input, prior_languages) {
+            PriorComparison::Compatible(pair) => {
+                pair.install(current);
+                return Selection::Reused;
+            }
+            PriorComparison::Fresh(input) => input,
         }
-        // Retain the compatible pair as before, but its empty MOR does not
-        // discharge the analysis obligation. Move the already-prepared item
-        // out before installing the pair.
-        let work = input.into_collected(address);
-        prior.install(current);
-        return Selection::ReusedWhileOwed(work);
-    }
+    } else {
+        input
+    };
     if needs_payload {
         Selection::NeedsAnalysis(input.into_collected(address))
     } else {
@@ -248,28 +291,24 @@ pub fn select_incremental_morphology<'prior>(
         ) {
             Selection::Reused => reused += 1,
             Selection::NeedsAnalysis(item) => work.push(item),
-            Selection::ReusedWhileOwed(item) => {
-                reused += 1;
-                work.push(item);
-            }
             Selection::NoAnalysis => {}
             Selection::Unterminated => declined.push(DeclinedUtterance::unterminated(address)),
         }
     }
-    let selection = if work.is_empty() {
-        IncrementalMorphology::Ready(after)
-    } else {
-        IncrementalMorphology::Inference(PendingIncrementalMorphology {
+    let reused = NonZeroUsize::new(reused).map(|copied| PriorMorphologyUse {
+        source: prior.document(),
+        copied,
+    });
+    let plan = match NonEmptyVec::try_from(work) {
+        Ok(work) => IncrementalMorphology::Inference(PendingIncrementalMorphology {
             document: after,
+            reused,
             work,
-        })
-    };
-    Ok(IncrementalSelection {
-        reused: NonZeroUsize::new(reused).map(|copied| PriorMorphologyUse {
-            source: prior.document(),
-            copied,
         }),
-        plan: selection,
-        declined,
-    })
+        Err(_) => IncrementalMorphology::Ready(ReadyIncrementalMorphology {
+            document: after,
+            reused,
+        }),
+    };
+    Ok(IncrementalSelection { plan, declined })
 }

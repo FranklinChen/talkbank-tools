@@ -651,7 +651,10 @@ flowchart TD
     cuts -->|"yes"| pieces["Disjoint owned word ranges and source-bound windows"]
     pieces --> context["Propose borrowed lexical and acoustic context"]
     context --> check["Prepare exact resulting inputs"]
-    check --> partition["Retain prepared pieces and explicit unavailable ranges"]
+    check --> tail{"Optional trailing context fits"}
+    tail -->|"Audio capacity refused"| shrink["Consume the offer and prepare a smaller extent"]
+    shrink --> tail
+    tail -->|"Admitted or no smaller candidate"| partition["Retain prepared pieces and explicit unavailable ranges"]
     retain --> freeze["Freeze selected input owners and final cache geometry"]
     partition --> freeze
     replay --> freeze
@@ -670,9 +673,15 @@ into an invented tail.
 Context expansion operates on `SupportedRun`, a nonempty population of prepared
 requests. An unavailable range terminates that run; expansion cannot encounter
 an unavailable variant or silently accept an empty run. Every proposed context
-and trailing extension is model-checked. If an extension is refused, the already
-prepared base request remains. Context may overlap; answer ownership cannot.
-Every source word remains owned exactly once, including unavailable words.
+and trailing extension is model-checked. The already prepared base remains
+available while any larger request is considered. An audio sample limit can
+propose a shorter extent using the measured sample ratio. The planner
+halves the extension after further audio-capacity refusals. Each new extent
+requires its own preparation and leaves the original words and request onset
+intact. Text limits, unavailable projections, and other refusals that do not
+establish an audio upper bound end the optional search. A successful offer
+or exhaustion consumes the decision. Context may overlap while each answer
+owns its source words exactly once, including unavailable words.
 
 ## Preparation ownership prevents repeated work
 

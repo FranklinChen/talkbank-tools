@@ -22,7 +22,7 @@ enum AdmittedRows {
 }
 
 pub(super) struct AdmittedProblem<'g, 's> {
-    surveyed: SurveyedLiteralSearch<'g, 's>,
+    prepared: PreparedLiteralSearch<'g, 's>,
     rows: AdmittedRows,
 }
 
@@ -54,7 +54,7 @@ impl<'g, 's> AdmittedProblem<'g, 's> {
             },
         };
         control.check()?;
-        let geometry = match surveyed.project(representation) {
+        let geometry = match surveyed.project(representation, control)? {
             Ok(value) => value,
             Err(cause) => {
                 return Ok(Err(RejectedRows {
@@ -71,10 +71,13 @@ impl<'g, 's> AdmittedProblem<'g, 's> {
                 reference_slack,
             }),
         };
-        Ok(Ok(Self { surveyed, rows }))
+        Ok(Ok(Self {
+            prepared: surveyed.into_prepared(),
+            rows,
+        }))
     }
     pub(super) const fn prepared(&self) -> &PreparedLiteralSearch<'g, 's> {
-        self.surveyed.prepared()
+        &self.prepared
     }
     pub(super) fn source(&self) -> &'g [&'s str] {
         self.prepared().source()

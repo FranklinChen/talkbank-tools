@@ -176,10 +176,9 @@ impl From<UtsegFallbackPolicy> for bool {
 ///
 /// Replaces the binary `override_media_cache: bool` with a richer model
 /// that avoids boolean blindness and enables experiment-grade control.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheOverrides {
-    /// Use cache normally for all tasks (default).
-    #[default]
+    /// Use cache normally for all tasks, including wire requests with no overrides.
     None,
     /// Skip cache for all tasks (`--override-media-cache`).
     All,
@@ -464,12 +463,15 @@ impl<'a> AudioContext<'a> {
 
     /// Use the retained measurement or report the original probe failure.
     pub fn recording(&self) -> Result<Recording, ServerError> {
+        self.measured_recording()
+            .map_err(ServerError::RecordingDuration)
+    }
+
+    pub(crate) fn measured_recording(&self) -> Result<Recording, RecordingDurationError> {
         self.media
             .duration()
             .map(Recording::of_audio)
-            .map_err(|why| {
-                ServerError::RecordingDuration(RecordingDurationError(std::sync::Arc::clone(why)))
-            })
+            .map_err(|why| RecordingDurationError(std::sync::Arc::clone(why)))
     }
 }
 
@@ -597,11 +599,6 @@ mod tests {
             overrides.policy_for(crate::chat_ops::CacheTaskName::ForcedAlignment),
             CachePolicy::UseCache,
         );
-    }
-
-    #[test]
-    fn cache_overrides_default_is_none() {
-        assert_eq!(CacheOverrides::default(), CacheOverrides::None);
     }
 
     #[test]

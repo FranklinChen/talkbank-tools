@@ -16,6 +16,10 @@ use crate::revai::RevAsrEvidenceTrace;
 use super::evidence_cache::SpeakerEvidenceTrace;
 use super::types::AsrIdentity;
 
+mod seams;
+pub(crate) use seams::PreparedWindowSeams;
+use seams::WrittenWindowSeam;
+
 /// Collection is opted into with the donor receipt. Ordinary inference
 /// avoids rereading its full PCM artifact just to compute a digest.
 #[derive(Debug, Clone, Copy)]
@@ -75,7 +79,38 @@ pub(crate) struct PreparedPcmEvidence {
     byte_len: u64,
 }
 
+/// The exact end of an admitted mono 16 kHz Whisper sample clock.
+pub(crate) struct WhisperPcmClock {
+    frames: u64,
+}
+
+impl WhisperPcmClock {
+    /// The enclosing millisecond boundary used for archived, integral offsets.
+    pub(crate) fn enclosing_end_ms(&self) -> u64 {
+        self.frames.div_ceil(16)
+    }
+
+    /// The last whole millisecond at or before the exact final sample end.
+    pub(crate) fn in_bounds_end_ms(&self) -> u64 {
+        self.frames / 16
+    }
+}
+
 impl PreparedPcmEvidence {
+    pub(crate) fn whisper_clock(&self) -> Option<WhisperPcmClock> {
+        let frames = self.frame_count;
+        if self.channels != 1
+            || self.sample_rate_hz != 16_000
+            || frames == 0
+            || self.encoding != crate::types::worker_v2::PreparedAudioEncodingV2::PcmF32le
+            || frames.checked_mul(4)? != self.byte_len
+            || blake3::Hash::from_hex(&self.pcm_blake3).is_err()
+        {
+            return None;
+        }
+        Some(WhisperPcmClock { frames })
+    }
+
     #[cfg(feature = "whisper-rs-backend")]
     pub(crate) fn from_native_mono(samples: &[f32], sample_rate_hz: u32) -> Self {
         let mut hash = blake3::Hasher::new();
@@ -95,7 +130,39 @@ impl PreparedPcmEvidence {
         }
     }
 
-    fn observe(prepared: &crate::types::worker_v2::PreparedAudioRefV2) -> io::Result<Self> {
+    /// Prepare and verify a replay's admitted inference input through the same PCM recipe
+    /// used to build the stock Whisper request.
+    pub(crate) async fn verify_replay_clock(
+        inference_path: &Path,
+        expected: &Self,
+    ) -> Result<(), crate::error::ServerError> {
+        let artifacts =
+            crate::worker::artifacts_v2::PreparedArtifactRuntimeV2::new("reprojection_clock")
+                .map_err(|error| crate::error::ServerError::Persistence(error.to_string()))?;
+        let attachment = artifacts
+            .store()
+            .prepare_audio_file_f32le(
+                &crate::types::worker_v2::WorkerArtifactIdV2::from("reprojection-clock"),
+                inference_path,
+            )
+            .await
+            .map_err(|error| crate::error::ServerError::Validation(error.to_string()))?;
+        let observed = crate::blocking::spawn_in_span(move || Self::observe(&attachment))
+            .await
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+            .map_err(|error| crate::error::ServerError::Persistence(error.to_string()))?;
+        if &observed != expected {
+            return Err(crate::error::ServerError::Validation(
+                "Whisper prepared-word replay: the original PCM clock does not match the prepared inference input".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observe(
+        prepared: &crate::types::worker_v2::PreparedAudioRefV2,
+    ) -> io::Result<Self> {
         let mut artifact = std::fs::File::open(&*prepared.path)?;
         artifact.seek(io::SeekFrom::Start(prepared.byte_offset.0))?;
         let mut view = artifact.take(prepared.byte_len.0);
@@ -119,7 +186,7 @@ impl PreparedPcmEvidence {
 }
 
 /// What the recognizer lets Rust attest about the exact audio clock.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum AsrAudioObservation {
     NotCollected,
@@ -142,6 +209,10 @@ pub(crate) struct SuppliedRecording {
 struct RecordingDigest(String);
 
 impl SuppliedRecording {
+    pub(crate) fn blake3(&self) -> &str {
+        &self.digest.0
+    }
+
     pub(crate) async fn capture(source: PathBuf) -> io::Result<Self> {
         crate::blocking::spawn_in_span(move || {
             let directory = tempfile::tempdir()?;
@@ -181,13 +252,18 @@ impl SuppliedRecording {
     }
 }
 
-/// A real final main-tier lexical slot. No ordinal is assigned to a separator
-/// or a terminator. Source coordinates are local to the prepared population
-/// whose original speaker observations are carried in the same receipt.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-struct DonorWordSlot {
+/// A final main-tier word in the donor traversal, including words in a
+/// retrace. Separators and terminators do not receive ordinals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct MainWordCoordinate {
     utterance: usize,
     word: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct DonorWordSlot {
+    #[serde(flatten)]
+    coordinate: MainWordCoordinate,
     #[serde(flatten)]
     ancestry: SlotAncestry,
 }
@@ -243,18 +319,43 @@ pub(crate) struct TranscribeDonorEvidence {
     speaker_projection: Option<AdmittedSpeakerProjectionEvidence>,
     slots: Vec<DonorWordSlot>,
     utterance_speakers: Vec<DonorUtteranceSpeaker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    whisper_replay: Option<super::whisper_reprojection::WhisperReplayAttribution>,
+    #[serde(flatten)]
+    recognition_reviews: batchalign_transform::asr_postprocess::RecognitionReviews,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    whisper_window_seams: Vec<WrittenWindowSeam>,
+}
+
+/// Producer observations carried together into slot projection.
+pub(crate) struct DonorProducerEvidence {
+    pub asr: AsrIdentity,
+    pub asr_audio: AsrAudioObservation,
+    pub rev: Option<RevAsrEvidenceTrace>,
+    pub speaker_producer: Option<SpeakerEvidenceTrace>,
+    pub speaker_projection: Option<AdmittedSpeakerProjectionEvidence>,
+    pub whisper_replay: Option<super::whisper_reprojection::WhisperReplayAttribution>,
+    pub recognition_reviews: batchalign_transform::asr_postprocess::RecognitionReviews,
+    pub window_seams: Option<PreparedWindowSeams>,
 }
 
 impl TranscribeDonorEvidence {
     pub(crate) fn of_output(
         ancestry: EmittedWordAncestry,
         output: &ProducedOutput,
-        asr: AsrIdentity,
-        asr_audio: AsrAudioObservation,
-        rev: Option<RevAsrEvidenceTrace>,
-        speaker_producer: Option<SpeakerEvidenceTrace>,
-        speaker_projection: Option<AdmittedSpeakerProjectionEvidence>,
+        producer: DonorProducerEvidence,
     ) -> Self {
+        let DonorProducerEvidence {
+            asr,
+            asr_audio,
+            rev,
+            speaker_producer,
+            speaker_projection,
+            whisper_replay,
+            recognition_reviews,
+            window_seams,
+        } = producer;
+        let mut window_seams = window_seams.map(PreparedWindowSeams::project);
         let mut slots = Vec::new();
         let mut utterance_speakers = Vec::new();
         for (utterance, row) in output.document().utterances().enumerate() {
@@ -274,7 +375,15 @@ impl TranscribeDonorEvidence {
                     };
                     source = source.observe(coordinate);
                 }
-                let ancestry = match emitted.map_or(&[][..], EmittedWordSource::tokens) {
+                let coordinate = MainWordCoordinate {
+                    utterance,
+                    word: ordinal,
+                };
+                let sources = emitted.map_or(&[][..], EmittedWordSource::tokens);
+                if let Some(projection) = window_seams.as_mut() {
+                    projection.observe(sources, coordinate);
+                }
+                let ancestry = match sources {
                     [] => SlotAncestry::NoCorrespondence,
                     [source] => SlotAncestry::OneToOne { source: *source },
                     sources => SlotAncestry::ManyToOne {
@@ -282,8 +391,7 @@ impl TranscribeDonorEvidence {
                     },
                 };
                 slots.push(DonorWordSlot {
-                    utterance,
-                    word: ordinal,
+                    coordinate,
                     ancestry,
                 });
                 ordinal += 1;
@@ -302,6 +410,10 @@ impl TranscribeDonorEvidence {
             speaker_projection,
             slots,
             utterance_speakers,
+            whisper_replay,
+            recognition_reviews,
+            whisper_window_seams: window_seams
+                .map_or_else(Vec::new, |projection| projection.finish()),
         }
     }
 
@@ -444,7 +556,6 @@ pub(crate) mod test_support {
         ) -> Result<SpeakerInferenceReply, ServerError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let (source_bytes, backend, expected_speakers) = run.into_worker_input();
-            assert_eq!(backend, SpeakerBackendV2::Pyannote);
             let artifacts =
                 PreparedArtifactRuntimeV2::new("donor-fixture").expect("artifact runtime");
             let request = build_speaker_request_v2(
@@ -459,9 +570,22 @@ pub(crate) mod test_support {
             .await
             .expect("prepare speaker PCM");
             let pcm = AudioEvidencePolicy::Retain.observe_pcm(&request).await?;
-            let evidence = SpeakerInferenceEvidenceV2::Pyannote {
-                segments: self.segments.clone(),
-                loaded_graph: None,
+            let evidence = match backend {
+                SpeakerBackendV2::Pyannote => SpeakerInferenceEvidenceV2::Pyannote {
+                    segments: self.segments.clone(),
+                    loaded_graph: None,
+                },
+                SpeakerBackendV2::PyannoteAi => SpeakerInferenceEvidenceV2::PyannoteAi {
+                    job_id: crate::types::worker_v2::SpeakerProviderJobIdV2::from("fixture-precision-2"),
+                    output: serde_json::from_value(serde_json::json!({
+                        "exclusiveDiarization": self.segments.iter().map(|segment| serde_json::json!({
+                            "start": segment.interval.start_ms() as f64 / 1000.0,
+                            "end": segment.interval.end_ms() as f64 / 1000.0,
+                            "speaker": &segment.speaker,
+                        })).collect::<Vec<_>>()
+                    })).expect("authored provider evidence"),
+                    warning: None,
+                },
             };
             let response = ExecuteResponseV2::success(
                 request.request_id,

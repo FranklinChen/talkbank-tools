@@ -1,0 +1,18 @@
+{
+  "request_id": "req-ud-pieces-0001",
+  "outcome": {
+    "kind": "success"
+  },
+  "result": {
+    "kind": "ud_pieces_result",
+    "tokenizer": "stanza@1.11.0",
+    "items": [
+      [
+        {"text": "ボール", "upos": "NOUN"},
+        {"text": "を", "upos": "ADP", "xpos": "助詞-格助詞"},
+        {"text": "とって", "upos": "VERB"}
+      ]
+    ]
+  },
+  "elapsed_s": 0.05
+}

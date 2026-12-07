@@ -247,20 +247,15 @@ fn collect_payloads_uses_first_declared_language_for_multilingual() {
     );
 }
 
-/// Regression: `inject_results` with retokenize on Cantonese retrace utterance.
-///
-/// The full pipeline: parse CHAT → extract words → construct UD response →
-/// inject with retokenize mode. This should succeed but fails with
-/// "MOR item count does not match alignable word count".
-///
-/// Source: MOST corpus 40415b.cha line 46.
+/// Guards: Retokenizing the Cantonese model reply joins the intended words,
+/// retains the retrace and installs complete, aligned morphology.
+/// Kind: transcript
+/// Not a type: The model merges and the source's excluded retrace determine
+/// which main-tier words the writer may join.
+/// State: A checked-in CHAT fixture and an authored Cantonese UD reply.
+/// Concurrency: The parser and transcript are owned by this test.
 #[test]
-// CANTONESE-SPECIFIC TEST: Cantonese retrace detection with retokenization.
-// Validates that Cantonese-specific n-gram minimums (2 chars) are applied
-// during retrace marking when --retokenize mode is active.
 fn test_inject_results_retokenize_cantonese_retrace() {
-    use crate::chat_ops::morphosyntax_ops::inject_results;
-    use crate::chat_ops::nlp::{UdId, UdResponse, UdSentence, UdWord};
     use batchalign_transform::parse::TreeSitterParser;
 
     let parser = TreeSitterParser::new().unwrap();
@@ -269,96 +264,45 @@ fn test_inject_results_retokenize_cantonese_retrace() {
         talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(chat))
             .expect("fixture parses without errors")
             .into_document();
-
-    let primary_lang =
-        talkbank_model::model::LanguageCode::new("yue").expect("valid test language code");
+    let language = talkbank_model::model::LanguageCode::new("yue").expect("fixture language");
     let langs =
-        declared_languages(&chat_file, &primary_lang).expect("admitted fixture language context");
-
-    let batch_items = collect_payloads(
+        declared_languages(&chat_file, &language).expect("admitted fixture language context");
+    let payloads = collect_payloads(
         &chat_file,
-        &primary_lang,
+        &language,
         langs.as_ref(),
         MultilingualPolicy::ProcessAll,
-    )
-    .batch_items;
-
-    assert!(!batch_items.is_empty(), "Should have batch items");
-
-    // Print what was extracted
-    for collected in &batch_items {
-        eprintln!(
-            "Batch item: line={} utt={} words={:?} item_words={:?}",
-            collected.line().raw(),
-            collected.utt_ordinal(),
-            collected
-                .words()
-                .iter()
-                .map(|w| w.text.as_ref())
-                .collect::<Vec<_>>(),
-            texts(collected.item()),
-        );
-    }
-
-    // Build a matching UD response (one word per extracted word)
-    let first_item = &batch_items[0];
-    let word_count = first_item.item().words().len();
-    eprintln!("Word count from batch item: {word_count}");
-
-    // Simulate what Python actually returns: _segment_cantonese reduces
-    // 7 single-char words to 5 words (下+次→下次, 食+飯→食飯).
-    // Stanza processes 5 words and returns 5 MOR items.
-    let segmented_words = vec!["呢", "度", "下次", "食飯", "啦"];
-    eprintln!(
-        "Simulated PyCantonese segmentation: {:?} ({} words)",
-        segmented_words,
-        segmented_words.len()
     );
-    // UD requires exactly one root (head=0). First word is the root, all
-    // others depend on index 1.
-    let ud_words: Vec<UdWord> = segmented_words
-        .iter()
-        .enumerate()
-        .map(|(i, w)| {
-            let (head, deprel) = if i == 0 { (0, "root") } else { (1, "dep") };
-            UdWord::try_from(UdWordAnalysis {
-                id: UdId::Single(i + 1),
-                text: w.to_string(),
-                lemma: w.to_string(),
-                upos: crate::chat_ops::nlp::UdPunctable::Value(
-                    crate::chat_ops::nlp::UniversalPos::Noun,
-                ),
-                xpos: None,
-                feats: None,
-                head,
-                deprel: deprel.into(),
-                deps: None,
-                misc: None,
-            })
-            .expect("test analysis carries no padding feature")
-        })
-        .collect();
-
-    let ud_response = UdResponse {
-        sentences: vec![UdSentence { words: ud_words }],
-    };
-
-    let empty_mwt = std::collections::BTreeMap::new();
+    let response = ud_response_from_words(
+        r#"[
+          {"id":1,"text":"呢","lemma":"呢","upos":"DET","head":4,"deprel":"det"},
+          {"id":2,"text":"度","lemma":"度","upos":"NOUN","head":4,"deprel":"obl"},
+          {"id":3,"text":"下次","lemma":"下次","upos":"NOUN","head":4,"deprel":"obl"},
+          {"id":4,"text":"食飯","lemma":"食飯","upos":"VERB","head":0,"deprel":"root"},
+          {"id":5,"text":"啦","lemma":"啦","upos":"PART","head":4,"deprel":"discourse"},
+          {"id":6,"text":".","lemma":".","upos":"PUNCT","head":4,"deprel":"punct"}
+        ]"#,
+    );
     let result = inject_results(
         &parser,
         &mut chat_file,
-        batch_items,
-        vec![ud_response],
-        &primary_lang,
+        payloads.batch_items,
+        vec![response],
+        &language,
         TokenizationMode::StanzaRetokenize,
-        &empty_mwt,
-    );
-
-    assert!(
-        result.is_ok(),
-        "inject_results should succeed for retokenize + retrace: {:?}",
-        result.err()
-    );
+        &MwtDict::new(),
+    )
+    .expect("the response binds")
+    .into_parts();
+    assert!(result.declined.is_empty(), "{:?}", result.declined);
+    let written = chat_file.unvalidated_text().into_unvalidated_string();
+    let main = written
+        .lines()
+        .find(|line| line.starts_with("*PAR0:"))
+        .expect("main tier");
+    assert!(main.contains("[/] 下次 食飯 啦"), "{main}");
+    assert!(written.contains("%mor:") && written.contains("%gra:"));
+    validate_or_panic(&mut chat_file, "retokenized Cantonese with a retrace");
 }
 
 // -----------------------------------------------------------------------
@@ -2917,6 +2861,14 @@ fn main_tier(chat_file: &talkbank_model::ChatFile) -> String {
 /// rewrite expands to `have` + `to` for `%mor`, stays `hafta`. The model's
 /// tokens (three) and the analysis's items (four) then differ, which is a
 /// reported retokenization failure, not a rewritten transcript.
+///
+/// Guards: The grammar can expand the analysis without replacing the model's
+/// original surface. A count mismatch refuses the write and preserves the main tier.
+/// Kind: transcript
+/// Not a type: The model's words and the English grammar's replacement determine
+/// whether surface and morphology can be paired at runtime.
+/// State: One authored CHAT utterance and its supplied UD response.
+/// Concurrency: The test owns the transcript and inference is bypassed.
 #[test]
 fn retokenize_does_not_write_contraction_table_words_into_the_main_tier() {
     let (chat_file, result) = inject_retokenized(
@@ -2943,55 +2895,127 @@ fn retokenize_does_not_write_contraction_table_words_into_the_main_tier() {
     );
 }
 
-/// A token the MWT lexicon expands keeps the utterance's terminator
-/// relation and numbers the expansion's relations: the main tier takes the
-/// lexicon's pieces, each piece an item, and `%gra` is a valid tree.
-/// Guards: With `cannot` in the MWT lexicon, retokenize writes `can not` to the main tier and a valid %gra with FIXED and the terminator relation renumbered.
+/// Compare the written tiers for one-for-one substitutions and a true split.
+/// Guards: An empty lowercase entry retains the source token and singletons change only spelling. Multiple splits write FIXED and relocate forward heads, backward heads and the terminator. Replacements apply once, including before and after a split.
 /// Kind: transcript
-/// Not a type: The expansion comes from a lexicon supplied at run time and the numbering from the model's tree.
-/// State: none
-/// Concurrency: none
+/// Not a type: The association between these supplied lexicon entries, the model's dependency tree and the exact CHAT written depends on the supplied text and relation values.
+/// State: The in-memory CHAT and authored UD rows exercise writer admission without a model, filesystem or cache.
+/// Concurrency: Each written transcript is owned by this test and shares no mutable state.
 #[test]
 fn retokenize_with_an_mwt_lexicon_expansion_injects_a_valid_gra() {
-    let mwt: MwtDict = [(
-        "cannot".to_string(),
-        vec!["can".to_string(), "not".to_string()],
-    )]
-    .into_iter()
-    .collect();
-    let (mut chat_file, result) = inject_retokenized(
-        "I cannot go .",
-        r#"[
+    let rows = r#"[
           {"id":1,"text":"I","lemma":"I","upos":"PRON","feats":"Case=Nom|Number=Sing|Person=1|PronType=Prs","head":3,"deprel":"nsubj"},
           {"id":2,"text":"cannot","lemma":"cannot","upos":"AUX","feats":"VerbForm=Fin","head":3,"deprel":"aux"},
           {"id":3,"text":"go","lemma":"go","upos":"VERB","feats":"VerbForm=Inf","head":0,"deprel":"root"},
-          {"id":4,"text":".","lemma":".","upos":"PUNCT","head":3,"deprel":"punct"}
-        ]"#,
-        &mwt,
-    );
+          {"id":4,"text":"there","lemma":"there","upos":"ADV","head":3,"deprel":"advmod"},
+          {"id":5,"text":".","lemma":".","upos":"PUNCT","head":3,"deprel":"punct"}
+        ]"#;
+    type LexiconEntries = &'static [(&'static str, &'static [&'static str])];
+    let cases: [(LexiconEntries, &str, &str); 2] = [
+        (
+            &[("i", &[]), ("I", &["someone", "else"]), ("go", &["stay"])],
+            "*CHI:\tI cannot stay there .",
+            "%gra:\t1|3|NSUBJ 2|3|AUX 3|0|ROOT 4|3|ADVMOD 5|3|PUNCT",
+        ),
+        (
+            &[
+                ("i", &["we"]),
+                ("we", &["you", "all"]),
+                ("cannot", &["can", "not"]),
+                ("go", &["stay", "put"]),
+                ("there", &["here"]),
+            ],
+            "*CHI:\twe can not stay put here .",
+            "%gra:\t1|4|NSUBJ 2|4|AUX 3|2|FIXED 4|0|ROOT 5|4|FIXED 6|4|ADVMOD 7|4|PUNCT",
+        ),
+    ];
+    for (entries, expected_main, expected_gra) in cases {
+        let mwt: MwtDict = entries
+            .iter()
+            .map(|&(word, pieces)| {
+                (
+                    word.to_owned(),
+                    pieces.iter().map(|piece| (*piece).to_owned()).collect(),
+                )
+            })
+            .collect();
+        let (mut chat_file, result) = inject_retokenized("I cannot go there .", rows, &mwt);
+        result.expect("lexicon expansion must complete");
+        assert_eq!(main_tier(&chat_file), expected_main);
+        let written = chat_file.unvalidated_text().into_unvalidated_string();
+        let gra = written
+            .lines()
+            .find(|line| line.starts_with("%gra:"))
+            .expect("a %gra tier was written");
+        assert_eq!(gra, expected_gra);
+        validate_or_panic(&mut chat_file, "lexicon expansion");
+    }
+}
 
-    result.expect("lexicon expansion must complete");
-    assert_eq!(main_tier(&chat_file), "*CHI:\tI can not go .");
-    let written = chat_file.unvalidated_text().into_unvalidated_string();
-    let gra = written
-        .lines()
-        .find(|line| line.starts_with("%gra:"))
-        .expect("a %gra tier was written");
-    assert_eq!(gra, "%gra:\t1|4|NSUBJ 2|4|AUX 3|2|FIXED 4|0|ROOT 5|4|PUNCT");
-    validate_or_panic(&mut chat_file, "lexicon expansion");
+/// Guards: A partially shared token is written once before its neighbor's remaining piece, and a lexicon expansion of shared text across a pause is refused without rewriting the utterance.
+/// Kind: transcript
+/// Not a type: The overlap and pause crossing depend on runtime CHAT words and the producer's token and lexicon boundaries. Only the writer can demonstrate their effect on the output.
+/// State: Authored CHAT and UD rows use the in-memory production injector and validation. No model, file, or cache is required.
+/// Concurrency: Each fixture owns its parser, transcript, and lexicon.
+#[test]
+fn retokenize_honors_shared_text_ownership() {
+    let partial = r#"[
+        {"id":1,"text":"abc","lemma":"abc","upos":"NOUN","head":0,"deprel":"root"},
+        {"id":2,"text":"d","lemma":"d","upos":"NOUN","head":1,"deprel":"obj"},
+        {"id":3,"text":".","lemma":".","upos":"PUNCT","head":1,"deprel":"punct"}
+    ]"#;
+    let (mut written, result) = inject_retokenized("ab cd .", partial, &MwtDict::new());
+    assert!(
+        result
+            .expect("response admitted")
+            .into_parts()
+            .declined
+            .is_empty()
+    );
+    assert_eq!(main_tier(&written), "*CHI:\tabc d .");
+    validate_or_panic(&mut written, "partly shared token mapping");
+
+    let joined = r#"[
+        {"id":1,"text":"abcd","lemma":"abcd","upos":"NOUN","head":0,"deprel":"root"},
+        {"id":2,"text":".","lemma":".","upos":"PUNCT","head":1,"deprel":"punct"}
+    ]"#;
+    let lexicon = MwtDict::from([("abcd".into(), vec!["abc".into(), "d".into()])]);
+    let (retained, result) = inject_retokenized("ab (.) cd .", joined, &lexicon);
+    let declined = result.expect("response admitted").into_parts().declined;
+    let [decision] = declined.as_slice() else {
+        panic!("expected a single refusal, got {declined:?}");
+    };
+    assert!(
+        decision.reason.contains("class=merge_crosses_content"),
+        "{decision:?}"
+    );
+    assert_eq!(main_tier(&retained), "*CHI:\tab (.) cd .");
 }
 
 /// `--retokenize` with a special form: the form was sent to the model as its
 /// placeholder, and its token is written back as the CHAT word, so the text
 /// mapping holds and the form's `%mor` (`chi|` for `@c`) lands on the form,
 /// not a neighbour.
-/// Guards: Retokenizing `I don't like gumma@c .` splits the contraction and writes `chi|gumma` on the special form, not on a neighbour.
+/// Guards: Flat and contraction-expanded model output both write `chi|gumma` on the exact special form's item.
 /// Kind: transcript
-/// Not a type: The placeholder token's position in model output must be mapped back to the CHAT word after a contraction has shifted item positions.
+/// Not a type: The worker spellings must restore the authored special form and write its exact analysis, including after model components shift item positions.
 /// State: none
 /// Concurrency: none
 #[test]
 fn retokenize_places_a_special_form_on_its_own_word() {
+    let (flat_chat, flat_result) = inject_retokenized(
+        "I like gumma@c .",
+        r#"[
+          {"id":1,"text":"I","lemma":"I","upos":"PRON","head":2,"deprel":"nsubj"},
+          {"id":2,"text":"like","lemma":"like","upos":"VERB","feats":"Mood=Ind|Tense=Pres|VerbForm=Fin","head":0,"deprel":"root"},
+          {"id":3,"text":"xbxxx","lemma":"xbxxx","upos":"NOUN","head":2,"deprel":"obj"},
+          {"id":4,"text":".","lemma":".","upos":"PUNCT","head":2,"deprel":"punct"}
+        ]"#,
+        &MwtDict::new(),
+    );
+    flat_result.expect("flat special-form retokenization must complete");
+    assert_eq!(main_tier(&flat_chat), "*CHI:\tI like gumma@c .");
+
     let (chat_file, result) = inject_retokenized(
         "I don't like gumma@c .",
         r#"[
@@ -3006,13 +3030,20 @@ fn retokenize_places_a_special_form_on_its_own_word() {
         &MwtDict::new(),
     );
     result.expect("special-form retokenization must complete");
-    let written = chat_file.unvalidated_text().into_unvalidated_string();
     assert_eq!(main_tier(&chat_file), "*CHI:\tI do n't like gumma@c .");
-    let mor = written
-        .lines()
-        .find(|line| line.starts_with("%mor:"))
-        .expect("a %mor tier was written");
-    let items: Vec<&str> = mor.trim_start_matches("%mor:").split_whitespace().collect();
-    assert!(items[3].starts_with("verb|like"), "{mor}");
-    assert_eq!(items[4], "chi|gumma", "{mor}");
+    for (file, index) in [(flat_chat, 1), (chat_file, 3)] {
+        let written = file.unvalidated_text().into_unvalidated_string();
+        let mor = written
+            .lines()
+            .find_map(|line| line.strip_prefix("%mor:"))
+            .expect("a %mor tier was written");
+        let mut items = mor.split_whitespace();
+        assert!(
+            items
+                .nth(index)
+                .is_some_and(|item| item.starts_with("verb|like")),
+            "{mor}"
+        );
+        assert_eq!(items.next(), Some("chi|gumma"), "{mor}");
+    }
 }

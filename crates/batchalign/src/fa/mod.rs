@@ -38,7 +38,6 @@ mod cache_storage;
 mod completion;
 pub(crate) use completion::{DurableFaTimingCensus, FinalUntimedSlots};
 mod input;
-pub(crate) use input::{FaUtrEvidence, RetainedUtrPass};
 mod preparation;
 mod publication;
 pub(crate) use publication::{AdmittedFaResult, AlignedOutput, RetainedFaOutput};
@@ -678,7 +677,7 @@ pub(crate) struct ActiveFaInput<'a> {
     /// word was heard ending. Borrowed: every attempt at the file reads the
     /// same anchors.
     anchors: &'a crate::chat_ops::fa::AnchorIndex,
-    recovery: input::AttemptUtrEvidence<'a>,
+    recovery: &'a crate::provenance::UtrContribution,
     submitted_wor: input::AttemptSubmittedWor<'a>,
 }
 
@@ -768,7 +767,7 @@ struct FaGroupingInput<'a> {
     admission: FaAdmission,
     projection: crate::chat_ops::fa::FaProjection,
     anchors: &'a crate::chat_ops::fa::AnchorIndex,
-    recovery: input::AttemptUtrEvidence<'a>,
+    recovery: &'a crate::provenance::UtrContribution,
     params: &'a FaParams,
     wor_tier: crate::params::WorTierPolicy,
     preserved_wor: reuse::PreservedWorTimings,
@@ -1096,7 +1095,7 @@ async fn run_grouped_fa_candidates_unboxed(
                 fa_params.engine.as_wire_name(),
                 FaExecutionEvidence::recording_without_groups(
                     services.cache_namespace,
-                    recovery.retain(),
+                    recovery.clone(),
                 ),
             )
             .with_written_decisions(written),
@@ -1200,7 +1199,7 @@ async fn run_grouped_fa_candidates_unboxed(
                 group_evidence,
                 fallback_events,
                 supplied_retries: Some(supplied_retries),
-                recovery: recovery.retain(),
+                recovery: recovery.clone(),
             }),
         )
         .with_written_decisions(written_decisions),
@@ -1601,7 +1600,6 @@ mod tests {
                 ..
             },
             _,
-            _,
         ) = retained.into_parts();
         assert!(shortfalls.is_empty(), "{shortfalls:?}");
         let text = document.as_str();
@@ -1744,25 +1742,27 @@ mod tests {
     /// Guards: A refreshed `%wor` keeps each timed `xxx` and `yyy` at its own
     ///   marker, leaves untimed stretches untimed and leaves every word
     ///   interval, both main tiers and both utterance bullets unchanged.
+    ///   The utterance language precode appears only on its main tier.
     /// Kind: transcript
     /// Not a type: `MainStretchTimes` carries each bound stretch to its
     ///   marker and the writer cannot skip the field, but that the written
     ///   tier places the time at the right one of three `xxx` depends on
     ///   Chatter's placement of a partly supplied run and on
     ///   `generate_wor_tier` reading the marker's bullet, which only the
-    ///   bytes the refresh route writes show.
+    ///   bytes the refresh route writes show. Those bytes also show whether
+    ///   regeneration duplicated the language precode onto `%wor`.
     /// State: Authored CHAT, validated by Chatter and CLAN CHECK, through the
     ///   production refresh route and its CHAT writer, with no recording.
     /// Concurrency: The test owns its source and its output; no audio,
     ///   worker or cache is involved.
     #[test]
     fn the_refresh_route_keeps_the_time_wor_records_for_an_untranscribed_stretch() {
-        const STRETCHES: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
+        const STRETCHES: &str = "@UTF8\n@Begin\n@Languages:\teng, spa\n\
 @Participants:\tCHI Target_Child\n\
 @ID:\teng|test|CHI|||||Target_Child|||\n\
 @Media:\tsample, audio\n\
-*CHI:\txxx one xxx two xxx . \u{15}0_500\u{15}\n\
-%wor:\tone \u{15}100_200\u{15} xxx \u{15}200_300\u{15} two \u{15}300_400\u{15} .\n\
+*CHI:\t[- spa] xxx uno xxx dos xxx . \u{15}0_500\u{15}\n\
+%wor:\tuno \u{15}100_200\u{15} xxx \u{15}200_300\u{15} dos \u{15}300_400\u{15} .\n\
 *CHI:\tthree yyy four www . \u{15}600_1000\u{15}\n\
 %wor:\tthree \u{15}600_700\u{15} yyy \u{15}700_800\u{15} four \u{15}800_900\u{15} www .\n\
 @End\n";
@@ -1779,8 +1779,8 @@ mod tests {
         assert!(output.shortfalls.is_empty(), "{:?}", output.shortfalls);
         let text = output.document.as_str();
         for line in [
-            "*CHI:\txxx one xxx two xxx . \u{15}0_500\u{15}\n",
-            "%wor:\tone \u{15}100_200\u{15} xxx \u{15}200_300\u{15} two \u{15}300_400\u{15} .\n",
+            "*CHI:\t[- spa] xxx uno xxx dos xxx . \u{15}0_500\u{15}\n",
+            "%wor:\tuno \u{15}100_200\u{15} xxx \u{15}200_300\u{15} dos \u{15}300_400\u{15} .\n",
             "*CHI:\tthree yyy four www . \u{15}600_1000\u{15}\n",
             "%wor:\tthree \u{15}600_700\u{15} yyy \u{15}700_800\u{15} four \u{15}800_900\u{15} .\n",
         ] {

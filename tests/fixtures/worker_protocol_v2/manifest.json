@@ -62,6 +62,10 @@
     },
     {
       "schema": "execute_request",
+      "file": "execute_request_ud_pieces_prepared_text.json"
+    },
+    {
+      "schema": "execute_request",
       "file": "execute_request_morphosyntax_prepared_text.json"
     },
     {
@@ -123,6 +127,10 @@
     {
       "schema": "execute_response",
       "file": "execute_response_word_segmentation_success.json"
+    },
+    {
+      "schema": "execute_response",
+      "file": "execute_response_ud_pieces_success.json"
     },
     {
       "schema": "execute_response",

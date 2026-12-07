@@ -536,6 +536,11 @@ fn interior_only_evidence_bounds_search_between_proved_neighbours_without_a_hint
 /// inside the anchor's span, and each region alone proves its claim. The file
 /// cannot have both, and the decomposition cannot say which: neither claim is
 /// admitted, neither turn is hinted, and both regions record the withdrawal.
+/// Guards: A shared claim can supply neither a hint nor the next turn's search floor.
+/// Kind: transcript
+/// Not a type: Whether regional optima compete for this token depends on actual CHAT, overlap and ASR positions.
+/// State: Authored CHAT and timed observations enter the real regional proof and projection.
+/// Concurrency: The fixture owns the transcript and token population.
 #[test]
 fn a_token_claimed_across_an_anchor_by_two_regions_is_withdrawn_from_both() {
     let text = "@UTF8\n@Begin\n@Languages:\teng\n\
@@ -545,7 +550,8 @@ fn a_token_claimed_across_an_anchor_by_two_regions_is_withdrawn_from_both() {
         *PAR:\tkaone katwo kathree . \u{15}0_900\u{15}\n\
         *INV:\tyes .\n\
         *PAR:\tkafour kafive kasix . \u{15}2000_2900\u{15}\n\
-        *CHI:\tyes .\n\
+        *CHI:\t+< yes .\n\
+        *CHI:\tperhaps .\n\
         *PAR:\tkaseven kaeight kanine . \u{15}4000_4900\u{15}\n@End\n";
     let parser = TreeSitterParser::new().expect("parser");
     let mut chat = parse_source_with_parser(&parser, text)
@@ -568,10 +574,13 @@ fn a_token_claimed_across_an_anchor_by_two_regions_is_withdrawn_from_both() {
         token("katwo", 300),
         token("kathree", 600),
         token("kafour", 2000),
-        token("kafive", 2250),
-        // The one "yes", inside the middle anchor's span: token 5.
-        token("yes", 2500),
-        token("kasix", 2700),
+        token("kafive", 2200),
+        token("kasix", 2400),
+        // The one "yes", inside the middle anchor's span: token 6.
+        AsrTimingToken {
+            end_ms: 2850,
+            ..token("yes", 2750)
+        },
         token("kaseven", 4000),
         token("kaeight", 4300),
         token("kanine", 4600),
@@ -592,11 +601,17 @@ fn a_token_claimed_across_an_anchor_by_two_regions_is_withdrawn_from_both() {
                 .collect()
         })
         .collect();
-    assert_eq!(withdrawn, vec![vec![5], vec![5], vec![]]);
+    assert_eq!(withdrawn, vec![vec![6], vec![6], vec![]]);
     let hints = bullets(&chat);
     assert_eq!(hints[1], None, "the turn before the anchor is not hinted");
     assert_eq!(hints[3], None, "the turn after the anchor is not hinted");
     assert_eq!(hints[2], Some((2000, 2900)), "the anchor keeps its bullet");
+    let bound = serde_json::to_value(&plan.search_envelopes[4]).unwrap();
+    assert_eq!(
+        bound["floor"],
+        serde_json::json!({"kind": "preceding_measured", "ms": 2400, "utterance": 2}),
+        "the next turn is bounded by the corroborated anchor word, without the withdrawn yes"
+    );
 }
 
 /// The same contest where the contested token is the ENDPOINT of a turn

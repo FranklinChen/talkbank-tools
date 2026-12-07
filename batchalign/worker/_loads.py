@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from batchalign.worker._types_v2 import (
         AsrModelIdentityV2,
         FaPreparationOutcomeV2,
+        UdPiecesResultPayloadV2,
         WhisperChunkResultPayloadV2,
         WordSegmentationResultPayloadV2,
     )
@@ -317,9 +318,15 @@ class LoadedMorphosyntax:
     The progress callback is an argument of the call, not worker state: a V2
     request passes its own, the legacy batch route passes ``None`` (it has no
     progress channel).
+
+    ``divide`` is the UD-pieces runner (model wire name, frozen batch,
+    progress), hosted here because it is one more lazily built Stanza model
+    in the same bounded cache: a ``--retokenize`` run divides Japanese words
+    on the worker that then tags them.
     """
 
     runner: Callable[[BatchInferRequest, ProgressCallback | None], BatchInferResponse]
+    divide: Callable[[str, str, Callable[[int, int], None]], UdPiecesResultPayloadV2]
 
 
 @dataclass(frozen=True, slots=True)

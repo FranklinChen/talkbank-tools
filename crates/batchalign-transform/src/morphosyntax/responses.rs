@@ -20,15 +20,20 @@ pub struct UnexpectedSentenceCount {
 /// (or its span refused) with the worker's reason, and every other item of
 /// the batch is applied, so one bad utterance never fails a file.
 #[derive(Debug, Clone)]
-pub struct AdmittedUdResponse {
-    analysis: UdAnalysis,
+pub struct AdmittedUdResponse<E = ()> {
+    analysis: UdAnalysis<E>,
 }
 
 /// What the worker answered for one item.
 #[derive(Debug, Clone, PartialEq)]
-pub enum UdAnalysis {
-    /// One complete sentence.
-    Sentence(UdSentence),
+pub enum UdAnalysis<E = ()> {
+    /// One complete sentence and the evidence of its producer.
+    Sentence {
+        /// The admitted complete sentence.
+        sentence: UdSentence,
+        /// Evidence that follows this analysis to writeback.
+        evidence: E,
+    },
     /// No analysis: the item had no words, or the model returned none.
     Empty,
     /// The worker could not analyse this item; the bounded reason it gave.
@@ -44,14 +49,27 @@ impl TryFrom<UdResponse> for AdmittedUdResponse {
                 analysis: response
                     .sentences
                     .pop()
-                    .map_or(UdAnalysis::Empty, UdAnalysis::Sentence),
+                    .map_or(UdAnalysis::Empty, |sentence| UdAnalysis::Sentence {
+                        sentence,
+                        evidence: (),
+                    }),
             }),
             actual => Err(UnexpectedSentenceCount { actual }),
         }
     }
 }
 
-impl AdmittedUdResponse {
+impl<E> AdmittedUdResponse<E> {
+    /// Add the producer's evidence to an already decoded worker sentence.
+    pub fn from_worker_sentence(sentence: super::WorkerUdSentence, evidence: E) -> Self {
+        Self {
+            analysis: UdAnalysis::Sentence {
+                sentence: sentence.into_sentence(),
+                evidence,
+            },
+        }
+    }
+
     /// An explicit absence of model analysis, not completed morphology.
     #[must_use]
     pub const fn empty() -> Self {
@@ -70,8 +88,14 @@ impl AdmittedUdResponse {
 
     /// What the worker answered.
     #[must_use]
-    pub const fn analysis(&self) -> &UdAnalysis {
+    pub const fn analysis(&self) -> &UdAnalysis<E> {
         &self.analysis
+    }
+
+    /// Consume the reply to move out its sentence or failure detail.
+    #[must_use]
+    pub fn into_analysis(self) -> UdAnalysis<E> {
+        self.analysis
     }
 }
 
@@ -102,65 +126,77 @@ pub enum ResponseAdmissionError {
     },
 }
 
-/// Payloads and worker responses admitted together with equal cardinality.
-///
-/// Their vectors are private and only borrowed immutably. Injection consumes
-/// this value, so the matching result cannot be detached and reused elsewhere.
-/// Cardinality does not prove linguistic correctness or response ordering;
-/// those remain worker-contract and per-utterance validation responsibilities.
-pub struct MatchedMorphosyntaxResponses {
-    items: Vec<CollectedUtterance>,
-    responses: Vec<AdmittedUdResponse>,
+/// An admitted worker answer with evidence that follows its writeback.
+pub type PrimaryResponse<E> = AdmittedUdResponse<E>;
+
+impl AdmittedUdResponse {
+    /// Add producer evidence only if the reply contains a sentence.
+    pub fn with_evidence<E>(self, evidence: E) -> AdmittedUdResponse<E> {
+        self.map_evidence(|()| evidence)
+    }
+}
+
+impl<E> AdmittedUdResponse<E> {
+    /// Change the representation of the evidence carried by a sentence.
+    /// Empty and failed replies never call the converter.
+    pub fn map_evidence<F>(self, map: impl FnOnce(E) -> F) -> AdmittedUdResponse<F> {
+        let analysis = match self.analysis {
+            UdAnalysis::Sentence { sentence, evidence } => UdAnalysis::Sentence {
+                sentence,
+                evidence: map(evidence),
+            },
+            UdAnalysis::Empty => UdAnalysis::Empty,
+            UdAnalysis::WorkerFailed(reason) => UdAnalysis::WorkerFailed(reason),
+        };
+        AdmittedUdResponse { analysis }
+    }
+}
+
+/// Items and their admitted worker answers in the worker's contract order.
+/// The batch checks cardinality. Worker ordering and linguistic correctness
+/// remain external constraints.
+pub struct MatchedMorphosyntaxResponses<E = ()> {
+    pairs: Vec<(CollectedUtterance, PrimaryResponse<E>)>,
 }
 
 impl MatchedMorphosyntaxResponses {
-    /// Admit the complete batch before an injector can alter any CHAT data.
+    /// Admit a raw batch before an injector can alter any CHAT data.
     pub fn new(
         items: Vec<CollectedUtterance>,
         responses: Vec<UdResponse>,
     ) -> Result<Self, ResponseAdmissionError> {
-        // Check the batch before admitting any item, preserving count errors
-        // even when an unpaired response is also malformed.
+        // Preserve count errors even when an unpaired answer is malformed.
         check_response_count(items.len(), responses.len())?;
-        let responses = responses
+        let pairs = items
             .into_iter()
+            .zip(responses)
             .enumerate()
-            .map(|(index, response)| {
-                AdmittedUdResponse::try_from(response)
-                    .map_err(|error| ResponseAdmissionError::SentenceCount { index, error })
+            .map(|(index, (item, response))| {
+                let admitted = AdmittedUdResponse::try_from(response)
+                    .map_err(|error| ResponseAdmissionError::SentenceCount { index, error })?;
+                Ok((item, admitted))
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { items, responses })
+            .collect::<Result<Vec<_>, ResponseAdmissionError>>()?;
+        Ok(Self { pairs })
     }
+}
 
-    /// Pair analyses already admitted by their producer, without rechecking or
-    /// reconstructing their single-sentence proof at each consumer.
+impl<E> MatchedMorphosyntaxResponses<E> {
+    /// Pair already-admitted answers with the corresponding submitted items.
     pub fn from_admitted(
         items: Vec<CollectedUtterance>,
-        responses: Vec<AdmittedUdResponse>,
+        responses: Vec<PrimaryResponse<E>>,
     ) -> Result<Self, ResponseCountMismatch> {
         check_response_count(items.len(), responses.len())?;
-        Ok(Self { items, responses })
+        Ok(Self {
+            pairs: items.into_iter().zip(responses).collect(),
+        })
     }
 
-    /// Submitted items, for downstream planning such as secondary-language work.
+    /// Whether there is any work to write.
     #[must_use]
-    pub fn items(&self) -> &[CollectedUtterance] {
-        &self.items
-    }
-
-    /// Entire admitted analyses in worker-contract order, borrowed immutably.
-    #[must_use]
-    pub fn responses(&self) -> &[AdmittedUdResponse] {
-        &self.responses
-    }
-
-    /// Consume the paired data without truncation: equal lengths were admitted
-    /// once and cannot change through this type's public surface.
-    pub(super) fn into_pairs(
-        self,
-    ) -> impl ExactSizeIterator<Item = (AdmittedUdResponse, CollectedUtterance)> {
-        self.responses.into_iter().zip(self.items)
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
     }
 }
 
@@ -175,14 +211,14 @@ const fn check_response_count(expected: usize, actual: usize) -> Result<(), Resp
 /// the utterance it annotates, borrowed from the document. Binding is the one
 /// check that a collected line still names an utterance, and the only route to
 /// that utterance, so injection never looks a line up again.
-pub(super) struct BoundMorphosyntaxResponses<'chat> {
-    pairs: Vec<BoundUtterance<'chat>>,
+pub(super) struct BoundMorphosyntaxResponses<'chat, E> {
+    pairs: Vec<BoundUtterance<'chat, E>>,
 }
 
 /// One response, its collected item, and the utterance both describe.
-pub(super) struct BoundUtterance<'chat> {
+pub(super) struct BoundUtterance<'chat, E> {
     pub(super) utterance: &'chat mut talkbank_model::model::Utterance,
-    pub(super) response: AdmittedUdResponse,
+    pub(super) response: PrimaryResponse<E>,
     pub(super) collected: CollectedUtterance,
 }
 
@@ -193,20 +229,41 @@ pub(super) struct InvalidInjectionPosition {
     pub(super) index: usize,
 }
 
-impl MatchedMorphosyntaxResponses {
+/// The as-yet unborrowed source suffix. A successful claim takes its
+/// utterance and consumes all earlier positions from the cursor.
+struct UnclaimedUtterances<'chat> {
+    next_line: usize,
+    remaining: std::slice::IterMut<'chat, talkbank_model::Line>,
+}
+
+impl<'chat> UnclaimedUtterances<'chat> {
+    fn take(&mut self, index: usize) -> Option<&'chat mut talkbank_model::model::Utterance> {
+        let line = self.remaining.nth(index.checked_sub(self.next_line)?)?;
+        self.next_line = index + 1;
+        match line {
+            talkbank_model::Line::Utterance(utterance) => Some(&mut **utterance),
+            _ => None,
+        }
+    }
+}
+
+impl<E> MatchedMorphosyntaxResponses<E> {
     pub(super) fn bind(
         self,
         chat: &mut talkbank_model::ChatFile,
-    ) -> Result<BoundMorphosyntaxResponses<'_>, InvalidInjectionPosition> {
-        // One pass hands out a disjoint borrow of every utterance line; a
-        // line is taken by the first response that names it, so a second
-        // response for the same line finds it gone.
-        let mut utterances: std::collections::HashMap<
-            usize,
-            &mut talkbank_model::model::Utterance,
-        > = chat
-            .lines_mut()
-            .as_mut_slice()
+    ) -> Result<BoundMorphosyntaxResponses<'_, E>, InvalidInjectionPosition> {
+        let lines = chat.lines_mut().as_mut_slice();
+        if self.pairs.is_sorted_by_key(|(item, _)| item.line().raw()) {
+            let mut cursor = UnclaimedUtterances {
+                next_line: 0,
+                remaining: lines.iter_mut(),
+            };
+            return self.bind_with(|index| cursor.take(index));
+        }
+
+        // A caller can submit responses in a different order. Keep its
+        // response order, and remove each destination as it is borrowed.
+        let mut utterances: std::collections::HashMap<_, _> = lines
             .iter_mut()
             .enumerate()
             .filter_map(|(index, line)| match line {
@@ -214,26 +271,32 @@ impl MatchedMorphosyntaxResponses {
                 _ => None,
             })
             .collect();
+        self.bind_with(|index| utterances.remove(&index))
+    }
+
+    fn bind_with<'chat>(
+        self,
+        mut take: impl FnMut(usize) -> Option<&'chat mut talkbank_model::model::Utterance>,
+    ) -> Result<BoundMorphosyntaxResponses<'chat, E>, InvalidInjectionPosition> {
         let pairs = self
-            .into_pairs()
-            .map(|(response, collected)| {
+            .pairs
+            .into_iter()
+            .map(|(collected, response)| {
                 let index = collected.line().raw();
-                utterances
-                    .remove(&index)
-                    .map(|utterance| BoundUtterance {
-                        utterance,
-                        response,
-                        collected,
-                    })
-                    .ok_or(InvalidInjectionPosition { index })
+                let utterance = take(index).ok_or(InvalidInjectionPosition { index })?;
+                Ok(BoundUtterance {
+                    utterance,
+                    response,
+                    collected,
+                })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<_, _>>()?;
         Ok(BoundMorphosyntaxResponses { pairs })
     }
 }
 
-impl<'chat> BoundMorphosyntaxResponses<'chat> {
-    pub(super) fn into_pairs(self) -> impl Iterator<Item = BoundUtterance<'chat>> {
+impl<'chat, E> BoundMorphosyntaxResponses<'chat, E> {
+    pub(super) fn into_pairs(self) -> impl Iterator<Item = BoundUtterance<'chat, E>> {
         self.pairs.into_iter()
     }
 }

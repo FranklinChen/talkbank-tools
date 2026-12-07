@@ -260,7 +260,7 @@ impl UtrAsrCacheNamespace {
                     .map_err(UtrAsrProducerError::Undecodable)?;
                 let decision =
                     serde_json::to_string(&decision).map_err(UtrAsrProducerError::Encoding)?;
-                format!("utr-asr-open-begin-v5:decode={decision}")
+                format!("utr-asr-word-onsets-v6:decode={decision}")
             }
             UtrEngine::RevAi | UtrEngine::HkTencent => "utr-asr-v1".to_owned(),
         };
@@ -624,17 +624,20 @@ mod typed_cache_tests {
             let current = namespace_for_language(&UtrEngine::Whisper, &language);
             assert!(
                 current.namespace().starts_with(&format!(
-                    "utr-asr-open-begin-v5:decode={decision}:whisper_utr:"
+                    "utr-asr-word-onsets-v6:decode={decision}:whisper_utr:"
                 )),
                 "{}",
                 current.namespace()
             );
             let data = serde_json::json!({"segments": []});
-            for old_producer in ["utr-asr-cantonese-token-v6", "utr-asr-open-begin-v5"] {
+            for old_producer in [
+                "utr-asr-cantonese-token-v6".to_owned(),
+                format!("utr-asr-open-begin-v5:decode={decision}"),
+            ] {
                 let old = UtrAsrCacheNamespace(super::BuildOwnedNamespace::derived(
                     current.namespace().replace(
-                        &format!("utr-asr-open-begin-v5:decode={decision}"),
-                        old_producer,
+                        &format!("utr-asr-word-onsets-v6:decode={decision}"),
+                        &old_producer,
                     ),
                 ));
                 cache
@@ -670,7 +673,7 @@ mod typed_cache_tests {
             let bytes = namespace_for(&engine).namespace().to_owned();
             let revision = match engine {
                 UtrEngine::Whisper => {
-                    r#"utr-asr-open-begin-v5:decode={"kind":"force","token":"en"}"#
+                    r#"utr-asr-word-onsets-v6:decode={"kind":"force","token":"en"}"#
                 }
                 UtrEngine::RevAi | UtrEngine::HkTencent => "utr-asr-v1",
             };
@@ -715,7 +718,7 @@ mod typed_cache_tests {
         ] {
             let old = UtrAsrCacheNamespace(super::BuildOwnedNamespace::derived(
                 whisper.namespace().replace(
-                    r#"utr-asr-open-begin-v5:decode={"kind":"force","token":"en"}:"#,
+                    r#"utr-asr-word-onsets-v6:decode={"kind":"force","token":"en"}:"#,
                     old_revision,
                 ),
             ));

@@ -186,9 +186,17 @@ pub fn project_speakers_onto_chunks(
     chunks: Vec<PreparedMonologueChunk>,
     segments: &[SpeakerSegment],
 ) -> SpeakerProjection {
+    project_prepared_speakers(super::evidence::PreparedSpeakerInput::new(chunks), segments)
+}
+
+pub(crate) fn project_prepared_speakers(
+    input: super::evidence::PreparedSpeakerInput,
+    segments: &[SpeakerSegment],
+) -> SpeakerProjection {
+    let (chunks, digest) = input.into_parts();
     let Some(diarization) = NonEmptyDiarization::admit(segments) else {
         let mut evidence =
-            SpeakerProjectionEvidence::source_bound(&chunks, segments, ProjectionSpace::Asr);
+            SpeakerProjectionEvidence::source_bound(digest, segments, ProjectionSpace::Asr);
         for (chunk_index, chunk) in chunks.iter().enumerate() {
             for word_index in 0..chunk.words.len() {
                 evidence.record(WordAssignmentEvidence::retained_asr(
@@ -200,7 +208,7 @@ pub fn project_speakers_onto_chunks(
         return SpeakerProjection { chunks, evidence };
     };
     let mut evidence =
-        SpeakerProjectionEvidence::source_bound(&chunks, segments, ProjectionSpace::Diarization);
+        SpeakerProjectionEvidence::source_bound(digest, segments, ProjectionSpace::Diarization);
     let mut projected_chunks = Vec::new();
     for (chunk_index, chunk) in chunks.into_iter().enumerate() {
         let mut observations = chunk

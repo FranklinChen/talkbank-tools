@@ -8,6 +8,7 @@ use crate::cache::UtteranceCache;
 use crate::cli::args::{
     TranscribeReplayAction, TranscribeReplayArgs, TranscribeReplayManifestArgs,
     TranscribeReplayRunArgs, TranscribeReplayUtsegPasses, TranscribeReplayUtsegPolicy,
+    WhisperReprojectionArgs,
 };
 use crate::cli::dispatch::build_direct_pool_config;
 use crate::cli::error::CliError;
@@ -29,7 +30,81 @@ pub async fn run(args: &TranscribeReplayArgs) -> Result<(), CliError> {
     match &args.action {
         TranscribeReplayAction::Manifest(args) => author_manifest(args),
         TranscribeReplayAction::Run(args) => run_manifests(args).await,
+        TranscribeReplayAction::ReprojectWhisper(args) => reproject_whisper(args).await,
     }
+}
+
+async fn reproject_whisper(args: &WhisperReprojectionArgs) -> Result<(), CliError> {
+    use crate::cache::SqliteBackend;
+    use crate::pipeline::transcribe::run_whisper_reprojection;
+    use crate::transcribe::SpeakerCount;
+    use crate::transcribe::whisper_reprojection::{
+        ReplayFiles, ReplaySpeakerMode, WhisperReplayCandidate,
+    };
+    if args.output.exists() {
+        return Err(CliError::InvalidArgument(
+            "reprojection requires a new output directory".into(),
+        ));
+    }
+    let count = match args.num_speakers {
+        Some(count) => SpeakerCount::admit(false, crate::api::NumSpeakers(count))?,
+        None => SpeakerCount::Auto,
+    };
+    let mode = ReplaySpeakerMode::admit(args.speaker_evidence, args.clip_terminal_speaker_turn)
+        .map_err(CliError::from)?;
+    let candidate = WhisperReplayCandidate::admit(ReplayFiles {
+        media: args.media.clone(),
+        retained_wav: args.retained_wav.as_deref(),
+        chat: &args.source_chat,
+        receipt: &args.source_receipt,
+        response: &args.asr_response,
+        correction_authority: args.correction_authority.as_deref(),
+    })
+    .await
+    .map_err(CliError::from)?;
+    let cache = UtteranceCache::from_backend(Box::new(
+        SqliteBackend::open_read_only(args.speaker_cache.clone())
+            .await
+            .map_err(|error| CliError::InvalidArgument(format!("speaker cache: {error}")))?,
+    ));
+    let replay = candidate
+        .with_retained_speakers(&cache, &args.speaker_witness, count, mode)
+        .await
+        .map_err(CliError::from)?;
+    let layout = RuntimeLayout::from_env();
+    let config = load_config_from_layout(&layout, None)?;
+    let host = crate::host_facts::HostSnapshot::read(&config)?;
+    let pool = crate::worker::pool::WorkerPool::new(build_direct_pool_config(
+        &config,
+        &host,
+        layout.state_dir(),
+    ));
+    let output_parent = args
+        .output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(output_parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".ba3-whisper-reprojection-")
+        .tempdir_in(output_parent)?;
+    let result =
+        run_whisper_reprojection(replay, PipelineServices::new(&pool, &cache), staging.path())
+            .await
+            .map_err(CliError::from)?;
+    let (chat, shortfalls, receipt) = result.into_writer_parts();
+    for shortfall in shortfalls {
+        eprintln!("warning: {shortfall}");
+    }
+    let path = staging.path().join("reprojected.cha");
+    let written =
+        crate::recipe_runner::runtime::write_fingerprinted_chat(&path, &path, &chat).await?;
+    receipt
+        .verify_written(written)?
+        .publish("reprojected.cha")?;
+    // Keep staging owned until the entire pair has been published by one rename.
+    std::fs::rename(staging.path(), &args.output)?;
+    Ok(())
 }
 
 fn author_manifest(args: &TranscribeReplayManifestArgs) -> Result<(), CliError> {
@@ -394,6 +469,7 @@ mod tests {
                 }],
                 lang: crate::api::LanguageCode3::eng(),
                 model: None,
+                whisper_onsets: Vec::new(),
                 source_monologues: None,
             })
             .expect("ASR JSON"),

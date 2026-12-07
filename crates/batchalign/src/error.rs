@@ -23,7 +23,7 @@ pub use crate::revai::RetainedRevLanguageRejection;
 /// `String` every case classified as an internal error, so a folder of empty
 /// audio files told its owner to restart the job, and each restart failed the
 /// same way.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[error(transparent)]
 pub struct RecordingDurationError(pub std::sync::Arc<ProbeError>);
 
@@ -581,9 +581,9 @@ impl std::fmt::Display for SuggestedMediaName {
 /// Alignment completion is distinct from CHAT validity and provider success.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlignmentCompletionFailure {
-    /// Final lexical structure no longer corresponds to its admitted source.
+    /// Final utterance identity or lexical structure differs from its source.
     SourceChanged {
-        /// First utterance whose required word structure differs.
+        /// First utterance that does not correspond to the submitted utterance.
         utterance: talkbank_model::UtteranceIdx,
     },
     /// An utterance the transcript marks as not in the recording came out
@@ -601,7 +601,7 @@ impl std::fmt::Display for AlignmentCompletionFailure {
         match self {
             Self::SourceChanged { utterance } => write!(
                 formatter,
-                "alignment output no longer corresponds to admitted lexical structure at utterance {}; no output was written",
+                "alignment output no longer matches the submitted speaker, recording designation or words at utterance {}. No output was written.",
                 utterance.raw() + 1
             ),
             Self::OffRecordUtteranceTimed { utterance } => write!(
@@ -644,6 +644,9 @@ pub enum AlignmentSourceBindingFailure {
     /// Chatter's admission refuses it (E362), so this is a tool fault.
     #[error(transparent)]
     NonPositiveBullet(#[from] crate::chat_ops::fa::NonPositiveGivenBullet),
+    /// A retained UTR request plan belongs to different admitted inputs.
+    #[error("utterance recovery plan does not match the source, recording, engine or language")]
+    UtrPlanFromDifferentInput,
     /// UTR correspondence evidence belongs to another admitted source.
     #[error("utterance-timing evidence belongs to a different source document")]
     UtrEvidenceFromDifferentSource,
@@ -671,6 +674,12 @@ pub enum AlignmentSourceBindingFailure {
     /// The working utterance's source location differs.
     #[error("working alignment utterance {utterance} has a different source location")]
     LocationChanged {
+        /// First differing utterance.
+        utterance: talkbank_model::UtteranceIdx,
+    },
+    /// The working utterance changed whether its speech belongs to the recording.
+    #[error("working alignment utterance {utterance} has a different recording designation")]
+    RecordingDesignationChanged {
         /// First differing utterance.
         utterance: talkbank_model::UtteranceIdx,
     },
@@ -1138,6 +1147,16 @@ pub enum ServerError {
     /// **HTTP 400.** Callers should fix the request payload and resubmit.
     #[error("validation error: {0}")]
     Validation(String),
+
+    /// Incremental morphology cannot run the additional particle-division pass.
+    #[error(
+        "morphotag --before cannot divide particles with --retokenize for {language}. \
+         Omit --before to divide this file, or omit --retokenize to reuse previous analysis"
+    )]
+    IncrementalParticleDivision {
+        /// The language whose utterances require a dividing model.
+        language: talkbank_model::model::LanguageCode,
+    },
 
     /// Offline verification retains typed input refusal versus producer failure.
     #[error(transparent)]
@@ -1727,9 +1746,10 @@ impl ServerError {
             Self::FileNotFound(_) => StatusCode::NOT_FOUND,
             Self::FileNotReady(_) => StatusCode::CONFLICT,
             Self::UnknownCommand(_) => StatusCode::BAD_REQUEST,
-            Self::Validation(_) | Self::PathRefused(_) | Self::InputsOverlap(_) => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::Validation(_)
+            | Self::IncrementalParticleDivision { .. }
+            | Self::PathRefused(_)
+            | Self::InputsOverlap(_) => StatusCode::BAD_REQUEST,
             Self::ForeignSameUserKey(crate::same_user_key::KeyRefusal::Malformed) => {
                 StatusCode::BAD_REQUEST
             }

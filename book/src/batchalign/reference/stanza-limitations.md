@@ -1,7 +1,7 @@
 # Stanza Limitations: Observed Defects with Version Pinning
 
 **Status:** Reference (living document, update when Stanza behavior changes)
-**Last updated:** 2026-11-15 10:36 EST
+**Last updated:** 2026-12-05 19:21 EST
 **Current Stanza pin:** `stanza[transformers]>=1.15.1,<1.16` (see `pyproject.toml`)
 **Current English MWT package:** `gum`
 
@@ -340,7 +340,7 @@ untouched, while an `-ing` subject does not hide a separate eligible predicate
 in `building's overflowing`.
 
 Implementation: `crates/batchalign-transform/src/morphosyntax/invariants/finite_verb_main_clause.rs::rescue_english_copula_progressive`.
-Dispatcher: `crates/batchalign-transform/src/morphosyntax/invariants.rs::apply_grammatical_invariants`.
+Dispatcher: `EnglishGrammar::rewrite` in `crates/batchalign-transform/src/morphosyntax/invariants.rs`.
 Hook point: the owned utterance injection in
 `crates/batchalign-transform/src/morphosyntax/injection.rs`, before walking
 the transformed UD sentence for mapping and alignment.
@@ -1050,9 +1050,8 @@ lexicon: a committed git conflict block in `adj.cut`, a stray marker in
 * `lexicon::tests::embedded_english_verdicts_load` pins that the shipped
   data loads, carries `whoops` and `banana`, and does NOT carry `whoop`,
   `doggy`, `sticky` or `building`.
-* `invariants::lexicon_category::tests::whoops_with_a_period_is_a_communicator_in_mor`,
-  `banana_read_as_an_interjection_is_a_noun_in_mor` and
-  `doggy_is_derivable_and_therefore_left_to_stanza` run the exact Stanza
+* `invariants::lexicon_category::tests::lexical_verdicts_project_to_written_morphology`
+  runs the exact Stanza
   1.14.0 analyses through the production invariant dispatcher and mapping;
   the third pins the mechanism's limit rather than hiding it.
 * The remaining tests in both modules pin the parser grammar (comments,
@@ -1139,8 +1138,8 @@ expansions, every `%gra` consistent with its `%mor`, all files valid CHAT.
 
 ### Tests
 
-* `invariants::english_contractions::tests::hafta_expands_to_have_plus_to_in_mor`
-  and `hafta_gra_has_the_host_as_root` run Stanza 1.14.0's exact whole-token
+* `invariants::english_contractions::tests::hafta_writes_expanded_morphology_and_host_rooted_grammar`
+  runs Stanza 1.14.0's exact whole-token
   analysis through the production dispatcher and mapping and pin the `%mor`
   and the `%gra`.
 * `expansion_raises_the_host_over_the_verb_it_governs`,
@@ -1220,21 +1219,37 @@ alone is `co|okay` 731 of 768, `right` 90 of 91, `no` 903 of 923.
   utterance edges are breaks. A word-like item the payload did not keep
   (`xxx`, an omitted `0word`) is speech, not silence: it clears a pending
   break and keeps the word before it off the utterance edge, so `my xxx
-  xxx .` is not a one-word utterance. A genuine mismatch leaves every later
-  word unbroken, which is the direction in which no rewrite fires.
-  Computed once per utterance in `injection.rs` beside the payload's words
-  and handed to `apply_grammatical_invariants`.
+  xxx .` contains speech after `my`. The projection publishes isolation
+  only when every payload slot is observed in order. If the walk diverges
+  or ends early, the refusal discards the partial observation. A repeated
+  word later in the utterance cannot resume it. Grammatical rewrites
+  do not use refused isolation, and incremental reuse requires complete,
+  equivalent observations. The primary analysis can still proceed under
+  the usual mapping and writeback gates.
 * `crates/batchalign-transform/data/eng_lexicon_verdicts.json` and
   `lexicon.rs`: a third verdict, `CommunicatorAmongOthers`, for the 90 forms
   `co.cut` shares with other categories (`okay`, `right`, `no`, `well`,
   `honey`, `boom`, ...). Defect 9's rule ignores it; only this rule uses it.
-* `crates/batchalign-transform/src/morphosyntax/invariants/discourse_marker.rs`:
-  after the contraction expansion and before the lexicon constraint, every
-  top-level, non-terminator token is paired with its payload word by
-  position (the same count the mapper makes: a range parent or a single
-  token is one `%mor` item), and an isolated word with a communicator
-  verdict whose Stanza category cannot stand alone (exhaustive match on
-  `UniversalPos`) becomes `intj|word`. The parse is kept.
+* `crates/batchalign-transform/src/morphosyntax/invariants/whole_words.rs`:
+  after contraction expansion, one projection indexes component ranges and
+  walks the UD rows in payload order. A range parent occupies one slot.
+  Components, empty nodes and the terminator occupy none. The discourse
+  rule uses the isolation observation at the whole word's payload slot.
+  An isolated word with a communicator verdict whose Stanza category
+  cannot stand alone (exhaustive match on `UniversalPos`) becomes
+  `intj|word`. The same whole-word view then goes through the lexicon
+  constraint. Its write methods can change the reading while preserving
+  the row's identity and dependency edges.
+
+```mermaid
+flowchart LR
+    A[Expanded UD sentence] --> B[Index component ranges]
+    B --> C[Project whole words in payload order]
+    C --> D[Apply isolation evidence]
+    D --> E[Apply lexicon verdict]
+    E --> F[Release word edits]
+    F --> G[Apply clause-level rescue]
+```
 
 Measured on the 100 Bates files (2026-09-10): 181 rewrites in 76 files, all
 tags, responses, vocatives or onomatopoeia (`okay` 48, `right` 77, `no` 14,
@@ -1247,12 +1262,14 @@ tags, responses, vocatives or onomatopoeia (`okay` 48, `right` 77, `no` 14,
 * `evidence::tests` parse CHAT and pin the isolation for a pause before the
   final word, a predicate `okay`, an initial word before a pause, a one-word
   utterance, a filler the payload drops, `xxx` slots, and a comma.
-* `invariants::discourse_marker::tests::an_isolated_okay_tag_is_an_interjection_in_mor`
-  runs Stanza's exact analysis through the production dispatcher and mapping
-  with the embedded lexicon; `without_the_pause_the_adjective_reading_stands`,
-  `an_isolated_imperative_keeps_its_verb_reading`,
-  `a_kept_separator_counts_as_a_payload_word` and the untouched cases pin
-  the rule's edges.
+* `invariants::discourse_marker::tests::isolation_selects_the_written_reading_of_okay`
+  runs the same Stanza analysis with and without isolation through the
+  production dispatcher and mapper. The imperative and untouched cases
+  pin the rule's other edges.
+* The multiword-token contract runs `gonna go , there too (.) okay` through
+  both rules and the mapper. The subword `na` keeps its particle reading.
+  `okay` uses the sixth payload slot, counting the range parent and kept
+  comma once each.
 
 ### Re-evaluation criteria
 

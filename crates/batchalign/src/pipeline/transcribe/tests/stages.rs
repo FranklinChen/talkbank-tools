@@ -1,7 +1,13 @@
 use super::*;
 
+/// Guards: An explicit speaker engine takes precedence over recognizer labels
+/// when there is speech to project. Empty recognition skips the request.
+/// Kind: policy
+/// Not a type: Whether the engine returned any tokens is an observed result.
+/// State: An authored labeled ASR response and an empty one, without a worker.
+/// Concurrency: The test owns both responses and makes no shared calls.
 #[test]
-fn dedicated_speaker_diarization_runs_when_backend_is_available_even_if_asr_has_labels() {
+fn dedicated_speaker_diarization_uses_recognized_speech_when_present() {
     let response = AsrResponse {
         seam_ambiguities: Vec::new(),
         tokens: vec![AsrToken {
@@ -13,6 +19,7 @@ fn dedicated_speaker_diarization_runs_when_backend_is_available_even_if_asr_has_
         }],
         lang: LanguageCode3::eng(),
         model: None,
+        whisper_onsets: Vec::new(),
         source_monologues: None,
     };
 
@@ -24,28 +31,26 @@ fn dedicated_speaker_diarization_runs_when_backend_is_available_even_if_asr_has_
         Some(SpeakerBackendV2::Pyannote),
         "explicit diarization should still run even when ASR already carries first-pass speaker labels"
     );
-}
-
-#[test]
-fn dedicated_speaker_diarization_skips_when_response_is_empty() {
-    let response = AsrResponse {
-        seam_ambiguities: Vec::new(),
-        tokens: vec![],
-        lang: LanguageCode3::eng(),
-        model: None,
-        source_monologues: None,
+    let empty = AsrResponse {
+        tokens: Vec::new(),
+        ..response
     };
-
     assert_eq!(
         dedicated_diarization_to_run(
             crate::transcribe::SpeakerPlan::for_test(2, Some(SpeakerBackendV2::Pyannote)),
-            &response
+            &empty
         ),
         None,
         "empty ASR responses should not trigger dedicated speaker diarization"
     );
 }
 
+/// Guards: The speaker stage can complete without sending a worker request
+/// when an admitted transcription has no dedicated speaker backend.
+/// Kind: journey
+/// Not a type: Skipping the worker is an observable effect of this route.
+/// State: A private context with an empty worker pool and a local cache handle.
+/// Concurrency: The temporary directory and worker pool belong to the test.
 #[tokio::test]
 async fn speaker_diarization_stage_skips_when_backend_is_unavailable() {
     let tempdir = tempfile::tempdir().expect("tempdir");
@@ -76,6 +81,7 @@ async fn speaker_diarization_stage_skips_when_backend_is_unavailable() {
             }],
             lang: LanguageCode3::eng(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         })
         .expect("resolved ASR response");
@@ -94,6 +100,13 @@ async fn speaker_diarization_stage_skips_when_backend_is_unavailable() {
 /// only the optional CHAT-level stage. English is deliberately used here:
 /// with segmentation enabled these two words require a worker request, and
 /// this pool has no worker to satisfy one.
+/// Guards: Disabling segmentation keeps the authored English utterance and
+/// bypasses the pre-CHAT worker boundary on the real preparation path.
+/// Kind: journey
+/// Not a type: The resulting utterance depends on lexical preparation and
+/// successful execution without a worker present.
+/// State: Two timed words, a private cache handle and a deliberately empty pool.
+/// Concurrency: All stage resources belong to the test and are awaited locally.
 #[tokio::test]
 async fn no_utseg_bypasses_the_pre_chat_worker_for_a_supported_language() {
     let tempdir = tempfile::tempdir().expect("tempdir");
@@ -134,6 +147,7 @@ async fn no_utseg_bypasses_the_pre_chat_worker_for_a_supported_language() {
             ],
             lang: LanguageCode3::eng(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         })
         .expect("resolved ASR response");
@@ -147,6 +161,13 @@ async fn no_utseg_bypasses_the_pre_chat_worker_for_a_supported_language() {
 
 /// Requested evidence is an output obligation, not a best-effort log. A
 /// deterministic blocked directory refuses the transition before CHAT build.
+/// Guards: An unwritable requested speaker-evidence destination aborts
+/// preprocessing with a persistence error identifying the obligation.
+/// Kind: boundary
+/// Not a type: The filesystem can refuse a destination after preparation.
+/// State: A private regular file occupies the debug directory path. The speaker
+/// span is authored and the pool performs no inference.
+/// Concurrency: Destinations and pipeline resources are private to the test.
 #[tokio::test]
 async fn transcribe_speaker_projection_refuses_unwritable_requested_evidence() {
     let tempdir = tempfile::tempdir().expect("tempdir");
@@ -177,6 +198,7 @@ async fn transcribe_speaker_projection_refuses_unwritable_requested_evidence() {
         }],
         lang: LanguageCode3::eng(),
         model: None,
+        whisper_onsets: Vec::new(),
         source_monologues: None,
     })
     .expect("recognized response");
@@ -190,14 +212,17 @@ async fn transcribe_speaker_projection_refuses_unwritable_requested_evidence() {
         if message.contains("speaker projection evidence")));
 }
 
-/// Both preparation entry points give one answer.
-///
-/// The untraced path IS the transform's function now, so this holds the
-/// traced path to it. Number expansion is where the two could drift: the
-/// traced path skips `expand_number` for tokens carrying no ASCII digit, so
-/// a token that expanded without one would diverge silently.
+/// Guards: The diagnostic trace preserves the original title and both
+/// compound parts, then records the timed compound before title cleanup.
+/// The lexical result keeps the title together and applies the requested
+/// number spelling policy.
+/// Kind: contract
+/// Not a type: The snapshots record different observed spellings and
+/// offsets. Their contents have to agree with the ordered lexical results.
+/// State: Two authored monologues drive the production ASR transform.
+/// Concurrency: All inputs and snapshots are test-owned.
 #[test]
-fn snapshot_and_plain_preparation_agree() {
+fn lexical_snapshot_records_compounds_before_title_cleanup() {
     use crate::api::AudioPositionSeconds;
     use batchalign_transform::asr_postprocess::{
         AsrElement, AsrElementKind, AsrMonologue, AsrOutput, AsrRawText, SpeakerIndex,
@@ -210,18 +235,29 @@ fn snapshot_and_plain_preparation_agree() {
         kind: AsrElementKind::Text,
     };
     let output = AsrOutput {
-        monologues: vec![AsrMonologue {
-            speaker: SpeakerIndex(0),
-            elements: vec![
-                element("I", 0.0, 0.2),
-                element("counted", 0.2, 0.6),
-                element("100", 0.6, 1.0),
-                element("sheep", 1.0, 1.4),
-                element("in", 1.4, 1.6),
-                element("2001", 1.6, 2.2),
-                element(".", 2.2, 2.3),
-            ],
-        }],
+        monologues: vec![
+            AsrMonologue {
+                speaker: SpeakerIndex(0),
+                elements: vec![
+                    element("I", 0.0, 0.2),
+                    element("counted", 0.2, 0.6),
+                    element("100", 0.6, 1.0),
+                    element("sheep", 1.0, 1.4),
+                    element("in", 1.4, 1.6),
+                    element("2001", 1.6, 2.2),
+                    element(".", 2.2, 2.3),
+                ],
+            },
+            AsrMonologue {
+                speaker: SpeakerIndex(1),
+                elements: vec![
+                    element("Dr.", 3.0, 3.2),
+                    element("air", 3.2, 3.4),
+                    element("plane", 3.4, 3.8),
+                    element(".", 3.8, 3.9),
+                ],
+            },
+        ],
     };
 
     let plain = prepare_asr_chunks(&output, "eng")
@@ -242,6 +278,24 @@ fn snapshot_and_plain_preparation_agree() {
         "the fixture must actually expand a number, or it proves nothing: {plain:?}"
     );
     assert_eq!(plain, traced, "one preparation step, two entry points");
+    let values = |elements: &[AsrElement]| {
+        elements
+            .iter()
+            .map(|element| element.value.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        values(&snapshot.raw_elements[7..]),
+        ["Dr.", "air", "plane", "."]
+    );
+    assert_eq!(
+        values(&snapshot.after_compound_merge[7..]),
+        ["Dr.", "airplane", "."]
+    );
+    assert_eq!(snapshot.after_timing_extract[7].text, "Dr");
+    assert_eq!(snapshot.after_timing_extract[8].text, "airplane");
+    assert_eq!(snapshot.after_timing_extract[8].start_ms, Some(3200));
+    assert_eq!(snapshot.after_timing_extract[8].end_ms, Some(3800));
 
     // The same holds for code-switched text, where both entry points must
     // keep the numerals rather than write them out.
@@ -304,6 +358,7 @@ async fn build_chat_stage_resolves_auto_to_detected_language() {
             }],
             lang: LanguageCode3::spa(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         })
         .expect("resolved ASR response");
@@ -346,6 +401,13 @@ async fn build_chat_stage_resolves_auto_to_detected_language() {
 /// The property that test guarded, that `auto` is never stamped into
 /// `@Languages`, is held on the path that still writes a file by
 /// `build_chat_stage_resolves_auto_to_detected_language`.
+/// Guards: Empty recognition is refused at ASR before CHAT build can
+/// publish a headers-only result.
+/// Kind: journey
+/// Not a type: A real recognizer can return no words while detecting language.
+/// State: An authored empty response carries observed French into an auto
+/// transcribe context with an isolated cache and no worker.
+/// Concurrency: The test owns the context, temp directory and worker pool.
 #[tokio::test]
 async fn an_asr_response_with_no_tokens_is_refused_naming_the_asr_stage() {
     let tempdir = tempfile::tempdir().expect("tempdir");
@@ -372,6 +434,7 @@ async fn an_asr_response_with_no_tokens_is_refused_naming_the_asr_stage() {
             tokens: vec![],
             lang: LanguageCode3::fra(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         })
         .expect("resolved ASR response");
@@ -395,14 +458,34 @@ async fn an_asr_response_with_no_tokens_is_refused_naming_the_asr_stage() {
 /// utterance that keeps the copy, is written there as a `%com`, and is the one
 /// shortfall assembly records, located in the written document, so the file
 /// finishes diagnosed (exit 7) rather than clean, and rather than refused.
-/// Guards: Ambiguous repeated words at a native recognition seam place one warning on the utterance retaining the copies.
-/// Kind: transcript
-/// Not a type: Receipt types bind a seam to recognized words, but lowering and assembly still decide which written utterance carries the finding.
-/// State: The offline window reply drives real postprocessing and CHAT assembly with an isolated pipeline cache.
-/// Concurrency: No worker starts; the fixture uses a distinct cache path.
+/// Guards: A seam warning and its distinct compatible occurrences survive in
+///   the published CHAT and the receipt bound to those exact bytes, with and
+///   without a generated %wor tier. Two seams share one of three retraced
+///   words on a single comment tier and preserve all three timed intervals.
+/// Kind: journey
+/// Not a type: Whether two acoustically compatible observations end up at
+///   separate written slots depends on retrace detection and the real writer.
+///   Lexical cleanup can remove a candidate or split it into several words.
+///   The serialized words and their timing have to corroborate after readback.
+/// State: An authored window reply drives production postprocessing and the
+///   writer with an isolated cache and a fixture recording.
+/// Concurrency: No worker starts; the fixture owns all paths.
 #[tokio::test]
-async fn a_window_seam_kept_once_is_written_as_a_comment_and_reported_as_a_shortfall() {
+async fn shared_window_seams_keep_distinct_records_and_share_one_comment_tier() {
+    use crate::params::WorTierPolicy;
+
+    for policy in [WorTierPolicy::Omit, WorTierPolicy::Include] {
+        assert_written_window_seam(policy).await;
+    }
+}
+
+async fn assert_written_window_seam(policy: crate::params::WorTierPolicy) {
+    use crate::params::WorTierPolicy;
     use crate::worker::asr_result_v2::test_fixtures::{test_requested, window_response};
+    use talkbank_model::alignment::{
+        WorSlotTiming, WorTimingBinding, WorTimingCorrespondence, bind_wor_timing,
+        corroborate_wor_timing,
+    };
 
     let tempdir = tempfile::tempdir().expect("tempdir");
     let cache = UtteranceCache::sqlite(Some(tempdir.path().join("cache")))
@@ -411,28 +494,43 @@ async fn a_window_seam_kept_once_is_written_as_a_comment_and_reported_as_a_short
     let pool = WorkerPool::new(PoolConfig::for_tests());
     let services = PipelineServices::new(&pool, &cache);
     let audio_path = tempdir.path().join("sample.wav");
-    let opts = test_transcribe_options(None);
-    let ctx = TranscribePipelineContext::new_with_rev_inference(
-        &audio_path,
-        services,
-        &opts,
-        DebugDumper::disabled(),
-        UtsegEvidenceSink::Disabled,
-        &PRODUCTION_REV_INFERENCE,
-    );
-    // Window 0 heard "go" twice in the audio it shares with window 1 (owned
-    // up to 22.0 s); window 1 (from 19.0 s, owning from 22.0 s) heard "go"
-    // once there, at 20.0-22.0 s. Which of window 0's copies it repeats
-    // cannot be told, so window 1's copy is dropped and the seam recorded.
+    crate::media::probe::fixtures::write_pcm_wav_deciseconds(&audio_path, 0, 310);
+    let recording = crate::transcribe::donor::SuppliedRecording::capture(audio_path.clone())
+        .await
+        .expect("fixture recording digest");
+    let mut opts = test_transcribe_options(None);
+    opts.write_wor = policy.should_write();
+    opts.plan = crate::transcribe::types::AdmittedTranscribePlan::admit(
+        crate::transcribe::TranscribeAsrPlan::from_request(
+            AsrBackend::Worker(crate::transcribe::AsrWorkerMode::LocalWhisperV2),
+            &Default::default(),
+            &LanguageCode3::eng().into(),
+        )
+        .expect("stock Whisper plan"),
+        false,
+        UtsegFallbackPolicy::Refuse,
+    )
+    .expect("admitted Whisper plan");
+    // Window 0 heard three "go" tokens in the shared audio. Window 1's
+    // two observations fit A/B and B/C. Both are retained as review
+    // evidence at the same seam without introducing any fourth word.
     let response = crate::worker::asr_result_v2::parse_asr_response_v2(
         &window_response(
             serde_json::json!([
                 {"text":"we", "start_s":19.0, "end_s":19.4},
-                {"text":"go", "start_s":20.0, "end_s":22.0},
-                {"text":"go", "start_s":20.5, "end_s":22.5},
-                {"text":"now.", "start_s":24.0, "end_s":24.5}]),
+                {"text":"go", "start_s":20.0, "end_s":21.4},
+                {"text":"go", "start_s":21.0, "end_s":22.0},
+                {"text":"go", "start_s":21.6, "end_s":22.7},
+                {"text":"now.", "start_s":24.0, "end_s":24.5},
+                {"text":",", "start_s":24.53, "end_s":24.59},
+                {"text":",", "start_s":24.57, "end_s":24.63},
+                {"text":"some day.", "start_s":24.66, "end_s":24.80},
+                {"text":"some day.", "start_s":24.75, "end_s":24.93}]),
             serde_json::json!([
-                {"text":"go", "start_s":1.0, "end_s":3.0},
+                {"text":"go", "start_s":1.8, "end_s":2.5},
+                {"text":"go", "start_s":2.5, "end_s":3.6},
+                {"text":",", "start_s":5.54, "end_s":5.62},
+                {"text":"some day.", "start_s":5.68, "end_s":5.85},
                 {"text":"then", "start_s":11.0, "end_s":11.4},
                 {"text":"home.", "start_s":11.5, "end_s":12.0}]),
         ),
@@ -441,65 +539,81 @@ async fn a_window_seam_kept_once_is_written_as_a_comment_and_reported_as_a_short
         crate::types::worker_v2::AsrBackendV2::LocalWhisper,
     )
     .expect("the recording is transcribed, with the seam recorded");
-    assert_eq!(response.seam_ambiguities.len(), 1);
-    let ctx = ctx.admit_response(response).expect("resolved ASR response");
+    let producer = opts
+        .plan
+        .asr()
+        .identity()
+        .with_loaded_models(response.model.clone().expect("observed fixture model"));
+    let recognized = Recognized::admit(
+        response,
+        TranscriptLanguage::One(LanguageCode3::eng()),
+        producer,
+        &opts.plan,
+    )
+    .expect("resolved ASR response");
+    let ctx = TranscribePipelineContext::new(
+        recording.path(),
+        services,
+        &opts,
+        DebugDumper::new(Some(tempdir.path())),
+        UtsegEvidenceSink::Disabled,
+        TranscribeUtsegExecution::production(false),
+        recognized,
+    );
 
     let ctx = stage_asr_postprocess(ctx).await.expect("postprocess");
-    let placed: Vec<usize> = ctx
-        .state
-        .utterances
-        .iter()
-        .map(|utterance| utterance.seam_ambiguities.len())
-        .collect();
-    assert_eq!(
-        placed.first(),
-        Some(&1),
-        "the record sits on the utterance that keeps the copy: {placed:?}"
-    );
-    assert!(
-        placed.iter().skip(1).all(|&records| records == 0),
-        "and on no other: {placed:?}"
-    );
-
     let ctx = stage_build_chat(ctx, SpeakerNaming::Numbered)
         .await
         .expect("build chat");
     let Built::Admitted(ChatReady {
+        asr,
         document,
         shortfalls,
-        ..
+        speaker_assignments,
     }) = ctx.state
     else {
         panic!("the transcript is legal CHAT; the seam is a shortfall, not a finding");
     };
     let chat = document.as_str();
-    // Retrace detection reads the two kept copies as a repetition, which is
-    // what they look like once the seam decision is made; the comment says
-    // why there are two. The pause before "now" cuts the turn there, so the
-    // utterance that keeps the copy ends with a synthesized period. The
-    // comment is the line after it, and the only comment in the file.
-    assert!(
-        chat.contains(
-            "*PAR0:\tWe go [/] go . \u{15}19000_22500\u{15}\n%com:\tbatchalign window seam at \
-             22000 ms: repeated \"go\" kept once, review here\n"
-        ),
+    let first = chat
+        .lines()
+        .position(|line| line.starts_with("*PAR0:"))
+        .expect("first utterance");
+    let comments: Vec<_> = chat
+        .lines()
+        .skip(first + 1)
+        .take_while(|line| !line.starts_with('*'))
+        .filter(|line| line.starts_with("%com:"))
+        .collect();
+    assert_eq!(comments.len(), 1, "{chat}");
+    assert_eq!(
+        comments[0]
+            .matches("batchalign window seam at 22000 ms")
+            .count(),
+        2,
         "{chat}"
     );
-    assert_eq!(chat.matches("%com:").count(), 1, "{chat}");
+    assert!(
+        chat.contains("batchalign window seam at 22000 ms: repeated \"go\" kept once, review here"),
+        "{chat}"
+    );
+    assert_eq!(
+        chat.matches("batchalign window seam at ").count(),
+        4,
+        "{chat}"
+    );
     let [
         Shortfall::WindowSeamAmbiguous {
-            seams: 1,
+            seams: 4,
             first_seams,
         },
     ] = shortfalls.as_slice()
     else {
         panic!("one seam shortfall, got {shortfalls:?}");
     };
-    let [record] = first_seams.as_slice() else {
-        panic!("one seam record, got {first_seams:?}");
-    };
+    let record = first_seams.first().expect("located seam record");
     assert!(
-        record.location.to_string().contains("We go [/] go ."),
+        record.location.to_string().contains("We go"),
         "the record locates the written utterance: {}",
         record.location
     );
@@ -508,8 +622,115 @@ async fn a_window_seam_kept_once_is_written_as_a_comment_and_reported_as_a_short
     assert_eq!(record.dropped_from_window, 1);
     // The shortfall is what makes the written file diagnosed rather than
     // clean: the route the CLI reports as exit code 7.
+    let document = ProducedOutput::Admitted(document);
     assert!(matches!(
-        OutputReport::of(&ProducedOutput::Admitted(document), &shortfalls),
+        OutputReport::of(&document, &shortfalls),
         OutputReport::Diagnosed(_)
     ));
+    let output = transcribe_output(
+        document,
+        shortfalls,
+        ctx.evidence,
+        asr.identity,
+        speaker_assignments,
+    )
+    .retain_donor(recording, tempdir.path())
+    .expect("authored donor");
+    let (written, receipt) =
+        super::whisper_reprojection::publish_fixture(output, tempdir.path()).await;
+    assert_eq!(
+        receipt["output"]["current_chat_blake3"],
+        blake3::hash(written.as_bytes()).to_hex().as_str(),
+    );
+    let projected = &receipt["whisper_window_seams"][0];
+    assert_eq!(projected["selected_anchor"]["response_token"], 1);
+    assert_eq!(
+        projected["selected_anchor"]["descendants"],
+        serde_json::json!([{"utterance": 0, "word": 1}]),
+    );
+    assert_eq!(projected["other_compatible"][0]["response_token"], 2);
+    assert_eq!(
+        projected["other_compatible"][0]["descendants"],
+        serde_json::json!([{"utterance": 0, "word": 2}]),
+    );
+    let adjacent = &receipt["whisper_window_seams"][1];
+    assert_eq!(
+        adjacent["selected_anchor"],
+        projected["other_compatible"][0]
+    );
+    assert_eq!(adjacent["other_compatible"][0]["response_token"], 3);
+    assert_eq!(
+        adjacent["other_compatible"][0]["descendants"],
+        serde_json::json!([{"utterance": 0, "word": 3}]),
+    );
+    let removed = &receipt["whisper_window_seams"][2];
+    assert_eq!(removed["selected_anchor"]["response_token"], 5);
+    assert_eq!(
+        removed["selected_anchor"]["mapping"],
+        "no_surviving_main_word"
+    );
+    assert_eq!(
+        removed["other_compatible"][0]["mapping"],
+        "no_surviving_main_word",
+    );
+    let split = &receipt["whisper_window_seams"][3];
+    assert_eq!(split["selected_anchor"]["response_token"], 7);
+    assert_eq!(
+        split["selected_anchor"]["descendants"],
+        serde_json::json!([{"utterance": 2, "word": 0}, {"utterance": 2, "word": 1}]),
+    );
+    assert_eq!(
+        split["other_compatible"][0]["descendants"],
+        serde_json::json!([{"utterance": 3, "word": 0}, {"utterance": 3, "word": 1}]),
+    );
+
+    let reparsed = batchalign_transform::parse::parse_strict(&crate::chat_parser(), &written)
+        .expect("written fixture stands on its own")
+        .into_editable();
+    let row = reparsed.utterances().next().expect("first CHAT utterance");
+    match (policy, bind_wor_timing(&row.main, row.wor_tier())) {
+        (WorTierPolicy::Omit, WorTimingBinding::Missing(_)) => {}
+        (WorTierPolicy::Include, WorTimingBinding::CountMatched(matched)) => {
+            let WorTimingCorrespondence::Corroborated(timing) = corroborate_wor_timing(matched)
+            else {
+                panic!("the written %wor tier must corroborate the main tier");
+            };
+            let intervals: Vec<_> = timing
+                .slots()
+                .iter()
+                .filter(|slot| slot.main_text() == "go")
+                .map(|slot| match slot.timing() {
+                    WorSlotTiming::Timed(interval) => {
+                        (interval.start().get(), interval.end().get())
+                    }
+                    WorSlotTiming::Unaligned => panic!("the retained go is timed"),
+                })
+                .collect();
+            assert_eq!(
+                intervals,
+                [(20_000, 21_200), (21_200, 21_800), (21_800, 22_700)]
+            );
+        }
+        (policy, binding) => panic!("unexpected timing binding for {policy:?}: {binding:?}"),
+    }
+
+    if let Some(directory) = std::env::var_os("BA3_DONOR_FIXTURE_DIR").map(std::path::PathBuf::from)
+    {
+        let directory = directory.join(match policy {
+            WorTierPolicy::Omit => "whisper-seam",
+            WorTierPolicy::Include => "whisper-seam-wor",
+        });
+        std::fs::create_dir_all(&directory).expect("export fixture directory");
+        std::fs::copy(&audio_path, directory.join("sample.wav")).expect("export fixture WAV");
+        std::fs::copy(
+            tempdir.path().join("sample.cha"),
+            directory.join("sample.cha"),
+        )
+        .expect("export fixture CHAT");
+        std::fs::copy(
+            tempdir.path().join("sample_transcribe_donor.json"),
+            directory.join("sample_transcribe_donor.json"),
+        )
+        .expect("export fixture receipt");
+    }
 }

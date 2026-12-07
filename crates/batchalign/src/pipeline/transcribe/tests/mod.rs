@@ -310,3 +310,5 @@ async fn a_known_language_the_catalog_cannot_serve_is_decided_once_and_recorded(
     // the segmentation stage that will decide; no morphosyntax stage.
     assert_eq!(progress.total, 4 + 1 + 1);
 }
+
+mod whisper_reprojection;

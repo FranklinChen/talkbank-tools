@@ -1,7 +1,7 @@
 # Terminator Architecture
 
 **Status:** Current
-**Last updated:** 2026-12-02 00:53 EST
+**Last updated:** 2026-12-05 19:06 EST
 
 This document is a comprehensive reference for how CHAT terminators are created,
 stored, defaulted, validated, and propagated through every batchalign3 pipeline.
@@ -206,10 +206,12 @@ them, so it already ends with the same terminator.
 
 ```mermaid
 flowchart LR
-    utt["Utterance main tier"] --> prep{"MorphologyInput::from_utterance"}
-    prep -->|"no %mor words"| none["NoWords: not applicable"]
-    prep -->|"words, no terminator"| decl["Unterminated: declined,<br/>no_main_tier_terminator"]
-    prep -->|"words and terminator"| ready["Ready: MainTierTerminator"]
+    utt["Utterance main tier"] --> runs{"Extract MOR runs"}
+    runs -->|"Empty"| none["NoWords"]
+    runs -->|"Nonempty"| proof["NonEmptyMorRuns"]
+    proof --> prep{"Main-tier terminator?"}
+    prep -->|"Absent"| decl["Unterminated: declined,<br/>no_main_tier_terminator"]
+    prep -->|"Present"| ready["Ready: MainTierTerminator"]
     ready --> item["MorphosyntaxBatchItem<br/>(terminator as model input)"]
     item --> model["Stanza"]
     ready --> coll["CollectedUtterance"]

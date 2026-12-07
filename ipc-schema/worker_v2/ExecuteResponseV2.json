@@ -2000,6 +2000,20 @@
           ]
         },
         {
+          "description": "Batched Universal Dependencies pieces result.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "ud_pieces_result"
+            }
+          },
+          "$ref": "#/$defs/UdPiecesResultV2",
+          "required": [
+            "kind"
+          ]
+        },
+        {
           "description": "Raw speaker diarization result.",
           "type": "object",
           "properties": {
@@ -2288,6 +2302,55 @@
         "kind",
         "word",
         "from_lemma"
+      ]
+    },
+    "UdPieceV2": {
+      "description": "One Universal Dependencies word as the dividing model reported it.",
+      "type": "object",
+      "properties": {
+        "text": {
+          "description": "The piece's surface text, a contiguous run of one transcriber word.",
+          "type": "string"
+        },
+        "upos": {
+          "description": "The piece's Universal POS tag as Stanza spells it (`ADP`, `NOUN`, ...).\nThe control plane admits it into its closed UPOS set and refuses any\nother spelling.",
+          "type": "string"
+        },
+        "xpos": {
+          "description": "The treebank-specific POS tag reported by Stanza, when available.\nMissing fine-grained evidence can leave a PART piece ambiguous.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "text",
+        "upos"
+      ]
+    },
+    "UdPiecesResultV2": {
+      "description": "Batched Universal Dependencies pieces response payload.",
+      "type": "object",
+      "properties": {
+        "items": {
+          "description": "One flat piece list per prepared item, in payload order. The pieces\nof one item, concatenated, re-spell that item's words in order; the\ncontrol plane regroups them under the words and refuses any item\nwhose pieces do not.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/UdPieceV2"
+            }
+          }
+        },
+        "tokenizer": {
+          "description": "The tokenizer and tagger that ran, with its version, for provenance.",
+          "$ref": "#/$defs/ReportedEngineName"
+        }
+      },
+      "required": [
+        "tokenizer",
+        "items"
       ]
     },
     "UdRelationRepairKindV2": {
@@ -2896,6 +2959,23 @@
         "start_sample": {
           "description": "First source sample observed by this decode.",
           "$ref": "#/$defs/FrameCountV2"
+        },
+        "word_onsets": {
+          "description": "Source piece entries aligned to the word sequence by the tokenizer.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WhisperWordOnsetV2"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
         }
       },
       "additionalProperties": false,
@@ -2925,6 +3005,31 @@
       "required": [
         "sample_rate_hz",
         "windows"
+      ]
+    },
+    "WhisperWordOnsetV2": {
+      "description": "Entry into the first piece of a word, on this decode window's clock.",
+      "type": "object",
+      "properties": {
+        "at_s": {
+          "$ref": "#/$defs/AudioPositionSeconds"
+        },
+        "first_token": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "last_token": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "first_token",
+        "last_token",
+        "at_s"
       ]
     },
     "WordSegmentationResultV2": {

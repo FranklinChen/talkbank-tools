@@ -26,7 +26,8 @@ mod schema;
 mod tests;
 mod utterances;
 
-use talkbank_model::model::{ChatFile, Header, Line};
+use crate::asr_postprocess::RecognitionReviews;
+use talkbank_model::model::{ChatFile, CommentContent, Header, Line};
 
 pub use bridge::{
     AsrDiagnosticError, AsrTranscript, LanguageInvalidWord, NamedAsrUtterances,
@@ -70,6 +71,10 @@ pub enum BuildChatError {
         /// Why the model refused it.
         reason: talkbank_model::model::InvalidBulletText,
     },
+
+    /// The model refused the opening comment for a source observation.
+    #[error("source observation could not be written as an opening comment: {0}")]
+    RecognitionComment(#[source] talkbank_model::model::CommentTextError),
 
     /// An utterance body could not be parsed as CHAT.
     #[error("failed to parse utterance for speaker {speaker}: {message}")]
@@ -196,12 +201,29 @@ pub struct SynthesizedEnd {
 /// here into the built file, so a description is built from once and never
 /// re-checked.
 pub fn build_chat(desc: TranscriptDescription) -> Result<BuiltChat, BuildChatError> {
+    build_chat_with_recognition_reviews(desc, &RecognitionReviews::empty())
+}
+
+/// Assemble the transcript and render its unresolved source observations in
+/// the opening headers in the same pass.
+pub fn build_chat_with_recognition_reviews(
+    desc: TranscriptDescription,
+    observations: &RecognitionReviews,
+) -> Result<BuiltChat, BuildChatError> {
     let desc = &desc;
     // The languages were parsed, and the participants and utterances
     // admitted as nonempty, where the description was built.
     let parser = talkbank_parser::TreeSitterParser::new()
         .map_err(|e| BuildChatError::ParserInit(e.to_string()))?;
     let mut lines = build_header_lines(desc)?;
+    for comment in observations.comments() {
+        let content =
+            CommentContent::try_from_text(&comment).map_err(BuildChatError::RecognitionComment)?;
+        lines.push(Line::header(
+            talkbank_model::Location::Unlocated,
+            Header::Comment { content },
+        ));
+    }
     let utterances::BuiltUtterances {
         lines: utterances,
         synthesized_ends,

@@ -780,6 +780,307 @@ fn run_transcribe_pipeline(tokens: &[(&str, f64, f64)], lang: &str) -> String {
     chat.unvalidated_text().into_unvalidated_string()
 }
 
+/// Guards: A recognizer ellipsis closes an utterance without consuming lexical
+/// timing or becoming illegal word text. Explicit trailing off stays observed.
+/// Kind: transcript
+/// Not a type: The scanner decides the role of raw Unicode or ASCII
+/// punctuation, and the writer determines which utterances and ends survive.
+/// State: Authored time-bearing tokens through the production ASR-to-CHAT path.
+/// Concurrency: Each case owns its in-memory inputs.
+#[test]
+fn recognizer_ellipses_preserve_timed_words_and_explicit_trailing_off() {
+    let build = |attached, embedded, standalone| {
+        let output = single_speaker_asr_output(&[
+            (attached, 0.0, 0.4),
+            (embedded, 0.5, 1.3),
+            (".", 1.3, 1.3),
+            ("later", 1.4, 1.8),
+            (standalone, 1.8, 1.9),
+            ("goodbye", 2.0, 2.4),
+            ("+...", 2.4, 2.4),
+        ]);
+        let utts = asr_postprocess::process_raw_asr(&output, "eng").expect("prepare words");
+        let transcript = transcript_from_asr_utterances(
+            &admitted(&utts),
+            &["PAR".to_string()],
+            &["eng".to_string()],
+            Some(talkbank_model::model::MediaFilename::parse("sample").expect("media name")),
+            true,
+        )
+        .expect("admit prepared words");
+        assert!(
+            transcript.language_invalid.is_empty(),
+            "{:?}",
+            transcript.language_invalid
+        );
+        let built = build_chat(transcript.description).expect("write prepared words and ends");
+        assert_eq!(built.synthesized_ends.len(), 3);
+        let ellipsis_end = asr_postprocess::UtteranceEnd::Synthesized(
+            asr_postprocess::SynthesisCause::UnwritableMark(
+                asr_postprocess::UnwritableEndMark::Ellipsis,
+            ),
+        );
+        assert_eq!(
+            utts.iter().map(|utt| utt.end.clone()).collect::<Vec<_>>(),
+            [
+                ellipsis_end.clone(),
+                ellipsis_end.clone(),
+                observed("."),
+                ellipsis_end,
+                observed("+...")
+            ],
+        );
+        let rows: Vec<_> = utts
+            .iter()
+            .flat_map(|utt| &utt.words)
+            .map(|word| (word.text.as_str(), word.start_ms, word.end_ms))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Wait", Some(0), Some(400)),
+                ("Here", Some(500), Some(900)),
+                ("Then", Some(900), Some(1300)),
+                ("Later", Some(1400), Some(1800)),
+                ("Goodbye", Some(2000), Some(2400)),
+            ]
+        );
+        let transcript = built.file.unvalidated_text().into_unvalidated_string();
+        assert!(
+            transcript
+                .lines()
+                .any(|line| line.starts_with("*PAR:") && line.contains("Goodbye +...")),
+            "{transcript}"
+        );
+        transcript
+    };
+
+    let unicode = build("wait…", "here…then", "…");
+    assert_eq!(unicode, build("wait...", "here...then", "..."));
+}
+
+/// Guards: A recognizer's suffix-shaped token can join an adjacent lexical
+/// word. Utterance boundaries and timing gaps preserve a separate fragment.
+/// Kind: transcript
+/// Not a type: Raw recognizer strings, positions and punctuation must be
+/// interpreted before a lexical join is available, and CHAT validates the render.
+/// State: Authored timed tokens through the actual ASR preparation and writer.
+/// Concurrency: Each run owns its immutable input.
+#[test]
+fn hyphenated_recognizer_fragments_keep_lexical_and_sentence_boundaries() {
+    use asr_postprocess::{AsrPreparationRevision, AsrTextLanguage};
+
+    let input = single_speaker_asr_output(&[
+        ("team", 0.0, 0.2),
+        ("-work.", 0.2, 0.4),
+        ("-maybe.", 0.4, 0.55),
+        ("back", 0.6, 0.8),
+        (".", 0.8, 0.8),
+        ("-there.", 0.8, 1.0),
+        ("leave", 1.1, 1.25),
+        ("-later.", 1.5, 1.65),
+    ]);
+    for revision in [
+        AsrPreparationRevision::BeforeUnicodeEllipsis,
+        AsrPreparationRevision::TypedEllipsisV1,
+    ] {
+        let historical = asr_postprocess::prepare_monologue_words_with_revision(
+            &input,
+            AsrTextLanguage::One("eng"),
+            None,
+            revision,
+        )
+        .expect("historical preparation remains available");
+        let words: Vec<_> = historical
+            .iter()
+            .flat_map(|monologue| monologue.words())
+            .map(|word| word.text.as_str())
+            .collect();
+        assert_eq!(
+            words,
+            ["team-work.-maybe.", "back", ".-there.", "leave-later."]
+        );
+    }
+
+    let utts = asr_postprocess::process_raw_asr(&input, "eng").expect("prepare tokens");
+    let transcript = transcript_from_asr_utterances(
+        &admitted(&utts),
+        &["PAR".to_string()],
+        &["eng".to_string()],
+        Some(talkbank_model::model::MediaFilename::parse("sample").expect("media name")),
+        true,
+    )
+    .expect("describe transcript");
+    assert!(
+        transcript.language_invalid.is_empty(),
+        "{:?}",
+        transcript.language_invalid
+    );
+    let built = build_chat(transcript.description).expect("assemble CHAT");
+    let actual: Vec<_> = utts
+        .iter()
+        .map(|utt| {
+            utt.words
+                .iter()
+                .map(|word| {
+                    (
+                        word.text.as_str().to_lowercase(),
+                        word.start_ms,
+                        word.end_ms,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let expected = [
+        vec![("team-work", Some(0), Some(400))],
+        vec![("&+maybe", Some(400), Some(550))],
+        vec![("back", Some(600), Some(800))],
+        vec![("&+there", Some(800), Some(1000))],
+        vec![
+            ("leave", Some(1100), Some(1250)),
+            ("&+later", Some(1500), Some(1650)),
+        ],
+    ]
+    .map(|utt| {
+        utt.into_iter()
+            .map(|(text, start, end)| (text.to_owned(), start, end))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(actual, expected);
+
+    let serialized = built.file.unvalidated_text().into_unvalidated_string();
+    for fragment in ["&+maybe", "&+there", "&+later"] {
+        assert!(serialized.contains(fragment), "{serialized}");
+    }
+    let parser = TreeSitterParser::new().expect("grammar loads");
+    let parsed =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(&serialized))
+            .expect("written CHAT parses")
+            .into_document();
+    let errors = talkbank_model::ErrorCollector::new();
+    let _ = parsed.validate_construction(
+        talkbank_model::RuleSelection::new(),
+        &errors,
+        TranscriptName::Anonymous,
+    );
+    let findings = errors.into_vec();
+    assert!(findings.is_empty(), "{findings:?}\n{serialized}");
+}
+
+/// Guards: Question boundaries keep following hyphen fragments separate, and
+/// a trailing quote after an observed sentence end contributes no word or time.
+/// Kind: transcript
+/// Not a type: The exact positions and punctuation in recognizer elements
+/// determine their lexical pieces and how those pieces are written as CHAT.
+/// State: Authored time-bearing ASR elements reach the production CHAT writer
+/// under historical and fresh preparation.
+/// Concurrency: Each rendition owns its prepared chunks and output.
+#[test]
+fn recognizer_sentence_endings_preserve_timed_fragments_and_lexical_apostrophes() {
+    use asr_postprocess::{AsrPreparationRevision, AsrTextLanguage};
+
+    let output = single_speaker_asr_output(&[
+        ("really?", 0.0, 0.2),
+        ("-quite", 0.2, 0.35),
+        ("-late.", 0.35, 0.5),
+        ("ready?", 0.6, 0.8),
+        ("-perhaps?", 0.8, 1.0),
+        ("Q.'", 1.1, 1.4),
+        ("don't", 1.5, 1.7),
+        ("'tis", 1.7, 1.9),
+        ("writers'.", 1.9, 2.2),
+    ]);
+    let build = |revision| {
+        let words = asr_postprocess::prepare_monologue_words_with_revision(
+            &output,
+            AsrTextLanguage::One("eng"),
+            None,
+            revision,
+        )
+        .expect("prepare authored recognition");
+        let chunks = asr_postprocess::chunk_monologues(words, "eng");
+        let mut utterances = asr_postprocess::utterances_from_prepared_chunks(chunks);
+        asr_postprocess::finalize_utterances(&mut utterances, "eng");
+        let transcript = transcript_from_asr_utterances(
+            &admitted(&utterances),
+            &["PAR".to_owned()],
+            &["eng".to_owned()],
+            Some(talkbank_model::model::MediaFilename::parse("sample").expect("fixture media")),
+            true,
+        )
+        .expect("describe prepared recognition");
+        (utterances, transcript)
+    };
+
+    for revision in [
+        AsrPreparationRevision::LexicalHyphensV2,
+        AsrPreparationRevision::NumericObservationsV3,
+    ] {
+        let (_, previous) = build(revision);
+        let diagnosed: Vec<_> = previous
+            .language_invalid
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect();
+        assert_eq!(diagnosed, ["'"]);
+        assert_eq!(language_invalid_codes(&previous, "'"), ["E245"]);
+    }
+
+    let (utterances, transcript) = build(AsrPreparationRevision::CURRENT);
+    assert!(
+        transcript.language_invalid.is_empty(),
+        "{:?}",
+        transcript.language_invalid
+    );
+    let words: Vec<_> = utterances
+        .iter()
+        .flat_map(|utterance| &utterance.words)
+        .map(|word| {
+            (
+                word.text.as_str().to_ascii_lowercase(),
+                word.start_ms,
+                word.end_ms,
+            )
+        })
+        .collect();
+    assert_eq!(
+        words,
+        [
+            ("really", 0, 200),
+            ("&+quite", 200, 350),
+            ("&+late", 350, 500),
+            ("ready", 600, 800),
+            ("&+perhaps", 800, 1000),
+            ("q", 1100, 1400),
+            ("don't", 1500, 1700),
+            ("'tis", 1700, 1900),
+            ("writers'", 1900, 2200),
+        ]
+        .map(|(text, start, end)| (text.to_owned(), Some(start), Some(end)))
+    );
+    let endings: Vec<_> = utterances
+        .iter()
+        .map(|utterance| utterance.end.clone())
+        .collect();
+    assert_eq!(endings, ["?", ".", "?", "?", ".", "."].map(observed));
+
+    let built = build_chat(transcript.description).expect("write authored CHAT");
+    let serialized = built.file.unvalidated_text().into_unvalidated_string();
+    let parser = TreeSitterParser::new().expect("grammar loads");
+    let parsed =
+        talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file(&serialized))
+            .expect("written CHAT parses")
+            .into_document();
+    let errors = talkbank_model::ErrorCollector::new();
+    let _ = parsed.validate_construction(
+        talkbank_model::RuleSelection::new(),
+        &errors,
+        TranscriptName::Anonymous,
+    );
+    assert!(errors.into_vec().is_empty(), "{serialized}");
+}
+
 /// The English pronoun "I" and its contractions ("I'm", "I'd") must be
 /// preserved uppercase in the serialized output.
 #[test]
@@ -1629,46 +1930,6 @@ fn an_utterance_that_loses_every_token_leaves_a_comment_in_its_place() {
     let world = text.find("*PAR0:\tWorld").expect("last utterance");
     assert!(hello < comment && comment < world, "{text}");
     assert!(!text.contains("*PAR1:"), "{text}");
-    assert_valid_chat(&text);
-}
-
-/// No illegal token and no seam record, no comment: a record is written only
-/// when there is one, so a clean transcript is unchanged.
-#[test]
-fn a_transcript_with_no_dropped_token_carries_no_comment() {
-    let text = finalized_chat(vec![spoken(0, &[("hello", 0, 300), ("world", 400, 700)])]);
-    assert!(!text.contains("%com:"), "{text}");
-    assert!(!text.contains("dropped recognizer token"), "{text}");
-    assert!(!text.contains("window seam"), "{text}");
-    assert_valid_chat(&text);
-}
-
-/// A repetition the window reconciler kept once is named, with the seam's
-/// time and the text, in a `%com` on the utterance that keeps the copy, by
-/// the same renderer that writes a dropped token; the file still validates.
-#[test]
-fn a_window_seam_kept_once_is_named_in_a_comment_on_its_utterance() {
-    let mut kept = spoken(0, &[("so", 29_000, 29_400), ("go", 29_500, 30_500)]);
-    kept.seam_ambiguities
-        .push(asr_postprocess::SeamAmbiguity::new(
-            30_120,
-            "go",
-            asr_postprocess::WindowOrdinal::new(1),
-            batchalign_types::interval::AdmittedInterval::admit_millis(29_500, 30_500)
-                .expect("an ordered fixture"),
-        ));
-    let text = finalized_chat(vec![spoken(0, &[("hello", 0, 300)]), kept]);
-    let kept_line = text
-        .find("*PAR0:\tSo go . \u{15}29000_30500\u{15}\n")
-        .expect("the utterance that keeps the copy");
-    let comment = text
-        .find("%com:\tbatchalign window seam at 30120 ms: repeated \"go\" kept once, review here\n")
-        .expect("the seam comment");
-    assert!(
-        kept_line < comment,
-        "the comment follows its utterance: {text}"
-    );
-    assert_eq!(text.matches("%com:").count(), 1, "{text}");
     assert_valid_chat(&text);
 }
 

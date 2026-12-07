@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::requests::{FrameCountV2, SampleRateHzV2, WhisperChunkSpanV2};
+use crate::domain::AudioPositionSeconds;
 
 /// Unwindowed producers keep their original wire shape. A windowed producer
 /// cannot attach ownership beside a second, already-merged transcript.
@@ -35,6 +36,46 @@ pub struct WhisperWindowV2 {
     pub right_context: FrameCountV2,
     /// Raw word or segment observations, never cross-window merged.
     pub spans: Vec<WhisperChunkSpanV2>,
+    /// Source piece entries aligned to the word sequence by the tokenizer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_onsets: Option<Vec<Option<WhisperWordOnsetV2>>>,
+}
+
+/// Entry into the first piece of a word, on this decode window's clock.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
+#[serde(try_from = "WordOnsetWire", into = "WordOnsetWire")]
+pub struct WhisperWordOnsetV2(WordOnsetWire);
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WordOnsetWire {
+    first_token: u32,
+    last_token: u32,
+    at_s: AudioPositionSeconds,
+}
+
+impl TryFrom<WordOnsetWire> for WhisperWordOnsetV2 {
+    type Error = WhisperWindowRefusal;
+
+    fn try_from(wire: WordOnsetWire) -> Result<Self, Self::Error> {
+        if wire.first_token > wire.last_token {
+            return Err(WhisperWindowRefusal("word token range is inverted"));
+        }
+        Ok(Self(wire))
+    }
+}
+
+impl From<WhisperWordOnsetV2> for WordOnsetWire {
+    fn from(onset: WhisperWordOnsetV2) -> Self {
+        onset.0
+    }
+}
+
+impl WhisperWordOnsetV2 {
+    /// The producer's local offset. A word end needs separate evidence.
+    pub const fn at(self) -> AudioPositionSeconds {
+        self.0.at_s
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
@@ -82,6 +123,23 @@ impl TryFrom<WindowWire> for WhisperWindowsV2 {
                 return Err(refuse(
                     "owned interiors must be contiguous and start at zero",
                 ));
+            }
+            if let Some(onsets) = &window.word_onsets {
+                if onsets.len() != window.spans.len() {
+                    return Err(refuse("onsets must address the entire word sequence"));
+                }
+                let window_seconds =
+                    window.sample_count.0 as f64 / f64::from(wire.sample_rate_hz.0);
+                let mut previous = None;
+                for onset in onsets.iter().flatten() {
+                    if previous.is_some_and(|last| last >= onset.0.first_token) {
+                        return Err(refuse("onset token ranges must be disjoint and ordered"));
+                    }
+                    if onset.at().get() >= window_seconds {
+                        return Err(refuse("word onset is outside its decode window"));
+                    }
+                    previous = Some(onset.0.last_token);
+                }
             }
             owned_end = window
                 .start_sample

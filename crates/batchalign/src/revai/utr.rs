@@ -27,6 +27,7 @@ pub fn rev_evidence_to_utr_asr_response(evidence: &CompletedRevAsrEvidence) -> A
             })
             .collect(),
         lang: evidence.resolved_language().primary().clone(),
+        whisper_onsets: Vec::new(),
         source_monologues: None,
         model: Some(crate::model_manifest::rev_loaded_identity()),
     }

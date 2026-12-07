@@ -176,6 +176,21 @@ become interrupted, then recovery reconciles their inputs and file outcomes
 into a queued or terminal state. The registry claim still governs concurrent
 attempts and restart handoff.
 
+Paths-mode records retain the requested paths. At startup only the configured
+roots can admit those paths for execution. An explicit restart uses the
+authority of the new request. An existing completed file keeps its written
+result when recovery refuses the open files.
+
+```mermaid
+flowchart LR
+    boot["Startup recovery"] --> roots["Admit recorded paths under configured roots"]
+    retry["Explicit restart"] --> authority["Admit recorded paths under current request authority"]
+    roots -->|Accepted| queued["Queue for a new run claim"]
+    authority -->|Accepted| queued
+    roots -->|Refused| failed["Mark unfinished work failed and keep written results"]
+    authority -->|Refused| denied["Return refusal and leave the existing job in place"]
+```
+
 ### Boxed runner future
 
 `job_task` returns `Pin<Box<dyn Future<Output = ()> + Send + 'static>>`.

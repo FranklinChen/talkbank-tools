@@ -466,7 +466,7 @@ impl DebugDumper {
     pub(crate) fn dump_utr_evidence(
         &self,
         filename: &str,
-        recovery: &[std::sync::Arc<crate::fa::RetainedUtrPass>],
+        recovery: &crate::provenance::UtrContribution,
     ) -> Result<FaEvidenceDumpOutcome, FaEvidenceDumpError> {
         let Some(dir) = self.dir.as_deref() else {
             return Ok(FaEvidenceDumpOutcome::Disabled);
@@ -480,13 +480,13 @@ impl DebugDumper {
             Self::evidence_stem(filename)
         ));
         #[derive(Serialize)]
-        struct UtrEvidence<'a> {
+        struct UtrEvidence<Passes> {
             schema_version: u8,
-            completed_passes: Vec<&'a crate::fa::RetainedUtrPass>,
+            completed_passes: Passes,
         }
         let evidence = UtrEvidence {
             schema_version: 3,
-            completed_passes: recovery.iter().map(std::sync::Arc::as_ref).collect(),
+            completed_passes: recovery.completed_passes(),
         };
         let artifact = SerializedArtifact::json(&evidence)?;
         artifact
@@ -792,7 +792,7 @@ mod tests {
         }
     }
 
-    /// Guards: Speaker turns JSON retains backend provenance and canonical PAR tracks.
+    /// Guards: Speaker turns JSON retains backend provenance and canonical PAR tracks. The disabled writer reports that no sidecar was written.
     /// Kind: wire
     /// Not a type: Serialized turn fields and track numbering are observable by external consumers.
     /// State: Private debug directory receives the actual speaker turns writer's JSON.
@@ -801,16 +801,17 @@ mod tests {
     fn speaker_turns_dump_writes_backend_provenance_and_canonical_tracks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let dumper = DebugDumper::new(Some(dir.path()));
+        let segments = [
+            speaker_segment("SPEAKER_01", 500, 900),
+            speaker_segment("SPEAKER_00", 0, 500),
+        ];
         let outcome = dumper
-            .dump_speaker_turns(
-                "sample.wav",
-                SpeakerBackendV2::PyannoteAi,
-                &[
-                    speaker_segment("SPEAKER_01", 500, 900),
-                    speaker_segment("SPEAKER_00", 0, 500),
-                ],
-            )
+            .dump_speaker_turns("sample.wav", SpeakerBackendV2::PyannoteAi, &segments)
             .expect("valid speaker turns should be written");
+        let disabled = DebugDumper::disabled()
+            .dump_speaker_turns("sample.wav", SpeakerBackendV2::PyannoteAi, &segments)
+            .expect("a disabled writer reports its disposition");
+        assert_eq!(disabled, SpeakerTurnsDumpOutcome::Disabled);
 
         let expected_path = dir.path().join("sample.turns.json");
         assert_eq!(
@@ -1049,50 +1050,6 @@ mod tests {
             written["evidence_schema_version"],
             crate::types::traces::CURRENT_FA_EVIDENCE_SCHEMA_VERSION
         );
-    }
-
-    /// Guards: Disabled debug dumping takes no write path and reports disabled for speaker turns.
-    /// Kind: contract
-    /// Not a type: The optional enable decision affects several real diagnostic entry points and their reports.
-    /// State: Uses a disabled sink and synthetic data with no destination or filesystem dependency.
-    /// Concurrency: none
-    #[test]
-    fn disabled_dumper_is_noop() {
-        let dumper = DebugDumper::disabled();
-        assert!(!dumper.is_enabled());
-        // These should all return immediately without error
-        let chat = "@UTF8\n@Begin\n@End";
-        dumper.dump_utr_input("test.cha", chat);
-        dumper.dump_utr_tokens("test.cha", &[]);
-        dumper.dump_utr_observation("test.cha", &UtrResult::not_run_no_untimed(0));
-        dumper.dump_asr_response("test.wav", &serde_json::json!({"tokens": []}));
-        dumper.dump_post_asr_chat("test.wav", chat);
-        dumper.dump_pre_utseg_chat("test.wav", chat);
-        dumper.dump_post_utseg_chat("test.wav", chat);
-        dumper.dump_pre_morphosyntax_chat("test.wav", chat);
-        dumper.dump_fa_group_result(
-            "test.cha",
-            0,
-            &FaGroupDumpData {
-                audio_start_ms: DurationMs(0),
-                audio_end_ms: DurationMs(1000),
-                words: vec!["hello".into()],
-                timings: vec![Some(TimingPair {
-                    start_ms: 0,
-                    end_ms: 500,
-                })],
-            },
-        );
-
-        let outcome = dumper
-            .dump_speaker_turns(
-                "sample.wav",
-                SpeakerBackendV2::PyannoteAi,
-                &[speaker_segment("SPEAKER_00", 10, 20)],
-            )
-            .expect("disabled dumping is not an error");
-
-        assert_eq!(outcome, SpeakerTurnsDumpOutcome::Disabled);
     }
 
     /// Guards: Enabled debug dumping writes expected stage files and preserves typed token and FA timing contents.

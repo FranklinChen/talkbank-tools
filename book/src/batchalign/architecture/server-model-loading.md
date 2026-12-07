@@ -121,7 +121,7 @@ The server auto-chains forced alignment + UTR + disfluency + retrace.
   `<producer>:<UTR engine>:<the models that plan pinned>`, where the producer
   is `utr-asr-v1` for Rev.AI and Tencent and, for stock Whisper, its
   word-timestamp producer revision with the decode decision its worker is
-  given for the language (`utr-asr-open-begin-v5:decode=<decision>`). The engine name
+  given for the language (`utr-asr-word-onsets-v6:decode=<decision>`). The engine name
   alone said only which engine wrote a row, never which weights it wrote it
   with, so a row from before a checkpoint moved was indistinguishable from one
   after; naming the pinned models makes rows written under an older

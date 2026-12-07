@@ -59,6 +59,7 @@ from batchalign.worker._text_v2 import (
     execute_coref_request_v2,
     execute_morphosyntax_request_v2,
     execute_translate_request_v2,
+    execute_ud_pieces_request_v2,
     execute_utseg_request_v2,
     execute_word_segmentation_request_v2,
 )
@@ -77,6 +78,7 @@ from batchalign.worker._types_v2 import (
     SpeakerEmbeddingRequestV2,
     SpeakerRequestV2,
     TranslateRequestV2,
+    UdPiecesRequestV2,
     UtsegRequestV2,
     WordSegmentationRequestV2,
 )
@@ -162,6 +164,8 @@ def execute_on_loads(
             return on(COREF_LOAD, execute_coref_request_v2)
         case WordSegmentationRequestV2():
             return on(WORD_SEGMENTATION_LOAD, execute_word_segmentation_request_v2)
+        case UdPiecesRequestV2():
+            return on(MORPHOSYNTAX_LOAD, execute_ud_pieces_request_v2)
         case AsrRequestV2(backend=asr_backend):
 
             def run_asr(
@@ -309,6 +313,8 @@ def _echo_placeholder_result(request: ExecuteRequestV2) -> TaskResultV2:
         SpeakerResultPayloadV2,
         TranslateRequestV2,
         TranslationResultPayloadV2,
+        UdPiecesRequestV2,
+        UdPiecesResultPayloadV2,
         UtsegRequestV2,
         UtsegResultPayloadV2,
         WordSegmentationRequestV2,
@@ -327,6 +333,8 @@ def _echo_placeholder_result(request: ExecuteRequestV2) -> TaskResultV2:
             return CorefResultPayloadV2(items=[])
         case WordSegmentationRequestV2():
             return WordSegmentationResultPayloadV2(segmenter="test-echo", items=[])
+        case UdPiecesRequestV2():
+            return UdPiecesResultPayloadV2(tokenizer="test-echo", items=[])
         case AsrRequestV2():
             return MonologueAsrResultPayloadV2(
                 lang="eng", monologues=[], model=_echo_model_identity(payload)

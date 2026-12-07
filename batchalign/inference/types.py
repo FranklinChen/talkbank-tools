@@ -60,6 +60,9 @@ class StanzaWord(Protocol):
     def upos(self) -> str: ...
 
     @property
+    def xpos(self) -> str | None: ...
+
+    @property
     def lemma(self) -> str: ...
 
     @property

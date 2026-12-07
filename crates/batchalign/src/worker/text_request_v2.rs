@@ -11,11 +11,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::api::LanguageCode3;
-use crate::chat_ops::morphosyntax_ops::{MorphosyntaxBatchItem, MwtDict};
+use crate::chat_ops::morphosyntax_ops::{MorphosyntaxBatchItem, MwtDict, TokenizationMode};
 use crate::types::worker_v2::{
     ArtifactRefV2, CorefRequestV2, ExecuteRequestV2, InferenceTaskV2, InlineJsonRefV2,
-    MorphosyntaxRequestV2, TaskRequestV2, TranslateBackendV2, TranslateRequestV2, UtsegRequestV2,
-    WordSegmentationRequestV2, WordSegmenterV2, WorkerArtifactIdV2, WorkerRequestIdV2,
+    MorphosyntaxRequestV2, TaskRequestV2, TranslateBackendV2, TranslateRequestV2, UdPiecesModelV2,
+    UdPiecesRequestV2, UtsegRequestV2, WordSegmentationRequestV2, WordSegmenterV2,
+    WorkerArtifactIdV2, WorkerRequestIdV2,
 };
 use batchalign_transform::coref::CorefBatchItem;
 use batchalign_transform::translate::TranslateBatchItem;
@@ -58,14 +59,38 @@ impl PreparedTextRequestIdsV2 {
     }
 }
 
-/// Prepared morphosyntax batch payload written by Rust.
-#[derive(Clone, Serialize)]
-pub struct PreparedMorphosyntaxBatchV2 {
-    /// Batched utterance payloads in worker order.
-    pub items: Vec<MorphosyntaxBatchItem>,
-    /// Multi-word token lexicon shared across the batch.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub mwt: MwtDict,
+/// The exact morphosyntax items retained for one worker request. Both
+/// storage forms serialize as the same ordered JSON array.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum MorphosyntaxRequestItems<'a> {
+    Borrowed(Vec<&'a MorphosyntaxBatchItem>),
+    Owned(Vec<MorphosyntaxBatchItem>),
+}
+
+impl MorphosyntaxRequestItems<'_> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(items) => items.len(),
+            Self::Owned(items) => items.len(),
+        }
+    }
+
+    /// Borrow the same ordered item population as the attachment.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &MorphosyntaxBatchItem> {
+        let (borrowed, owned) = match self {
+            Self::Borrowed(items) => (items.as_slice(), &[][..]),
+            Self::Owned(items) => (&[][..], items.as_slice()),
+        };
+        borrowed.iter().copied().chain(owned)
+    }
+}
+
+#[derive(Serialize)]
+struct PreparedMorphosyntaxBatchV2<'a, 'items> {
+    items: &'a MorphosyntaxRequestItems<'items>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    mwt: &'a MwtDict,
 }
 
 /// Prepared utterance-segmentation batch payload written by Rust.
@@ -108,28 +133,51 @@ pub enum TextRequestBuildErrorV2 {
     Inline(#[from] serde_json::Error),
 }
 
-/// Build a batched morphosyntax V2 request.
-pub fn build_morphosyntax_request_v2(
+/// The effective tokenization of a morphosyntax analysis, bound to the
+/// language used to resolve it. A divided language's analysis preserves
+/// the tokens supplied by the preceding division step.
+#[derive(Clone, Copy)]
+pub(crate) struct MorphosyntaxRequestMode<'language> {
+    language: &'language LanguageCode3,
+    tokenization: TokenizationMode,
+}
+
+impl<'language> MorphosyntaxRequestMode<'language> {
+    pub(crate) fn for_language(language: &'language LanguageCode3, mode: TokenizationMode) -> Self {
+        Self {
+            language,
+            tokenization: mode.for_analysis(language.as_ref()),
+        }
+    }
+
+    pub(crate) const fn language(self) -> &'language LanguageCode3 {
+        self.language
+    }
+}
+
+/// Build a batched morphosyntax V2 request. Convert the effective mode to
+/// the wire flag here, using the language bound to that mode.
+pub(crate) fn build_morphosyntax_request_v2(
     store: &PreparedArtifactStoreV2,
     ids: &PreparedTextRequestIdsV2,
-    lang: &LanguageCode3,
-    items: &[MorphosyntaxBatchItem],
+    analysis: MorphosyntaxRequestMode<'_>,
+    items: &MorphosyntaxRequestItems<'_>,
     mwt: &MwtDict,
-    retokenize: bool,
 ) -> Result<ExecuteRequestV2, TextRequestBuildErrorV2> {
-    let payload = PreparedMorphosyntaxBatchV2 {
-        items: items.to_vec(),
-        mwt: mwt.clone(),
-    };
+    let count = item_count(items.len())?;
+    let payload = PreparedMorphosyntaxBatchV2 { items, mwt };
     let attachment = store.write_prepared_text_json(&ids.payload_ref_id, &payload)?;
     Ok(ExecuteRequestV2 {
         request_id: ids.request_id.clone(),
         task: InferenceTaskV2::Morphosyntax,
         payload: TaskRequestV2::Morphosyntax(MorphosyntaxRequestV2 {
-            lang: lang.clone(),
+            lang: analysis.language().clone(),
             payload_ref_id: attachment.id.clone(),
-            item_count: item_count(items.len())?,
-            retokenize,
+            item_count: count,
+            retokenize: match analysis.tokenization {
+                TokenizationMode::Preserve => false,
+                TokenizationMode::StanzaRetokenize => true,
+            },
         }),
         attachments: vec![ArtifactRefV2::PreparedText(attachment)],
     })
@@ -227,6 +275,50 @@ pub fn build_word_segmentation_request_v2(
         task: InferenceTaskV2::WordSegmentation,
         payload: TaskRequestV2::WordSegmentation(WordSegmentationRequestV2 {
             segmenter,
+            payload_ref_id: attachment.id.clone(),
+            item_count: count,
+        }),
+        attachments: vec![ArtifactRefV2::InlineJson(attachment)],
+    })
+}
+
+/// One utterance's words in a UD-pieces batch.
+///
+/// Mirrors `batchalign/inference/ud_pieces.py::UdPiecesItemV2`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreparedUdPiecesItemV2 {
+    /// The utterance's candidate words, in walk order.
+    pub words: Vec<String>,
+}
+
+/// The prepared batch a UD-pieces request names: one word list per item.
+///
+/// Mirrors `batchalign/inference/ud_pieces.py::UdPiecesPreparedBatchV2`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreparedUdPiecesBatchV2 {
+    /// The utterances, in the order their pieces must come back.
+    pub items: Vec<PreparedUdPiecesItemV2>,
+}
+
+/// Build a UD-pieces V2 request for one file's utterances.
+///
+/// Carried inline, like word segmentation: one transcript's words are a few
+/// tens of kilobytes at most.
+pub fn build_ud_pieces_request_v2(
+    ids: &PreparedTextRequestIdsV2,
+    model: UdPiecesModelV2,
+    items: Vec<PreparedUdPiecesItemV2>,
+) -> Result<ExecuteRequestV2, TextRequestBuildErrorV2> {
+    let count = item_count(items.len())?;
+    let attachment = InlineJsonRefV2 {
+        id: ids.payload_ref_id.clone(),
+        value: serde_json::to_value(PreparedUdPiecesBatchV2 { items })?,
+    };
+    Ok(ExecuteRequestV2 {
+        request_id: ids.request_id.clone(),
+        task: InferenceTaskV2::UdPieces,
+        payload: TaskRequestV2::UdPieces(UdPiecesRequestV2 {
+            model,
             payload_ref_id: attachment.id.clone(),
             item_count: count,
         }),

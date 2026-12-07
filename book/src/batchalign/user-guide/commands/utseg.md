@@ -97,10 +97,11 @@ or scheduling.
   the full parent interval is never assigned to a partial child
 - No audio is involved
 
-A predicted boundary inside an indivisible annotated group or replacement,
-or one that would strand punctuation, refuses that file before output is
-written. This is a segmentation failure, not a claim that its valid input CHAT
-is invalid. Other successfully processed files retain their own results.
+When a predicted split would leave a child starting with a separator,
+BA3 keeps that utterance whole with its timings and dependent tiers. It
+writes an opening `@Comment` identifying the refused cut and applies
+eligible splits elsewhere in the file. A cut inside an indivisible group
+or replacement still refuses that file.
 
 The boundary model uses lexical context only. It does not receive audio pause,
 energy, pitch, or diarization evidence. Internally BA3 validates one assignment

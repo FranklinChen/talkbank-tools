@@ -221,9 +221,19 @@ class TestWorkerV2Conformance:
     """Verify selected V2 protocol types match Rust schemas."""
 
     def test_whisper_window_ownership(self) -> None:
-        from batchalign.worker._types_v2 import WhisperWindowsV2, WhisperWindowV2
+        """Guards: Window and onset wire fields and requiredness agree across languages.
+        Kind: wire
+        Not a type: Independent Rust and Python declarations can disagree on the serialized fields.
+        State: Reads committed Rust schema and the live Pydantic declarations.
+        Concurrency: All schema inputs are immutable.
+        """
+        from batchalign.worker._types_v2 import (
+            WhisperWindowsV2,
+            WhisperWindowV2,
+            WhisperWordOnsetV2,
+        )
 
-        for model in (WhisperWindowV2, WhisperWindowsV2):
+        for model in (WhisperWindowV2, WhisperWindowsV2, WhisperWordOnsetV2):
             _assert_fields_match(_load_schema("worker_v2", model.__name__), model)
 
     def test_execute_request(self) -> None:
@@ -379,6 +389,36 @@ class TestWorkerV2Conformance:
         assert _schema_enum_values(segmenter) == {
             variant.value for variant in UtsegSegmenterV2
         }
+
+    def test_ud_pieces_request_and_result(self) -> None:
+        """Guards: the hand-written UD-pieces request and result models carry
+        the Rust fields, and both sides spell the same dividing models.
+        Kind: wire
+        Not a type: the two languages each own their model of the wire; only
+        the generated schema joins them.
+        State: reads the generated schema files.
+        Concurrency: none.
+        """
+        from batchalign.worker._types_v2 import (
+            UdPiecesModelV2,
+            UdPiecesRequestV2,
+            UdPiecesResultPayloadV2,
+            UdPieceV2,
+        )
+
+        request = _load_schema("worker_v2", "UdPiecesRequestV2")
+        _assert_fields_match(
+            request, UdPiecesRequestV2, known_extra_python=frozenset({"kind"})
+        )
+        model = request.get("$defs", {}).get("UdPiecesModelV2")
+        assert model is not None, "schema lost the UdPiecesModelV2 definition"
+        assert _schema_enum_values(model) == {v.value for v in UdPiecesModelV2}
+        _assert_fields_match(
+            _load_schema("worker_v2", "UdPiecesResultV2"),
+            UdPiecesResultPayloadV2,
+            known_extra_python=frozenset({"kind"}),
+        )
+        _assert_fields_match(_load_schema("worker_v2", "UdPieceV2"), UdPieceV2)
 
     def test_protocol_error_codes(self) -> None:
         """Every protocol error code reads the same on both sides: a code one

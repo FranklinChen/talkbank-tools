@@ -54,17 +54,24 @@ paths_mode_roots:
   - /data/results
 ```
 
-Every input, output and `--before` path of a job must lie inside one of these
-folders (a folder itself is never a job's file). The server checks each path
-when the job is submitted, before it creates anything; again for a job that
-will continue after the server restarts (finished jobs are listed as they
-were, with no check); and again whenever a job is restarted. A job refused
-after a restart is shown as failed with the reason and keeps the results it
-already wrote. A refused job names the reason:
+**For jobs that must resume when the server restarts, configure the folders
+before submitting.** Automatic recovery always uses the restarted server's
+`paths_mode_roots`. The same-user proof belongs to the live request, and
+startup has no requester. Include the input directories, the planned output
+directories and any `--before` directories, even when all requests come from
+the account running the server.
+
+Every submitted input, output and prior-file path must lie inside a root
+when configured folders apply. The server validates the paths before accepting
+the job.
+An explicit job restart checks them under the new request's authority.
+Without a same-user proof for that restart, only configured roots apply.
+Finished jobs stay available for inspection. A job that startup refuses is
+marked failed with the reason and keeps any results already written.
 
 | Message begins | Remedy |
 |---|---|
-| `paths mode is not enabled on this server` | add the folders to `paths_mode_roots` and restart the server |
+| `paths mode is not enabled on this server` | add the folders to `paths_mode_roots`, restart the server and explicitly restart the failed job |
 | `path ... is outside the folders this server allows` | add the path's folder, or move the files; the message lists the folders |
 | `path ... is not absolute` / `has a '.' or '..' component` | give the path in full |
 

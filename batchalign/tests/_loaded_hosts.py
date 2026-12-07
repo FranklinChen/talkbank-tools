@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
 from batchalign.inference._speaker_model_evidence import SpeakerLoadedModelGraph
 from batchalign.tests._asr_model_pins import loaded_identity
@@ -211,10 +211,18 @@ def speaker_embedding(runner: Callable[..., Any]) -> LoadedSpeakerEmbedding:
     )
 
 
-def morphosyntax(runner: Callable[..., Any]) -> LoadedMorphosyntax:
+def divide_not_expected(*_args: Any) -> NoReturn:
+    """A divide runner for tests that never send a UD-pieces request."""
+    raise AssertionError("this test host divides no words")
+
+
+def morphosyntax(
+    runner: Callable[..., Any], divide: Callable[..., Any] = divide_not_expected
+) -> LoadedMorphosyntax:
     """A morphosyntax host over a one-argument ``runner(req)``.
 
     The real runner also takes the request's progress callback; a test fake
-    that ignores progress is adapted here, once.
+    that ignores progress is adapted here, once. ``divide`` is the UD-pieces
+    runner; a test that sends none keeps the one that refuses to be called.
     """
-    return LoadedMorphosyntax(runner=lambda req, _progress: runner(req))
+    return LoadedMorphosyntax(runner=lambda req, _progress: runner(req), divide=divide)

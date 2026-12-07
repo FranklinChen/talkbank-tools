@@ -867,6 +867,11 @@
           "const": "speaker_embedding"
         },
         {
+          "description": "Universal Dependencies pieces of transcriber words, hosted by the\nmorphosyntax worker.",
+          "type": "string",
+          "const": "ud_pieces"
+        },
+        {
           "description": "`OpenSMILE` feature extraction.",
           "type": "string",
           "const": "opensmile"
@@ -1520,6 +1525,20 @@
           ]
         },
         {
+          "description": "Universal Dependencies pieces request.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "ud_pieces"
+            }
+          },
+          "$ref": "#/$defs/UdPiecesRequestV2",
+          "required": [
+            "kind"
+          ]
+        },
+        {
           "description": "Speaker diarization request.",
           "type": "object",
           "properties": {
@@ -1638,6 +1657,41 @@
         "source_lang",
         "target_lang",
         "engine",
+        "payload_ref_id",
+        "item_count"
+      ]
+    },
+    "UdPiecesModelV2": {
+      "description": "The model that divides transcriber words into Universal Dependencies\npieces, decided by the Rust control plane.\n\nA closed set: each variant is one tokenizer, one tagger and one package,\nso a request cannot reach a worker that would divide words some other way.\nOnly Japanese is divided today; a language absent here is never sent.",
+      "oneOf": [
+        {
+          "description": "Japanese: Stanza `tokenize,pos` with the `combined` package (GSD and\nBCCWJ-derived treebanks), the same package Japanese morphosyntax uses.",
+          "type": "string",
+          "const": "stanza_japanese_combined"
+        }
+      ]
+    },
+    "UdPiecesRequestV2": {
+      "description": "V2 request for the Universal Dependencies pieces of transcriber words.\n\nEach prepared item is one utterance's ordered transcriber words. The\nworker runs the model with those words as forced token boundaries, so no\nreturned piece can span two transcriber words, and returns each item's\npieces in order. The Rust side regroups them under the words.",
+      "type": "object",
+      "properties": {
+        "item_count": {
+          "description": "Number of items frozen into the prepared batch payload.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "model": {
+          "description": "The dividing model the transcript's language selects.",
+          "$ref": "#/$defs/UdPiecesModelV2"
+        },
+        "payload_ref_id": {
+          "description": "Reference to the prepared batch payload: one word list per item.",
+          "$ref": "#/$defs/WorkerArtifactIdV2"
+        }
+      },
+      "required": [
+        "model",
         "payload_ref_id",
         "item_count"
       ]

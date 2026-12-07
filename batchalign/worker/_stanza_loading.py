@@ -29,6 +29,7 @@ from batchalign.worker._pipeline_cache import (
     StanzaPipelineCache,
     mwt_probe_key,
     retokenize_key,
+    ud_pieces_key,
     utseg_key,
 )
 from batchalign.worker._stanza_capabilities import (
@@ -45,8 +46,9 @@ L = logging.getLogger("batchalign.worker")
 
 # The one Stanza package Japanese is loaded with, for every processor. Named
 # once because the lemma pretrain repair must read the same lemma model the
-# pipeline loads.
-_JA_PACKAGE = "combined"
+# pipeline loads, and the UD pieces pipeline must divide words with the same
+# treebank's tokenizer.
+JA_PACKAGE = "combined"
 
 
 def pipeline_cache() -> StanzaPipelineCache:
@@ -216,7 +218,7 @@ def _build_stanza_models(lang: LanguageCode) -> None:
     # Options every branch shares. The lemma pretrain repair (see
     # `_stanza_lemma_pretrain`) is in here, rather than repeated per branch,
     # so a new branch cannot be written without it.
-    lemma_package = _JA_PACKAGE if alpha2 == "ja" else None
+    lemma_package = JA_PACKAGE if alpha2 == "ja" else None
     common = {
         "processors": processors,
         "tokenize_no_ssplit": True,
@@ -232,10 +234,10 @@ def _build_stanza_models(lang: LanguageCode) -> None:
             **common,
             tokenize_pretokenized=True,
             package={
-                "tokenize": _JA_PACKAGE,
-                "pos": _JA_PACKAGE,
-                "lemma": _JA_PACKAGE,
-                "depparse": _JA_PACKAGE,
+                "tokenize": JA_PACKAGE,
+                "pos": JA_PACKAGE,
+                "lemma": JA_PACKAGE,
+                "depparse": JA_PACKAGE,
             },
         )
     elif not has_mwt:
@@ -620,6 +622,48 @@ def load_stanza_mwt_probe_model(
         # through the one guard the cache gave it.
         installed = cache.install(probe_key, nlp, context=None)
         L.info("Loaded Stanza MWT probe pipeline for %s (key=%s)", lang, probe_key)
+        return installed.entry
+
+
+def load_ud_pieces_pipeline(
+    lang: LanguageCode, package: str, postprocessor: object
+) -> LoadedPipeline:
+    """Load the ``tokenize,pos`` pipeline that divides transcriber words.
+
+    Stored under ``"{lang}:udpieces"``, beside the morphosyntax pipeline the
+    same worker holds, and loaded lazily: only a ``--retokenize`` run on a
+    language with a dividing model ever pays for it. ``package`` names the
+    tokenizer and tagger package together; the caller's closed model set
+    (``UdPiecesModelV2``) chooses it, so a language and package that do not
+    belong together cannot be asked for.
+
+    ``tokenize_no_ssplit`` keeps each item (one utterance, separated from the
+    next by a blank line) as one sentence. The ``postprocessor`` forces a
+    token boundary at every transcriber word boundary, so no piece can span
+    two words; it reads the boundaries of the call in progress, which is safe
+    because every call holds the entry's own guard (``LoadedPipeline.calling``).
+
+    Construction is serialized on the key by ``load_slot``, as for the MWT
+    probe.
+    """
+
+    key = ud_pieces_key(lang)
+    cache = pipeline_cache()
+    with cache.load_slot(key) as already_resident:
+        if already_resident is not None:
+            return already_resident
+
+        alpha2 = stanza_code_for(lang)
+        nlp = _watched_pipeline(
+            lang,
+            alpha2,
+            processors="tokenize,pos",
+            package={"tokenize": package, "pos": package},
+            tokenize_no_ssplit=True,
+            tokenize_postprocessor=postprocessor,
+        )
+        installed = cache.install(key, nlp, context=None)
+        L.info("Loaded Stanza UD pieces pipeline for %s (key=%s)", lang, key)
         return installed.entry
 
 

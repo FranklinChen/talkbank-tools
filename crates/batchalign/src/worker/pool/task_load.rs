@@ -565,6 +565,7 @@ impl RunPermit {
                 TaskResultV2::TranslationResult(_) => Task::Translate,
                 TaskResultV2::CorefResult(_) => Task::Coref,
                 TaskResultV2::WordSegmentationResult(_) => Task::WordSegmentation,
+                TaskResultV2::UdPiecesResult(_) => Task::UdPieces,
                 TaskResultV2::SpeakerResult(_) => Task::Speaker,
                 TaskResultV2::SpeakerEmbeddingResult(_) => Task::SpeakerEmbedding,
                 TaskResultV2::OpensmileResult(_) => Task::Opensmile,

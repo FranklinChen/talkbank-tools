@@ -1043,23 +1043,22 @@ impl DeclaredLanguages {
     pub(crate) fn from_header<'a>(
         entries: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, HeaderLanguageError> {
-        let entries: Vec<&'a str> = entries.into_iter().collect();
-        let Some((first, rest)) = entries.split_first() else {
+        let mut entries = entries.into_iter();
+        let Some(first) = entries.next() else {
             return Err(HeaderLanguageError::NoHeader);
         };
 
         let primary =
             LanguageCode3::try_new(first).map_err(|_| HeaderLanguageError::UnreadablePrimary {
-                raw: (*first).to_owned(),
+                raw: first.to_owned(),
             })?;
 
         Ok(Self {
             primary,
-            secondary: rest
-                .iter()
+            secondary: entries
                 .map(|raw| match LanguageCode3::try_new(raw) {
                     Ok(code) => DeclaredSecondary::Code(code),
-                    Err(_) => DeclaredSecondary::Unreadable((*raw).to_owned()),
+                    Err(_) => DeclaredSecondary::Unreadable(raw.to_owned()),
                 })
                 .collect(),
         })
@@ -2325,19 +2324,6 @@ mod fa_language_support_tests {
         );
     }
 
-    /// The primary the caller goes on to use is the one the declaration holds.
-    ///
-    /// There is no second resolution to disagree with: `file_lang` is read off
-    /// the same value that was validated.
-    #[test]
-    fn the_resolved_primary_is_the_one_the_declaration_carries() {
-        let from_header = DeclaredLanguages::from_header(["yue", "eng"]).expect("readable");
-        assert_eq!(
-            from_header.primary(),
-            &LanguageCode3::try_new("yue").unwrap()
-        );
-    }
-
     /// A missing header and an unreadable primary are different operator
     /// actions, so they are refused apart. Neither has a fallback: align has
     /// no `--lang` to stand in for the file's own declaration.
@@ -2455,15 +2441,13 @@ mod fa_language_support_tests {
         );
     }
 
-    /// The PROOF carries the same primary the declaration resolved, whichever
-    /// order the header declares its languages in.
-    ///
-    /// The proof is what the align dispatch now reads `file_lang` off, so this
-    /// is the order question asked of the new value rather than of the old
-    /// one: an admission that returned, say, the first SUPPORTED entry would
-    /// silently stamp `@Languages:` with a language the file does not lead
-    /// with. Both codes here are in the Qwen3 label map, so admission succeeds
-    /// either way and only the primary can differ.
+    /// Guards: The admitted align request retains the first declared language
+    /// as its primary for either ordering of two supported codes.
+    /// Kind: policy
+    /// Not a type: The ordered header entries and the selected engine's
+    /// language table decide the admission and the resulting primary language.
+    /// State: Two authored headers pass through declaration and Qwen3 admission.
+    /// Concurrency: The declarations are local and the engine label map is read only.
     #[test]
     fn the_proof_carries_the_headers_own_primary_in_either_order() {
         let yue_first = admit(

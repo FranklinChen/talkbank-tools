@@ -1,6 +1,5 @@
 //! Translate canonical word-tier slots to main-tier word leaves.
 use talkbank_model::alignment::CorroboratedWorTimings;
-use talkbank_model::alignment::WorSlotMembershipPolicy;
 use talkbank_model::alignment::helpers::{WordItem, walk_words};
 use talkbank_model::model::{Utterance, Word};
 use talkbank_model::{Location, WordIdx};
@@ -13,13 +12,11 @@ pub(super) struct MainLeaf {
     pub(super) location: Location,
 }
 
-/// One lexical correspondence with its two distinct output coordinates.
-/// Only required words appear in the completion account, whereas the written
-/// evidence also numbers any non-required words physically on the tier.
+/// One required lexical slot's main leaf and physical `%wor` position.
+/// The containing vector is already in canonical lexical slot order.
 struct WorPosition {
     main: MainLeaf,
     written: usize,
-    required: Option<WordIdx>,
 }
 
 /// The canonical correspondence from written word-tier slots to main leaves.
@@ -48,29 +45,17 @@ impl WorPositions {
         let pairing: CorroboratedWorTimings<'_> =
             super::orchestrate::corroborated_wor(&utterance.main, tier)?;
         let mut main = leaves().into_iter().enumerate();
-        let mut required = 0;
-        let mut wor = tier.words().enumerate().map(|(written, word)| {
-            let slot = WorSlotMembershipPolicy::FilteredLexicalV1
-                .admits(word)
-                .then(|| {
-                    let slot = WordIdx::new(required);
-                    required += 1;
-                    slot
-                });
-            (written, slot, word)
-        });
+        let mut wor = tier.words().enumerate();
         let mut positions = Vec::with_capacity(pairing.slots().len());
         for slot in pairing.slots() {
             let (ordinal, leaf) = main.find(|&(_, word)| std::ptr::eq(word, slot.main_word()))?;
-            let (written, required, _) =
-                wor.find(|&(_, _, word)| std::ptr::eq(word, slot.wor_word()))?;
+            let (written, _) = wor.find(|&(_, word)| std::ptr::eq(word, slot.wor_word()))?;
             positions.push(WorPosition {
                 main: MainLeaf {
                     ordinal,
                     location: leaf.location,
                 },
                 written,
-                required,
             });
         }
         Some(Self(positions))
@@ -84,21 +69,20 @@ impl WorPositions {
         Some(self.0[at].main)
     }
 
-    fn position(&self, source: MainLeaf) -> Option<&WorPosition> {
+    fn position(&self, source: MainLeaf) -> Option<usize> {
         let at = self
             .0
             .binary_search_by_key(&source.ordinal, |position| position.main.ordinal)
             .ok()?;
-        let matched = &self.0[at];
-        (matched.main == source).then_some(matched)
+        (self.0[at].main == source).then_some(at)
     }
 
     pub(super) fn written_at(&self, source: MainLeaf) -> Option<usize> {
-        Some(self.position(source)?.written)
+        Some(self.0[self.position(source)?].written)
     }
 
     pub(super) fn required_at(&self, source: MainLeaf) -> Option<WordIdx> {
-        self.position(source)?.required
+        self.position(source).map(WordIdx::new)
     }
 }
 

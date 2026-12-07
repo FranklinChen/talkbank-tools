@@ -14,6 +14,124 @@ pub(super) struct UtrLexicalStream<'source> {
     words: Vec<UtrLexicalWord<'source>>,
 }
 
+/// One local search owns its remaining windows and its unclaimed provider
+/// positions. A retry borrows the expanded corpus only after new lexical
+/// units enter it.
+pub(super) struct GrowingOverlapWindows<'source> {
+    windows: std::array::IntoIter<std::ops::Range<u64>, 3>,
+    previous: Option<std::ops::Range<u64>>,
+    remaining: Vec<(UtrAsrTokenOrdinal, &'source AsrTimingToken)>,
+    units: super::token_text::UtrLexicalUnits,
+    current: UtrLexicalStream<'source>,
+}
+
+impl<'source> GrowingOverlapWindows<'source> {
+    pub(super) fn bind<C: batchalign_transform::dp_align::control::WorkControl + ?Sized>(
+        prepared: &'source super::PreparedUtrTokens,
+        claimed: &super::evidence::ClaimedTokens,
+        anchor_start: u64,
+        predecessor_end: u64,
+        buffers: [u64; 3],
+        control: &C,
+    ) -> Result<Self, C::Error> {
+        let window =
+            |buffer| anchor_start.saturating_sub(buffer)..predecessor_end.saturating_add(buffer);
+        let [tight, middle, wide] = buffers;
+        let enclosing = window(tight.max(middle).max(wide));
+        let mut remaining = Vec::new();
+        for (index, token) in prepared.tokens().iter().enumerate() {
+            if index.is_multiple_of(1024) {
+                control.check()?;
+            }
+            let ordinal = UtrAsrTokenOrdinal(index);
+            if overlaps(token, &enclosing) && !claimed.holds(ordinal) {
+                remaining.push((ordinal, token));
+            }
+        }
+        Ok(Self {
+            windows: buffers.map(window).into_iter(),
+            previous: None,
+            remaining,
+            units: prepared.units(),
+            current: UtrLexicalStream {
+                tokens: prepared.tokens(),
+                words: Vec::new(),
+            },
+        })
+    }
+
+    /// Consume windows in order. A smaller window cannot withdraw evidence,
+    /// and an unchanged population has no new proof attempt.
+    pub(super) fn advance<C: batchalign_transform::dp_align::control::WorkControl + ?Sized>(
+        &mut self,
+        control: &C,
+    ) -> Result<Option<&UtrLexicalStream<'source>>, C::Error> {
+        for window in self.windows.by_ref() {
+            control.check()?;
+            if self.previous.as_ref().is_some_and(|previous| {
+                window.start >= previous.start && window.end <= previous.end
+            }) {
+                continue;
+            }
+            let before = self.current.words.len();
+            self.current.words.extend(
+                self.remaining
+                    .extract_if(.., |(_, token)| overlaps(token, &window))
+                    .flat_map(|(ordinal, token)| project_token(self.units, ordinal, token)),
+            );
+            self.previous = Some(window);
+            if self.current.words.len() > before {
+                if before != 0 {
+                    self.current.words.sort_unstable_by_key(|word| {
+                        (word.address.token_index, word.address.unit_index)
+                    });
+                }
+                return Ok(Some(&self.current));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn overlaps(token: &AsrTimingToken, window: &std::ops::Range<u64>) -> bool {
+    token.start_ms < window.end && token.end_ms > window.start
+}
+
+/// Project one provider spelling once while preserving the original token
+/// position and the interval shared by its lexical units.
+fn project_token(
+    units: super::token_text::UtrLexicalUnits,
+    ordinal: UtrAsrTokenOrdinal,
+    token: &AsrTimingToken,
+) -> impl Iterator<Item = UtrLexicalWord<'_>> {
+    let surfaces = units.split(&token.text);
+    std::num::NonZeroUsize::new(surfaces.len())
+        .map(|units| {
+            let observation = TokenObservation {
+                interval: ObservedWordTiming {
+                    start_ms: token.start_ms,
+                    end_ms: token.end_ms,
+                },
+                units,
+            };
+            surfaces
+                .into_iter()
+                .enumerate()
+                .map(move |(index, surface)| {
+                    UtrLexicalWord::from_provider_word(
+                        surface,
+                        UtrAsrTokenAddress {
+                            token_index: ordinal,
+                            unit_index: UtrAsrUnitOrdinal(index),
+                        },
+                        observation,
+                    )
+                })
+        })
+        .into_iter()
+        .flatten()
+}
+
 /// A nonempty whitespace-delimited word borrowed from its provider token.
 /// Only projection constructs the word and its original-stream address.
 struct UtrLexicalWord<'source> {
@@ -73,6 +191,18 @@ impl<'source> UtrLexicalWord<'source> {
         } else {
             lexical_relation(chat_text, self.surface)
         }
+    }
+
+    /// A contested lexical candidate remains inspectable, but cannot
+    /// contribute a measured bound to either competing source turn.
+    fn uncontested_word_timing(
+        &self,
+        contested: &super::ContestedTokens,
+    ) -> Option<ObservedWordTiming> {
+        if contested.contains(self.address.token_index) {
+            return None;
+        }
+        self.observation.word()
     }
 }
 
@@ -405,22 +535,6 @@ impl<'source> UtrLexicalStream<'source> {
         Self::project(prepared, |_, token| region.admits(token))
     }
 
-    /// Filter in provider coordinates before projecting units, preserving
-    /// original token ordinals even in a local overlap-recovery window.
-    /// Only tokens no other utterance holds: a token the first pass gave to
-    /// another utterance is not this window's to match, so one speaker's word
-    /// cannot time another speaker's utterance (2026-11-12 review).
-    pub(super) fn within_window(
-        prepared: &'source super::PreparedUtrTokens,
-        start_ms: u64,
-        end_ms: u64,
-        claimed: &super::evidence::ClaimedTokens,
-    ) -> Self {
-        Self::project(prepared, |ordinal, token| {
-            token.start_ms < end_ms && token.end_ms > start_ms && !claimed.holds(ordinal)
-        })
-    }
-
     /// Each included token's lexical units, in the projection the tokens
     /// were prepared with; every unit keeps its token's address and interval.
     fn project(
@@ -433,37 +547,7 @@ impl<'source> UtrLexicalStream<'source> {
             .iter()
             .enumerate()
             .filter(|(index, token)| include(super::evidence::UtrAsrTokenOrdinal(*index), token))
-            .flat_map(|(token_index, token)| {
-                let surfaces = units.split(&token.text);
-                // A token with no unit (punctuation only) offers nothing to
-                // match, so it needs no observation and yields no word.
-                let observation =
-                    std::num::NonZeroUsize::new(surfaces.len()).map(|count| TokenObservation {
-                        interval: ObservedWordTiming {
-                            start_ms: token.start_ms,
-                            end_ms: token.end_ms,
-                        },
-                        units: count,
-                    });
-                observation
-                    .map(|observation| {
-                        surfaces
-                            .into_iter()
-                            .enumerate()
-                            .map(move |(unit_index, surface)| {
-                                UtrLexicalWord::from_provider_word(
-                                    surface,
-                                    UtrAsrTokenAddress {
-                                        token_index: UtrAsrTokenOrdinal(token_index),
-                                        unit_index: UtrAsrUnitOrdinal(unit_index),
-                                    },
-                                    observation,
-                                )
-                            })
-                    })
-                    .into_iter()
-                    .flatten()
-            })
+            .flat_map(|(index, token)| project_token(units, UtrAsrTokenOrdinal(index), token))
             .collect();
         Self { tokens, words }
     }
@@ -657,7 +741,6 @@ impl<'source> UtrLexicalStream<'source> {
                         self,
                         selection,
                         participation,
-                        contested,
                     ));
                 }
             };
@@ -695,10 +778,9 @@ impl<'source> UtrLexicalStream<'source> {
             if (index == 0 || index == last) && !evidence.can_be_missing() {
                 let extent = evidence.candidates().try_fold(None, |extent, matched| {
                     let lexical = &self.words[matched.reference_index()];
-                    let timing = lexical.observation.word()?;
-                    let usable = timing.start_ms < timing.end_ms
-                        && matched.source_text() == word.text
-                        && !contested.contains(lexical.address.token_index);
+                    let timing = lexical.uncontested_word_timing(contested)?;
+                    let usable =
+                        timing.start_ms < timing.end_ms && matched.source_text() == word.text;
                     usable.then(|| {
                         Some(extent.map_or(
                             ObservedWordTiming {
@@ -752,6 +834,7 @@ impl<'source> UtrLexicalStream<'source> {
                     }));
             }
         }
+        let admitted = super::ReconciledCommonMatches::from_proof(admitted, contested);
         use super::search::{CorridorCeiling, CorridorFloor, MeasuredBound};
         // Whether an utterance is marked as overlapping the turn before it.
         let marked = |info: &super::UtrUtteranceInfo| info.has_lazy_overlap || info.has_ca_overlap;
@@ -800,7 +883,7 @@ impl<'source> UtrLexicalStream<'source> {
         for (ordinal, info) in source.iter().enumerate() {
             edges[ordinal] = info.retained_timing.map(MeasuredEdges::Bullet);
         }
-        for matched in &admitted {
+        for matched in admitted.retained() {
             let ordinal = matched.matched().word.utterance_index.index();
             let timing = matched.token_timing();
             edges[ordinal] = Some(edges[ordinal].map_or_else(
@@ -908,7 +991,7 @@ impl<'source> UtrLexicalStream<'source> {
                 // including preserved order on the same speaker's chain.
                 let ordered = onset_ordered_search.as_ref()?;
                 let corridor = analysis.search_corridor(ordinal)?;
-                let candidate_bounds = |required| ordered.required_bounds(required);
+                let candidate_bounds = |required| ordered.required_bounds(required, contested);
                 // Each source may only narrow the corridor: document order is
                 // the base, and the speaker's own chain and the obligatory
                 // words fold onto it.
@@ -969,7 +1052,6 @@ impl<'source> UtrLexicalStream<'source> {
             self,
             selection,
             participation,
-            contested,
         ))
     }
 }
@@ -986,12 +1068,15 @@ impl OnsetOrderedLexicalSearch<'_, '_> {
     fn required_bounds(
         &self,
         required: batchalign_transform::dp_align::interleaving::RequiredLocalWord<'_, '_>,
+        contested: &super::ContestedTokens,
     ) -> Option<RequiredWordSearchBounds> {
         required
             .candidates()
             .try_fold(None::<RequiredWordSearchBounds>, |range, matched| {
                 let lexical = self.0.words.get(matched.reference_index())?;
-                let timing = lexical.observation.word()?;
+                // Losing any candidate invalidates the whole bound. Keeping
+                // just the survivors could make the corridor narrower.
+                let timing = lexical.uncontested_word_timing(contested)?;
                 let bounds = RequiredWordSearchBounds {
                     preceding_floor_ms: timing.start_ms,
                     following_ceiling_ms: timing.end_ms,

@@ -20,7 +20,7 @@
 //! [`UdTokens::walk`] is the ONE place a UD sentence is walked: a single word
 //! or a complete multi-word token per top-level token, empty nodes skipped, a
 //! terminator-punctuation word skipped. The `%mor` mapper
-//! (`sentence_mapping::map_tokens`) consumes the walk, and so does every
+//! consumes the walk, and so does every
 //! alignment, so the two cannot drift. The walk validates what every later
 //! lookup relies on, so that nothing downstream re-checks it:
 //!
@@ -32,19 +32,18 @@
 //!   token, its REPRESENTATIVE (see [`AlignedWord::representative`]).
 //!
 //! [`UdTokens::align`] then pairs the tokens with CHAT words, one each
-//! ([`UdAlignment`]). After that, lookups go by UD id through a private
-//! table, never by row position, and the word spaces cannot be mixed: the
-//! alignment is generic over its CHAT-side space, and a value of one space
-//! cannot be passed where another is expected.
+//! ([`UdAlignment`]). The admitted head carries the exact syntactic row and
+//! its component position in the walked token. The alignment is generic over
+//! its CHAT-side space, preserving the distinction between host and span words.
 //!
 //! ```mermaid
 //! flowchart LR
 //!     S["UdSentence"] -->|UdTokens::walk| T["UdTokens<br/>UdTokenIndex"]
-//!     T -->|map_tokens| M["%mor items + %gra"]
+//!     T -->|map preserved or retokenized| M["%mor items + %gra"]
 //!     T -->|align| A["UdAlignment&lt;W&gt;"]
 //!     A -->|word| W["aligned CHAT word<br/>MorItemIndex / SpanWordPosition"]
 //!     W -->|representative| R["UD word<br/>UdWordId"]
-//!     R -->|head| H["HeadTarget<br/>Root or CHAT word"]
+//!     R -->|head| H["Root or located component in its walked token"]
 //! ```
 
 use std::collections::BTreeMap;
@@ -153,12 +152,46 @@ impl<'s> AlignedUd<'s> {
     }
 }
 
-/// Where a token's representative attaches, in token positions: resolved at
-/// the walk, so no later lookup can miss.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokenHead {
+/// The exact syntactic word position inside a walked token.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TokenWordPosition {
+    token: UdTokenIndex,
+    component: usize,
+}
+
+impl TokenWordPosition {
+    pub(super) const fn token(self) -> UdTokenIndex {
+        self.token
+    }
+
+    pub(super) const fn component(self) -> usize {
+        self.component
+    }
+}
+
+/// The representative's dependency, resolved against this sentence once.
+/// A word head carries both the syntactic row and its position in the walk.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ResolvedHead<'s> {
     Root,
-    Token(UdTokenIndex),
+    Word(LocatedHead<'s>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LocatedHead<'s> {
+    id: UdWordId,
+    word: &'s UdWord,
+    position: TokenWordPosition,
+}
+
+impl LocatedHead<'_> {
+    pub(super) const fn id(self) -> UdWordId {
+        self.id
+    }
+
+    pub(super) const fn position(self) -> TokenWordPosition {
+        self.position
+    }
 }
 
 /// One walked token, with its representative and that word's head resolved.
@@ -167,8 +200,7 @@ struct WalkedToken<'s> {
     ud: AlignedUd<'s>,
     representative: &'s UdWord,
     representative_id: UdWordId,
-    head: TokenHead,
-    head_word: Option<&'s UdWord>,
+    head: ResolvedHead<'s>,
 }
 
 /// A borrowed token admitted by [`UdTokens::walk`], paired with the
@@ -205,6 +237,8 @@ struct UnresolvedToken<'s> {
     ud: AlignedUd<'s>,
     representative: &'s UdWord,
     representative_id: UdWordId,
+    /// The first syntactic ID, in a complete consecutive token span.
+    first_id: usize,
 }
 
 /// Why a UD sentence cannot be walked: it is structurally malformed.
@@ -297,6 +331,7 @@ impl<'s> UdTokens<'s> {
                         ud: AlignedUd::Word(row),
                         representative: row,
                         representative_id: id,
+                        first_id: id.get(),
                     });
                 }
                 UdId::Range(start, end) => {
@@ -334,6 +369,7 @@ impl<'s> UdTokens<'s> {
                         },
                         representative,
                         representative_id,
+                        first_id: start,
                     });
                 }
             }
@@ -354,18 +390,27 @@ impl<'s> UdTokens<'s> {
         }
 
         let tokens = walked
-            .into_iter()
+            .iter()
             .map(|token| {
-                let (head, head_word) = match token.representative.head {
-                    UdHead::Root => (TokenHead::Root, None),
-                    UdHead::Word(head) => {
-                        let (at, word) = by_id.get(&head).copied().ok_or(
+                let head = match token.representative.head {
+                    UdHead::Root => ResolvedHead::Root,
+                    UdHead::Word(id) => {
+                        let (at, word) = by_id.get(&id).copied().ok_or(
                             UdSentenceError::HeadOutsideSentence {
                                 word: token.representative_id.get(),
-                                head: head.get(),
+                                head: id.get(),
                             },
                         )?;
-                        (TokenHead::Token(at), Some(word))
+                        // The ID table was built from the validated, consecutive
+                        // component rows, so subtraction gives the exact offset.
+                        ResolvedHead::Word(LocatedHead {
+                            id,
+                            word,
+                            position: TokenWordPosition {
+                                token: at,
+                                component: id.get() - walked[at.0].first_id,
+                            },
+                        })
                     }
                 };
                 Ok(WalkedToken {
@@ -373,7 +418,6 @@ impl<'s> UdTokens<'s> {
                     representative: token.representative,
                     representative_id: token.representative_id,
                     head,
-                    head_word,
                 })
             })
             .collect::<Result<Vec<_>, UdSentenceError>>()?;
@@ -399,21 +443,6 @@ impl<'s> UdTokens<'s> {
             .iter()
             .enumerate()
             .map(|(position, token)| (UdTokenIndex(position), WalkedUdToken { token }))
-    }
-
-    /// Where a syntactic word is, by its UD id: its token, and its place
-    /// among the token's words (0 for a single word; a multi-word token's
-    /// components count from its first).
-    #[must_use]
-    pub fn locate(&self, id: UdWordId) -> Option<(UdTokenIndex, usize)> {
-        let (at, _) = self.by_id.get(&id)?;
-        let token = self.tokens.get(at.0)?;
-        let offset = token
-            .ud
-            .words()
-            .iter()
-            .position(|word| word.id == UdId::Single(id.get()))?;
-        Some((*at, offset))
     }
 
     /// Pair the tokens with `chat_words` CHAT words, one each.
@@ -482,6 +511,23 @@ impl<'s, W: WordSpace> UdAlignment<'s, W> {
             })
     }
 
+    /// Observe case dependents once for this aligned sentence. Each yielded
+    /// word carries the observation made for its own representative.
+    pub(crate) fn observe_case_dependents(&self) -> CaseObservedAlignment<'_, 's, W> {
+        let mut witnesses = BTreeMap::new();
+        for (&id, &(_, word)) in &self.tokens.by_id {
+            if let UdHead::Word(head) = word.head
+                && word.deprel.split(':').next() == Some("case")
+            {
+                witnesses.entry(head).or_insert(id);
+            }
+        }
+        CaseObservedAlignment {
+            alignment: self,
+            witnesses,
+        }
+    }
+
     /// The CHAT word a token is aligned to: the same position, in `W`.
     fn word_at(token: UdTokenIndex) -> W {
         W::mint(token.0)
@@ -523,6 +569,48 @@ pub struct AlignedWord<'a, 's, W> {
     token: &'a WalkedToken<'s>,
 }
 
+/// The case dependent of a representative, if the aligned UD rows give one.
+/// The retained witness is the lowest UD id with base relation `case`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaseMarking {
+    Absent,
+    Observed(UdWordId),
+}
+
+/// Case observations indexed against the exact aligned sentence.
+pub(crate) struct CaseObservedAlignment<'a, 's, W> {
+    alignment: &'a UdAlignment<'s, W>,
+    witnesses: BTreeMap<UdWordId, UdWordId>,
+}
+
+impl<'s, W: WordSpace> CaseObservedAlignment<'_, 's, W> {
+    pub(crate) fn word(&self, index: W) -> Option<CaseObservedWord<'_, 's, W>> {
+        self.alignment.word(index).map(|word| CaseObservedWord {
+            word,
+            witnesses: &self.witnesses,
+        })
+    }
+}
+
+/// A word tied to the observed case dependents of its own alignment.
+pub(crate) struct CaseObservedWord<'a, 's, W> {
+    word: AlignedWord<'a, 's, W>,
+    witnesses: &'a BTreeMap<UdWordId, UdWordId>,
+}
+
+impl<'a, 's, W> CaseObservedWord<'a, 's, W> {
+    pub(crate) const fn word(&self) -> &AlignedWord<'a, 's, W> {
+        &self.word
+    }
+
+    pub(crate) fn into_case_marking(self) -> CaseMarking {
+        self.witnesses
+            .get(&self.word.token.representative_id)
+            .copied()
+            .map_or(CaseMarking::Absent, CaseMarking::Observed)
+    }
+}
+
 impl<'a, 's, W: WordSpace> AlignedWord<'a, 's, W> {
     /// This word's index in the alignment's CHAT-side space.
     pub const fn index(&self) -> W {
@@ -550,19 +638,23 @@ impl<'a, 's, W: WordSpace> AlignedWord<'a, 's, W> {
     /// The CHAT word the representative's head lies in.
     pub fn head(&self) -> HeadTarget<W> {
         match self.token.head {
-            TokenHead::Root => HeadTarget::Root,
-            TokenHead::Token(at) => HeadTarget::Word(UdAlignment::<W>::word_at(at)),
+            ResolvedHead::Root => HeadTarget::Root,
+            ResolvedHead::Word(head) => {
+                HeadTarget::Word(UdAlignment::<W>::word_at(head.position.token))
+            }
         }
     }
 
     /// The UD word the representative's head is, if not the root.
     pub const fn head_word(&self) -> Option<&'s UdWord> {
-        self.token.head_word
+        match self.token.head {
+            ResolvedHead::Root => None,
+            ResolvedHead::Word(head) => Some(head.word),
+        }
     }
 
-    /// The UD id of the representative's head, if not the root.
-    pub const fn head_id(&self) -> Option<UdWordId> {
-        self.token.representative.head.word()
+    pub(super) const fn resolved_head(&self) -> ResolvedHead<'s> {
+        self.token.head
     }
 
     /// The UD words whose head is the representative.
@@ -614,44 +706,54 @@ mod tests {
         assert_eq!(anem.head(), HeadTarget::Root);
     }
 
-    /// A multi-word token is represented by its first component whose head
-    /// lies outside the token, and words attached to any of its components
-    /// resolve to its CHAT word.
+    /// Guards: A governor inside a multiword token maps to its exact
+    /// component item after retokenization. Preserve mode uses the enclosing
+    /// token. The terminator occupies neither position.
+    /// Kind: boundary
+    /// Not a type: The model chooses the representative and can attach a
+    /// later word to a different component of the same token.
+    /// State: Authored UD rows enter the real walk and expanded mapper.
+    /// Concurrency: none
     #[test]
-    fn a_contraction_is_represented_by_its_externally_attached_component() {
-        // `dámelo`-shaped: the first component attaches inside the token.
+    fn a_governor_inside_a_contraction_keeps_its_component_position() {
+        use crate::morphosyntax::{MappingContext, sentence_mapping::map_retokenized};
+
         let sentence = ud_sentence(
-            "1-2 xy _ X _ 0 dep
+            "1-3 xyq _ X _ 0 dep
              1 x x PRON _ 2 obj
              2 y y VERB _ 0 root
-             3 z z ADV _ 1 advmod",
+             3 q q NOUN _ 2 obl
+             4 z z ADV _ 3 advmod
+             5 . . PUNCT _ 2 punct",
         );
         let alignment =
             UdAlignment::<MorItemIndex>::new(&sentence, 2).expect("the sentence aligns");
-
-        let token = alignment.word(MorItemIndex::new(0)).expect("CHAT word 0");
+        let (root_at, root) = alignment.root().expect("the root is the second component");
+        assert_eq!(root_at, MorItemIndex::new(0));
+        assert_eq!(root.text, "y");
+        let token = alignment
+            .word(root_at)
+            .expect("CHAT word containing the root");
         assert_eq!(token.representative().text, "y");
-        assert!(matches!(token.ud(), AlignedUd::Mwt { components, .. } if components.len() == 2));
-        let z = alignment.word(MorItemIndex::new(1)).expect("CHAT word 1");
-        assert_eq!(z.head(), HeadTarget::Word(MorItemIndex::new(0)));
-    }
-
-    /// A terminator row (left in place when Stanza owns tokenization) is not
-    /// a CHAT word, and the sentence root is found by head, not position.
-    #[test]
-    fn a_terminator_row_is_not_a_word() {
-        let sentence = ud_sentence(
-            "1 wake wake VERB _ 0 root
-             2 up up ADP _ 1 compound:prt
-             3 . . PUNCT _ 1 punct",
+        let dependent = alignment
+            .word(MorItemIndex::new(1))
+            .expect("later CHAT word");
+        assert_eq!(dependent.head(), HeadTarget::Word(root_at));
+        assert_eq!(
+            dependent.head_word().map(|word| word.text.as_str()),
+            Some("q")
         );
-        let alignment =
-            UdAlignment::<SpanWordPosition>::new(&sentence, 2).expect("the sentence aligns");
 
-        assert_eq!(alignment.words().count(), 2);
-        let (root_at, root) = alignment.root().expect("a root");
-        assert_eq!(root_at.as_usize(), 0);
-        assert_eq!(root.text, "wake");
+        let ResolvedHead::Word(head) = dependent.resolved_head() else {
+            panic!("the authored dependent attaches to the third component");
+        };
+        let ctx = MappingContext {
+            lang: talkbank_model::model::LanguageCode::new("cat").expect("fixture language"),
+        };
+        let (_, _, items) = map_retokenized(alignment.tokens(), &ctx)
+            .expect("expanded mapping uses the same checked walk")
+            .into_indexed();
+        assert_eq!(items.item_of_word(head.position()), Some(2));
     }
 
     /// Every malformation is a named error, never a guessed alignment.

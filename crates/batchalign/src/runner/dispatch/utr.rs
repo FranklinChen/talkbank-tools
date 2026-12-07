@@ -19,12 +19,15 @@ use crate::chat_ops::CacheKey;
 use crate::chat_ops::fa::coordinates::{FaWindow, Recording, WindowMs};
 use crate::chat_ops::fa::origin::EngineId;
 use crate::chat_ops::fa::timing::{SpanRejections, WordSpan};
+use crate::chat_ops::fa::utr::{LocalUtrWindows, LocalWindowRefusal, PlannedUtrWindows};
 use crate::options::UtrEngine;
 use crate::params::CachePolicy;
 use crate::provenance::{
-    UtrPassOutcome, UtrRecognitionWindow, UtrTokenRejection, UtrTokenRejectionReason,
+    RetainedUtrPass, UtrRecognitionWindow, UtrResponseTokenIndex, UtrTimingTokenSource,
+    UtrTokenRejection, UtrTokenRejectionReason,
 };
 use crate::runner::debug_dumper::DebugDumper;
+use crate::transcribe::{AsrWorkerMode, NonRevAsrBackend};
 use crate::types::worker_v2::DecodeBudgetSeconds;
 use batchalign_types::interval::AdmittedInterval;
 use tracing::{info, warn};
@@ -36,41 +39,19 @@ mod partial;
 #[path = "utr_work.rs"]
 mod work;
 pub use work::CompletedRecognition;
-#[cfg(test)]
-pub use work::PreparedRecognition;
 
-/// How the recognizer inputs for a completed correspondence were obtained.
+/// One cached replacement inside an anchored region of the initial pass.
 #[derive(Debug, serde::Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum UtrRecognitionRoute {
-    Full,
-    Partial,
-    FullAfterPartial {
-        #[serde(serialize_with = "serialize_abandoned")]
-        abandoned: std::sync::Arc<AbandonedPartialAttempt>,
-    },
+pub struct UtrRegionRetryEvidence {
+    region: crate::chat_ops::fa::utr::UtrRegionSpan,
+    replaced_response_index: usize,
+    initial_window: UtrWindowBounds,
+    retry_window: UtrWindowBounds,
 }
-
 #[derive(Clone)]
 enum UtrFullRoute {
     Direct,
     AfterPartial(std::sync::Arc<AbandonedPartialAttempt>),
-}
-
-fn serialize_abandoned<S: serde::Serializer>(
-    abandoned: &std::sync::Arc<AbandonedPartialAttempt>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serde::Serialize::serialize(abandoned.as_ref(), serializer)
-}
-
-impl From<UtrFullRoute> for UtrRecognitionRoute {
-    fn from(route: UtrFullRoute) -> Self {
-        match route {
-            UtrFullRoute::Direct => Self::Full,
-            UtrFullRoute::AfterPartial(abandoned) => Self::FullAfterPartial { abandoned },
-        }
-    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -81,15 +62,53 @@ pub enum AbandonedPartialAttempt {
     },
     ExecutionStopped {
         planned_windows: Vec<UtrWindowBounds>,
-        completed_windows: Vec<AbandonedRecognitionWindow>,
+        completed_windows: Vec<ProjectedRecognitionWindow>,
         reason: PartialExecutionStop,
     },
 }
 
+/// Accepted timing from one exact response and its bounded window. An
+/// abandoned attempt can retain this state without treating it as a match.
 #[derive(Debug, serde::Serialize)]
-pub struct AbandonedRecognitionWindow {
-    accepted_tokens: Vec<crate::chat_ops::fa::utr::AsrTimingToken>,
+pub struct ProjectedRecognitionWindow {
+    accepted_tokens: Vec<ProjectedResponseToken>,
     evidence: UtrRecognitionWindow,
+}
+
+/// Conversion filters timing without discarding the response token's address.
+#[derive(Debug, serde::Serialize)]
+struct ProjectedResponseToken {
+    #[serde(flatten)]
+    timing: crate::chat_ops::fa::utr::AsrTimingToken,
+    response_token_index: UtrResponseTokenIndex,
+}
+
+/// A token and its address in the population of responses for one pass.
+struct BoundTimingToken {
+    timing: crate::chat_ops::fa::utr::AsrTimingToken,
+    source: UtrTimingTokenSource,
+}
+
+impl ProjectedRecognitionWindow {
+    fn into_addressed(
+        self,
+        response_index: usize,
+    ) -> (
+        impl ExactSizeIterator<Item = BoundTimingToken>,
+        UtrRecognitionWindow,
+    ) {
+        let tokens = self
+            .accepted_tokens
+            .into_iter()
+            .map(move |token| BoundTimingToken {
+                timing: token.timing,
+                source: UtrTimingTokenSource {
+                    response_index,
+                    response_token_index: token.response_token_index,
+                },
+            });
+        (tokens, self.evidence)
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -224,75 +243,46 @@ impl<'a> UtrRecognizer<'a> {
         self.engine
     }
 
-    /// How much of the recording a pass over a transcript with `timed` and
-    /// `untimed` utterances recognizes. The one rule, read by the pass
-    /// itself and by the paid-work pre-pass that counts what it will send.
-    ///
-    /// Only a worker-hosted engine recognizes windows, and only when most
-    /// utterances are already timed in a recording longer than a minute:
-    /// then cutting the untimed stretches out saves recognizing the rest.
-    /// Rev.AI always takes the whole recording in one provider job.
-    pub(in crate::runner) fn reach(
+    /// Build the source-bound geometry once for execution and paid accounting.
+    fn reach(
         &self,
-        timed: usize,
-        untimed: usize,
+        source: &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
         recording: &Recording,
-    ) -> UtrReach {
-        /// Below this share of untimed utterances, windows are worth cutting.
-        const MOSTLY_TIMED: f64 = 0.5;
-        /// A recording of a minute or less is recognized whole.
-        const WINDOWED_ABOVE_MS: u64 = 60_000;
-        let total = timed + untimed;
-        let untimed_ratio = if total > 0 {
-            untimed as f64 / total as f64
-        } else {
-            1.0
-        };
+    ) -> PlannedReach {
         match self.input {
-            UtrInput::Worker(backend)
-                if untimed_ratio < MOSTLY_TIMED
-                    && recording.duration().get() > WINDOWED_ABOVE_MS =>
-            {
-                UtrReach::UntimedStretches(backend)
+            UtrInput::Worker(LOCAL_UTR_BACKEND) => {
+                match source.plan_local_windows(recording, WINDOW_PADDING_MS) {
+                    Ok(windows) => PlannedReach::Windowed(WindowedUtrPlan::Local(windows)),
+                    Err(LocalWindowRefusal::InvalidWindow(why)) => {
+                        PlannedReach::WholeAfterWindowPlanning(WholeRecordingReason::Refused(why))
+                    }
+                    Err(reason) => {
+                        tracing::debug!(?reason, "UTR gap geometry requires whole recording");
+                        PlannedReach::Whole
+                    }
+                }
             }
-            UtrInput::Worker(_) | UtrInput::RevAi(_) => UtrReach::WholeRecording,
+            UtrInput::Worker(backend) => plan_provider_reach(source, recording, backend),
+            UtrInput::RevAi(_) => PlannedReach::Whole,
         }
     }
 }
 
-/// What a windowed pass recognizes: at least one untimed stretch, or the
-/// whole recording and why no window could be cut.
-///
-/// The one decision, made by [`plan_untimed_windows`] and matched by both the
-/// pass and the paid-work pre-pass, so the windows the pre-pass keys and
-/// measures are the windows the pass requests, and a plan with no window can
-/// only mean the whole recording. (It used to be a `Result<Vec<FaWindow>>`
-/// whose error and empty cases each side mapped to "whole recording" by
-/// itself.)
-pub(in crate::runner) enum UntimedWindowPlan {
-    /// The untimed stretches, each padded: never empty.
-    Windows {
-        /// The first window, in recording order.
-        first: FaWindow,
-        /// The windows after it.
-        rest: Vec<FaWindow>,
-    },
-    /// No window can be cut, so the pass recognizes the whole recording.
-    WholeRecording(WholeRecordingReason),
-}
+const LOCAL_UTR_BACKEND: NonRevAsrBackend = NonRevAsrBackend::Worker(AsrWorkerMode::LocalWhisperV2);
+const WINDOW_PADDING_MS: u64 = 500;
 
 /// Why a windowed pass recognizes the whole recording instead.
-pub(in crate::runner) enum WholeRecordingReason {
+enum WholeRecordingReason {
     /// A window would not lie inside the recording.
     Refused(crate::chat_ops::fa::coordinates::WindowFault),
-    /// The transcript has no untimed stretch to cut.
+    /// The untimed stretches yielded no usable recording window.
     NoWindows,
 }
 
 impl WholeRecordingReason {
     /// The full-recording route, recording the abandoned partial attempt in
     /// the shape it has always been recorded in.
-    fn into_route(self) -> UtrFullRoute {
+    fn route(&self) -> UtrFullRoute {
         let abandoned = match self {
             Self::Refused(why) => AbandonedPartialAttempt::PlanRefused {
                 reason: PartialPlanRefusal::WindowPlanning {
@@ -309,26 +299,132 @@ impl WholeRecordingReason {
     }
 }
 
-/// The untimed stretches a windowed pass recognizes, each padded by half a
-/// second of context. The one call, shared with the paid-work pre-pass.
-pub(in crate::runner) fn plan_untimed_windows(
-    chat_file: &crate::chat_ops::ChatFile,
+/// Keep the existing Tencent work and cache geometry used for paid admission.
+fn plan_provider_reach(
+    source: &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
     recording: &Recording,
-) -> UntimedWindowPlan {
-    /// Context recognized on each side of an untimed stretch.
-    const WINDOW_PADDING_MS: u64 = 500;
-    match crate::chat_ops::fa::find_untimed_windows(chat_file, recording, WINDOW_PADDING_MS) {
-        Err(why) => UntimedWindowPlan::WholeRecording(WholeRecordingReason::Refused(why)),
-        Ok(windows) => {
-            let mut windows = windows.into_iter();
-            match windows.next() {
-                Some(first) => UntimedWindowPlan::Windows {
-                    first,
-                    rest: windows.collect(),
-                },
-                None => UntimedWindowPlan::WholeRecording(WholeRecordingReason::NoWindows),
+    backend: crate::transcribe::NonRevAsrBackend,
+) -> PlannedReach {
+    use crate::chat_ops::fa::utr::UtrWindowPlan;
+
+    const WINDOWED_ABOVE_MS: u64 = 60_000;
+    let (timed, untimed) = source.timing_counts();
+    if timed <= untimed.get() || recording.duration().get() <= WINDOWED_ABOVE_MS {
+        return PlannedReach::Whole;
+    }
+    match source.plan_windows(recording, WINDOW_PADDING_MS) {
+        Err(why) => PlannedReach::WholeAfterWindowPlanning(WholeRecordingReason::Refused(why)),
+        Ok(UtrWindowPlan::Windows(windows)) => {
+            PlannedReach::Windowed(WindowedUtrPlan::Provider { backend, windows })
+        }
+        Ok(UtrWindowPlan::NoUsableWindows) => {
+            PlannedReach::WholeAfterWindowPlanning(WholeRecordingReason::NoWindows)
+        }
+    }
+}
+
+/// A measured request plan for a specific source and recognition input.
+/// Counting and recovery executions borrow the same window schedule.
+pub(super) struct PreparedUtrPlan {
+    source: crate::chat_ops::fa::SourceIdentity,
+    audio: crate::chat_ops::fa::RecordingId,
+    engine: UtrEngine,
+    language: LanguageCode3,
+    recording: Recording,
+    reach: PlannedReach,
+}
+
+enum PlannedReach {
+    Whole,
+    WholeAfterWindowPlanning(WholeRecordingReason),
+    Windowed(WindowedUtrPlan),
+}
+
+/// The backend and its independently admitted window policy travel together.
+enum WindowedUtrPlan {
+    Local(LocalUtrWindows),
+    Provider {
+        backend: NonRevAsrBackend,
+        windows: PlannedUtrWindows,
+    },
+}
+
+impl WindowedUtrPlan {
+    fn requests(&self) -> (NonRevAsrBackend, FaWindow, &[FaWindow]) {
+        let (backend, (first, rest)) = match self {
+            Self::Local(windows) => (LOCAL_UTR_BACKEND, windows.bounds()),
+            Self::Provider { backend, windows } => (*backend, windows.bounds()),
+        };
+        (backend, first, rest)
+    }
+}
+
+pub(super) enum UtrRequestGeometry<'a> {
+    Whole(Recording),
+    Windows {
+        first: FaWindow,
+        rest: &'a [FaWindow],
+    },
+}
+
+impl PreparedUtrPlan {
+    pub(super) fn prepare(
+        source: &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
+        recognizer: UtrRecognizer<'_>,
+        audio: crate::params::AudioContext<'_>,
+        language: &LanguageCode3,
+    ) -> Result<Self, crate::error::RecordingDurationError> {
+        let recording = audio.measured_recording()?;
+        let reach = recognizer.reach(source, &recording);
+        Ok(Self {
+            source: source.identity().clone(),
+            audio: audio.identity().recording_id(),
+            engine: recognizer.engine().clone(),
+            language: language.clone(),
+            recording,
+            reach,
+        })
+    }
+
+    pub(super) const fn language(&self) -> &LanguageCode3 {
+        &self.language
+    }
+
+    pub(super) fn geometry(&self) -> UtrRequestGeometry<'_> {
+        match &self.reach {
+            PlannedReach::Whole | PlannedReach::WholeAfterWindowPlanning(_) => {
+                UtrRequestGeometry::Whole(self.recording)
+            }
+            PlannedReach::Windowed(windows) => {
+                let (_, first, rest) = windows.requests();
+                UtrRequestGeometry::Windows { first, rest }
             }
         }
+    }
+
+    /// Borrow the admitted requests for one pass. Initial recovery and the
+    /// consuming FA fallback permit each open an independent execution here.
+    /// The boxed future owns only this pass's cache and inference state.
+    pub(super) fn run<'run>(
+        &'run self,
+        source: &'run crate::chat_ops::fa::SourceBoundUtrInput<'run>,
+        context: UtrPassContext<'run>,
+        prior: Option<&'run RetainedUtrPass>,
+        progress: Option<&'run super::super::util::ProgressSender>,
+    ) -> futures::future::BoxFuture<'run, Result<CompletedRecognition, crate::error::ServerError>>
+    {
+        Box::pin(async move {
+            if !self.source.same_source(source.identity())
+                || self.audio != context.recognition.audio.identity().recording_id()
+                || self.engine != *context.recognition.recognizer.engine()
+                || self.language != *context.recognition.lang
+            {
+                return Err(
+                    crate::error::AlignmentSourceBindingFailure::UtrPlanFromDifferentInput.into(),
+                );
+            }
+            run_prepared_utr_pass(self, source, context, prior, progress).await
+        })
     }
 }
 
@@ -426,22 +522,74 @@ impl UtrSpendRule {
     }
 }
 
-/// How much of a recording one timing-recovery pass recognizes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::runner) enum UtrReach {
-    /// The whole recording, in one request.
-    WholeRecording,
-    /// Only the stretches around untimed utterances, cut from the prepared
-    /// WAV and recognized by this worker-hosted backend (never Rev.AI).
-    UntimedStretches(crate::transcribe::NonRevAsrBackend),
+/// Immutable recognition preparation shared by one pass's cache probes,
+/// window requests, and any whole-recording fallback. Cache rows themselves
+/// are still observed at lookup time.
+struct RecognitionRun<'a> {
+    input: UtrRecognition<'a>,
+    recording: Recording,
+    decode: UtrDecodePlan,
+    access: UtrCacheAccess,
 }
 
-impl UtrRecognition<'_> {
-    /// The language UTR requests its recognition in: the one value both the
-    /// worker route (and so the decode decision a stock Whisper worker is
-    /// spawned with) and the UTR cache namespace are derived from.
-    fn asr_language(&self) -> crate::transcribe::SingleAsrLanguage {
-        utr_asr_language(self.lang)
+impl<'a> RecognitionRun<'a> {
+    fn new(input: UtrRecognition<'a>, recording: Recording) -> Self {
+        let decode = UtrDecodePlan::resolve(
+            input.recognizer.engine(),
+            input.lang,
+            input.services.pipeline.pool.tencent_engine(),
+            input.filename,
+        );
+        Self {
+            input,
+            recording,
+            decode,
+            access: UtrCacheAccess::for_recognition(input),
+        }
+    }
+
+    async fn lookup(
+        &self,
+        key: crate::chat_ops::fa::RecordingKey,
+    ) -> Result<UtrAsrCacheLookup<'a>, crate::error::ServerError> {
+        lookup_utr_asr_cache(
+            self.input.services.recording_cache,
+            key,
+            &self.decode.eligibility,
+            self.access,
+        )
+        .await
+    }
+
+    /// An optional cache probe never acquires a lease or grants inference.
+    async fn replay_cached(
+        &self,
+        key: crate::chat_ops::fa::RecordingKey,
+    ) -> Result<Option<crate::transcribe::AsrResponse>, crate::error::ServerError> {
+        if self.access == UtrCacheAccess::Refresh {
+            return Ok(None);
+        }
+        let Some(cache) = self.input.services.recording_cache.keyed() else {
+            return Ok(None);
+        };
+        let UtrAsrCacheEligibility::Pinned(namespace) = &self.decode.eligibility else {
+            return Ok(None);
+        };
+        read_or_carry_utr_asr(cache, &key, namespace).await
+    }
+
+    fn convert(
+        &self,
+        response: crate::transcribe::AsrResponse,
+        window: FaWindow,
+    ) -> ProjectedRecognitionWindow {
+        let conversion = asr_response_to_utr_tokens(
+            response,
+            window,
+            &EngineId::new(self.input.recognizer.engine().as_wire_name()),
+        );
+        conversion.warn_if_lossy(&self.input);
+        conversion
     }
 }
 
@@ -478,35 +626,15 @@ fn resolve_strategy(
     }
 }
 
-/// Run ASR and inject UTR timing into a parsed `ChatFile`.
-///
-/// Returns the completed recovery result, or the typed failure. Callers must
-/// record that outcome through `UtrRecovery` before continuing FA. Failed
-/// inference leaves the document unchanged; owned recovery commits only a
-/// completed candidate.
-///
-/// When `progress` is provided, per-window updates are sent during partial UTR
-/// so frontends can show "Recovering utterance timing 2/5" etc.
-///
-/// Observes `chat_file` without mutation or a serialize/re-parse cycle. The
-/// caller retains the source AST and can pass it directly to FA.
-pub(in crate::runner) async fn run_utr_pass(
+async fn run_prepared_utr_pass(
+    plan: &PreparedUtrPlan,
     source: &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
     context: UtrPassContext<'_>,
+    prior: Option<&RetainedUtrPass>,
     progress: Option<&super::super::util::ProgressSender>,
-) -> Result<UtrPassOutcome, crate::error::ServerError> {
-    let chat_file = source.document();
-    let (timed, untimed) = crate::chat_ops::fa::count_utterance_timing(chat_file);
-
-    if untimed == 0 {
-        info!(
-            context.recognition.filename,
-            "UTR pass: no untimed utterances"
-        );
-        return Ok(UtrPassOutcome::NothingUntimed(
-            crate::chat_ops::fa::utr::UtrResult::not_run_no_untimed(timed),
-        ));
-    }
+) -> Result<CompletedRecognition, crate::error::ServerError> {
+    let (timed, untimed) = source.timing_counts();
+    let untimed = untimed.get();
 
     info!(
         context.recognition.filename,
@@ -516,118 +644,86 @@ pub(in crate::runner) async fn run_utr_pass(
         "UTR pass: running timing recovery"
     );
 
-    // The recording bound every recovery route needs. Read once, here: a
-    // refusal stops the pass before any cache lookup or provider request,
-    // instead of being dropped by the partial route and asked again by the
-    // full one.
-    let recording = context.recognition.audio.recording()?;
-
-    // Partial-window UTR is useful for worker-hosted ASR because it can avoid
-    // sending already-timed regions through local model inference. For the
-    // Rust-owned Rev.AI path, full-file polling is the better boundary: one
-    // provider job, one transcript projection, no segment upload fan-out.
-    // The windowed reach carries its backend, proven not to be Rev.AI, so no
-    // segment can reach Rev.AI.
-    if let UtrReach::UntimedStretches(backend) = context
-        .recognition
-        .recognizer
-        .reach(timed, untimed, &recording)
-    {
-        let (first, rest) = match plan_untimed_windows(chat_file, &recording) {
-            UntimedWindowPlan::Windows { first, rest } => (first, rest),
-            UntimedWindowPlan::WholeRecording(reason) => {
-                match &reason {
-                    WholeRecordingReason::Refused(why) => warn!(
+    let recognition = RecognitionRun::new(context.recognition, plan.recording);
+    let windows = match &plan.reach {
+        PlannedReach::Whole => {
+            report_whole_start(progress);
+            return run_utr_pass_full(
+                source,
+                context,
+                &recognition,
+                progress,
+                UtrFullRoute::Direct,
+            )
+            .await;
+        }
+        PlannedReach::WholeAfterWindowPlanning(reason) => {
+            match reason {
+                WholeRecordingReason::Refused(why) => warn!(
+                    context.recognition.filename,
+                    error = %why,
+                    "Partial UTR window is not inside the recording, falling back to full-file recovery"
+                ),
+                WholeRecordingReason::NoWindows => {
+                    info!(
                         context.recognition.filename,
-                        error = %why,
-                        "Partial UTR window is not inside the recording, falling back to full-file recovery"
-                    ),
-                    WholeRecordingReason::NoWindows => {
-                        info!(
-                            context.recognition.filename,
-                            "Partial UTR: no windows found, falling back to full-file recovery"
-                        );
-                        if let Some(tx) = progress {
-                            use super::super::util::{FileStage, ProgressUpdate};
-                            let _ = tx.send(ProgressUpdate::new(
-                                FileStage::RecoveringUtteranceTiming,
-                                Some(0),
-                                Some(1),
-                            ));
-                        }
-                    }
+                        "Partial UTR: no windows found, falling back to full-file recovery"
+                    );
+                    report_whole_start(progress);
                 }
-                let route = reason.into_route();
-                return run_utr_pass_full(source, context, recording, progress, route).await;
             }
-        };
-
-        let total_windows = 1 + rest.len() as i64;
-        let mut pending = partial::PendingWindow::start(first, rest, context, backend);
-        info!(
-            context.recognition.filename,
-            windows = total_windows,
-            "Partial UTR: running ASR on untimed windows only"
-        );
-
-        let mut completed_count = 0;
-        let completed = loop {
-            let step = match pending.run().await? {
-                partial::WindowResult::Abandoned(route) => {
-                    return run_utr_pass_full(source, context, recording, progress, route).await;
-                }
-                partial::WindowResult::Recognized(step) => step,
-            };
-            completed_count += 1;
-            if let Some(tx) = progress {
-                use super::super::util::{FileStage, ProgressUpdate};
-                let _ = tx.send(ProgressUpdate::new(
-                    FileStage::RecoveringUtteranceTiming,
-                    Some(completed_count),
-                    Some(total_windows),
-                ));
-            }
-            match *step {
-                partial::RecognizedWindow::Next(next) => pending = next,
-                partial::RecognizedWindow::Completed(completed) => break completed,
-            }
-        };
-        let prepared = work::PreparedRecognition::partial(completed)?;
-
-        if context.recognition.dumper.is_enabled() {
-            let text = chat_file.unvalidated_text().into_unvalidated_string();
-            context
-                .recognition
-                .dumper
-                .dump_utr_input(context.recognition.filename, &text);
+            return run_utr_pass_full(source, context, &recognition, progress, reason.route())
+                .await;
         }
-        context
-            .recognition
-            .dumper
-            .dump_utr_tokens(context.recognition.filename, prepared.tokens().tokens());
+        PlannedReach::Windowed(windows) => windows,
+    };
 
-        let strategy = resolve_strategy(&context, recording);
-        let completed = prepared.run(source, strategy, progress).await?;
-        let utr_result = completed.observation().result();
-
-        info!(
-            context.recognition.filename,
-            candidate_injected = utr_result.injected(),
-            skipped = utr_result.skipped(),
-            unmatched = utr_result.unmatched(),
-            "UTR partial observation complete"
-        );
-
-        if context.recognition.dumper.is_enabled() {
-            context
-                .recognition
-                .dumper
-                .dump_utr_observation(context.recognition.filename, utr_result);
-        }
-        return Ok(UtrPassOutcome::Recovered(completed));
+    if let WindowedUtrPlan::Local(_) = windows
+        && let Some(conversion) = full::replay_cached_whole(&recognition).await?
+    {
+        report_whole_start(progress);
+        let prepared =
+            work::PreparedRecognition::full(conversion, recognition.input, UtrFullRoute::Direct)?;
+        return complete_utr_observation(
+            source,
+            context,
+            recognition.recording,
+            progress,
+            prepared,
+        )
+        .await;
     }
 
-    // Full-file path: signal 0/1 so the frontend knows it's a single-window pass.
+    let regional = match (context.pass, windows, prior) {
+        (crate::api::UtrPass::Fallback, WindowedUtrPlan::Local(local), Some(prior))
+            if recognition.access != UtrCacheAccess::Refresh =>
+        {
+            partial::RegionRetry::plan(local, source, prior, recognition.recording)
+        }
+        _ => None,
+    };
+    let replay = match regional {
+        Some(retry) => retry.replay(&recognition).await?,
+        None => None,
+    };
+    let completed = match replay {
+        Some(completed) => completed,
+        None => match partial::PartialRecognitionAttempt::new(windows, &recognition)
+            .run(progress)
+            .await?
+        {
+            partial::PartialRecognitionOutcome::Abandoned(route) => {
+                return run_utr_pass_full(source, context, &recognition, progress, route).await;
+            }
+            partial::PartialRecognitionOutcome::Completed(completed) => completed,
+        },
+    };
+    let prepared = work::PreparedRecognition::partial(completed)?;
+
+    complete_utr_observation(source, context, recognition.recording, progress, prepared).await
+}
+
+fn report_whole_start(progress: Option<&super::super::util::ProgressSender>) {
     if let Some(tx) = progress {
         use super::super::util::{FileStage, ProgressUpdate};
         let _ = tx.send(ProgressUpdate::new(
@@ -636,8 +732,6 @@ pub(in crate::runner) async fn run_utr_pass(
             Some(1),
         ));
     }
-
-    run_utr_pass_full(source, context, recording, progress, UtrFullRoute::Direct).await
 }
 
 /// The whole recording as timing recovery recognizes it, prepared for the
@@ -652,9 +746,12 @@ pub(in crate::runner) async fn recognize_whole_recording(
     recognition: UtrRecognition<'_>,
 ) -> Result<crate::chat_ops::fa::utr::PreparedUtrTokens, crate::error::ServerError> {
     let recording = recognition.audio.recording()?;
-    let (tokens, _evidence) = full::recognize_whole(recognition, recording)
-        .await?
-        .into_evidence();
+    let projection = full::recognize_whole(&RecognitionRun::new(recognition, recording)).await?;
+    let tokens = projection
+        .accepted_tokens
+        .into_iter()
+        .map(|token| token.timing)
+        .collect();
     normalize_utr_tokens(tokens, recognition.lang)
 }
 
@@ -662,11 +759,12 @@ pub(in crate::runner) async fn recognize_whole_recording(
 async fn run_utr_pass_full(
     source: &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
     context: UtrPassContext<'_>,
-    recording: Recording,
+    recognition: &RecognitionRun<'_>,
     progress: Option<&super::super::util::ProgressSender>,
     route: UtrFullRoute,
-) -> Result<UtrPassOutcome, crate::error::ServerError> {
-    let result = run_utr_pass_full_inner(source, context, recording, progress, route.clone()).await;
+) -> Result<CompletedRecognition, crate::error::ServerError> {
+    let result =
+        run_utr_pass_full_inner(source, context, recognition, progress, route.clone()).await;
     match (result, route) {
         (Err(cause), UtrFullRoute::AfterPartial(abandoned)) => {
             match context.recognition.dumper.dump_utr_failed_fallback(
@@ -691,21 +789,27 @@ async fn run_utr_pass_full(
 async fn run_utr_pass_full_inner(
     source: &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
     context: UtrPassContext<'_>,
-    recording: Recording,
+    recognition: &RecognitionRun<'_>,
     progress: Option<&super::super::util::ProgressSender>,
     route: UtrFullRoute,
-) -> Result<UtrPassOutcome, crate::error::ServerError> {
-    let chat_file = source.document();
-    let conversion = full::recognize_whole(context.recognition, recording).await?;
-    let prepared = work::PreparedRecognition::full(
-        conversion,
-        context.recognition.recognizer.engine(),
-        context.recognition.lang,
-        route,
-    )?;
+) -> Result<CompletedRecognition, crate::error::ServerError> {
+    let conversion = full::recognize_whole(recognition).await?;
+    let prepared = work::PreparedRecognition::full(conversion, recognition.input, route)?;
+    complete_utr_observation(source, context, recognition.recording, progress, prepared).await
+}
 
+async fn complete_utr_observation(
+    source: &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
+    context: UtrPassContext<'_>,
+    recording: Recording,
+    progress: Option<&super::super::util::ProgressSender>,
+    prepared: work::PreparedRecognition,
+) -> Result<CompletedRecognition, crate::error::ServerError> {
     if context.recognition.dumper.is_enabled() {
-        let text = chat_file.unvalidated_text().into_unvalidated_string();
+        let text = source
+            .document()
+            .unvalidated_text()
+            .into_unvalidated_string();
         context
             .recognition
             .dumper
@@ -734,7 +838,7 @@ async fn run_utr_pass_full_inner(
             .dumper
             .dump_utr_observation(context.recognition.filename, utr_result);
     }
-    Ok(UtrPassOutcome::Recovered(completed))
+    Ok(completed)
 }
 
 /// Recognize the whole recording with the pass's engine, reading what that
@@ -742,12 +846,13 @@ async fn run_utr_pass_full_inner(
 /// engine the prepared WAV.
 fn infer_whole_recording<'run>(
     decode_budget: Option<DecodeBudgetSeconds>,
-    recognition: UtrRecognition<'run>,
+    run: &'run RecognitionRun<'_>,
 ) -> futures::future::BoxFuture<
     'run,
     Result<crate::transcribe::AsrResponse, crate::error::ServerError>,
 > {
     Box::pin(async move {
+        let recognition = run.input;
         match recognition.recognizer.input {
             UtrInput::RevAi(original) => {
                 let audio_path = original.path();
@@ -784,13 +889,7 @@ fn infer_whole_recording<'run>(
                 .await
             }
             UtrInput::Worker(backend) => {
-                infer_worker_utr(
-                    backend,
-                    recognition.audio.audio_path(),
-                    decode_budget,
-                    recognition,
-                )
-                .await
+                infer_worker_utr(backend, recognition.audio.audio_path(), decode_budget, run).await
             }
         }
     })
@@ -803,12 +902,13 @@ fn infer_worker_utr<'run>(
     backend: crate::transcribe::NonRevAsrBackend,
     audio_path: &'run Path,
     decode_budget: Option<DecodeBudgetSeconds>,
-    recognition: UtrRecognition<'run>,
+    run: &'run RecognitionRun<'_>,
 ) -> futures::future::BoxFuture<
     'run,
     Result<crate::transcribe::AsrResponse, crate::error::ServerError>,
 > {
     Box::pin(async move {
+        let recognition = run.input;
         // UTR runs each engine's default configuration: no extras.
         // `GpuModelPlan::alignment` plans the same, and the route check
         // refuses a UTR request whose extras differ from the plan's.
@@ -818,7 +918,7 @@ fn infer_worker_utr<'run>(
             &crate::transcribe::AsrInferParams {
                 backend,
                 audio_path,
-                lang: &recognition.asr_language(),
+                lang: &run.decode.language,
                 // UTR never asks a provider to separate speakers: the
                 // count of one it used to pass meant exactly this.
                 diarization: crate::types::worker_v2::ProviderDiarizationV2::NotRequested,
@@ -962,7 +1062,7 @@ impl<'c> UtrAsrCacheMiss<'c> {
     async fn infer_whole(
         self,
         decode_budget: Option<DecodeBudgetSeconds>,
-        recognition: UtrRecognition<'_>,
+        recognition: &RecognitionRun<'_>,
     ) -> Result<UtrAsrInferred<'c>, crate::error::ServerError> {
         self.run(infer_whole_recording(decode_budget, recognition))
             .await
@@ -975,7 +1075,7 @@ impl<'c> UtrAsrCacheMiss<'c> {
         backend: crate::transcribe::NonRevAsrBackend,
         segment: &Path,
         decode_budget: Option<DecodeBudgetSeconds>,
-        recognition: UtrRecognition<'_>,
+        recognition: &RecognitionRun<'_>,
     ) -> Result<UtrAsrInferred<'c>, crate::error::ServerError> {
         self.run(infer_worker_utr(
             backend,
@@ -1055,56 +1155,57 @@ impl UtrAsrInferred<'_> {
     }
 }
 
-/// Whether this pass may use the UTR ASR cache, and under which namespace.
-///
-/// Resolved once per pass from the engine and the language, so both recovery
-/// paths key their rows the same way rather than each deriving it.
-///
-/// A plan that cannot be resolved is treated as uncacheable rather than as a
-/// job failure: recovery is an optimisation, and when the models cannot be
-/// named the safe direction is to recompute, never to reuse rows that may have
-/// come from other weights.
-fn utr_cache_eligibility(recognition: UtrRecognition<'_>) -> UtrAsrCacheEligibility {
-    utr_cache_eligibility_for(
-        recognition.recognizer.engine(),
-        recognition.lang,
-        recognition.services.pipeline.pool.tencent_engine(),
-        recognition.filename,
-    )
-}
-
-/// [`utr_cache_eligibility`] from its inputs alone: the engine, the
-/// transcript language and the account's Tencent engine. The paid-work
-/// pre-pass reads the namespace a run would read through this, before any
-/// recognition context exists.
+/// The paid-work pre-pass resolves the same namespace recognition uses,
+/// before any recognition context exists.
 pub(in crate::runner) fn utr_cache_eligibility_for(
     engine: &UtrEngine,
     lang: &LanguageCode3,
     tencent: &crate::model_manifest::TencentEngineSetting,
     filename: &str,
 ) -> UtrAsrCacheEligibility {
-    let models = match crate::model_manifest::utr_pinned_models(engine, lang, tencent) {
-        Ok(models) => models,
-        Err(error) => {
-            warn!(
-                filename,
-                engine = engine.as_wire_name(),
-                %error,
-                "UTR ASR models could not be resolved; running without cache reuse"
-            );
-            return UtrAsrCacheEligibility::Floating;
-        }
-    };
-    match UtrAsrCacheNamespace::for_pinned_plan(engine, &models, &utr_asr_language(lang)) {
-        Ok(eligibility) => eligibility,
-        Err(error) => {
-            warn!(
-                filename,
-                engine = engine.as_wire_name(),
-                %error,
-                "UTR ASR producer could not be named; running without cache reuse"
-            );
-            UtrAsrCacheEligibility::Floating
+    UtrDecodePlan::resolve(engine, lang, tencent, filename).eligibility
+}
+
+/// The request language and its cache producer identity share one origin.
+struct UtrDecodePlan {
+    language: crate::transcribe::SingleAsrLanguage,
+    eligibility: UtrAsrCacheEligibility,
+}
+
+impl UtrDecodePlan {
+    fn resolve(
+        engine: &UtrEngine,
+        lang: &LanguageCode3,
+        tencent: &crate::model_manifest::TencentEngineSetting,
+        filename: &str,
+    ) -> Self {
+        let language = utr_asr_language(lang);
+        let eligibility = match crate::model_manifest::utr_pinned_models(engine, lang, tencent) {
+            Ok(models) => match UtrAsrCacheNamespace::for_pinned_plan(engine, &models, &language) {
+                Ok(eligibility) => eligibility,
+                Err(error) => {
+                    warn!(
+                        filename,
+                        engine = engine.as_wire_name(),
+                        %error,
+                        "UTR ASR producer could not be named; running without cache reuse"
+                    );
+                    UtrAsrCacheEligibility::Floating
+                }
+            },
+            Err(error) => {
+                warn!(
+                    filename,
+                    engine = engine.as_wire_name(),
+                    %error,
+                    "UTR ASR models could not be resolved; running without cache reuse"
+                );
+                UtrAsrCacheEligibility::Floating
+            }
+        };
+        Self {
+            language,
+            eligibility,
         }
     }
 }
@@ -1147,13 +1248,13 @@ async fn lookup_utr_asr_cache<'c>(
         // A floating plan cannot promise a stored row came from the same
         // weights, so there is nothing safe to read and nothing to share.
         UtrAsrCacheEligibility::Floating => return Ok(unshared(key.into_current())),
-        UtrAsrCacheEligibility::Pinned(namespace) => namespace.clone(),
+        UtrAsrCacheEligibility::Pinned(namespace) => namespace,
     };
     // A warm row needs no lease: hits stay lock-free, and only a miss that
     // may infer pays for single flight (then reads again under the lease).
     match access {
         UtrCacheAccess::Use | UtrCacheAccess::ReplayOnly => {
-            if let Some(response) = read_or_carry_utr_asr(cache, &key, &namespace).await? {
+            if let Some(response) = read_or_carry_utr_asr(cache, &key, namespace).await? {
                 return Ok(UtrAsrCacheLookup::Hit(Box::new(response)));
             }
         }
@@ -1176,27 +1277,19 @@ async fn lookup_utr_asr_cache<'c>(
     let lease = InferenceLease::acquire(&cache_key, cache).await;
     // A forced refresh still replays a result another request committed
     // while this one waited: that result is exactly as fresh.
-    if access == UtrCacheAccess::Refresh && !lease.observed_commit_while_waiting() {
-        return Ok(UtrAsrCacheLookup::Miss(UtrAsrCacheMiss {
-            key: cache_key,
-            authority: UtrAsrWriteAuthority::Shared {
-                cache,
-                namespace,
-                lease,
-            },
-        }));
+    if (access == UtrCacheAccess::Use || lease.observed_commit_while_waiting())
+        && let Some(response) = read_utr_asr_cache(cache, &cache_key, namespace).await?
+    {
+        return Ok(UtrAsrCacheLookup::Hit(Box::new(response)));
     }
-    match read_utr_asr_cache(cache, &cache_key, &namespace).await? {
-        Some(response) => Ok(UtrAsrCacheLookup::Hit(Box::new(response))),
-        None => Ok(UtrAsrCacheLookup::Miss(UtrAsrCacheMiss {
-            key: cache_key,
-            authority: UtrAsrWriteAuthority::Shared {
-                cache,
-                namespace,
-                lease,
-            },
-        })),
-    }
+    Ok(UtrAsrCacheLookup::Miss(UtrAsrCacheMiss {
+        key: cache_key,
+        authority: UtrAsrWriteAuthority::Shared {
+            cache,
+            namespace: namespace.clone(),
+            lease,
+        },
+    }))
 }
 
 /// Read the response stored under `key`'s current key or, when there is none,
@@ -1308,43 +1401,11 @@ fn rev_utr_evidence_identity(filename: &str, cache_key: &CacheKey) -> String {
     format!("{filename}/{stem}-utr-rev-{key_prefix}")
 }
 
-/// What a conversion kept, and what it discarded.
-///
-/// The two discard reasons are different facts about the run: an engine that
-/// reports no word timings and an engine whose timings all collapsed both
-/// leave UTR with nothing to inject, and a bare token list cannot say which.
-pub struct UtrTokenConversion {
-    window: FaWindow,
-    response: crate::transcribe::AsrResponse,
-    tokens: Vec<crate::chat_ops::fa::utr::AsrTimingToken>,
-    rejections: Vec<UtrTokenRejection>,
-}
-
-impl UtrTokenConversion {
-    fn into_evidence(
-        self,
-    ) -> (
-        Vec<crate::chat_ops::fa::utr::AsrTimingToken>,
-        UtrRecognitionWindow,
-    ) {
-        UtrRecognitionWindow::from_conversion(self)
-    }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        FaWindow,
-        crate::transcribe::AsrResponse,
-        Vec<crate::chat_ops::fa::utr::AsrTimingToken>,
-        Vec<UtrTokenRejection>,
-    ) {
-        (self.window, self.response, self.tokens, self.rejections)
-    }
-
+impl ProjectedRecognitionWindow {
     fn summary(&self) -> (usize, SpanRejections) {
         let mut untimed = 0;
         let mut rejected = SpanRejections::default();
-        for refusal in &self.rejections {
+        for refusal in self.evidence.rejections() {
             match refusal.reason {
                 UtrTokenRejectionReason::Untimed => untimed += 1,
                 UtrTokenRejectionReason::NoExtent => rejected.no_extent += 1,
@@ -1381,7 +1442,7 @@ impl UtrTokenConversion {
         tracing::warn!(
             filename = recognition.filename,
             engine = recognition.recognizer.engine().as_wire_name(),
-            total = self.tokens.len() + discarded,
+            total = self.accepted_tokens.len() + discarded,
             dropped_untimed,
             no_extent = rejected.no_extent,
             inverted = rejected.inverted,
@@ -1423,18 +1484,15 @@ fn asr_response_to_utr_tokens(
     asr_response: crate::transcribe::AsrResponse,
     window: FaWindow,
     engine: &EngineId,
-) -> UtrTokenConversion {
-    let mut conversion = UtrTokenConversion {
-        tokens: Vec::with_capacity(asr_response.tokens.len()),
-        rejections: Vec::new(),
-        window,
-        response: asr_response,
-    };
-    for (index, token) in conversion.response.tokens.iter().enumerate() {
+) -> ProjectedRecognitionWindow {
+    let mut accepted_tokens = Vec::with_capacity(asr_response.tokens.len());
+    let mut rejections = Vec::new();
+    for (index, token) in asr_response.tokens.iter().enumerate() {
+        let index = UtrResponseTokenIndex(index);
         let (Some(start_s), Some(end_s)) = (token.start_s, token.end_s) else {
             // The engine reported no span for this token. Distinct from a span
             // it reported as empty: that is a measurement, this is a silence.
-            conversion.rejections.push(UtrTokenRejection {
+            rejections.push(UtrTokenRejection {
                 index,
                 reason: UtrTokenRejectionReason::Untimed,
             });
@@ -1463,9 +1521,7 @@ fn asr_response_to_utr_tokens(
                         UtrTokenRejectionReason::OffsetOverflow
                     }
                 };
-                conversion
-                    .rejections
-                    .push(UtrTokenRejection { index, reason });
+                rejections.push(UtrTokenRejection { index, reason });
                 continue;
             }
         };
@@ -1487,13 +1543,14 @@ fn asr_response_to_utr_tokens(
             // of the two happened, leaving this path's counters incomparable
             // with the FA path's for the same engine failure.
             (Ok(start), Ok(end)) => match WordSpan::measured(start, end) {
-                Ok(span) => conversion
-                    .tokens
-                    .push(crate::chat_ops::fa::utr::AsrTimingToken {
+                Ok(span) => accepted_tokens.push(ProjectedResponseToken {
+                    timing: crate::chat_ops::fa::utr::AsrTimingToken {
                         text: token.text.clone(),
                         start_ms: span.start().at().get(),
                         end_ms: span.end().at().get(),
-                    }),
+                    },
+                    response_token_index: index,
+                }),
                 Err(fault) => {
                     let reason = match fault {
                         crate::chat_ops::fa::timing::SpanFault::NoExtent { .. } => {
@@ -1503,9 +1560,7 @@ fn asr_response_to_utr_tokens(
                             UtrTokenRejectionReason::InvertedSpan
                         }
                     };
-                    conversion
-                        .rejections
-                        .push(UtrTokenRejection { index, reason });
+                    rejections.push(UtrTokenRejection { index, reason });
                 }
             },
             // Either end past the segment condemns the token: half of a span is
@@ -1515,7 +1570,7 @@ fn asr_response_to_utr_tokens(
                     exceeds_by,
                     ..
                 } = fault;
-                conversion.rejections.push(UtrTokenRejection {
+                rejections.push(UtrTokenRejection {
                     index,
                     reason: UtrTokenRejectionReason::OutsideWindow {
                         overshoot_ms: exceeds_by.0,
@@ -1524,26 +1579,10 @@ fn asr_response_to_utr_tokens(
             }
         }
     }
-    conversion
-}
-
-#[cfg(test)]
-pub fn convert_utr_for_test(
-    response: crate::transcribe::AsrResponse,
-    window: FaWindow,
-) -> UtrTokenConversion {
-    asr_response_to_utr_tokens(response, window, &EngineId::new("test-asr"))
-}
-
-#[cfg(test)]
-pub fn prepare_after_partial_failure_for_test(
-    windows: &[FaWindow],
-    completed: UtrTokenConversion,
-    failed_window: FaWindow,
-    full: UtrTokenConversion,
-) -> Result<work::PreparedRecognition, crate::error::ServerError> {
-    let route = partial::abandon_for_test(windows, completed, failed_window);
-    work::PreparedRecognition::full(full, &UtrEngine::Whisper, &LanguageCode3::eng(), route)
+    ProjectedRecognitionWindow {
+        accepted_tokens,
+        evidence: UtrRecognitionWindow::retaining(window, asr_response, rejections, engine),
+    }
 }
 
 /// Prepare recovered tokens for the job's language: its script, once over
@@ -1580,6 +1619,7 @@ mod utr_token_conversion_tests {
             tokens,
             lang: LanguageCode3::eng(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         }
     }
@@ -1664,8 +1704,8 @@ mod utr_token_conversion_tests {
             &test_engine(),
         );
 
-        assert_eq!(converted.tokens.len(), 1);
-        assert_eq!(converted.tokens[0].text, "kept");
+        assert_eq!(converted.accepted_tokens.len(), 1);
+        assert_eq!(converted.accepted_tokens[0].timing.text, "kept");
         let (untimed, rejected) = converted.summary();
         assert_eq!(untimed, 2);
         // These two were one counter (`dropped_degenerate == 2`) until
@@ -1679,8 +1719,7 @@ mod utr_token_conversion_tests {
         assert_eq!(rejected.no_extent, 1);
         assert_eq!(rejected.inverted, 1);
         assert_eq!(rejected.outside_window, 0);
-        let (_, evidence) = converted.into_evidence();
-        let evidence = serde_json::to_value(evidence).unwrap();
+        let evidence = serde_json::to_value(converted.evidence).unwrap();
         assert_eq!(evidence["response"]["tokens"][1]["text"], "no start");
         assert_eq!(evidence["response"]["tokens"][3]["text"], "empty span");
         assert_eq!(evidence["rejections"][0]["index"], 1);
@@ -1715,7 +1754,7 @@ mod utr_token_conversion_tests {
             window,
             &test_engine(),
         );
-        assert_eq!(converted.tokens.len(), 1);
+        assert_eq!(converted.accepted_tokens.len(), 1);
         let (_, rejected) = converted.summary();
         assert_eq!(rejected.inadmissible, 1);
         assert_eq!(rejected.outside_window, 0);
@@ -1737,13 +1776,19 @@ mod utr_token_conversion_tests {
             window,
             &test_engine(),
         );
-        assert_eq!(converted.tokens.len(), 2);
+        assert_eq!(converted.accepted_tokens.len(), 2);
         assert_eq!(
-            (converted.tokens[0].start_ms, converted.tokens[0].end_ms),
+            (
+                converted.accepted_tokens[0].timing.start_ms,
+                converted.accepted_tokens[0].timing.end_ms
+            ),
             (10_000, 10_500)
         );
         assert_eq!(
-            (converted.tokens[1].start_ms, converted.tokens[1].end_ms),
+            (
+                converted.accepted_tokens[1].timing.start_ms,
+                converted.accepted_tokens[1].timing.end_ms
+            ),
             (10_500, 11_000)
         );
         let (untimed, rejected) = converted.summary();
@@ -1786,16 +1831,16 @@ mod utr_token_conversion_tests {
 
         // The plausible token survives; the impossible one is discarded and
         // COUNTED, rather than being written out as a measurement.
-        assert_eq!(converted.tokens.len(), 1);
-        assert_eq!(converted.tokens[0].text, "real");
+        assert_eq!(converted.accepted_tokens.len(), 1);
+        assert_eq!(converted.accepted_tokens[0].timing.text, "real");
         let (_, rejected) = converted.summary();
         assert_eq!(rejected.outside_window, 1);
         assert_eq!(rejected.worst_overshoot, Ms(28_217));
 
         // The property that actually matters, stated directly: nothing this
         // conversion emits can name a moment the recording does not contain.
-        for kept in &converted.tokens {
-            assert!(kept.end_ms <= recording.duration().get());
+        for kept in &converted.accepted_tokens {
+            assert!(kept.timing.end_ms <= recording.duration().get());
         }
     }
 }
@@ -1812,17 +1857,89 @@ mod utr_evidence_cache_tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Guards: Local UTR can choose a short file's bounded gap even with
+    /// mostly untimed text, and skips partial recognition when padding
+    /// would cover all audio or a source run lacks a usable bound.
+    /// Kind: policy
+    /// Not a type: The source's actual bullet and overlap observations must
+    /// be compared with each independently measured recording.
+    /// State: Authored CHAT goes through the normal source and route owners.
+    /// Concurrency: Inputs and measured geometry are test-owned.
+    #[test]
+    fn local_utr_admits_a_partial_schedule_by_recorded_audio_coverage() {
+        use crate::chat_ops::fa::coordinates::Ms;
+        use talkbank_parser::TreeSitterParser;
+        use talkbank_parser_tests::test_error::ParseProductTestExt;
+
+        let engine = UtrEngine::Whisper;
+        let recognizer = UtrRecognizer::new(
+            &engine,
+            super::super::fa_pipeline::OriginalRecording::for_tests(Path::new("sample.wav")),
+        );
+        let plan = |utterances: &str, duration| {
+            let chat = TreeSitterParser::new()
+                .expect("parser")
+                .parse_chat_file(&format!(
+                    "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker, INV Investigator\n\
+                     @ID:\teng|test|SPK|||||Speaker|||\n@ID:\teng|test|INV|||||Investigator|||\n{utterances}@End\n"
+                ))
+                .expect_error_free()
+                .into_document();
+            recognizer.reach(
+                &crate::chat_ops::fa::SourceBoundUtrInput::for_test(&chat),
+                &Recording::of_duration(Ms(duration)).expect("recording"),
+            )
+        };
+        let short = "*SPK:\tfirst . \u{15}0_14000\u{15}\n*SPK:\tmissing .\n\
+                     *SPK:\tmore .\n*SPK:\talso .\n*SPK:\tlast . \u{15}26000_40000\u{15}\n";
+        let PlannedReach::Windowed(WindowedUtrPlan::Local(windows)) = plan(short, 40_000) else {
+            panic!("one bounded gap omits 27 seconds regardless of line counts");
+        };
+        let (first, rest) = windows.bounds();
+        assert_eq!(
+            (first.audio_start().get(), first.end().get()),
+            (13_500, 26_500)
+        );
+        assert!(rest.is_empty());
+
+        let full = "*SPK:\tfirst . \u{15}0_200\u{15}\n*SPK:\tsecond . \u{15}200_400\u{15}\n\
+                    *SPK:\tmissing .\n*SPK:\tlast . \u{15}99700_100000\u{15}\n";
+        assert!(matches!(plan(full, 100_000), PlannedReach::Whole));
+
+        let overlap = short.replace("*SPK:\tmissing", "*INV:\t+< missing");
+        assert!(matches!(plan(&overlap, 40_000), PlannedReach::Whole));
+
+        let following_overlap = short.replace("*SPK:\tlast", "*INV:\t+< last");
+        assert!(matches!(
+            plan(&following_overlap, 40_000),
+            PlannedReach::Whole
+        ));
+
+        let ca_overlap = short.replace("*SPK:\tmissing", "*INV:\t⌈missing⌉");
+        assert!(matches!(plan(&ca_overlap, 40_000), PlannedReach::Whole));
+
+        let bad_order = short.replace("26000_40000", "13700_40000");
+        assert!(matches!(plan(&bad_order, 40_000), PlannedReach::Whole));
+    }
+
     enum FullFallbackCase {
         DirectSuccess,
         DirectUnprobeable,
-        PartialSuccess,
-        CachedSuccess,
+        PartialRetry(WiderCache),
+        PreferWholeCache,
         CacheMiss,
         CacheMissUnwritableEvidence,
     }
 
-    async fn partial_cache_hit_then_extraction_failure(case: FullFallbackCase) {
+    enum WiderCache {
+        Absent,
+        Available,
+        Malformed,
+    }
+
+    async fn exercise_utr_cache_route(case: FullFallbackCase) {
         use crate::api::AudioPositionSeconds;
+        use crate::chat_ops::fa::coordinates::FileMs;
         use crate::engine_reports::FaCacheNamespace;
         use crate::pipeline::PipelineServices;
         use crate::types::engines::FaEngineName;
@@ -1836,23 +1953,18 @@ mod utr_evidence_cache_tests {
         let measured = crate::ensure_wav::MeasuredAudio::probe_fixture(&audio_path).await;
         let duration = measured.duration().expect("fixture has a proven duration");
         std::fs::remove_file(&audio_path).unwrap();
-        let mut chat = TreeSitterParser::new()
-            .unwrap()
-            .parse_chat_file(
-                "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n\
+        let chat_text = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n\
                  @ID:\teng|test|SPK|||||Speaker|||\n@Media:\trecording, audio\n\
                  *SPK:\tone . \u{15}0_5000\u{15}\n\
                  *SPK:\thello .\n\
                  *SPK:\ttwo . \u{15}15000_20000\u{15}\n\
                  *SPK:\tworld .\n\
-                 *SPK:\tthree . \u{15}40000_45000\u{15}\n@End\n",
-            )
-            .expect_error_free()
-            .into_document();
-        let windows =
-            crate::chat_ops::fa::find_untimed_windows(&chat, &Recording::of_audio(duration), 500)
-                .unwrap();
-        assert_eq!(windows.len(), 2);
+                 *SPK:\tthree . \u{15}40000_45000\u{15}\n@End\n";
+        let recording = Recording::of_audio(duration);
+        let windows = [
+            FaWindow::within(&recording, FileMs::new(4500), FileMs::new(15500)).unwrap(),
+            FaWindow::within(&recording, FileMs::new(19500), FileMs::new(40500)).unwrap(),
+        ];
         let token = |text: &str, start: f64, end: f64| crate::transcribe::AsrToken {
             text: text.into(),
             start_s: Some(AudioPositionSeconds::try_from(start).unwrap()),
@@ -1864,11 +1976,12 @@ mod utr_evidence_cache_tests {
             tokens,
             lang: LanguageCode3::eng(),
             seam_ambiguities: Vec::new(),
+            whisper_onsets: Vec::new(),
             source_monologues: None,
             model: None,
         };
-        let partial = response(vec![
-            token("hello", 0.1, 0.2),
+        let mut partial = response(vec![
+            token("hello", 0.6, 0.7),
             crate::transcribe::AsrToken {
                 text: "untimed".into(),
                 start_s: None,
@@ -1877,6 +1990,12 @@ mod utr_evidence_cache_tests {
                 confidence: None,
             },
         ]);
+        let model = crate::worker::asr_result_v2::test_fixtures::test_identity();
+        if matches!(case, FullFallbackCase::PartialRetry(_)) {
+            partial.model = Some(model.clone());
+            // Its raw response order differs from the combined timing order.
+            partial.tokens.push(token("aside", 0.05, 0.09));
+        }
         let full = response(vec![token("hello", 6.0, 6.1), token("world", 25.0, 25.1)]);
         let cache = UtteranceCache::sqlite(Some(directory.path().join("cache")))
             .await
@@ -1897,28 +2016,27 @@ mod utr_evidence_cache_tests {
                 segment_key.as_str(),
                 tasks::UTR_ASR,
                 &namespace,
-                &serde_json::to_value(partial).unwrap(),
+                &serde_json::to_value(&partial).unwrap(),
             )
             .await
             .unwrap();
-        if matches!(case, FullFallbackCase::PartialSuccess) {
-            let second = windows[1];
-            let key = identity
-                .utr_window_key(&engine, &second, &language)
-                .into_current();
+        let second_key = identity
+            .utr_window_key(&engine, &windows[1], &language)
+            .into_current();
+        if matches!(case, FullFallbackCase::PartialRetry(_)) {
             cache
                 .put(
-                    key.as_str(),
+                    second_key.as_str(),
                     tasks::UTR_ASR,
                     &namespace,
-                    &serde_json::to_value(response(vec![token("world", 0.3, 0.4)])).unwrap(),
+                    &serde_json::to_value(response(vec![token("irrelevant", 0.3, 0.4)])).unwrap(),
                 )
                 .await
                 .unwrap();
         }
         if matches!(
             case,
-            FullFallbackCase::CachedSuccess | FullFallbackCase::DirectSuccess
+            FullFallbackCase::PreferWholeCache | FullFallbackCase::DirectSuccess
         ) {
             cache
                 .put(
@@ -1950,13 +2068,12 @@ mod utr_evidence_cache_tests {
         }
         let dumper = DebugDumper::new(Some(&debug_path));
         let strategy = ResolvedUtrStrategy::Global;
-        // Under a required cache a window miss is refused at the lookup,
-        // before any window is cut, so the extraction-failure journey exists
-        // only when the cache may be missed; the miss cases keep it required
-        // so a full-route miss refuses instead of reaching a worker.
+        // Under a required cache a window miss is refused at lookup before extraction.
+        // The whole-cache preference also exercises the ordinary cache policy,
+        // where a missed window could otherwise reach extraction.
         let overrides =
             crate::params::CacheOverrides::from_common(&crate::options::CommonOptions {
-                require_media_cache: !matches!(case, FullFallbackCase::CachedSuccess),
+                require_media_cache: !matches!(case, FullFallbackCase::PreferWholeCache),
                 ..Default::default()
             })
             .unwrap();
@@ -1990,23 +2107,274 @@ mod utr_evidence_cache_tests {
             aggregation_target: None,
             strategy: &strategy,
         };
-        if matches!(case, FullFallbackCase::DirectSuccess) {
-            chat = TreeSitterParser::new()
-                .unwrap()
-                .parse_chat_file(
-                    "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n\
-                     @ID:\teng|test|SPK|||||Speaker|||\n@Media:\trecording, audio\n\
-                     *SPK:\thello .\n*SPK:\tworld .\n@End\n",
+        if let FullFallbackCase::PartialRetry(wider_cache) = case {
+            use crate::runner::util::{FileStage, ProgressUpdate};
+
+            let crate::fa::AlignRoute::NeedsAudio(alignment) = crate::fa::AlignRoute::decide(
+                crate::fa::read_fa_source(chat_text).unwrap(),
+                crate::fa::RealignmentRequest::NotRequested,
+            ) else {
+                panic!("the submitted transcript needs recording-backed alignment");
+            };
+            let plan = PreparedUtrPlan::prepare(
+                &alignment.recovery_input().unwrap(),
+                context.recognition.recognizer,
+                context.recognition.audio,
+                context.recognition.lang,
+            )
+            .unwrap();
+            let (progress, mut updates) = tokio::sync::mpsc::unbounded_channel();
+            let mut ready = alignment
+                .recover_initial(&engine, async |source| {
+                    plan.run(source, context, None, Some(&progress)).await
+                })
+                .await
+                .unwrap();
+            for current in [1, 2] {
+                assert_eq!(
+                    updates.try_recv().unwrap(),
+                    ProgressUpdate::new(
+                        FileStage::RecoveringUtteranceTiming,
+                        Some(current),
+                        Some(2)
+                    )
+                );
+            }
+            assert_eq!(
+                updates.try_recv().unwrap(),
+                ProgressUpdate::new(FileStage::RecoveringUtteranceTiming, None, None)
+            );
+            assert!(updates.try_recv().is_err());
+
+            let regional = matches!(wider_cache, WiderCache::Available);
+            if matches!(wider_cache, WiderCache::Malformed) {
+                let wider =
+                    FaWindow::within(&recording, FileMs::new(15_500), FileMs::new(45_000)).unwrap();
+                let wider_key = identity
+                    .utr_window_key(&engine, &wider, &language)
+                    .into_current();
+                cache
+                    .put(
+                        wider_key.as_str(),
+                        tasks::UTR_ASR,
+                        &namespace,
+                        &serde_json::json!({"not": "an ASR response"}),
+                    )
+                    .await
+                    .unwrap();
+            }
+            if regional {
+                partial.tokens[0].confidence = Some(0.9);
+                cache
+                    .put(
+                        segment_key.as_str(),
+                        tasks::UTR_ASR,
+                        &namespace,
+                        &serde_json::to_value(&partial).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let retry_start = if regional { 15_500 } else { 19_500 };
+            let retry_end = if regional { 45_000 } else { 40_500 };
+            let (world_start, world_end) = if regional { (9.5, 9.6) } else { (0.5, 0.6) };
+            let retry_window =
+                FaWindow::within(&recording, FileMs::new(retry_start), FileMs::new(retry_end))
+                    .unwrap();
+            let retry_key = identity
+                .utr_window_key(&engine, &retry_window, &language)
+                .into_current();
+            let mut corrected = response(vec![
+                crate::transcribe::AsrToken {
+                    text: "untimed replacement prefix".into(),
+                    start_s: None,
+                    end_s: None,
+                    speaker: None,
+                    confidence: None,
+                },
+                token("world", world_start, world_end),
+            ]);
+            corrected.model = Some(model);
+            cache
+                .put(
+                    retry_key.as_str(),
+                    tasks::UTR_ASR,
+                    &namespace,
+                    &serde_json::to_value(corrected).unwrap(),
                 )
-                .expect_error_free()
-                .into_document();
-        }
-        let source = crate::chat_ops::fa::SourceBoundUtrInput::for_test(&chat);
-        let result = run_utr_pass(&source, context, None).await;
-        if matches!(case, FullFallbackCase::DirectUnprobeable) {
-            let Err(ServerError::RecordingDuration(crate::error::RecordingDurationError(replayed))) =
-                result
+                .await
+                .unwrap();
+            let fallback = UtrPassContext {
+                pass: crate::api::UtrPass::Fallback,
+                ..context
+            };
+            ready
+                .fallback()
+                .expect("the unmatched word grants one fallback")
+                .run(async |_, source, prior| plan.run(source, fallback, prior, None).await)
+                .await
+                .unwrap();
+
+            let history = ready.recovery_report();
+            dumper.dump_utr_evidence("sample.cha", history).unwrap();
+            let artifact: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(debug_path.join("sample_utr_evidence.json")).unwrap(),
+            )
+            .unwrap();
+            let [initial, retried] = artifact["completed_passes"].as_array().unwrap().as_slice()
             else {
+                panic!("both passes must be retained separately");
+            };
+            assert_eq!(artifact["schema_version"], 3);
+            if regional {
+                assert_eq!(
+                    retried["inputs"]["region_retry"]["replaced_response_index"],
+                    1
+                );
+                assert_eq!(retried["inputs"]["remaining"][0]["end_ms"], retry_end);
+                assert!(
+                    initial["inputs"]["first"]["response"]["tokens"][0]["confidence"].is_null()
+                );
+                assert_eq!(
+                    retried["inputs"]["first"]["response"]["tokens"][0]["confidence"],
+                    0.9
+                );
+            } else {
+                assert!(retried["inputs"].get("region_retry").is_none());
+                assert_eq!(initial["inputs"]["first"], retried["inputs"]["first"]);
+            }
+            for pass in [initial, retried] {
+                assert_eq!(pass["engine"], "whisper_utr");
+                assert_eq!(pass["result"]["alignment"]["strategy"], "global");
+                let inputs = &pass["inputs"];
+                assert_eq!(inputs["kind"], "observed");
+                assert_eq!(inputs["route"]["kind"], "partial");
+                assert_eq!(inputs["first"]["start_ms"], windows[0].audio_start().get());
+                assert_eq!(inputs["first"]["response"]["tokens"][0]["text"], "hello");
+                assert_eq!(inputs["first"]["rejections"][0]["index"], 1);
+                assert_eq!(
+                    inputs["first"]["rejections"][0]["reason"]["kind"],
+                    "untimed"
+                );
+                assert_eq!(pass["tokens"][0]["text"], "aside");
+                assert_eq!(pass["tokens"][1]["text"], "hello");
+            }
+            assert_eq!(initial["pass"], "initial");
+            assert_eq!(retried["pass"], "fallback");
+            assert_eq!(initial["inputs"]["remaining"][0]["start_ms"], 19_500);
+            assert_eq!(retried["inputs"]["remaining"][0]["start_ms"], retry_start);
+            let hello_proposal = |pass: &serde_json::Value| {
+                pass["result"]["alignment"]["plan"]["utterances"][1]["proposal"].clone()
+            };
+            assert_eq!(hello_proposal(initial)["start_ms"], 5_100);
+            assert_eq!(hello_proposal(initial), hello_proposal(retried));
+            assert_eq!(initial["models"]["status"], "unreported");
+            assert_eq!(retried["models"]["status"], "reported");
+            let published_producer = ready.recovery_report().completed().unwrap();
+            assert_eq!(
+                serde_json::to_value(published_producer.models()).unwrap(),
+                retried["models"]
+            );
+            assert_eq!(initial["tokens"][2]["text"], "irrelevant");
+            assert_eq!(retried["tokens"][2]["text"], "world");
+            for (pass, raw_word_index) in [(initial, 0), (retried, 1)] {
+                assert_eq!(
+                    pass["inputs"]["token_sources"],
+                    serde_json::json!([
+                        {"response_index": 0, "response_token_index": 2},
+                        {"response_index": 0, "response_token_index": 0},
+                        {"response_index": 1, "response_token_index": raw_word_index}
+                    ])
+                );
+            }
+            let matched = &retried["result"]["alignment"]["plan"]["utterances"][3]["admitted_matches"]
+                ["first"];
+            assert_eq!(matched["chat_text"], "world");
+            let token_index = matched["token"]["token_index"].as_u64().unwrap() as usize;
+            let input = &retried["inputs"];
+            let source = &input["token_sources"][token_index];
+            let response_index = source["response_index"].as_u64().unwrap() as usize;
+            let response_token_index = source["response_token_index"].as_u64().unwrap() as usize;
+            assert_eq!(
+                input["remaining"][response_index - 1]["response"]["tokens"][response_token_index]
+                    ["text"],
+                "world"
+            );
+            assert_eq!(
+                retried["tokens"][2]["start_ms"],
+                if regional { 25_000 } else { 20_000 }
+            );
+            assert_eq!(retried["result"]["unmatched"], 0);
+
+            let not_directory = directory.path().join("not-directory");
+            std::fs::write(&not_directory, b"file occupying destination").unwrap();
+            let blocked = DebugDumper::new(Some(&not_directory));
+            assert!(blocked.dump_utr_evidence("sample.cha", history).is_err());
+            return;
+        }
+        if matches!(case, FullFallbackCase::PreferWholeCache) {
+            let crate::fa::AlignRoute::NeedsAudio(alignment) = crate::fa::AlignRoute::decide(
+                crate::fa::read_fa_source(chat_text).unwrap(),
+                crate::fa::RealignmentRequest::NotRequested,
+            ) else {
+                panic!("the untimed transcript requires the recording route");
+            };
+            let ready = alignment
+                .recover_initial(&engine, async |source| {
+                    let plan = PreparedUtrPlan::prepare(
+                        source,
+                        context.recognition.recognizer,
+                        context.recognition.audio,
+                        context.recognition.lang,
+                    )
+                    .map_err(ServerError::RecordingDuration)?;
+                    assert!(matches!(
+                        plan.reach,
+                        PlannedReach::Windowed(WindowedUtrPlan::Local(_))
+                    ));
+                    plan.run(source, context, None, None).await
+                })
+                .await
+                .unwrap();
+            dumper
+                .dump_utr_evidence("sample.cha", ready.recovery_report())
+                .unwrap();
+            let artifact: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(debug_path.join("sample_utr_evidence.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(artifact["schema_version"], 3);
+            let pass = &artifact["completed_passes"][0];
+            let route = &pass["inputs"]["route"];
+            assert_eq!(route["kind"], "full");
+            assert_eq!(pass["inputs"]["remaining"], serde_json::json!([]));
+            let tokens = pass["tokens"].as_array().unwrap();
+            assert_eq!(tokens.len(), 2);
+            assert_eq!(tokens[0]["start_ms"], 6000);
+            assert_eq!(tokens[1]["text"], "world");
+            return;
+        }
+        let chat_text = if matches!(case, FullFallbackCase::DirectSuccess) {
+            "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n\
+                     @ID:\teng|test|SPK|||||Speaker|||\n@Media:\trecording, audio\n\
+                     *SPK:\thello .\n*SPK:\tworld .\n@End\n"
+        } else {
+            chat_text
+        };
+        let chat = TreeSitterParser::new()
+            .unwrap()
+            .parse_chat_file(chat_text)
+            .expect_error_free()
+            .into_document();
+        let source = crate::chat_ops::fa::SourceBoundUtrInput::for_test(&chat);
+        let plan = PreparedUtrPlan::prepare(
+            &source,
+            context.recognition.recognizer,
+            context.recognition.audio,
+            context.recognition.lang,
+        );
+        if matches!(case, FullFallbackCase::DirectUnprobeable) {
+            let Err(crate::error::RecordingDurationError(replayed)) = plan else {
                 panic!("the retained failure must reach UTR before any cache lookup");
             };
             assert!(std::sync::Arc::ptr_eq(
@@ -2015,6 +2383,18 @@ mod utr_evidence_cache_tests {
             ));
             return;
         }
+        let plan = plan.expect("the recording can be planned");
+        if matches!(case, FullFallbackCase::DirectSuccess) {
+            let other = crate::chat_ops::fa::SourceBoundUtrInput::for_test(&chat);
+            let result = plan.run(&other, context, None, None).await;
+            assert!(matches!(
+                result,
+                Err(crate::error::ServerError::AlignmentSourceBinding(
+                    crate::error::AlignmentSourceBindingFailure::UtrPlanFromDifferentInput
+                ))
+            ));
+        }
+        let result = plan.run(&source, context, None, None).await;
         if matches!(case, FullFallbackCase::CacheMissUnwritableEvidence) {
             let Err(ServerError::UtrEvidenceRetention(failure)) = result else {
                 panic!("requested evidence failure must be fatal")
@@ -2046,79 +2426,47 @@ mod utr_evidence_cache_tests {
             // Refused at the lookup, before any window is cut.
             assert_eq!(partial["reason"]["kind"], "required_cache_miss");
             assert_eq!(partial["reason"]["missing"]["absence"], "not_stored");
-            let evidence = &partial["completed_windows"][0]["evidence"];
+            let retained = &partial["completed_windows"][0];
+            assert_eq!(retained["accepted_tokens"][0]["text"], "hello");
+            assert_eq!(retained["accepted_tokens"][0]["response_token_index"], 0);
+            let evidence = &retained["evidence"];
             assert_eq!(evidence["response"]["tokens"][1]["text"], "untimed");
             assert_eq!(evidence["rejections"][0]["index"], 1);
             assert_eq!(evidence["rejections"][0]["reason"]["kind"], "untimed");
             return;
         }
-        let UtrPassOutcome::Recovered(completed) = result.unwrap() else {
-            panic!("expected full recovery")
-        };
+        let completed = result.expect("full recovery");
         let (observation, _, inputs) = completed.into_parts();
         let evidence = serde_json::to_value(inputs).unwrap();
-        if matches!(case, FullFallbackCase::DirectSuccess) {
-            assert_eq!(evidence["route"]["kind"], "full");
-            assert_eq!(evidence["first"]["start_ms"], 0);
-            assert_eq!(
-                evidence["first"]["end_ms"],
-                Recording::of_audio(duration).duration().get()
-            );
-            assert_eq!(evidence["first"]["response"]["tokens"][0]["text"], "hello");
-            assert_eq!(evidence["first"]["response"]["tokens"][1]["text"], "world");
-            assert_eq!(observation.tokens().tokens()[0].start_ms, 6000);
-            return;
-        }
-        if matches!(case, FullFallbackCase::PartialSuccess) {
-            assert_eq!(evidence["route"]["kind"], "partial");
-            assert_eq!(
-                evidence["first"]["start_ms"],
-                windows[0].audio_start().get()
-            );
-            assert_eq!(evidence["first"]["response"]["tokens"][0]["text"], "hello");
-            assert_eq!(
-                evidence["remaining"][0]["start_ms"],
-                windows[1].audio_start().get()
-            );
-            assert_eq!(
-                evidence["remaining"][0]["response"]["tokens"][0]["text"],
-                "world"
-            );
-            assert_eq!(
-                observation.tokens().tokens()[1].start_ms,
-                windows[1].audio_start().get() + 300
-            );
-            return;
-        }
-        let route = &evidence["route"];
-        assert_eq!(route["kind"], "full_after_partial");
-        assert_eq!(route["abandoned"]["reason"]["kind"], "segment_extraction");
+        assert_eq!(evidence["route"]["kind"], "full");
         assert_eq!(
-            route["abandoned"]["reason"]["window"]["start_ms"],
-            windows[1].audio_start().get()
+            evidence["token_sources"],
+            serde_json::json!([
+                {"response_index": 0, "response_token_index": 0},
+                {"response_index": 0, "response_token_index": 1}
+            ])
         );
+        assert_eq!(evidence["first"]["start_ms"], 0);
         assert_eq!(
-            route["abandoned"]["completed_windows"][0]["accepted_tokens"][0]["text"],
-            "hello"
+            evidence["first"]["end_ms"],
+            Recording::of_audio(duration).duration().get()
         );
-        assert_eq!(
-            route["abandoned"]["planned_windows"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(evidence["first"]["response"]["tokens"][0]["text"], "hello");
+        assert_eq!(evidence["first"]["response"]["tokens"][1]["text"], "world");
         assert_eq!(observation.tokens().tokens()[0].start_ms, 6000);
+        assert_eq!(evidence["remaining"], serde_json::json!([]));
     }
 
-    /// Guards: Full cache hit retains the response and recording window used by the projection.
+    /// Guards: The full plan refuses another source with identical CHAT.
+    /// A cache hit retains the response and window used by the projection.
     /// Kind: journey
-    /// Not a type: A persisted response may be paired with the wrong request extent after retrieval.
+    /// Not a type: A saved response's extent and correspondence with
+    /// independently admitted source evidence must hold at the cache boundary.
     /// State: Private cache, measured synthetic media and admitted full-route CHAT.
     /// Concurrency: All files and cache operations belong to the case.
     #[tokio::test]
     async fn full_cached_request_owns_its_response_and_recording_window() {
-        partial_cache_hit_then_extraction_failure(FullFallbackCase::DirectSuccess).await;
+        exercise_utr_cache_route(FullFallbackCase::DirectSuccess).await;
     }
 
     /// Guards: Full UTR returns the original duration refusal before consulting cache even after media appears.
@@ -2128,27 +2476,39 @@ mod utr_evidence_cache_tests {
     /// Concurrency: Replacement comes before UTR; error identity must still be shared.
     #[tokio::test]
     async fn full_request_requires_recording_before_reading_cache() {
-        partial_cache_hit_then_extraction_failure(FullFallbackCase::DirectUnprobeable).await;
+        exercise_utr_cache_route(FullFallbackCase::DirectUnprobeable).await;
     }
 
-    /// Guards: Partial cached responses remain paired with their original windows.
+    /// Guards: Retry observes current cache rows. A wider regional cache hit
+    /// replaces just its request, preserves the neighbouring proposal, and
+    /// retains raw token ancestry through rejection and sorting.
     /// Kind: journey
-    /// Not a type: Independent cache hits can be returned to the wrong request and thereby misplace actual words.
-    /// State: Two known windows, retained responses and private cache fixtures.
-    /// Concurrency: The single partial dispatcher carries each logical request.
+    /// Not a type: SQLite rows can change between the two authorized passes, and
+    /// returned provider times may be out of order and raw token positions can shift.
+    /// State: Measured fixture audio, authored CHAT, private SQLite rows, a progress receiver and the real sidecar writer.
+    /// Concurrency: The first pass finishes before the case replaces the second row.
     #[tokio::test]
-    async fn partial_cached_windows_keep_each_response_with_its_request() {
-        partial_cache_hit_then_extraction_failure(FullFallbackCase::PartialSuccess).await;
+    async fn partial_attempts_read_current_rows_for_the_same_admitted_requests() {
+        for wider in [
+            WiderCache::Absent,
+            WiderCache::Malformed,
+            WiderCache::Available,
+        ] {
+            exercise_utr_cache_route(FullFallbackCase::PartialRetry(wider)).await;
+        }
     }
 
-    /// Guards: Failed second extraction retains earlier recognition evidence through the successful full fallback.
+    /// Guards: A cached whole Whisper response bypasses planned window work
+    /// and reaches the sidecar as whole-recording evidence.
     /// Kind: journey
-    /// Not a type: A live extraction failure can occur after some cache-backed windows already completed.
-    /// State: One removed recorded source, a partial hit and full cached response, under a cache that may be missed (a required cache refuses before any window is cut).
-    /// Concurrency: Case-owned paths stage the failure before fallback.
+    /// Not a type: Independently cached responses can exist for both spans;
+    /// their actual contents and published route must agree.
+    /// State: A measured and removed recording, private whole and partial rows,
+    /// and actual admission and sidecar writing.
+    /// Concurrency: The case owns the cache, audio lifetime and sidecar.
     #[tokio::test]
-    async fn partial_cache_hit_then_extraction_failure_retains_the_attempt() {
-        partial_cache_hit_then_extraction_failure(FullFallbackCase::CachedSuccess).await;
+    async fn cached_whole_whisper_evidence_bypasses_the_window_schedule() {
+        exercise_utr_cache_route(FullFallbackCase::PreferWholeCache).await;
     }
 
     /// Guards: Failed full fallback preserves partial evidence or identifies a genuine write refusal.
@@ -2158,9 +2518,8 @@ mod utr_evidence_cache_tests {
     /// Concurrency: One test controls both transitions and their directories.
     #[tokio::test]
     async fn failed_full_fallback_retains_partial_evidence_or_reports_write_failure() {
-        partial_cache_hit_then_extraction_failure(FullFallbackCase::CacheMiss).await;
-        partial_cache_hit_then_extraction_failure(FullFallbackCase::CacheMissUnwritableEvidence)
-            .await;
+        exercise_utr_cache_route(FullFallbackCase::CacheMiss).await;
+        exercise_utr_cache_route(FullFallbackCase::CacheMissUnwritableEvidence).await;
     }
 
     struct CountingRevService {
@@ -2584,6 +2943,7 @@ mod utr_evidence_cache_tests {
             seam_ambiguities: Vec::new(),
             tokens: Vec::new(),
             lang: LanguageCode3::eng(),
+            whisper_onsets: Vec::new(),
             source_monologues: None,
             model: None,
         };
@@ -2691,6 +3051,7 @@ mod utr_evidence_cache_tests {
             seam_ambiguities: Vec::new(),
             tokens: Vec::new(),
             lang: LanguageCode3::eng(),
+            whisper_onsets: Vec::new(),
             source_monologues: None,
             model: None,
         };

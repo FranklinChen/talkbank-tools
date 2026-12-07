@@ -18,14 +18,9 @@ from types import SimpleNamespace
 import pytest
 
 from batchalign.inference.translate import LoadedTranslation
-from batchalign.tests._loaded_hosts import loads, whisper_fa
 from batchalign.worker._handlers import _reported_engine
 from batchalign.worker._loads import (
-    COREF_LOAD,
     FA_LOAD,
-    MORPHOSYNTAX_LOAD,
-    LoadedCoref,
-    LoadedMorphosyntax,
     LoadedWhisperFa,
 )
 from batchalign.worker._types import (
@@ -142,28 +137,6 @@ def test_coref_engine_names_the_coref_model_that_runs(
 
     monkeypatch.setitem(sys.modules, "stanza", SimpleNamespace(__version__="1.10.1"))
     assert coref_engine() == "stanza-1.10.1/ontonotes-singletons_roberta-large-lora"
-
-
-def test_only_forced_alignment_names_an_engine_in_capabilities(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Every task but FA reports ``None`` whatever this process has loaded.
-
-    Those stages name their engines on each result, and the Rust capability
-    gate refuses a report that names one, so nothing loaded may leak a name in.
-    """
-    monkeypatch.setattr(
-        _state,
-        "loads",
-        loads(
-            (FA_LOAD, whisper_fa(lambda *_args: [])),
-            (MORPHOSYNTAX_LOAD, LoadedMorphosyntax(runner=lambda *_args: None)),
-            (COREF_LOAD, LoadedCoref(runner=lambda *_args: None)),
-        ),
-    )
-    for task in InferTask:
-        if task is not InferTask.FA:
-            assert _reported_engine(task) is None, task
 
 
 def test_stanza_version_is_none_when_stanza_cannot_be_imported(

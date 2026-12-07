@@ -64,6 +64,20 @@ impl SqliteBackend {
         Ok(Self { pool, db_path })
     }
 
+    /// Read an existing cache without creating a database, migrating it,
+    /// or gaining SQLite write access.
+    pub(crate) async fn open_read_only(db_path: PathBuf) -> Result<Self, CacheError> {
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(10));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        Ok(Self { pool, db_path })
+    }
+
     /// Path to the database file (for diagnostics).
     #[must_use]
     pub fn db_path(&self) -> &Path {

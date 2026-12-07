@@ -772,8 +772,10 @@ log and the run's `<stem>_dropped_tokens.json` debug artifact (written beside
 `<stem>_language_invalid_words.json` when a debug directory is set) carry the
 same words. A control character, whitespace or the bullet delimiter inside
 the token is written as its code point (`U+0015`) so the comment line stays
-valid CHAT. The output is checked by Chatter's full validation in the build's
-own tests.
+valid CHAT. Multiple review messages for one utterance share one generated `%com`.
+A standalone ASR hyphen appears with its original timing in an opening
+`@Comment`. It takes no word slot and leaves the timing of nearby words
+intact.
 
 **A recording with no recognized words fails; it does not produce an empty
 file.** If the ASR engine returns no words, or post-processing keeps no

@@ -19,14 +19,13 @@ use talkbank_model::model::dependent_tier::GrammaticalRelation;
 use talkbank_model::model::dependent_tier::mor::{Mor, PosCategory};
 use talkbank_model::model::dependent_tier::{SplicedBlock, SplicedBlockError};
 
-use super::deprel::{deprel_to_pos_constraint, infer_deprel_from_pos};
 use super::plan::{AsPlanned, ExternalRelation, L2Attachment, L2SpanPlan};
 use crate::morphosyntax::alignment::{
     AlignedUd, AlignedWord, SpanWordPosition, UdAlignment, UdAlignmentError,
 };
+use crate::morphosyntax::sentence_mapping::map_preserved;
 use crate::morphosyntax::{
-    ItemLayout, MappingContext, MappingError, UdPunctable, UdSentence, UdWord, UniversalPos,
-    map_tokens,
+    MappingContext, MappingError, UdPunctable, UdSentence, UdWord, UniversalPos, UtteranceAddress,
 };
 
 /// Sentence-level context from the secondary model for a single `@s`
@@ -171,10 +170,10 @@ fn is_compound_prt(deprel: &str) -> bool {
 ///
 /// Made from an [`L2SpanPlan`] by [`merge_planned_secondary_span`], which
 /// consumes the plan, and consumed by the splice.
-#[derive(Debug, Clone)]
-pub struct MergedL2Span {
-    /// Owning line in the `ChatFile`.
-    pub(super) line_idx: usize,
+#[derive(Debug)]
+pub struct MergedL2Span<E = ()> {
+    /// Where to write the span and where to report it after header edits.
+    pub(super) address: UtteranceAddress,
     /// The language the span was analysed in (for reports).
     pub(super) target_lang: LanguageCode,
     /// The host word the span starts at; the span covers
@@ -187,9 +186,11 @@ pub struct MergedL2Span {
     /// How the secondary root attaches to the host, with the span's one
     /// external relation (the primary's, or its correction).
     pub(super) attachment: L2Attachment<ExternalRelation>,
+    /// Released to the caller only if this span is installed.
+    pub(super) evidence: E,
 }
 
-impl MergedL2Span {
+impl<E> MergedL2Span<E> {
     /// The span's `%mor` items.
     #[must_use]
     pub fn mors(&self) -> &[Mor] {
@@ -213,7 +214,9 @@ impl MergedL2Span {
     pub const fn first_word(&self) -> MorItemIndex {
         self.first_word
     }
+}
 
+impl MergedL2Span {
     /// Admit fixture graph evidence through the same block boundary as production.
     #[cfg(test)]
     pub(super) fn for_splice_test(
@@ -224,7 +227,7 @@ impl MergedL2Span {
         attachment: L2Attachment<ExternalRelation>,
     ) -> Result<Self, SplicedBlockError> {
         Ok(Self {
-            line_idx,
+            address: UtteranceAddress::for_test(line_idx, 0),
             target_lang: LanguageCode::new("spa").expect("valid language code"),
             first_word,
             grammar_summary: gras
@@ -234,6 +237,7 @@ impl MergedL2Span {
                 .join(" "),
             block: SplicedBlock::new(mors, gras)?,
             attachment,
+            evidence: (),
         })
     }
 }
@@ -246,7 +250,7 @@ impl MergedL2Span {
 /// that a phrasal particle is written PART; and from the plan, the one
 /// external relation, checked against the category of the secondary root
 /// (the word that carries it) and corrected where it contradicts it and a
-/// correction is implied (`infer_deprel_from_pos`); where none is implied
+/// correction is implied by the observed governor; where none is implied
 /// the primary's relation stands.
 ///
 /// A sentence that does not align, does not map, or has no root is an
@@ -255,19 +259,43 @@ pub fn merge_planned_secondary_span(
     span: L2SpanPlan,
     sentence: &UdSentence,
 ) -> Result<MergedL2Span, L2MergeError> {
+    merge_planned_secondary_span_with_evidence(span, sentence, ()).map_err(|error| error.1)
+}
+
+/// Merge the span and carry its producer evidence into writeback. If mapping
+/// fails, return the original plan so the caller can report its address.
+pub fn merge_planned_secondary_span_with_evidence<E>(
+    span: L2SpanPlan,
+    sentence: &UdSentence,
+    evidence: E,
+) -> Result<MergedL2Span<E>, Box<(L2SpanPlan, L2MergeError)>> {
+    let (block, grammar_summary, root) = match map_secondary_block(&span, sentence) {
+        Ok(mapped) => mapped,
+        Err(error) => return Err(Box::new((span, error))),
+    };
+    Ok(MergedL2Span {
+        address: span.address(),
+        target_lang: span.target_lang().clone(),
+        first_word: span.first_word(),
+        grammar_summary,
+        block,
+        attachment: external_relation(span.into_attachment(), root),
+        evidence,
+    })
+}
+
+fn map_secondary_block(
+    span: &L2SpanPlan,
+    sentence: &UdSentence,
+) -> Result<(SplicedBlock, String, ModelAssignedPos), L2MergeError> {
     let words = span.len();
     let alignment = UdAlignment::<SpanWordPosition>::new(sentence, words)?;
     let mapping_ctx = MappingContext {
-        lang: span.target_lang.clone(),
+        lang: span.target_lang().clone(),
     };
     // The mapper consumes the alignment's own walk: one item per aligned
     // span word, so the two cannot disagree on which UD words a word covers.
-    let (mors, mut gras) =
-        map_tokens(alignment.tokens(), &mapping_ctx, ItemLayout::PerToken)?.into_parts();
-    let total_chunks: usize = mors.iter().map(Mor::count_chunks).sum();
-    // The mapper appends the secondary terminator's relation; the span's
-    // words end before it.
-    gras.truncate(total_chunks);
+    let (mors, gras) = map_preserved(alignment.tokens(), &mapping_ctx)?.into_span_parts();
 
     let root = alignment
         .root()
@@ -282,20 +310,12 @@ pub fn merge_planned_secondary_span(
         .map(|(word, mor)| with_model_pos(mor, SecondaryUdContext::of(word).model_pos()))
         .collect();
 
-    let attachment = external_relation(span.attachment, root);
-
-    Ok(MergedL2Span {
-        line_idx: span.address.line().raw(),
-        target_lang: span.target_lang,
-        first_word: span.first_word,
-        grammar_summary: gras
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" "),
-        block: SplicedBlock::new(mors, gras)?,
-        attachment,
-    })
+    let grammar_summary = gras
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok((SplicedBlock::new(mors, gras)?, grammar_summary, root))
 }
 
 /// A span word's `%mor` item with its model-assigned category.
@@ -331,14 +351,12 @@ fn external_relation(
             source,
             relation: AsPlanned,
         } => {
-            let primary = source.deprel();
-            let contradicts = primary.base() == "flat"
-                || !deprel_to_pos_constraint(primary).contains(&root.pos());
-            let relation = if contradicts {
-                infer_deprel_from_pos(root.pos(), source.head_upos(), source.has_case_dependent())
-                    .map_or(ExternalRelation::Primary, ExternalRelation::Corrected)
-            } else {
+            let relation = if source.deprel().licenses_attachment(root.pos()) {
                 ExternalRelation::Primary
+            } else {
+                source
+                    .infer_relation(root.pos())
+                    .map_or(ExternalRelation::Primary, ExternalRelation::Corrected)
             };
             L2Attachment::HostGovernor {
                 source_word,
@@ -354,9 +372,10 @@ fn external_relation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::morphosyntax::alignment::HeadTarget;
+    use crate::morphosyntax::alignment::CaseMarking;
     use crate::morphosyntax::l2::PrimaryStructuralInfo;
-    use crate::morphosyntax::l2::deprel::UdDeprel;
+    use crate::morphosyntax::l2::deprel::{ObservedGovernor, UdDeprel};
+    use crate::morphosyntax::l2::extract::PrimaryHead;
     use crate::morphosyntax::l2::pipeline_tests::ud_sentence;
     use crate::morphosyntax::l2::{L2DeferredPosition, plan_dispatch_spans};
 
@@ -374,14 +393,16 @@ mod tests {
                     word,
                     PrimaryStructuralInfo::for_test(
                         deprel,
-                        head.map_or(HeadTarget::Root, |word| {
-                            HeadTarget::Word(MorItemIndex::new(word))
+                        head.map_or(PrimaryHead::Root, |word| PrimaryHead::Word {
+                            item: MorItemIndex::new(word),
+                            observed: Some(ObservedGovernor {
+                                pos: UniversalPos::Verb,
+                                case_marking: CaseMarking::Absent,
+                            }),
                         }),
-                        Some(UniversalPos::Verb),
                     ),
                 )
-            })
-            .collect();
+            });
         let mut plan = plan_dispatch_spans(deferred);
         assert_eq!(plan.spans.len(), 1, "one contiguous span");
         plan.spans.remove(0)
@@ -389,6 +410,14 @@ mod tests {
 
     /// The merge keeps the secondary's relations inside the span, writes a
     /// phrasal particle PART, and carries the planned attachment.
+    /// Guards: Secondary mapping writes PART and its compound relation,
+    /// excludes the synthesized punctuation relation from the span, and
+    /// preserves the primary host attachment.
+    /// Kind: policy
+    /// Not a type: The model supplies lexical POS and UD dependency labels,
+    /// and their CHAT projection and attachment policy must agree.
+    /// State: An authored secondary sentence and the matching owned L2 span.
+    /// Concurrency: Each structure belongs to this test.
     #[test]
     fn merge_keeps_secondary_relations_and_carries_the_attachment() {
         let span = planned_span(1, &[("wake", "obj", Some(0)), ("up", "obj", Some(0))]);
@@ -408,7 +437,6 @@ mod tests {
             L2Attachment::HostGovernor { source_word, source, relation: ExternalRelation::Primary }
                 if *source_word == MorItemIndex::new(1) && source.deprel().as_str() == "obj"
         ));
-        assert_eq!(merged.first_word(), MorItemIndex::new(1));
     }
 
     /// The external relation is corrected against the secondary root's

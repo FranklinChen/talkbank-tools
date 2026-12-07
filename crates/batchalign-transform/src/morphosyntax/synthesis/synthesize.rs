@@ -46,11 +46,13 @@ mod tests {
         buf
     }
 
-    /// Table-driven check covering every `FormType` row whose synthesis
-    /// is fully determined by scat alone (no extra features). Adding a
-    /// row to `table.rs` without updating this is the explicit bridge
-    /// between code and tests; the exhaustive match in `table.rs`
-    /// already enforces compile-time coverage.
+    /// Guards: Each feature-free special form writes its CHAT category and
+    /// supplied surface, including a literal one-letter neologism.
+    /// Kind: wire
+    /// Not a type: Exhaustive dispatch guarantees a rule for every form.
+    /// The emitted category and spelling still have to match the CHAT convention.
+    /// State: Authored surfaces go through the MOR serializer into an owned string.
+    /// Concurrency: Pure mapping with a local output buffer.
     #[test]
     fn scat_emitted_for_each_simple_form_type() {
         let cases: &[(FormType, &str, &str)] = &[
@@ -63,7 +65,7 @@ mod tests {
             (FormType::I, "uhuh", "co|uhuh"),
             (FormType::K, "abcd", "n:let|abcd"),
             (FormType::L, "a", "n:let|a"),
-            (FormType::N, "glanglo", "neo|glanglo"),
+            (FormType::N, "x", "neo|x"),
             (FormType::O, "woof", "on|woof"),
             (FormType::P, "ba", "phon|ba"),
             (FormType::Q, "cat", "meta|cat"),
@@ -78,20 +80,6 @@ mod tests {
         for (ft, surface, expected) in cases {
             assert_eq!(render(ft.clone(), surface), *expected);
         }
-    }
-
-    /// `@n` lemma is the surface form, not Stanza's hallucinated lemma.
-    /// Email-thread example: `sprakin(g)@n` should NOT carry `sprake`.
-    #[test]
-    fn neologism_lemma_is_surface_not_stanza_guess() {
-        assert_eq!(render(FormType::N, "sprakin"), "neo|sprakin");
-    }
-
-    /// `[: x@n]` placeholder pattern: lemma is whatever the surface is
-    /// (here, the literal `x` placeholder).
-    #[test]
-    fn neologism_with_x_placeholder_lemma() {
-        assert_eq!(render(FormType::N, "x"), "neo|x");
     }
 
     /// `@ls` carries the form-type-derived flat `-Plur` feature so

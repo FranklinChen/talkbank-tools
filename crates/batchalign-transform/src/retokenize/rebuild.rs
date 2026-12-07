@@ -31,23 +31,21 @@
 // less rather than more.
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
 
-use std::collections::HashSet;
-
 use talkbank_model::alignment::helpers::{
     TierDomain, TierWord, annotations_have_alignment_ignore, is_tag_marker_separator,
 };
 use talkbank_model::model::ContentAnnotation;
 use talkbank_model::model::content::BracketedItems;
-use talkbank_model::model::{
-    BracketedItem, EmptyCollection, Mor, NonEmptyVec, UtteranceContent, Word,
-};
-
-use crate::extract::ExtractedWord;
+use talkbank_model::model::{BracketedItem, EmptyCollection, NonEmptyVec, UtteranceContent, Word};
 
 use super::{
-    WordTokenMapping, resolve_token_text, try_parse_token_as_bracketed_item,
+    MappedTokenText, SplitWords, resolve_token_text, try_parse_token_as_bracketed_item,
     try_parse_token_as_utterance_content,
 };
+
+use super::particles::is_unmarked_text_word;
+use super::refusal::RebuildRefusal;
+use super::{TokenOwnership, WordKeptWhole, WordTokenPlacement};
 
 mod scoped;
 pub(super) use scoped::ExpansionRefusal;
@@ -57,42 +55,19 @@ use scoped::{rebuild_annotated_word, rebuild_replaced_word};
 pub(super) struct RetokenizeContext<'a> {
     /// Tree-sitter parser for validating tokens as CHAT words.
     pub parser: &'a talkbank_parser::TreeSitterParser,
-    /// Maps original word index to token indices.
-    pub mapping: &'a WordTokenMapping,
-    /// NLP tokenized output.
-    pub stanza_tokens: &'a [String],
-    /// Original words extracted from the utterance.
-    pub original_words: &'a [ExtractedWord],
-    /// Parsed morphosyntax items from the NLP pipeline.
-    pub mors: &'a [Mor],
+    /// Source words, the model's text and their admitted correspondence.
+    pub text: &'a MappedTokenText<'a>,
     /// The utterance's own main-tier terminator, in its CHAT surface form:
     /// a model token of ending punctuation is compared with it and dropped.
     /// Always present, since only a terminated utterance is analysed.
     pub expected_terminator: &'a str,
     /// Current position in the original word list.
     pub word_counter: usize,
-    /// Current position in the MOR list.
-    pub mor_cursor: usize,
     /// Warnings accumulated during retokenization.
     pub diagnostics: Vec<super::refusal::RebuildRefusal>,
-    /// Tracks which token indices have already produced a word node.
-    pub emitted_tokens: HashSet<usize>,
 }
 
 impl RetokenizeContext<'_> {
-    /// The token that merges the word before the walk's position into the
-    /// word after it, if one does: the previous word's last token is the next
-    /// word's first.
-    ///
-    /// Derived from the mapping and `word_counter` rather than stored beside
-    /// them, so it cannot drift from either.
-    fn open_merge(&self) -> Option<usize> {
-        let next = self.word_counter;
-        let previous = next.checked_sub(1)?;
-        let last = *self.mapping.tokens_for_word(previous).last()?;
-        (self.mapping.tokens_for_word(next).first() == Some(&last)).then_some(last)
-    }
-
     /// The walk is at content that is not one of the words being retokenized:
     /// a retraced group, a pause, an event, a bracket opening or closing.
     ///
@@ -108,9 +83,9 @@ impl RetokenizeContext<'_> {
     /// opens, or nested containers opening together); the crossing there is
     /// reported once.
     fn at_boundary(&mut self) {
-        if let Some(token) = self.open_merge() {
+        if let Some(shared) = self.text.mapping().shared_at_boundary(self.word_counter) {
             let crossing = super::refusal::RebuildRefusal::MergeCrossesContent {
-                token,
+                token: shared.first,
                 first_word: self.word_counter - 1,
             };
             if self.diagnostics.last() != Some(&crossing) {
@@ -155,7 +130,13 @@ pub(super) fn rebuild_content(
         match item {
             UtteranceContent::Word(word) => {
                 if should_retokenize(&word) {
-                    handle_word_retokenize(*word, ctx, new_content);
+                    rebuild_bare_word(
+                        word,
+                        ctx,
+                        new_content,
+                        UtteranceContent::Word,
+                        try_parse_token_as_utterance_content,
+                    );
                 } else {
                     new_content.push(UtteranceContent::Word(word));
                 }
@@ -261,67 +242,81 @@ pub(super) fn rebuild_content(
     }
 }
 
-fn handle_word_retokenize(
-    word: Word,
+/// Rebuild an ordinary word in either CHAT container. An exclusive split can
+/// only be materialized through its original typed content. Shared tokens
+/// belong to the existing merge path, which is checked at container edges.
+fn rebuild_bare_word<T>(
+    word: Box<Word>,
     ctx: &mut RetokenizeContext<'_>,
-    new_content: &mut Vec<UtteranceContent>,
+    output: &mut Vec<T>,
+    wrap: fn(Box<Word>) -> T,
+    parse_token: impl Fn(
+        &talkbank_parser::TreeSitterParser,
+        &str,
+        &str,
+        &mut Vec<RebuildRefusal>,
+    ) -> Option<T>,
 ) {
     let orig_idx = ctx.word_counter;
     ctx.word_counter += 1;
 
-    let token_indices = match ctx.mapping.get_nonempty(orig_idx) {
-        Some(indices) => indices.to_vec(),
-        None => {
-            ctx.diagnostics
-                .push(super::refusal::RebuildRefusal::WordUnmapped { word: orig_idx });
-            if ctx.mor_cursor < ctx.mors.len() {
-                ctx.mor_cursor += 1;
-            }
-            new_content.push(UtteranceContent::Word(Box::new(word)));
-            return;
-        }
+    let Some(placement) = ctx.text.mapping().placement(orig_idx) else {
+        ctx.diagnostics
+            .push(RebuildRefusal::WordUnmapped { word: orig_idx });
+        output.push(wrap(word));
+        return;
     };
-
-    if token_indices.is_empty() {
-        if ctx.mor_cursor < ctx.mors.len() {
-            ctx.mor_cursor += 1;
-        }
-        new_content.push(UtteranceContent::Word(Box::new(word)));
-        return;
-    }
-
-    if token_indices
-        .iter()
-        .all(|ti| ctx.emitted_tokens.contains(ti))
+    if let WordTokenPlacement::Exclusive(row) = &placement
+        && row.indices.len() > 1
     {
-        return;
+        let tokens = row
+            .indices
+            .iter()
+            .map(|&index| ctx.text.tokens()[index].as_str());
+        match SplitWords::at_token_boundaries(&word, tokens) {
+            Err(WordKeptWhole::TokensDoNotSpellWord { .. })
+                if row.origin == TokenOwnership::ExplicitExpansion
+                    && is_unmarked_text_word(&word) =>
+            {
+                // A native MWT or lexicon expansion can change spelling.
+                // Only a plain word may reach that producer-text rewrite.
+            }
+            outcome => {
+                match outcome {
+                    Ok(split) => output.extend(split.into_words().into_iter().map(wrap)),
+                    Err(reason) => {
+                        ctx.diagnostics.push(RebuildRefusal::UnsafeSplit(reason));
+                        output.push(wrap(word));
+                    }
+                }
+                return;
+            }
+        }
     }
 
-    for &ti in &token_indices {
-        let token_text = resolve_token_text(&ctx.stanza_tokens[ti], orig_idx, ctx.original_words);
-        if token_indices.len() == 1 && word.cleaned_text() == token_text {
-            ctx.mor_cursor += 1;
-            ctx.emitted_tokens.insert(ti);
-            new_content.push(UtteranceContent::Word(Box::new(word)));
+    let (token_indices, mapped_count) = match placement {
+        WordTokenPlacement::Exclusive(row) => (row.indices.as_slice(), row.indices.len()),
+        WordTokenPlacement::Shared {
+            mapped,
+            first_owned,
+        } => (first_owned, mapped.len()),
+    };
+    for &ti in token_indices {
+        let token_text =
+            resolve_token_text(&ctx.text.tokens()[ti], orig_idx, ctx.text.source_words());
+        if mapped_count == 1 && word.cleaned_text() == token_text {
+            output.push(wrap(word));
             return;
         }
-        ctx.mor_cursor += 1;
-        ctx.emitted_tokens.insert(ti);
-        match try_parse_token_as_utterance_content(
+        match parse_token(
             ctx.parser,
             &token_text,
             ctx.expected_terminator,
             &mut ctx.diagnostics,
         ) {
-            Some(content) => new_content.push(content),
+            Some(item) => output.push(item),
             None => {
-                new_content.push(UtteranceContent::Word(Box::new(word)));
-                #[allow(clippy::unwrap_used)]
-                let pos = token_indices.iter().position(|&x| x == ti).unwrap();
-                for &remaining_ti in &token_indices[(pos + 1)..] {
-                    ctx.emitted_tokens.insert(remaining_ti);
-                    ctx.mor_cursor += 1;
-                }
+                output.push(wrap(word));
                 return;
             }
         }
@@ -374,7 +369,13 @@ fn rebuild_bracketed_content(
         match item {
             BracketedItem::Word(word) => {
                 if should_retokenize(&word) {
-                    handle_bracketed_word_retokenize(*word, ctx, new_items);
+                    rebuild_bare_word(
+                        word,
+                        ctx,
+                        new_items,
+                        BracketedItem::Word,
+                        try_parse_token_as_bracketed_item,
+                    );
                 } else {
                     new_items.push(BracketedItem::Word(word));
                 }
@@ -464,73 +465,6 @@ fn rebuild_bracketed_content(
     }
 }
 
-fn handle_bracketed_word_retokenize(
-    word: Word,
-    ctx: &mut RetokenizeContext<'_>,
-    new_items: &mut Vec<BracketedItem>,
-) {
-    let orig_idx = ctx.word_counter;
-    ctx.word_counter += 1;
-
-    let token_indices = match ctx.mapping.get_nonempty(orig_idx) {
-        Some(indices) => indices.to_vec(),
-        None => {
-            ctx.diagnostics
-                .push(super::refusal::RebuildRefusal::WordUnmapped { word: orig_idx });
-            if ctx.mor_cursor < ctx.mors.len() {
-                ctx.mor_cursor += 1;
-            }
-            new_items.push(BracketedItem::Word(Box::new(word)));
-            return;
-        }
-    };
-
-    if token_indices.is_empty() {
-        if ctx.mor_cursor < ctx.mors.len() {
-            ctx.mor_cursor += 1;
-        }
-        new_items.push(BracketedItem::Word(Box::new(word)));
-        return;
-    }
-
-    if token_indices
-        .iter()
-        .all(|ti| ctx.emitted_tokens.contains(ti))
-    {
-        return;
-    }
-
-    for &ti in &token_indices {
-        let token_text = resolve_token_text(&ctx.stanza_tokens[ti], orig_idx, ctx.original_words);
-        if token_indices.len() == 1 && word.cleaned_text() == token_text {
-            ctx.mor_cursor += 1;
-            ctx.emitted_tokens.insert(ti);
-            new_items.push(BracketedItem::Word(Box::new(word)));
-            return;
-        }
-        ctx.mor_cursor += 1;
-        ctx.emitted_tokens.insert(ti);
-        match try_parse_token_as_bracketed_item(
-            ctx.parser,
-            &token_text,
-            ctx.expected_terminator,
-            &mut ctx.diagnostics,
-        ) {
-            Some(item) => new_items.push(item),
-            None => {
-                new_items.push(BracketedItem::Word(Box::new(word)));
-                #[allow(clippy::unwrap_used)]
-                let pos = token_indices.iter().position(|&x| x == ti).unwrap();
-                for &remaining_ti in &token_indices[(pos + 1)..] {
-                    ctx.emitted_tokens.insert(remaining_ti);
-                    ctx.mor_cursor += 1;
-                }
-                return;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     // Test code: the panic family is relaxed by policy here, as at every
@@ -570,7 +504,8 @@ mod tests {
         };
 
         let extracted = extract_words(&chat_file, PositionalDomain::Mor);
-        let expected = extracted.first().map_or(0, |u| u.words.len());
+        let words = &extracted[0].words;
+        let expected = words.len();
 
         let mut utterance = chat_file
             .lines()
@@ -581,19 +516,18 @@ mod tests {
             })
             .expect("one utterance");
 
-        let mapping = crate::retokenize::build_word_token_mapping(&[], &[])
-            .expect("no words map onto no tokens");
+        let tokens = words
+            .iter()
+            .map(|word| word.text.as_str().to_owned())
+            .collect();
+        let text =
+            MappedTokenText::admit(words, tokens).expect("source spellings map to themselves");
         let mut ctx = RetokenizeContext {
             parser: &parser,
-            mapping: &mapping,
-            stanza_tokens: &[],
-            original_words: &[],
-            mors: &[],
+            text: &text,
             expected_terminator: ".",
             word_counter: 0,
-            mor_cursor: 0,
             diagnostics: Vec::new(),
-            emitted_tokens: std::collections::HashSet::new(),
         };
         let old = utterance.edit_tiers().main.content.content.take();
         let mut new = Vec::with_capacity(old.len());
@@ -626,8 +560,8 @@ mod tests {
             .remove(0)
             .words;
         let tokens: Vec<String> = tokens.iter().map(|t| (*t).to_owned()).collect();
-        let mapping = crate::retokenize::build_word_token_mapping(&words, &tokens)
-            .unwrap_or_else(|e| panic!("{tokens:?} must spell {body:?}: {e}"));
+        let text = MappedTokenText::admit(&words, tokens)
+            .unwrap_or_else(|tokens| panic!("{tokens:?} must spell {body:?}"));
         let mut utterance = chat_file
             .lines()
             .iter()
@@ -638,15 +572,10 @@ mod tests {
             .expect("one utterance");
         let mut ctx = RetokenizeContext {
             parser: &parser,
-            mapping: &mapping,
-            stanza_tokens: &tokens,
-            original_words: &words,
-            mors: &[],
+            text: &text,
             expected_terminator: ".",
             word_counter: 0,
-            mor_cursor: 0,
             diagnostics: Vec::new(),
-            emitted_tokens: std::collections::HashSet::new(),
         };
         let old = utterance.edit_tiers().main.content.content.take();
         let mut new = Vec::with_capacity(old.len());

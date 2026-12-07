@@ -4,7 +4,7 @@ use super::*;
 
 /// Guards: The audio route retains usable submitted tiers before and after the first refusal across two attempts.
 /// Kind: transcript
-/// Not a type: The input text supplies missing timing, lexical drift, short or dominant words and a hull running past the next start. Their policy outcomes depend on the admitted geometry.
+/// Not a type: The input text supplies absent tiers or intervals, lexical drift, short or dominant words and a hull running past the next start. Their policy outcomes depend on the admitted geometry.
 /// State: Each authored transcript supplies one source and two pristine attempts, whose retained slots and written output are compared.
 /// Concurrency: Cases are independent and need no worker, recording or cache.
 #[test]
@@ -13,40 +13,48 @@ fn audio_attempts_preserve_admitted_timing_on_both_sides_of_a_refused_tier() {
     let prefix = "*CHI:\tfirst words . \u{15}200_600\u{15}\n%wor:\tfirst \u{15}250_390\u{15} words \u{15}420_550\u{15} .\n";
     let usable = "*CHI:\tdone now . \u{15}3000_3400\u{15}\n%wor:\tdone \u{15}3050_3200\u{15} now \u{15}3250_3400\u{15} .\n";
     let cases = [
+        ("missing word tier", "alpha beta", None),
         (
             "missing interval",
             "alpha beta",
-            "alpha \u{15}1000_1300\u{15} beta",
+            Some("alpha \u{15}1000_1300\u{15} beta"),
         ),
         (
             "same-count lexical drift",
             "alpha beta",
-            "alpha \u{15}1000_1300\u{15} gamma \u{15}1300_1600\u{15}",
+            Some("alpha \u{15}1000_1300\u{15} gamma \u{15}1300_1600\u{15}"),
         ),
         (
             "internal short interval",
             "alpha beta gamma",
-            "alpha \u{15}1000_1150\u{15} beta \u{15}1150_1155\u{15} gamma \u{15}1155_1300\u{15}",
+            Some(
+                "alpha \u{15}1000_1150\u{15} beta \u{15}1150_1155\u{15} gamma \u{15}1155_1300\u{15}",
+            ),
         ),
         (
             "short final interval",
             "alpha beta gamma",
-            "alpha \u{15}1000_1150\u{15} beta \u{15}1150_1300\u{15} gamma \u{15}1300_1305\u{15}",
+            Some(
+                "alpha \u{15}1000_1150\u{15} beta \u{15}1150_1300\u{15} gamma \u{15}1300_1305\u{15}",
+            ),
         ),
         (
             "dominant first interval",
             "alpha beta gamma",
-            "alpha \u{15}1000_1600\u{15} beta \u{15}1600_1700\u{15} gamma \u{15}1700_1800\u{15}",
+            Some(
+                "alpha \u{15}1000_1600\u{15} beta \u{15}1600_1700\u{15} gamma \u{15}1700_1800\u{15}",
+            ),
         ),
         (
             "overruns the next main bullet",
             "alpha beta",
-            "alpha \u{15}1000_1400\u{15} beta \u{15}1400_3200\u{15}",
+            Some("alpha \u{15}1000_1400\u{15} beta \u{15}1400_3200\u{15}"),
         ),
     ];
     for (reason, main, word_tier) in cases {
+        let word_tier = word_tier.map_or_else(String::new, |tier| format!("%wor:\t{tier} .\n"));
         let source = SourceBoundDocument::capture(crate::fixture_edit(&parse_chat(&format!(
-            "{header}{prefix}*CHI:\t{main} .\n%wor:\t{word_tier} .\n{usable}@End\n"
+            "{header}{prefix}*CHI:\t{main} .\n{word_tier}{usable}@End\n"
         ))));
         let CompleteWorAdmission::NeedsAudio { source, assessment } =
             CompleteWorDocument::admit(source)

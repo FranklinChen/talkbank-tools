@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UdPiecesResultV2",
+  "description": "Batched Universal Dependencies pieces response payload.",
+  "type": "object",
+  "properties": {
+    "items": {
+      "description": "One flat piece list per prepared item, in payload order. The pieces\nof one item, concatenated, re-spell that item's words in order; the\ncontrol plane regroups them under the words and refuses any item\nwhose pieces do not.",
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/UdPieceV2"
+        }
+      }
+    },
+    "tokenizer": {
+      "description": "The tokenizer and tagger that ran, with its version, for provenance.",
+      "$ref": "#/$defs/ReportedEngineName"
+    }
+  },
+  "required": [
+    "tokenizer",
+    "items"
+  ],
+  "$defs": {
+    "ReportedEngineName": {
+      "description": "An engine identity as a worker reported it, written into cache namespaces and provenance fields byte for byte: not blank, no surrounding whitespace, and none of `|`, `;`, `]` or a line break.",
+      "type": "string",
+      "pattern": "^[^\\u0009\\u000A\\u000B\\u000C\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\u007C\\u003B\\u005D\\u000A\\u000D](?:[^\\u007C\\u003B\\u005D\\u000A\\u000D]*[^\\u0009\\u000A\\u000B\\u000C\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\u007C\\u003B\\u005D\\u000A\\u000D])?$"
+    },
+    "UdPieceV2": {
+      "description": "One Universal Dependencies word as the dividing model reported it.",
+      "type": "object",
+      "properties": {
+        "text": {
+          "description": "The piece's surface text, a contiguous run of one transcriber word.",
+          "type": "string"
+        },
+        "upos": {
+          "description": "The piece's Universal POS tag as Stanza spells it (`ADP`, `NOUN`, ...).\nThe control plane admits it into its closed UPOS set and refuses any\nother spelling.",
+          "type": "string"
+        },
+        "xpos": {
+          "description": "The treebank-specific POS tag reported by Stanza, when available.\nMissing fine-grained evidence can leave a PART piece ambiguous.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "text",
+        "upos"
+      ]
+    }
+  }
+}

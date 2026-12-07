@@ -1,6 +1,6 @@
 //! An oracle for the L2 splice of one span: a symbolic graph model of what
 //! the splice must write, compared with what [`host_redirects`],
-//! [`splice_with_primary_root_policy`] and chatter's coordinated splice
+//! [`prepare_with_primary_root_policy`] and chatter's coordinated splice
 //! actually write.
 //!
 //! The model never computes a chunk number. Every chunk is a node named by
@@ -21,8 +21,7 @@ use std::collections::BTreeMap;
 use proptest::prelude::*;
 
 use super::*;
-use crate::morphosyntax::alignment::HeadTarget;
-use crate::morphosyntax::l2::extract::PrimaryStructuralInfo;
+use crate::morphosyntax::l2::extract::{PrimaryHead, PrimaryStructuralInfo};
 use crate::morphosyntax::l2::plan::ExternalRelation;
 use talkbank_model::model::dependent_tier::GrammaticalRelation;
 use talkbank_model::model::dependent_tier::mor::{Mor, MorStem, MorWord, PosCategory};
@@ -290,7 +289,15 @@ fn production(case: &Case) -> Written {
         },
         Planned::HostGovernor { source } => L2Attachment::HostGovernor {
             source_word: source_word(source),
-            source: PrimaryStructuralInfo::for_test("nmod", HeadTarget::Root, None),
+            // The planned governor lies outside the span. The generated
+            // current graph independently determines the splice anchor.
+            source: PrimaryStructuralInfo::for_test(
+                "nmod",
+                PrimaryHead::Word {
+                    item: MorItemIndex::new(case.end),
+                    observed: None,
+                },
+            ),
             relation: ExternalRelation::Primary,
         },
     };
@@ -322,9 +329,13 @@ fn production(case: &Case) -> Written {
     let range = case.start..case.end;
     let redirects =
         host_redirects(&attachment, &range, block.root_chunk()).map_err(Refusal::of_production)?;
-    let applied =
-        splice_with_primary_root_policy(&mut mor, &mut gra, range, block, anchor, redirects)
+    let prepared =
+        prepare_with_primary_root_policy(&mut mor, &mut gra, range, block, anchor, redirects)
             .map_err(Refusal::of_production)?;
+    let applied = prepared
+        .admit(|_, error| panic!("valid generated host and block refused: {error}"))
+        .expect("the oracle case starts with two valid graphs")
+        .commit();
     Ok((
         applied,
         gra.relations()
@@ -550,8 +561,15 @@ fn model(case: &Case) -> Written {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(4096))]
 
-    /// The splice writes what the symbolic model writes, or refuses where
-    /// and why the model refuses.
+    /// Guards: The numeric splice and its fallback agree with the symbolic
+    /// graph's exact edges, attachment and typed refusal over growing, shrinking
+    /// and equal-sized windows.
+    /// Kind: policy
+    /// Not a type: Admitted trees give no guarantee that host chunk numbers,
+    /// dependency redirects and alternate root choices implement the intended
+    /// graph. The independent model constructs those edges without offsets.
+    /// State: Generated graphs and owned model tiers; no external resources.
+    /// Concurrency: Each property case prepares and consumes its own splice.
     #[test]
     fn the_splice_agrees_with_a_symbolic_graph_model(case in case()) {
         prop_assert_eq!(production(&case), model(&case), "{:?}", case);

@@ -1,7 +1,7 @@
 # Whisper Usage in Batchalign
 
 **Status:** Current
-**Last updated:** 2026-11-05 23:04 EST
+**Last updated:** 2026-12-06
 
 ## Overview
 
@@ -10,8 +10,9 @@ Whisper is used in three distinct roles within batchalign:
 1. **Transcription (ASR)** -- Converting audio to text via the `transcribe` command
 2. **Forced Alignment (FA)** -- Using Whisper's encoder cross-attention for
    word-level timestamp alignment via the `align` command
-3. **Utterance Timing Recovery (UTR)** -- Re-transcribing audio to improve
-   forced alignment quality, automatically added by the `align` command
+3. **Utterance Timing Recovery (UTR)** -- Recognizing speech to estimate
+   missing utterance times before forced alignment. Select local Whisper
+   with `align --utr-engine whisper`.
 
 Each role loads a separate model instance.  In a full `align` pipeline, two
 Whisper models may be loaded simultaneously (FA + UTR).
@@ -62,10 +63,9 @@ batchalign3 transcribe input/ -o output/ --asr-engine whisperx --lang=eng
 - Selection is a total match over the engine enum with no catch-all arm, so
   adding a variant without an implementation fails to compile.  The refusal
   lists the engines that do work, derived from that same match.
-- Use `whisper` (HuggingFace, below), `whisper_hub` (a per-language fine-tune)
-  or `whisper_rs` (Rust-native, in-process) instead.  The default remains
-  `--asr-engine rev` when no ASR override is given AND no per-language default
-  applies (see "Per-language defaults" below).
+- For local Whisper, select `whisper` (HuggingFace, below), `whisper_hub`
+  (a per-language fine-tune) or `whisper_rs` (Rust-native, in-process).
+  Omitting `--asr-engine` selects `rev`.
 
 ### Language support
 
@@ -213,8 +213,7 @@ Rust-native Whisper via whisper.cpp (the `whisper-rs` bindings), run
 **in-process** in the server rather than through a Python worker. It is the
 first non-Rev.AI ASR engine that is Rust-owned (`is_rust_owned`).
 
-- **Build-gated.** Requires the `whisper-rs-backend` Cargo feature at compile
-  time; it is NOT built by default because whisper.cpp is a C/C++ build.
+- **Build-gated.** The default Cargo features include `whisper-rs-backend`.
   Selecting `whisper_rs` in a build without the feature returns a clear
   "native Whisper path is not available in this build" error.
 - **Model.** Point `BATCHALIGN_WHISPER_RS_MODEL` at a ggml `.bin` model
@@ -224,9 +223,8 @@ first non-Rev.AI ASR engine that is Rust-owned (`is_rust_owned`).
 - **Acceleration.** macOS builds always enable Metal; CoreML
   (`whisper-rs-coreml`, needs a sibling `<model>-encoder.mlmodelc` bundle) and
   CUDA (`whisper-rs-cuda`) are additive opt-in features.
-- **Language.** Requires a resolved `--lang`; whisper.cpp language
-  auto-detection is not wired on this path yet, so `--lang auto` returns a
-  validation error. Use Rev.AI (or a resolved language) for auto-detect.
+- **Language.** Pass a resolved `--lang` to force a supported language or
+  `--lang auto` to use whisper.cpp language detection.
 - **Output parity.** The chunk output is lowered to the shared `AsrResponse`
   domain through the same converter the Python Whisper worker uses, so identical
   chunks produce identical downstream CHAT.
@@ -246,7 +244,7 @@ For Cantonese, pass `--asr-engine funaudio` (see the Cantonese reference).
 
 ## Model Selection
 
-The default `--asr-engine whisper` engine loads `openai/whisper-large-v3`
+Selecting `--asr-engine whisper` loads `openai/whisper-large-v3`
 across every language; the model id is wired at
 `batchalign/inference/asr.py:120` (`model: str = "openai/whisper-large-v3"`).
 There is no per-language fine-tune table on this engine.
@@ -315,8 +313,10 @@ overlap).
 ## Forced Alignment
 
 ```bash
-batchalign3 align input/ output/ --lang=eng
+batchalign3 align input/ output/ --lang=eng --fa-engine whisper
 ```
+
+The CLI defaults to `--fa-engine wav2vec`.
 
 - Whisper FA engine in `inference/fa.py` (`infer_whisper_fa()`)
 - Loads via `load_whisper_fa()` (returns `WhisperFAHandle`)
@@ -344,13 +344,17 @@ batchalign3 align input/ output/ --lang=eng
 
 ## Utterance Timing Recovery (UTR)
 
-UTR is **automatically added** whenever `align` is run (unless `--no-utr`).
-It re-transcribes the full audio file to get word-level timestamps, then uses
-those timestamps to improve forced alignment quality.
+When `align` encounters missing utterance timing, UTR uses recognition
+timestamps to estimate utterance windows for forced alignment. `--no-utr`
+skips this stage. Windowed recognition and cache reuse depend on the UTR
+engine and the timing already in the transcript. See the
+[alignment guide](../user-guide/commands/align.md#utr-internals-partial-vs-full-file-asr).
 
-Two UTR engines exist:
+`--utr-engine` accepts `rev` (the default), `whisper` and `tencent`. Choose
+an engine that supports the recording's language. For Cantonese, use
+`whisper` or a Cantonese-capable Tencent configuration.
 
-### Whisper UTR (default)
+### Local Whisper UTR
 
 - Whisper UTR loads via `load_whisper_asr()` in
   `batchalign/inference/asr.py` and reuses the `WhisperASRHandle`
@@ -377,7 +381,7 @@ Two UTR engines exist:
   nor writes it.
 - Hands timed words to `batchalign_core.add_utterance_timing` (Rust).
 
-### Rev.AI UTR (alternative)
+### Rev.AI UTR (default)
 
 - Rev.AI UTR uses the Rust-owned `batchalign::revai` client directly
 - Same API key as the Rev.AI ASR engine
@@ -388,10 +392,10 @@ Two UTR engines exist:
 All ASR engines normalize their output through the Rust post-processing pipeline
 in `crates/batchalign-transform/src/asr_postprocess/`:
 
-1. **Compound word merging** -- joins words like `["ice", "cream"]` into
-   `"icecream"` using a known compound list (`crates/batchalign-transform/data/compounds.json`;
-   3,660 raw entries → 3,584 unique pairs after dedup, asserted at
-   `crates/batchalign-transform/src/asr_postprocess/compounds.rs:84`)
+1. **Compound word merging** rejoins dictionary pairs such as
+   `["air", "plane"]` as `"airplane"` when both parts have a positive
+   interval. The merged word carries their covering interval and any tracked
+   Whisper response positions. See [ASR post-processing](../developer/commands/transcribe.md#asr-post-processing-chain).
 2. **Number-to-words** -- converts digits to words via chatter's
    `talkbank_transform::num_words::expand_number`, which owns the
    per-language cardinal tables (`num2lang.json`, in the chatter
@@ -419,9 +423,9 @@ with the Whisper backend):
 | FA (Whisper)     | `openai/whisper-large-v2`    | ~3 GB          |
 | UTR (`--utr-engine whisper`) | `openai/whisper-large-v3` (pinned) | ~3 GB |
 
-Switching UTR to Rev.AI (`--utr-engine rev`) avoids the second model
-load entirely. The ASR `transcribe` command loads one Whisper model
-(~3 GB) plus optionally an utterance segmentation BERT model (~400 MB).
+The default Rev.AI UTR avoids loading a second local Whisper model.
+`transcribe --asr-engine whisper` loads one Whisper model (~3 GB) and may
+also load an utterance segmentation BERT model (~400 MB).
 
 All models use lazy loading -- imports and model weights are loaded on first
 use, not at CLI startup.

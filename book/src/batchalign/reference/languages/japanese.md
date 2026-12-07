@@ -1,11 +1,10 @@
 # Japanese Language Support
 
 **Status:** Current
-**Last updated:** 2026-05-20 20:17 EDT
+**Last modified:** {{git-dates:page}}
 
-Japanese (`jpn`) uses Stanza's `combined` package and the retokenize system
-for word boundary handling. This page covers the full picture: what works,
-what doesn't, and what's planned.
+Japanese (`jpn`) uses Stanza's `combined` package, and under `--retokenize`
+can divide transcriber words beside admitted particles before analysis.
 
 ## Quick Reference
 
@@ -14,45 +13,41 @@ what doesn't, and what's planned.
 | ASR | Whisper (default), no Japanese-specific alternatives |
 | Text normalization | None, Japanese characters passed through as-is |
 | Number expansion | Chinese number system (chatter's traditional-script CJK numerals) |
-| Retokenize | Stanza `combined` package merges/splits CJK tokens |
+| Retokenize | Adds boundaries beside admitted independent particles and keeps existing boundaries |
 | Morphosyntax | Stanza `ja` with forced `combined` package for all processors |
-| MWT | Excluded, Japanese has no contractions |
+| MWT | Japanese Stanza models ship without an MWT processor |
 | Forced alignment | Wave2Vec MMS (standard, no language-specific preprocessing) |
 
 ## Stanza Configuration
 
-Japanese uses two distinct Stanza configurations depending on `--retokenize`:
+The analysis is pretokenized in both modes; `--retokenize` adds a division
+pass before it:
 
 | Property | Keep-Tokens (default) | Retokenize |
 |----------|----------------------|------------|
-| Stanza tokenizer | Bypassed (`pretokenized=True`) | Runs (`no_ssplit=True`) |
+| Analysis tokenizer | Bypassed (`pretokenized=True`) | Bypassed (`pretokenized=True`) |
+| Division pass | None | Stanza `tokenize,pos` (`combined`), every word boundary forced |
 | Package | `combined` (all 4 processors) | `combined` (all 4 processors) |
-| Word boundaries | Preserved from CHAT | Stanza may merge/split |
+| Word boundaries | Preserved from CHAT | Kept; a word may be divided beside a particle |
 | MWT processor | Not loaded | Not loaded |
 
-The `combined` package is forced for all four processors (`tokenize`, `pos`,
-`lemma`, `depparse`) because it's trained jointly. Using `default` for any
-processor would load a mismatched model.
-
-### Why `combined`?
-
-Standard Stanza packages train processors independently. Japanese `combined`
-trains all four jointly, which is critical because Japanese tokenization,
-POS tagging, and dependency parsing are interdependent (word boundaries affect
-POS which affects dependencies).
+BA3 selects the `combined` package for the Japanese processors in both modes.
+Only the division pass uses the tokenizer to propose cuts. The analysis
+pass always receives the actual CHAT words as pretokenized input.
 
 ## Retokenize Behavior
 
-With `--retokenize`, Stanza's neural tokenizer may:
-- **Merge** adjacent CHAT words into one token (e.g., ふ + す → ふす)
-- **Split** one CHAT word into sub-tokens
+`ボールを` can become `ボール を`, while `食べたい` and `経済的` stay whole.
+BA3 uses Stanza's UPOS and optional treebank POS to distinguish independent
+particles from affixes. If a proposed cut lacks evidence or would change
+authored markup, the word stays whole and morphology still runs. An authored
+`%pho`, `%mod`, or `%sin` can hold the entire utterance's division. When a
+rewrite removes stale `%wor`, run `align` to regenerate word timing.
 
-The Rust retokenize module at
-`crates/batchalign-transform/src/retokenize.rs:195::retokenize_utterance`
-handles the AST rewrite using the same character-level span mapping
-used for English contractions and CJK word segmentation. Sibling
-helpers live under `crates/batchalign-transform/src/retokenize/`
-(`parse_helpers.rs`, `rebuild.rs`).
+Japanese division requires a full run with `--retokenize`. Use `--before`
+without `--retokenize` for incremental analysis at the current word boundaries.
+The [Japanese morphology reference](../japanese-morphosyntax.md#particle-division-under---retokenize)
+explains the transcription policy, model evidence, and type transitions.
 
 ## Known Limitations
 
@@ -76,9 +71,11 @@ detailed whitespace handling documentation.
 
 ## Verified Behavior
 
-- Retokenize split-and-merge: covered by inline `#[cfg(test)]` tests
-  in `crates/batchalign-transform/src/retokenize.rs` (e.g.,
-  `deterministic_mapping_succeeds_for_split_and_merge` at `:287`).
+- Particle division: where it cuts, what it refuses and what it does to
+  dependent tiers are tested in
+  `crates/batchalign-transform/src/retokenize/particles/tests.rs`; what real
+  Stanza tags is pinned by
+  `batchalign/tests/pipelines/morphosyntax/test_ud_pieces_golden.py`.
 - Stanza `combined` package loads correctly for `ja`
   (`batchalign/worker/_stanza_loading.py:196-207`).
 - MWT exclusion: the `ja` catalog entry reports `not has("mwt")`, and
@@ -89,8 +86,9 @@ detailed whitespace handling documentation.
 
 1. **Would a Japanese-specific ASR model improve accuracy?** Whisper handles
    Japanese reasonably but a dedicated model might improve CER.
-2. **How does retokenize affect timing?** When words are merged/split, existing
-   `%wor` timing bullets become stale. Is this communicated clearly to users?
+2. **Should a refused word decline its whole utterance?** Today a refusal
+   leaves the utterance without `%mor`. Analysing it with the refused word
+   kept whole would keep its `%mor` but needs a new reported category.
 
 ## Detailed Reference
 
@@ -104,5 +102,7 @@ overrides, and whitespace artifact handling, see:
 |------|------|
 | `batchalign/worker/_stanza_loading.py` | Japanese `combined` package selection (`:196-207`); MWT eligibility from the catalog entry (`language_capability()`) |
 | `batchalign/inference/morphosyntax.py` | Stanza inference (shared with all languages) |
-| `crates/batchalign-transform/src/retokenize.rs` + `crates/batchalign-transform/src/retokenize/{parse_helpers,rebuild}.rs` | AST rewrite for merged/split tokens |
+| `crates/batchalign-transform/src/retokenize/particles.rs` | Particle division: `UdPieces`, `WordCuts`, `SplitPlan`, `SplitWords` |
+| `crates/batchalign/src/pipeline/morphosyntax/division.rs` | Division before analysis, one `ud_pieces` request per model |
+| `batchalign/inference/ud_pieces.py` | Stanza `tokenize,pos` with forced word cuts |
 | `crates/batchalign-transform/src/morphosyntax/lang_ja.rs` | POS mapping with Japanese-specific rules |

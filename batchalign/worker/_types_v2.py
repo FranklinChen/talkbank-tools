@@ -68,6 +68,7 @@ class InferenceTaskV2(str, Enum):
     OPENSMILE = "opensmile"
     AVQI = "avqi"
     WORD_SEGMENTATION = "word_segmentation"
+    UD_PIECES = "ud_pieces"
 
 
 class AsrBackendV2(str, Enum):
@@ -566,6 +567,24 @@ class WordSegmentationRequestV2(BaseModel):
     item_count: int = Field(ge=0)
 
 
+class UdPiecesModelV2(str, Enum):
+    """Model that divides transcriber words into UD pieces, named by Rust.
+
+    Mirrors `crates/batchalign-types/src/worker_v2/requests.rs::UdPiecesModelV2`.
+    """
+
+    STANZA_JAPANESE_COMBINED = "stanza_japanese_combined"
+
+
+class UdPiecesRequestV2(BaseModel):
+    """V2 UD-pieces request (internally tagged as ``"ud_pieces"``)."""
+
+    kind: Literal["ud_pieces"] = "ud_pieces"
+    model: UdPiecesModelV2
+    payload_ref_id: WorkerArtifactIdV2
+    item_count: int = Field(ge=0)
+
+
 class CorefRequestV2(BaseModel):
     """V2 coreference request payload (internally tagged as ``"coref"``)."""
 
@@ -649,6 +668,7 @@ TaskRequestV2: TypeAlias = Annotated[
     | TranslateRequestV2
     | CorefRequestV2
     | WordSegmentationRequestV2
+    | UdPiecesRequestV2
     | SpeakerRequestV2
     | SpeakerEmbeddingRequestV2
     | OpenSmileRequestV2
@@ -1034,6 +1054,22 @@ class WhisperChunkSpanV2(BaseModel):
     end_s: FiniteNonNegativeFloat | None = None
 
 
+class WhisperWordOnsetV2(BaseModel):
+    """The entry into a word's first piece, on this decode window's clock."""
+
+    model_config = {"extra": "forbid", "frozen": True}
+
+    first_token: Annotated[int, Field(ge=0, le=2**32 - 1)]
+    last_token: Annotated[int, Field(ge=0, le=2**32 - 1)]
+    at_s: FiniteNonNegativeFloat
+
+    @model_validator(mode="after")
+    def admit_token_range(self) -> WhisperWordOnsetV2:
+        if self.last_token < self.first_token:
+            raise ValueError("Whisper word token range is inverted")
+        return self
+
+
 class WhisperWindowV2(BaseModel):
     """One independently decoded window with local timestamps and source samples."""
 
@@ -1044,6 +1080,9 @@ class WhisperWindowV2(BaseModel):
     left_context: Annotated[int, Field(ge=0, le=2**64 - 1)]
     right_context: Annotated[int, Field(ge=0, le=2**64 - 1)]
     spans: list[WhisperChunkSpanV2]
+    # None means the producer did not establish an exact ordered join. An
+    # individual missing entry means the word was joined but had no in-crop onset.
+    word_onsets: list[WhisperWordOnsetV2 | None] | None = None
 
 
 class WhisperWindowsV2(BaseModel):
@@ -1067,6 +1106,24 @@ class WhisperWindowsV2(BaseModel):
             owned_end = window.start_sample + window.sample_count - window.right_context
             if owned_end > 2**64 - 1:
                 raise ValueError("Whisper window end overflow")
+            if window.word_onsets is not None:
+                if len(window.word_onsets) != len(window.spans):
+                    raise ValueError(
+                        "Whisper onsets must address the entire word sequence"
+                    )
+                previous = None
+                for onset in window.word_onsets:
+                    if onset is None:
+                        continue
+                    if previous is not None and onset.first_token <= previous:
+                        raise ValueError(
+                            "Whisper onset token ranges must be disjoint and ordered"
+                        )
+                    if onset.at_s >= window.sample_count / self.sample_rate_hz:
+                        raise ValueError(
+                            "Whisper word onset is outside its decode window"
+                        )
+                    previous = onset.last_token
         if self.windows[0].left_context or self.windows[-1].right_context:
             raise ValueError("outer Whisper windows cannot claim exterior context")
         return self
@@ -1657,6 +1714,22 @@ class WordSegmentationResultPayloadV2(BaseModel):
     items: list[list[str]]
 
 
+class UdPieceV2(BaseModel):
+    """One Universal Dependencies word as the dividing model reported it."""
+
+    text: str
+    upos: str
+    xpos: str | None = None
+
+
+class UdPiecesResultPayloadV2(BaseModel):
+    """Batched UD-pieces response payload (internally tagged)."""
+
+    kind: Literal["ud_pieces_result"] = "ud_pieces_result"
+    tokenizer: ReportedEngineName
+    items: list[list[UdPieceV2]]
+
+
 class SpeakerSegmentV2(BaseModel):
     """One raw speaker diarization segment returned by Python."""
 
@@ -1784,6 +1857,7 @@ UtsegResultV2 = UtsegResultPayloadV2
 TranslationResultV2 = TranslationResultPayloadV2
 CorefResultV2 = CorefResultPayloadV2
 WordSegmentationResultV2 = WordSegmentationResultPayloadV2
+UdPiecesResultV2 = UdPiecesResultPayloadV2
 SpeakerResultV2 = SpeakerResultPayloadV2
 SpeakerEmbeddingResultV2 = SpeakerEmbeddingResultPayloadV2
 OpenSmileResultV2 = OpenSmileResultPayloadV2
@@ -1800,6 +1874,7 @@ TaskResultV2: TypeAlias = Annotated[
     | TranslationResultPayloadV2
     | CorefResultPayloadV2
     | WordSegmentationResultPayloadV2
+    | UdPiecesResultPayloadV2
     | SpeakerResultPayloadV2
     | SpeakerEmbeddingResultPayloadV2
     | OpenSmileResultPayloadV2

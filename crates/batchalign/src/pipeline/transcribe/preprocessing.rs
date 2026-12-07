@@ -3,6 +3,7 @@
 use super::word_segmentation::segment_words;
 use super::*;
 use crate::infer_retry::Cancellation;
+use crate::transcribe::whisper_reprojection::{HistoricalWhisperInput, ReplayProjectionInput};
 
 pub(super) async fn stage_asr_postprocess<'a, P: TranscribePlan>(
     mut ctx: TranscribePipelineContext<'a, Recognized, P>,
@@ -18,10 +19,8 @@ pub(super) async fn stage_asr_postprocess<'a, P: TranscribePlan>(
         return Err(ServerError::EmptyTranscription(EmptyTranscription::Asr));
     }
 
-    let asr_output = convert_asr_response(response);
     info!(
         num_tokens = response.tokens.len(),
-        num_monologues = asr_output.monologues.len(),
         "ASR response received, starting post-processing"
     );
 
@@ -31,7 +30,7 @@ pub(super) async fn stage_asr_postprocess<'a, P: TranscribePlan>(
         speaker_assignments,
         word_segmenter,
         abbreviations,
-    } = process_asr_with_prechat_segmentation(&mut ctx, &asr_output, &resolved_lang).await?;
+    } = process_asr_with_prechat_segmentation(&mut ctx, &resolved_lang).await?;
     // The engine returned words and post-processing kept no utterance from
     // them. Its own empty-chunk path returns an empty Vec here, so without
     // this the emptiness travelled on to CHAT assembly unremarked. An
@@ -68,18 +67,16 @@ pub(super) async fn stage_asr_postprocess<'a, P: TranscribePlan>(
 
     // Optional diagnostic: when `BA3_DUMP_ASR_PIPELINE=/path/to/file.json`
     // is set, write the per-stage snapshot to disk for inspection.
-    if let (Ok(path), Some(snapshot)) = (
-        std::env::var("BA3_DUMP_ASR_PIPELINE"),
-        ctx.asr_pipeline_snapshot.as_ref(),
-    ) {
-        let trace = crate::types::results::snapshot_into_pipeline_trace(snapshot.clone());
-        match write_pipeline_trace(Path::new(&path), &trace) {
+    if let Some(capture) = ctx.asr_pipeline_snapshot.take() {
+        let AsrPipelineCapture { path, snapshot } = *capture;
+        let trace = crate::types::results::snapshot_into_pipeline_trace(snapshot);
+        match write_pipeline_trace(&path, &trace) {
             Ok(()) => tracing::info!(
-                path = %path,
+                path = %path.display(),
                 "BA3_DUMP_ASR_PIPELINE wrote per-stage AsrPipelineTrace JSON",
             ),
             Err(error) => tracing::warn!(
-                path = %path,
+                path = %path.display(),
                 %error,
                 "BA3_DUMP_ASR_PIPELINE failed; continuing with transcription",
             ),
@@ -114,21 +111,23 @@ enum PipelineTraceWriteError {
     Write(#[from] std::io::Error),
 }
 
-pub fn build_prechat_utseg_items(chunks: &[PreparedMonologueChunk]) -> Vec<UtsegBatchItem> {
-    chunks
+/// Index each chunk's request once for dispatch, evidence and offline replay.
+pub fn build_prechat_utseg_requests(
+    chunks: &[PreparedMonologueChunk],
+) -> Vec<(usize, UtsegBatchItem)> {
+    chunks.iter().map(prechat_utseg_item).enumerate().collect()
+}
+
+fn prechat_utseg_item(chunk: &PreparedMonologueChunk) -> UtsegBatchItem {
+    let words: Vec<String> = chunk
+        .words
         .iter()
-        .map(|chunk| {
-            let words: Vec<String> = chunk
-                .words
-                .iter()
-                .map(|word| word.text.as_str().to_string())
-                .collect();
-            UtsegBatchItem {
-                text: words.join(" "),
-                words,
-            }
-        })
-        .collect()
+        .map(|word| word.text.as_str().to_owned())
+        .collect();
+    UtsegBatchItem {
+        text: words.join(" "),
+        words,
+    }
 }
 
 /// Cut each prepared chunk as its admitted prediction says, after analyzing
@@ -239,14 +238,97 @@ fn punctuation_utterances(
     utterances
 }
 
-struct ProjectedSpeechChunks {
-    chunks: Vec<PreparedMonologueChunk>,
-    speaker_assignments: SpeakerAssignmentOutcome,
+enum ProjectionInput {
+    Dedicated(PreparedSpeakerInput, Vec<SpeakerSegmentV2>),
+    AsrOnly(Vec<PreparedMonologueChunk>),
+}
+
+/// Prepare the regular or unchanged historical lane. Word segmentation sees
+/// whole monologues before the chunker can cut them.
+async fn prepare_projection_source<P: TranscribePlan>(
+    ctx: &mut TranscribePipelineContext<'_, Recognized, P>,
+    resolved_lang: &crate::api::LanguageCode3,
+    text_language: asr_postprocess::AsrTextLanguage<'_>,
+    historical: Option<HistoricalWhisperInput>,
+) -> Result<(ProjectionInput, Option<crate::api::ReportedEngineName>), ServerError> {
+    let revision = historical
+        .as_ref()
+        .map_or(asr_postprocess::AsrPreparationRevision::CURRENT, |anchor| {
+            anchor.preparation_revision()
+        });
+    let retain_live = !P::REPLAY && ctx.dumper.is_enabled();
+    let seam_policy = if retain_live {
+        SeamEvidencePolicy::Retain
+    } else {
+        SeamEvidencePolicy::Omit
+    };
+    let (prepared, seam_observations) = PreparedAsrResponse::prepare(
+        &ctx.state.response,
+        text_language,
+        ctx.asr_pipeline_snapshot
+            .as_deref_mut()
+            .map(AsrPipelineCapture::snapshot_mut),
+        revision,
+        seam_policy,
+    )
+    .map_err(|refusal| match refusal {
+        ResponsePreparationRefusal::Seam(refusal) => ServerError::Validation(refusal.to_string()),
+        ResponsePreparationRefusal::Normalization(refusal) => {
+            han_script_normalization_refused(refusal)
+        }
+    })?
+    .into_parts();
+    let (monologues, recognition_reviews) = prepared.into_parts();
+    let segmented = segment_words(
+        ctx.services.pool,
+        resolved_lang,
+        monologues,
+        transcribe_cancellation(),
+    )
+    .await?;
+    let (prepared, word_segmenter) = segmented.chunk(
+        text_language.rules(),
+        ctx.asr_pipeline_snapshot
+            .as_deref_mut()
+            .map(AsrPipelineCapture::snapshot_mut),
+    );
+    let mut prepared = prepared;
+    if retain_live || historical.is_some() {
+        ctx.evidence.window_seams =
+            crate::transcribe::donor::PreparedWindowSeams::assign_prepared_addresses(
+                &mut prepared,
+                seam_observations,
+            )
+            .map(Box::new);
+    }
+    let projection = match historical {
+        Some(anchor) => {
+            let ReplayProjectionInput {
+                input,
+                turns: segments,
+                evidence,
+            } = anchor.project(PreparedSpeakerInput::with_revision(
+                prepared,
+                revision,
+                &recognition_reviews,
+            ))?;
+            ctx.evidence.whisper_replay = Some(evidence);
+            ProjectionInput::Dedicated(input, segments)
+        }
+        None => match ctx.speaker_segments.take() {
+            Some(segments) => ProjectionInput::Dedicated(
+                PreparedSpeakerInput::with_revision(prepared, revision, &recognition_reviews),
+                segments,
+            ),
+            None => ProjectionInput::AsrOnly(prepared),
+        },
+    };
+    ctx.evidence.recognition_reviews = recognition_reviews;
+    Ok((projection, word_segmenter))
 }
 
 async fn process_asr_with_prechat_segmentation<P: TranscribePlan>(
     ctx: &mut TranscribePipelineContext<'_, Recognized, P>,
-    asr_output: &batchalign_transform::asr_postprocess::AsrOutput,
     language: &TranscriptLanguage,
 ) -> Result<PostprocessedSpeech, ServerError> {
     // Segmentation and the structural cleanup rules run under the primary
@@ -260,78 +342,56 @@ async fn process_asr_with_prechat_segmentation<P: TranscribePlan>(
             asr_postprocess::AsrTextLanguage::CodeSwitched { primary: &lang_str }
         }
     };
-    let debug_source = ctx.debug_source();
-    let project_speakers = |mut chunks: Vec<asr_postprocess::PreparedMonologueChunk>|
-     -> Result<ProjectedSpeechChunks, ServerError> {
-        if ctx.dumper.is_enabled() && !P::REPLAY {
-            for (chunk, prepared) in chunks.iter_mut().enumerate() {
-                for (word, token) in prepared.words.iter_mut().enumerate() {
-                    token.ancestry = asr_postprocess::PreparedTokenAncestry::original(
-                        asr_postprocess::PreparedTokenAddress::new(chunk, word),
-                    );
-                }
-            }
+    let (projection, word_segmenter) = match ctx.state.pending_whisper_replay.take() {
+        Some(PendingWhisperInput::Correctable(capture)) => {
+            let ReplayProjectionInput {
+                input,
+                turns,
+                evidence,
+            } = capture.project()?;
+            ctx.evidence.whisper_replay = Some(evidence);
+            (ProjectionInput::Dedicated(input, turns), None)
         }
-        let Some(segments) = ctx.speaker_segments.as_deref() else {
-            return Ok(ProjectedSpeechChunks {
-                chunks,
-                speaker_assignments: SpeakerAssignmentOutcome::AsrOnly,
-            });
-        };
-        let segments: Vec<ChatSpeakerSegment> = segments
-            .iter()
-            .map(|segment| ChatSpeakerSegment {
-                interval: segment.interval,
-                speaker: segment.speaker.clone(),
-            })
-            .collect();
-        let projection = project_speakers_onto_chunks(chunks, &segments);
-        let stats = projection.stats();
-        info!(
-            contested_timed_words = stats.contested_timed_words,
-            unattested_timed_words = stats.unattested_timed_words,
-            speaker_boundaries = stats.speaker_boundaries,
-            "Projected diarization onto timed ASR words"
-        );
-        let admitted = projection.admit(SpeakerProjectionPolicy::BestEffortWithReviewEvidenceV1);
-        ctx.dumper
-            .dump_speaker_projection(
-                debug_source.as_ref(),
-                admitted.evidence(),
-            )
-            .map_err(|error| {
-                ServerError::Persistence(format!(
-                    "could not retain requested speaker projection evidence: {error}"
-                ))
-            })?;
-        let parts = admitted.into_parts();
-        Ok(ProjectedSpeechChunks {
-            chunks: parts.chunks,
-            speaker_assignments: SpeakerAssignmentOutcome::Dedicated(parts.evidence),
-        })
+        Some(PendingWhisperInput::Historical(historical)) => {
+            prepare_projection_source(ctx, resolved_lang, text_language, Some(historical)).await?
+        }
+        None => prepare_projection_source(ctx, resolved_lang, text_language, None).await?,
     };
-    // Stages 1-4, word segmentation, stages 5-5b, then speaker projection:
-    // the same for every path below. Segmentation runs on whole monologues,
-    // before chunking, and its result is the only route to chunks.
-    let monologues = asr_postprocess::prepare_monologue_words_with_snapshot(
-        asr_output,
-        text_language,
-        ctx.asr_pipeline_snapshot.as_mut(),
-    )
-    .map_err(han_script_normalization_refused)?;
-    let segmented = segment_words(
-        ctx.services.pool,
-        resolved_lang,
-        monologues,
-        transcribe_cancellation(),
-    )
-    .await?;
-    let (prepared, word_segmenter) =
-        segmented.chunk(text_language.rules(), ctx.asr_pipeline_snapshot.as_mut());
-    let ProjectedSpeechChunks {
-        chunks: projected_chunks,
-        speaker_assignments,
-    } = project_speakers(prepared)?;
+    let (projected_chunks, speaker_assignments) = match projection {
+        ProjectionInput::Dedicated(input, segments) => {
+            let segments: Vec<_> = segments
+                .into_iter()
+                .map(|segment| ChatSpeakerSegment {
+                    interval: segment.interval,
+                    speaker: segment.speaker,
+                })
+                .collect();
+            let projection = project_prepared_speakers(input, &segments);
+            let stats = projection.stats();
+            info!(
+                contested_timed_words = stats.contested_timed_words,
+                unattested_timed_words = stats.unattested_timed_words,
+                speaker_boundaries = stats.speaker_boundaries,
+                "Projected diarization onto timed ASR words"
+            );
+            let admitted =
+                projection.admit(SpeakerProjectionPolicy::BestEffortWithReviewEvidenceV1);
+            let debug_source = ctx.debug_source();
+            ctx.dumper
+                .dump_speaker_projection(debug_source.as_ref(), admitted.evidence())
+                .map_err(|error| {
+                    ServerError::Persistence(format!(
+                        "could not retain requested speaker projection evidence: {error}"
+                    ))
+                })?;
+            let parts = admitted.into_parts();
+            (
+                parts.chunks,
+                SpeakerAssignmentOutcome::Dedicated(parts.evidence),
+            )
+        }
+        ProjectionInput::AsrOnly(prepared) => (prepared, SpeakerAssignmentOutcome::AsrOnly),
+    };
     let (prepared_chunks, abbreviations) =
         resolve_abbreviations(ctx.opts.merge_abbrev, projected_chunks);
 
@@ -340,7 +400,9 @@ async fn process_asr_with_prechat_segmentation<P: TranscribePlan>(
             utterances: punctuation_utterances(
                 prepared_chunks,
                 &lang_str,
-                ctx.asr_pipeline_snapshot.as_mut(),
+                ctx.asr_pipeline_snapshot
+                    .as_deref_mut()
+                    .map(AsrPipelineCapture::snapshot_mut),
             ),
             speaker_assignments,
             word_segmenter,
@@ -363,7 +425,9 @@ async fn process_asr_with_prechat_segmentation<P: TranscribePlan>(
             utterances: punctuation_utterances(
                 prepared_chunks,
                 &lang_str,
-                ctx.asr_pipeline_snapshot.as_mut(),
+                ctx.asr_pipeline_snapshot
+                    .as_deref_mut()
+                    .map(AsrPipelineCapture::snapshot_mut),
             ),
             speaker_assignments,
             word_segmenter,
@@ -380,36 +444,39 @@ async fn process_asr_with_prechat_segmentation<P: TranscribePlan>(
         });
     }
 
-    let items = build_prechat_utseg_items(&prepared_chunks);
+    let requests = build_prechat_utseg_requests(&prepared_chunks);
     let predictions = crate::utseg::infer_utseg_predictions_with_policy(
         ctx.services.pool,
         &route,
-        &items,
+        &requests,
         pre_chat_policy,
         transcribe_cancellation(),
     )
     .await?;
     let split_chunks = apply_prechat_segmentations(prepared_chunks, &predictions, &lang_str)?;
-    let indexed_items: Vec<_> = items.iter().cloned().enumerate().collect();
-    let evidence = UtsegEvidenceTrace::from_predictions(
-        UtsegEvidencePhase::PreChat,
-        resolved_lang.as_ref(),
-        &indexed_items,
-        &predictions,
-    )
-    .map_err(|error| ServerError::Validation(error.to_string()))?;
-    ctx.utseg
-        .evidence_sink
-        .write(ctx.debug_source().as_ref(), &evidence)
-        .map_err(|error| {
-            ServerError::Persistence(format!(
-                "could not retain requested pre-CHAT utseg evidence for {}: {error}",
-                ctx.audio_path.display()
-            ))
-        })?;
+    if let UtsegEvidenceSink::Enabled(sink) = &ctx.utseg.evidence_sink {
+        let evidence = UtsegEvidenceTrace::from_predictions(
+            UtsegEvidencePhase::PreChat,
+            resolved_lang.as_ref(),
+            &requests,
+            &predictions,
+        )
+        .map_err(|error| ServerError::Validation(error.to_string()))?;
+        sink.write(ctx.debug_source().as_ref(), &evidence)
+            .map_err(|error| {
+                ServerError::Persistence(format!(
+                    "could not retain requested pre-CHAT utseg evidence for {}: {error}",
+                    ctx.audio_path.display()
+                ))
+            })?;
+    }
     let mut utterances = asr_postprocess::utterances_from_segmented_chunks(split_chunks);
     asr_postprocess::finalize_utterances(&mut utterances, &lang_str);
-    if let Some(s) = ctx.asr_pipeline_snapshot.as_mut() {
+    if let Some(s) = ctx
+        .asr_pipeline_snapshot
+        .as_deref_mut()
+        .map(AsrPipelineCapture::snapshot_mut)
+    {
         s.final_utterances = utterances.clone();
     }
     Ok(PostprocessedSpeech {
@@ -515,10 +582,7 @@ mod prechat_segmentation_tests {
     impl BoundaryFixture {
         fn new(words: &[&str], boundaries: &[(usize, UtsegBoundaryActionV2)]) -> Self {
             let chunk = chunk(words);
-            let [request]: [UtsegBatchItem; 1] =
-                build_prechat_utseg_items(std::slice::from_ref(&chunk))
-                    .try_into()
-                    .expect("fixture contributes exactly one model request");
+            let request = prechat_utseg_item(&chunk);
             let word_evidence: Vec<_> = (0..request.words.len())
                 .map(|index| {
                     let action = boundaries

@@ -1,12 +1,14 @@
 //! Single-word UD-to-CHAT MOR mapping.
 
+use std::borrow::Cow;
+
 use super::features::{
     FeatureRendering, RenderedFeatures, UdFeats, adj_features, det_features, noun_features,
     pron_features, verb_features,
 };
+use super::lang_ja::JapaneseReading;
 use super::{
-    MappingContext, MappingError, UdPunctable, UdWord, UniversalPos, japanese_verbform, lang2,
-    sanitize_mor_text,
+    MappingContext, MappingError, UdPunctable, UdWord, UniversalPos, lang2, sanitize_mor_text,
 };
 use talkbank_model::model::dependent_tier::mor::{Mor, MorStem, MorWord, PosCategory};
 
@@ -137,6 +139,14 @@ impl<'a> Lexical<'a> {
     pub const fn word(self) -> &'a UdWord {
         self.0
     }
+
+    /// The model's POS, with its punctuation sentinel interpreted as PUNCT.
+    pub(super) const fn observed_pos(self) -> UniversalPos {
+        match self.0.upos {
+            UdPunctable::Value(upos) => upos,
+            UdPunctable::Punct(_) => UniversalPos::Punct,
+        }
+    }
 }
 
 /// What one model token is to the `%mor` writer.
@@ -181,25 +191,22 @@ pub(super) fn map_ud_mor_word(
     }
 
     let feats = UdFeats::of_word(ud);
-    let mut cleaned_lemma = clean_lemma(&ud.lemma, &ud.text);
-    // Stanza's own punctuation marker is written as the `punct` category.
-    let tagged = match ud.upos {
-        UdPunctable::Value(upos) => upos,
-        UdPunctable::Punct(_) => UniversalPos::Punct,
-    };
-    let mut written = MorPos::Upos(tagged);
-    if lang2(&ctx.lang) == "ja" {
-        if let Some(ovr) = japanese_verbform(tagged, &cleaned_lemma, &ud.text) {
-            written = MorPos::Upos(ovr.pos);
-            cleaned_lemma = ovr.lemma.replace(',', "cm");
-        }
-        if matches!(ud.upos, UdPunctable::Value(UniversalPos::Punct))
+    let (written, cleaned_lemma) = if lang2(&ctx.lang) == "ja" {
+        let (pos, lemma) = JapaneseReading::select(word).into_parts();
+        let category = if matches!(ud.upos, UdPunctable::Value(UniversalPos::Punct))
             || ud.lemma == "\u{3001}"
-            || ud.lemma == ","
         {
-            written = MorPos::JapaneseComma;
-        }
-    }
+            MorPos::JapaneseComma
+        } else {
+            MorPos::Upos(pos)
+        };
+        (category, lemma)
+    } else {
+        (
+            MorPos::Upos(word.observed_pos()),
+            Cow::Owned(clean_lemma(&ud.lemma, &ud.text)),
+        )
+    };
 
     let features = compute_features(&ud.upos, &feats, written, ud, ctx)?.into_features();
     // A lemma Chatter's stem admission refuses (an empty one included) is
@@ -483,6 +490,40 @@ mod tests {
         }
         let comma = map_ud_word(&sym_row(","), &ctx).expect("a comma is a %mor item");
         assert_eq!(rendered(&comma), "cm|cm");
+    }
+
+    /// Guards: Japanese lexical verbs, genuine auxiliaries, and the copula
+    /// keep their observed analysis while a curated interjection still maps.
+    /// Kind: transcript
+    /// Not a type: Actual model rows can share a surface or substring while
+    /// providing different lemmas and categories; the written MOR must reflect them.
+    /// State: Authored UD rows pass through language routing and stem admission.
+    /// Concurrency: Each case owns its input and shares only an immutable context.
+    #[test]
+    fn japanese_mor_uses_the_observed_lexeme_for_ambiguous_endings() {
+        let ctx = MappingContext {
+            lang: talkbank_model::model::LanguageCode::new("jpn").expect("Japanese"),
+        };
+        for (surface, lemma, tag, expected) in [
+            ("くれるの", "くれる", "VERB", "verb|くれる"),
+            ("れる", "れる", "AUX", "aux|れる"),
+            ("られる", "られる", "AUX", "aux|られる"),
+            ("だ", "だ", "AUX", "aux|だ"),
+            ("だった", "だ", "AUX", "aux|だ"),
+            ("だ", "た", "AUX", "aux|た"),
+            ("だり", "だり", "AUX", "aux|たり"),
+            ("犬", "犬", "NOUN", "noun|犬"),
+            ("はい", "はい", "NOUN", "intj|はい"),
+            ("で", "で", "SCONJ", "sconj|で"),
+        ] {
+            let word: UdWord = serde_json::from_value(serde_json::json!({
+                "id": 1, "text": surface, "lemma": lemma, "upos": tag,
+                "head": 0, "deprel": "root"
+            }))
+            .expect("authored UD row");
+            let written = map_ud_word(&word, &ctx).expect("admitted Japanese MOR");
+            assert_eq!(rendered(&written), expected, "{surface} / {lemma} / {tag}");
+        }
     }
 
     /// RED FIRST: the generic word path wrote `punct|„` itself from the

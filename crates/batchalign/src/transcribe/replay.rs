@@ -476,6 +476,7 @@ mod tests {
             }],
             lang: LanguageCode3::eng(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         }
     }

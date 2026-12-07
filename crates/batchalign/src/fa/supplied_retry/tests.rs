@@ -232,7 +232,7 @@ async fn cached_primary_retries_only_projected_gaps_and_retains_evidence() {
                     supplied_retries: Some(evidence),
                     ..crate::types::results::FaRecordingEvidence::without_groups(
                         &namespace,
-                        crate::fa::FaUtrEvidence::not_run(),
+                        crate::provenance::UtrContribution::NotRun,
                     )
                 },
             ),

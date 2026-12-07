@@ -69,11 +69,12 @@ async fn secondary_extraction_failure_reaches_the_output_report_without_guessed_
         .with_responses(vec![AdmittedMorphosyntaxResponse::for_test(
             response, "9.9.9", "eng",
         )])
-        .unwrap()
-        .apply(&options)
         .await
         .unwrap()
-        .postcheck(&options)
+        .apply()
+        .await
+        .unwrap()
+        .postcheck()
         .unwrap()
         .serialize();
     let (proof, report) = output.into_parts();
@@ -134,11 +135,12 @@ async fn an_unsupported_secondary_language_is_excluded() {
         .with_responses(vec![AdmittedMorphosyntaxResponse::for_test(
             response, "9.9.9", "eng",
         )])
-        .unwrap()
-        .apply(&options)
         .await
         .unwrap()
-        .postcheck(&options)
+        .apply()
+        .await
+        .unwrap()
+        .postcheck()
         .unwrap()
         .serialize();
     let (proof, report) = output.into_parts();
@@ -405,9 +407,9 @@ async fn incremental_morphology_copies_only_admitted_prior_analysis_without_infe
     ");
 }
 
-/// Guards: Reused morphology retains its producer stamp or explicitly reports missing provenance.
+/// Guards: Reused morphology retains its producer stamp or reports missing provenance, and preserves the current revision's availability note.
 /// Kind: transcript
-/// Not a type: A prior transcript can have missing or malformed metadata independently of reusable morphology.
+/// Not a type: Prior stamp bytes can be missing or malformed independently of reusable tiers, and the current CHAT writer must retain the submitted availability note even when it adds a provenance shortfall.
 /// State: Prior and current revision matrices and an isolated registry double.
 /// Concurrency: Every transformation owns its source models.
 #[tokio::test]
@@ -416,6 +418,7 @@ async fn reused_morphology_carries_its_own_stamps_without_requiring_readable_met
     let pool = registry_pool();
     let morphology = "%mor:\tintj|hello noun|world .\n%gra:\t1|0|ROOT 2|1|OBJ 3|1|PUNCT\n";
     let other_stamp = "[ba3 transcribe | asr=whisper | 2026-03-28T10:00:00-04:00]";
+    let availability = "[batchalign morphology availability] L2 morphology unsupported for spa: 1 word(s) in 1 span(s)";
     for prior_stamp in [
         Some("[fc-ba3 morphotag | engine=stanza-1.10.0 ; lang=eng | 2026-03-28T10:00:00-04:00]"),
         Some("[ba3 morphotag | engine=stanza-1.10.0 ; lang=eng | 2026-03-28T10:00:00-04:00]"),
@@ -438,7 +441,7 @@ async fn reused_morphology_carries_its_own_stamps_without_requiring_readable_met
             "@Comment:\t[fc-ba3 morphotag | engine=wrong-current-model | old]\n",
         ] {
             let after = ADMISSION_CHAT.replace("*CHI:", &format!(
-                "@Comment:\tcurrent contributor note\n@Comment:\t{other_stamp}\n{current_stamp}*CHI:"));
+                "@Comment:\tcurrent contributor note\n@Comment:\t{availability}\n@Comment:\t{other_stamp}\n{current_stamp}*CHI:"));
             let output = crate::morphosyntax::process_morphosyntax_incremental(
                 &before,
                 &after,
@@ -456,6 +459,7 @@ async fn reused_morphology_carries_its_own_stamps_without_requiring_readable_met
             assert_eq!(output.contains("provenance_incomplete=true"), incomplete);
             assert!(output.contains(morphology), "{output}");
             assert!(output.contains("current contributor note"), "{output}");
+            assert!(output.contains(availability), "{output}");
             assert!(output.contains(other_stamp), "{output}");
             assert!(!output.contains("prior contributor note"), "{output}");
             assert!(!output.contains("wrong-current-model"), "{output}");
@@ -787,11 +791,12 @@ async fn noalign_files_get_morphotagged_with_provenance() {
         .with_responses(vec![AdmittedMorphosyntaxResponse::for_test(
             response, "test", "eng",
         )])
+        .await
         .expect("matched response")
-        .apply(&options)
+        .apply()
         .await
         .expect("complete injection")
-        .postcheck(&options)
+        .postcheck()
         .expect("postcheck")
         .serialize()
         .into_text();
@@ -868,11 +873,12 @@ async fn morphotag_provenance_names_the_worker_reported_model() {
                 .map(|response| AdmittedMorphosyntaxResponse::for_test(response, "9.9.9", "eng"))
                 .collect(),
         )
+        .await
         .expect("response cardinality")
-        .apply(&options)
+        .apply()
         .await
         .expect("result application stage")
-        .postcheck(&options)
+        .postcheck()
         .expect("post-validation stage")
         .serialize()
         .into_text();
@@ -891,8 +897,8 @@ async fn morphotag_provenance_names_the_worker_reported_model() {
 /// Not a type: A worker can return cardinality that disagrees with the exact admitted item population.
 /// State: A checked CHAT fixture and zero or two typed responses exercise admission.
 /// Concurrency: Each case owns its prepared population.
-#[test]
-fn worker_response_count_failure_cannot_admit_inference_or_blame_valid_chat() {
+#[tokio::test]
+async fn worker_response_count_failure_cannot_admit_inference_or_blame_valid_chat() {
     let parser = talkbank_parser::TreeSitterParser::new().expect("parser");
     batchalign_transform::parse_and_validate_with_parser(
         &parser,
@@ -927,6 +933,7 @@ fn worker_response_count_failure_cannot_admit_inference_or_blame_valid_chat() {
             .collect(&options)
             .expect("admitted fixture language context")
             .with_responses(responses)
+            .await
         {
             Ok(_) => panic!("unpaired responses must not mint Analysis<Inferred>"),
             Err(error) => error,
@@ -946,17 +953,24 @@ fn worker_response_count_failure_cannot_admit_inference_or_blame_valid_chat() {
 /// utterance the model's analysis does not cover is declined, left without
 /// `%mor`, and named as a shortfall of the written file. One utterance never
 /// fails the file (it did until 2026-11-12).
-/// Guards: Incomplete worker analysis declines the affected utterance with the exact shortfall cause.
+/// Guards: A declined response records its exact shortfall while only the successfully written reply contributes its model and repairs to the CHAT stamp.
 /// Kind: transcript
 /// Not a type: An otherwise valid response may be empty or fail realignment after request admission.
-/// State: Scripted result cases exercise full and incremental completion and report text.
+/// State: An authored CHAT and scripted worker replies exercise primary writeback and stamp serialization.
 /// Concurrency: Each case owns its analysis observations.
 #[tokio::test]
 async fn incomplete_model_analysis_is_declined_and_reported_not_certified() {
     let chat = "@UTF8\n@Begin\n@Languages:\teng\n\
                 @Participants:\tCHI Target_Child\n\
                 @ID:\teng|test|CHI|||||Target_Child|||\n\
-                *CHI:\thello good world .\n@End\n";
+                *CHI:\thello good world .\n*CHI:\tthanks .\n@End\n";
+    let accepted: crate::chat_ops::nlp::UdResponse = serde_json::from_str(
+        r#"{"sentences":[{"words":[
+            {"id":1,"text":"thanks","lemma":"thanks","upos":"INTJ","head":0,"deprel":"root"},
+            {"id":2,"text":".","lemma":".","upos":"PUNCT","head":1,"deprel":"punct"}
+        ]}]}"#,
+    )
+    .expect("complete worker wire fixture");
     let cache = UtteranceCache::noop();
     let pool = WorkerPool::new(PoolConfig::for_tests());
     let services = PipelineServices::new(&pool, &cache);
@@ -1023,23 +1037,37 @@ async fn incomplete_model_analysis_is_declined_and_reported_not_certified() {
                 panic!("lexical CHAT requires analysis");
             };
             let admitted = match answer {
-                Wire(wire) => AdmittedMorphosyntaxResponse::for_test(
+                Wire(wire) => AdmittedMorphosyntaxResponse::for_test_with_repairs(
                     serde_json::from_str(wire).expect("worker wire fixture"),
                     "test",
                     "eng",
+                    vec![crate::types::worker_v2::UdRepairV2::example(
+                        crate::types::worker_v2::UdRepairKindV2::Relation,
+                    )],
                 ),
                 Failed(reason) => AdmittedMorphosyntaxResponse::worker_failed(reason.into()),
             };
             let inferred = parsed
                 .collect(&options)
                 .expect("admitted fixture language context")
-                .with_responses(vec![admitted])
-                .expect("one response for one utterance");
+                .with_responses(vec![
+                    admitted,
+                    AdmittedMorphosyntaxResponse::for_test_with_repairs(
+                        accepted.clone(),
+                        "7.7.7",
+                        "eng",
+                        vec![crate::types::worker_v2::UdRepairV2::example(
+                            crate::types::worker_v2::UdRepairKindV2::Relation,
+                        )],
+                    ),
+                ])
+                .await
+                .expect("a response for each utterance");
             let finished = inferred
-                .apply(&options)
+                .apply()
                 .await
                 .unwrap_or_else(|error| panic!("{label} in {mode:?} failed the file: {error}"))
-                .postcheck(&options)
+                .postcheck()
                 .expect("a declined utterance is valid CHAT")
                 .serialize()
                 .finish()
@@ -1054,12 +1082,18 @@ async fn incomplete_model_analysis_is_declined_and_reported_not_certified() {
                 panic!("{label} in {mode:?}: {:?}", finished.shortfalls);
             };
             assert_eq!(first_utterances[0].cause, cause, "{label} in {mode:?}");
-            let utterance = finished
-                .document
-                .document()
-                .utterances()
-                .next()
-                .expect("utterance");
+            let written =
+                crate::pipeline::post_validate::WritableChat::chat_text(&finished.document);
+            assert!(
+                !written.contains("stanza-test:eng:standard")
+                    && written.contains("engine=stanza-7.7.7:eng:standard")
+                    && written.contains("ud_repairs=1 |"),
+                "{label}: credit only the written analysis in {written}"
+            );
+            let mut utterances = finished.document.document().utterances();
+            let utterance = utterances.next().expect("declined utterance");
+            let good = utterances.next().expect("accepted utterance");
+            assert!(good.mor_tier().is_some() && good.gra_tier().is_some());
             assert!(
                 utterance.mor_tier().is_none(),
                 "{label}: no %mor is written"
@@ -1115,20 +1149,6 @@ async fn explicit_ca_analyze_policy_injects_result_and_clears_stale_morphology()
     let collected = parsed
         .collect(&options)
         .expect("admitted fixture language context");
-    let ParsedFile::Analyze(reparsed) =
-        ParsedFile::parse(chat, params.policy.ca_policy, &test_registry())
-            .expect("parse again for missing-response boundary")
-    else {
-        panic!("expected analysis");
-    };
-    let missing_response = reparsed
-        .collect(&options)
-        .expect("admitted fixture language context")
-        .with_responses(Vec::new());
-    assert!(
-        missing_response.is_err(),
-        "missing worker output cannot admit injection"
-    );
     let responses = vec![
         serde_json::from_str(
             r#"{"sentences":[{"words":[
@@ -1145,8 +1165,9 @@ async fn explicit_ca_analyze_policy_injects_result_and_clears_stale_morphology()
                 .map(|response| AdmittedMorphosyntaxResponse::for_test(response, "9.9.9", "eng"))
                 .collect(),
         )
+        .await
         .expect("response cardinality")
-        .apply(&options)
+        .apply()
         .await
         .expect("result application stage");
     let parsed = applied.into_chat();
@@ -1160,11 +1181,12 @@ async fn explicit_ca_analyze_policy_injects_result_and_clears_stale_morphology()
     assert!(serialized.contains("intj|hello"), "CHAT: {serialized}");
 }
 
-/// Guards: POS evidence reaches retokenizing analysis and applies only to the intended word.
+/// Guards: POS hints land on their own written words across sparse, retokenized utterances.
 /// Kind: transcript
-/// Not a type: Source hint positions can diverge from actual worker positions after retokenization.
-/// State: A contraction with a POS hint and synthetic response enter real retokenization.
-/// Concurrency: All model observations are local.
+/// Not a type: The contraction response moves the hint's word, and an intervening
+/// rewrite must keep its model POS while both annotated occurrences override theirs.
+/// State: Three authored utterances and an in-memory Stanza response enter real retokenization.
+/// Concurrency: The fixture owns all responses and runs no workers.
 #[tokio::test]
 async fn pos_hint_evidence_survives_retokenization() {
     let chat = "@UTF8\n\
@@ -1174,6 +1196,8 @@ async fn pos_hint_evidence_survives_retokenization() {
                 @Participants:\tCHI Target_Child\n\
                 @ID:\teng|test|CHI||female|||Target_Child|||\n\
                 *CHI:\tcan't go$v .\n\
+                *CHI:\tcan't go .\n\
+                *CHI:\tcan't go$adj .\n\
                 @End\n";
     let cache = UtteranceCache::noop();
     let pool = WorkerPool::new(PoolConfig::for_tests());
@@ -1191,32 +1215,45 @@ async fn pos_hint_evidence_survives_retokenization() {
     let collected = parsed
         .collect(&options)
         .expect("admitted fixture language context");
-    let responses = vec![
-        serde_json::from_str(
-            r#"{"sentences":[{"words":[
+    let model = r#"{"sentences":[{"words":[
             {"id":1,"text":"ca","lemma":"can","upos":"AUX","head":3,"deprel":"aux"},
             {"id":2,"text":"n't","lemma":"not","upos":"PART","head":3,"deprel":"advmod"},
             {"id":3,"text":"go","lemma":"go","upos":"NOUN","head":0,"deprel":"root"},
             {"id":4,"text":".","lemma":".","upos":"PUNCT","head":3,"deprel":"punct"}
-        ]}]}"#,
-        )
-        .expect("synthetic Stanza response"),
-    ];
+        ]}]}"#;
+    let responses = (0..3)
+        .map(|_| {
+            let response = serde_json::from_str(model).expect("synthetic Stanza response");
+            AdmittedMorphosyntaxResponse::for_test(response, "9.9.9", "eng")
+        })
+        .collect();
     let applied = collected
-        .with_responses(
-            responses
-                .into_iter()
-                .map(|response| AdmittedMorphosyntaxResponse::for_test(response, "9.9.9", "eng"))
-                .collect(),
-        )
+        .with_responses(responses)
+        .await
         .expect("response cardinality")
-        .apply(&options)
+        .apply()
         .await
         .expect("result application stage");
-    let parsed = applied.into_chat();
-    let serialized = parsed.unvalidated_text().into_unvalidated_string();
-    assert!(serialized.contains("verb|go"), "CHAT: {serialized}");
-    assert!(!serialized.contains("verb|not"), "CHAT: {serialized}");
+    let output = applied.into_chat();
+    let observed: Vec<_> = output
+        .utterances()
+        .map(|utt| {
+            utt.mor_tier()
+                .expect("written morphology")
+                .items()
+                .iter()
+                .map(|item| (item.main.lemma.as_ref(), item.main.pos.as_ref()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            vec![("can", "aux"), ("not", "part"), ("go", "verb")],
+            vec![("can", "aux"), ("not", "part"), ("go", "noun")],
+            vec![("can", "aux"), ("not", "part"), ("go", "adj")],
+        ]
+    );
 }
 
 /// Guards: POS hints select the right admitted morphology positions around repeated words and punctuation.
@@ -1285,8 +1322,9 @@ async fn morphosyntax_pos_hints_follow_admitted_mor_positions() {
                     .with_responses(vec![AdmittedMorphosyntaxResponse::for_test(
                         response, "9.9.9", "eng",
                     )])
+                    .await
                     .expect("response admission")
-                    .apply(&options)
+                    .apply()
                     .await
                     .expect("application");
                 let output = applied.into_chat();
@@ -1425,11 +1463,12 @@ async fn a_diagnosed_transcript_is_tagged_outside_its_faulty_utterance() {
             one_word_analysis("hello"),
             one_word_analysis("goodbye"),
         ])
+        .await
         .expect("exactly the two utterances outside the held-out one were collected")
-        .apply(&options)
+        .apply()
         .await
         .expect("injection")
-        .postcheck(&options)
+        .postcheck()
         .expect("the analysis added no finding of its own")
         .serialize()
         .without_reports()
@@ -1544,11 +1583,12 @@ async fn a_removed_wor_is_reported_as_owing_align() {
         .with_responses(vec![AdmittedMorphosyntaxResponse::for_test(
             response, "9.9.9", "eng",
         )])
+        .await
         .expect("one response for one utterance")
-        .apply(&options)
+        .apply()
         .await
         .expect("the rewrite is applied")
-        .postcheck(&options)
+        .postcheck()
         .expect("the utterance without %wor is valid CHAT")
         .serialize()
         .finish()
@@ -1602,6 +1642,52 @@ const CA_UNTERMINATED_CHAT: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
 @ID:\teng|test|CHI||female|||Target_Child|||\n\
 *CHI:\thello ?\n*CHI:\tyes \u{2192}\n@End\n";
 
+/// Guards: Incremental retokenization refuses a selected Japanese precode
+/// and preserves that same utterance when the admitted policy skips it.
+/// Kind: transcript
+/// Not a type: The source precode and the caller's language policy determine
+/// whether a worker request would need Japanese particle division.
+/// State: One authored multilingual CHAT supplies both revisions. A registry
+/// offering only English makes an accidental dispatch of Japanese observable.
+/// Concurrency: Each invocation owns its models and neither starts a worker.
+#[tokio::test]
+async fn incremental_particle_division_follows_admitted_language_policy() {
+    let current = ADMISSION_CHAT
+        .replace("@Languages:\teng", "@Languages:\teng, jpn")
+        .replace("hello world", "[- jpn] ボールを とって");
+    let cache = UtteranceCache::noop();
+    let pool = WorkerPool::with_test_stanza_registry(
+        crate::stanza_registry::StanzaRegistry::admitting(&["eng"]),
+    );
+    let mwt = MwtDict::default();
+    let mut params = test_params(&mwt);
+    let refusal = crate::morphosyntax::process_morphosyntax_incremental(
+        &current,
+        &current,
+        PipelineServices::new(&pool, &cache),
+        &params,
+    )
+    .await;
+    assert!(matches!(
+        refusal,
+        Err(crate::error::ServerError::IncrementalParticleDivision { language })
+            if language.as_str() == "jpn"
+    ));
+
+    params.multilingual_policy = MultilingualPolicy::SkipNonPrimary;
+    let skipped = crate::morphosyntax::process_morphosyntax_incremental(
+        &current,
+        &current,
+        PipelineServices::new(&pool, &cache),
+        &params,
+    )
+    .await
+    .expect("the language excluded at admission stays excluded during selection")
+    .into_text();
+    assert!(skipped.contains("*CHI:\t[- jpn] ボールを とって ."));
+    assert!(!skipped.contains("%mor:"));
+}
+
 /// Under `--ca-policy analyze`, an utterance whose main tier has no
 /// terminator is declined before the model: the batch holds only the
 /// terminated utterance (one response admits it), the unterminated one is
@@ -1612,29 +1698,28 @@ const CA_UNTERMINATED_CHAT: &str = "@UTF8\n@Begin\n@Languages:\teng\n\
 /// Guards: an unterminated CA utterance under analyze gets no `%mor`/`%gra`
 ///   and is reported declined with `NoMainTierTerminator` at its own
 ///   utterance, while a terminated one in the same file keeps its own
-///   terminator in `%mor`.
+///   terminator in `%mor` and a wordless one produces no tier or decline.
 /// Kind: transcript
 /// Not a type: `MainTierTerminator` already makes an invented terminator
 ///   unwritable and `MorphologyPreparation` forces collection to decide; what
 ///   remains is that the decline reaches this command's report and that the
-///   written transcript is what CA analysis should produce, which only the
-///   real collect, apply, postcheck and finish chain shows.
-/// State: [ca-unterminated] with one synthetic response for `hello ?`.
+///   actual `xxx` source stays in the written transcript without worker
+///   analysis or a shortfall.
+/// State: [ca-unterminated] with a wordless utterance and one synthetic response for `hello ?`.
 /// Concurrency: [ca-unterminated]
 #[tokio::test]
 async fn ca_analysis_declines_an_unterminated_utterance_before_the_model() {
+    let chat = CA_UNTERMINATED_CHAT.replace("*CHI:\tyes", "*CHI:\txxx ?\n*CHI:\tyes");
     let cache = UtteranceCache::noop();
     let pool = WorkerPool::new(PoolConfig::for_tests());
     let mwt = MwtDict::default();
     let mut params = test_params(&mwt);
     params.policy.ca_policy = crate::options::CaMorphotagPolicy::Analyze;
     let options = RunOptions::new(PipelineServices::new(&pool, &cache), &params);
-    let ParsedFile::Analyze(parsed) = ParsedFile::parse(
-        CA_UNTERMINATED_CHAT,
-        params.policy.ca_policy,
-        &test_registry(),
-    )
-    .expect("valid CA transcript") else {
+    let ParsedFile::Analyze(parsed) =
+        ParsedFile::parse(&chat, params.policy.ca_policy, &test_registry())
+            .expect("valid CA transcript")
+    else {
         panic!("analyze must analyze a CA transcript");
     };
     let response = serde_json::from_str(
@@ -1647,16 +1732,16 @@ async fn ca_analysis_declines_an_unterminated_utterance_before_the_model() {
     let finished = parsed
         .collect(&options)
         .expect("admitted fixture language context")
-        // One response: only the terminated utterance was collected for the
-        // model, or response admission would refuse the count.
+        // Only the terminated utterance with lexical content needs a response.
         .with_responses(vec![AdmittedMorphosyntaxResponse::for_test(
             response, "9.9.9", "eng",
         )])
+        .await
         .expect("one response for the one utterance sent")
-        .apply(&options)
+        .apply()
         .await
         .expect("the terminated utterance is injected")
-        .postcheck(&options)
+        .postcheck()
         .expect("output without morphology on the unterminated utterance is valid")
         .serialize()
         .finish()
@@ -1671,8 +1756,7 @@ async fn ca_analysis_declines_an_unterminated_utterance_before_the_model() {
     else {
         panic!("one primary shortfall: {:?}", finished.shortfalls);
     };
-    // Located utterances count from 1: the second utterance.
-    assert_eq!(first_utterances[0].location.utterance(), 2);
+    assert_eq!(first_utterances[0].location.utterance(), 3);
     assert_eq!(
         first_utterances[0].cause,
         crate::api::PrimaryMorphologyDeclineCause::NoMainTierTerminator
@@ -1692,6 +1776,7 @@ async fn ca_analysis_declines_an_unterminated_utterance_before_the_model() {
         written.contains("*CHI:\thello ?\n%mor:\tintj|hello ?\n%gra:\t1|0|ROOT 2|1|PUNCT\n"),
         "{written}"
     );
+    assert!(written.contains("*CHI:\txxx ?\n*CHI:\tyes "), "{written}");
     // The unterminated utterance's block runs from its main tier to `@End`:
     // a note, and no morphology.
     let unterminated = written

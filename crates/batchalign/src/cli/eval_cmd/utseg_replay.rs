@@ -923,11 +923,7 @@ fn replay_pre_asr(args: &UtsegPreAsrReplayArgs) -> Result<UtsegReplayReport, Uts
         crate::provenance::stamped_abbreviation_policy(&retained_chat)?,
         chunks,
     );
-    let collected: Vec<(usize, UtsegBatchItem)> =
-        crate::pipeline::transcribe::build_prechat_utseg_items(&chunks)
-            .into_iter()
-            .enumerate()
-            .collect();
+    let collected = crate::pipeline::transcribe::build_prechat_utseg_requests(&chunks);
     let bound = bind(&collected, items)?;
 
     let prepared_chunks = chunks.len();

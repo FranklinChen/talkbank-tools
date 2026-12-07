@@ -386,6 +386,7 @@ async fn replay_output(tokens: Vec<AsrToken>) -> Result<TranscribeOutput, Server
             tokens,
             lang: LanguageCode3::eng(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         })
         .expect("ASR JSON"),
@@ -527,6 +528,12 @@ async fn a_language_pair_is_declared_in_languages_and_provenance() {
 /// projection and CHAT builder without possessing a live provider
 /// capability. This is the end-to-end guard for the research replay path,
 /// not merely a manifest-parser test.
+/// Guards: Captured recognition and speaker turns enter the current writer
+/// through the checked replay manifest and preserve separate speaker labels.
+/// Kind: journey
+/// Not a type: Turn assignment depends on the captured intervals and words.
+/// State: Authored media identity and serialized response, turns and manifest.
+/// Concurrency: The replay owns the temporary input and output directory.
 #[tokio::test]
 async fn legacy_replay_runs_current_speaker_projection_without_live_inference() {
     let tempdir = tempfile::tempdir().expect("tempdir");
@@ -564,6 +571,7 @@ async fn legacy_replay_runs_current_speaker_projection_without_live_inference() 
             ],
             lang: LanguageCode3::fra(),
             model: None,
+            whisper_onsets: Vec::new(),
             source_monologues: None,
         })
         .expect("ASR JSON"),

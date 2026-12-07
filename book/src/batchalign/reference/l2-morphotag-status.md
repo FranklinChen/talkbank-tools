@@ -20,8 +20,32 @@ the repository's `CHANGELOG.md`.
 - Where the primary's relation contradicts the category of the secondary
   root that carries it, the relation is corrected
   (`ExternalRelation::Corrected`); the category never is.
+- The attachment policy classifies the primary relation's base once. Each
+  constrained label maps to a fixed, nonempty set of allowed categories.
+  A compatible relation carries through without inference. The parser's
+  `flat` fallback still requests inference regardless of category. If no
+  correction applies, the planned relation carries through.
+- Extraction indexes `case` dependents once for the aligned primary
+  utterance when it has a dispatchable `@s` word. Each deferred position
+  carries only the observation for its own representative UD word. A
+  known governor carries its POS and the ID of the first case dependent
+  in UD order, if present. The utterance root carries no governor evidence.
+  Relation inference uses the retained observation after the secondary
+  model supplies the span root's category.
 - A phrasal-verb particle (`compound:prt` to a secondary VERB) is written
   PART.
+
+```mermaid
+flowchart LR
+    P[Aligned primary utterance] --> Q[Index case dependents once]
+    Q --> R[Bind evidence to deferred primary word]
+    R --> A[Planned host attachment and secondary category]
+    A --> B{Primary relation licenses attachment}
+    B -->|Yes| C[Carry primary relation]
+    B -->|No| D{Can infer a correction}
+    D -->|Yes| E[Carry corrected relation]
+    D -->|No| C
+```
 
 ### Modules
 

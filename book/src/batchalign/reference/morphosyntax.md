@@ -125,8 +125,8 @@ flowchart TD
     admit["DispatchPlan::admit()\nall required effective languages"]
     batch["execute_v2 morphosyntax\n→ Python Stanza worker<br/>(no-op cache: always infer)"]
     mode{"TokenizationMode?"}
-    preserve["map_ud_sentence()\nmerge MWT → clitics\n1 MOR per CHAT word"]
-    retok["map_ud_sentence_expanded()\n1 MOR per component word\nfilter Range parents"]
+    preserve["map_preserved()\nmerge MWT → clitics\n1 MOR per CHAT word"]
+    retok["map_retokenized()\n1 MOR per component word\nfilter Range parents"]
     inject_p["inject_morphosyntax()\nadd %mor/%gra tiers"]
     inject_r["retokenize_utterance()\nrewrite main tier + inject"]
     l2{"L2 @s words\ndeferred?"}
@@ -178,7 +178,7 @@ Rust entry point: `crates/batchalign/src/morphosyntax/mod.rs::run_morphosyntax_i
   │     │     • Return raw UD results as JSON
   │     └── Repartition responses back by file
   │
-  ├── map_ud_sentence() or map_ud_sentence_expanded()
+  ├── map_preserved() or map_retokenized()
   │     → %mor/%gra (UD→CHAT mapping, Rust)
   │     (talkbank-transform::morphosyntax::sentence_mapping)
   │
@@ -216,7 +216,7 @@ analysis transforms. Chatter owns shared CHAT parsing and admission.
 | `morphosyntax/injection.rs` | `inject_results()`: orchestration helper called by the batch pipeline |
 | `morphosyntax/payload.rs` | `clear_morphosyntax()`, `collect_payloads()` and its `CollectedUtterance` records |
 | `morphosyntax/alignment.rs` | `UdTokens::walk()` (the one walk of a sentence), `UdAlignment` |
-| `morphosyntax/sentence_mapping.rs` | `map_tokens()` over the walk, `map_ud_sentence()`, `map_ud_sentence_expanded()`, shared `build_gra_and_validate()` |
+| `morphosyntax/sentence_mapping.rs` | `map_preserved()` and `map_retokenized()` over the walk, shared `build_gra_and_validate()` |
 | `morphosyntax/gra_validate.rs` | `validate_generated_gra()`: single-root, cycle-free, valid-heads checks |
 | `morphosyntax/mapping_helpers.rs` | `assemble_mors()` (clitic merge), `is_clitic()`, `map_relation()` |
 | `morphosyntax/stanza_raw.rs` | Parse raw Stanza JSON output, supply defaults for Range token annotation fields |
@@ -389,7 +389,7 @@ Stanza NLP (Python worker, `worker/_infer_hosts.py` → `inference/morphosyntax.
     ↓
 UdTokens::walk() (Rust, talkbank-transform::morphosyntax::alignment)
     ↓  the one walk of the sentence: top-level tokens, validated
-map_tokens() (talkbank-transform::morphosyntax::sentence_mapping)
+map_preserved() or map_retokenized() (talkbank-transform::morphosyntax::sentence_mapping)
     ↓  produces %mor items and their %gra relations, with each token's items
     ↓
 Post-construction validation (gra_validate.rs::validate_generated_gra)
@@ -402,33 +402,78 @@ inject_results()      (talkbank-transform::morphosyntax::injection)
 CHAT serialization
 ```
 
-### MOR Generation: Two Mapping Variants
+### Owning the model sentence through injection
 
-The mapper, `map_tokens`, consumes the walked tokens (`UdTokens`) in one of
-two layouts (`ItemLayout`) that differ only in how a multi-word token becomes
-items; `map_ud_sentence()` and `map_ud_sentence_expanded()` are the two
-layouts applied to a sentence they walk. Both share identical GRA/validation
-logic via the internal `build_gra_and_validate()` helper, and the result
-(`MappedTokens`) records which items each token produced, so a CHAT word
-aligned to a token finds its items without counting.
+Primary injection takes ownership of the worker's sentence. Preserve mode
+maps the owned sentence after applying any language rules. In retokenize
+mode, an unchanged analysis supplies both morphology and surface spellings
+from one checked token walk. When English grammatical rewrites can change
+the model's tokens, the original walk supplies the parent and component
+spellings before those rewrites consume the sentence. The revised analysis
+supplies `%mor`, `%gra`, and the primary structure used for L2 placement.
+The captured surface distinguishes plain words from a sentence with model
+range rows. With plain words and no CHAT placeholders, the checked text
+goes straight to source ownership. Range rows carry separate parent and
+component spellings so admission can try the parents first and fall back
+to matching the components. CHAT placeholders still require one model
+token per source word before BA3 can substitute its original spelling.
+
+The original surface is paired with the mapped items before anything is
+written. For example, if English expands `hafta` for morphology when the
+model supplied one word, the disagreement declines the utterance and keeps
+`hafta` on the main tier. Morphology errors retain precedence over surface
+refusals when both occur.
 
 ```mermaid
 flowchart LR
-    ud["UdSentence\n(from Stanza)"]
-    mode{"Mapping\nvariant?"}
-    merged["map_ud_sentence()\nassemble_mors() merges\nRange → 1 clitic MOR"]
-    expanded["map_ud_sentence_expanded()\nmap_ud_word() per component\nRange → N individual MORs"]
-    gra["build_gra_and_validate()\nchunk indexing, GRA relations,\nroot check, terminator, validation"]
-    out["(Vec&lt;Mor&gt;, Vec&lt;GrammaticalRelation&gt;)"]
-
-    ud --> mode
-    mode -->|"Preserve\n(L2 splice)"| merged --> gra
-    mode -->|"StanzaRetokenize\n(main tier rewrite)"| expanded --> gra
-    gra --> out
+    response["Owned worker sentence"] -->|Preserve| grammar["Apply language rules in place"]
+    response -->|Retokenize with English rules| original["Capture checked original token spellings"]
+    original --> grammar
+    grammar --> mapped["Walk and map morphology and dependencies"]
+    response -->|Retokenize without grammatical rewrites| shared["Share one checked walk for tiers and spellings"]
+    original --> pair["Admit the surface and mapped items together"]
+    mapped -->|Retokenize| pair
+    shared --> pair
+    mapped -->|Preserve| written["Write admitted output"]
+    pair --> written
 ```
 
-**`map_ud_sentence()`**: Preserve mode and L2 splice. Produces one `Mor`
-item per CHAT word. MWT Range tokens are merged into a single clitic MOR
+```mermaid
+flowchart LR
+    surface["Captured model spellings"] --> layout{"Range rows or CHAT placeholders"}
+    layout -->|Neither| plain["Admit plain spellings once"]
+    layout -->|Either| parents["Substitute admitted placeholders and try parent spellings"]
+    parents -->|Match| transfer["Carry ownership to components"]
+    parents -->|Text differs| components["Try component spellings directly"]
+    plain --> owned["Source-bound spellings and ownership"]
+    transfer --> owned
+    components --> owned
+```
+
+### MOR Generation: Two Mapping Variants
+
+Two internal transitions consume the checked token walk. Preserve mode and
+secondary spans use `map_preserved()`. Each top-level token occupies one
+item, so its position is sufficient. Retokenization uses `map_retokenized()`
+and records one item boundary after each top-level token. Two adjacent
+boundaries give the token's range. This index is shared by retokenization
+and secondary placement so both use the same
+component boundaries. Only the retokenizing writer accepts that indexed
+result. Both paths share `build_gra_and_validate()`.
+
+```mermaid
+flowchart LR
+    walked["Checked UD token walk"]
+    walked -->|Preserve or L2 span| merged["One item per top-level token"]
+    walked -->|Retokenize| expanded["One item per component and its token range"]
+    merged --> tiers["Preserved MOR and admitted GRA"]
+    expanded --> indexed["MOR and admitted GRA with the component index"]
+    tiers --> preserved["Write tiers or admit the L2 span"]
+    indexed --> rewrite["Admit the main-tier rewrite"]
+```
+
+**`map_preserved()`** produces one `Mor` item per top-level token. MWT
+ranges are merged into a single clitic MOR
 via `assemble_mors()`:
 
 ```text
@@ -438,7 +483,7 @@ via `assemble_mors()`:
   Result: pron|I~aux|will (1 MOR, 2 chunks)
 ```
 
-**`map_ud_sentence_expanded()`**: Retokenize mode. Produces one `Mor`
+**`map_retokenized()`**: Retokenize mode. Produces one `Mor`
 per component word. Range parent tokens are skipped; each component gets
 its own MOR via `map_ud_word()`:
 
@@ -590,22 +635,111 @@ pronoun case and APM handling), `lang_ja.rs` (Japanese verb-form
 overrides), `lang_it.rs` (Italian). Add a language by mirroring the
 shape of one of these modules.
 
+### English contraction expansion
+
+Each contraction entry contains one host and a shape. The shape determines
+which parts the writer adds and whether to inspect an infinitival complement.
+For example, `hafta` supplies a trailing `to`, `lemme` supplies `me` and can
+govern a bare infinitive, and `dunno` puts `do` and `n't` before `know`.
+Only a word with a table match needs to check membership in Stanza's
+multiword ranges. The first match collects those ranges. A sentence without
+a match skips that traversal entirely. A component keeps its model analysis.
+The expansion plan holds both the sentence and its range evidence and
+renumbers them together. Its admission scan resolves the host's
+attachment. A raisable predicate carries the row that supplied its head.
+Renumbering changes IDs in place, so the rewrite uses that row directly
+before it replaces the contraction. A head ID with no row remains dangling
+for the model validator. Only a shape that adds an object pronoun needs to
+look for an existing direct object. Renumbering and emission use the same
+plan for the host position and range width. The consuming write returns the
+next original row, past all rows it generated.
+
+```mermaid
+flowchart LR
+    row["Model row"] -->|No matching word| next["Advance to the next original row"]
+    row -->|Contraction table match| member["Read or reuse the model's range evidence"]
+    member -->|Component| next
+    member -->|Whole word| plan["Hold the sentence and ranges and resolve its predicate row"]
+    plan --> shift["Renumber IDs and heads using the planned layout"]
+    shift -->|Admitted predicate| raise["Raise the host using the carried row"]
+    shift -->|Original attachment| emitted["Emit the range, host and dependents"]
+    raise --> emitted
+    emitted --> ranges["Carry the model ranges in the new ID space"]
+    ranges --> next
+```
+
+### English lexical and discourse readings
+
+After contraction expansion, the English dispatcher projects whole model
+words onto the payload slots that carry the transcriber's isolation evidence.
+A range parent occupies a slot, and its components stay with the model's
+analysis. Punctuation and transcriber-marked names keep their readings.
+
+Each eligible word has one lexicon lookup. For a communicator that is also
+licensed in other categories, such as `okay`, isolation can settle the
+reading when the model's category cannot stand alone. An unambiguous
+communicator or noun verdict can resolve a conflicting category without
+isolation evidence. When both rules license the same communicator,
+isolation takes precedence. Existing licensed readings keep their model
+analysis, including a proper noun that matches a noun verdict.
+
+The first eligible communicator candidate with a payload slot requests the
+utterance's isolation projection. Later candidates reuse it. The grammar
+also reuses a projection carried from incremental admission when available.
+A sentence without any eligible candidate needs no projection during the
+rewrite.
+
+The admitted rewrite holds the exact whole word and consumes it in a single
+write. A noun rewrite takes its lemma and number from the same verdict, so
+the written number and tag come from one source.
+
+```mermaid
+flowchart LR
+    word["Whole model word with its payload slot"] --> admit["Check eligibility and read one lexicon verdict"]
+    admit -->|Eligible communicator| evidence["Read isolation once per utterance when requested"]
+    admit -->|Noun verdict| plan["Hold the exact word and licensed reading"]
+    admit -->|Model reading stands| kept["Keep the original reading"]
+    evidence -->|Edit licensed| plan
+    evidence -->|Model reading stands| kept
+    plan --> write["Consume the plan and write the reading once"]
+```
+
+### English copula and progressive rescue
+
+The rescue can promote a misread progressive such as `the sink's overflowing`
+when the model finds no finite verb and its analysis supports the subject and
+predicate. Admission records the exact copula, subject and predicate rows with
+distinct syntactic IDs. A noun reading also needs the worker's verbal lemma.
+An absent, empty or placeholder lemma leaves the analysis alone.
+
+The consuming plan holds the same sentence through the write. It puts the
+verbal lemma on the admitted predicate row directly. If the predicate was
+already the root, writing requires no further sentence traversal. When it
+displaces another root, the plan makes the former root an object and redirects
+eligible dependents such as punctuation to the promoted predicate.
+
+```mermaid
+flowchart LR
+    source["Model sentence"] --> admit["Admit distinct rows and a verbal lemma"]
+    admit -->|Refused| original["Keep the original reading"]
+    admit -->|Accepted| write["Consume the plan and edit its three rows"]
+    write -->|Root retained| done["Return the revised reading"]
+    write -->|Root displaced| redirect["Update the former root and eligible dependents"]
+    redirect --> done
+```
+
 ## 6. Post-Construction Validation
 
 `map_ud_sentence` validates generated output before returning:
 
 ### Structural GRA Validation
 
-`validate_generated_gra` enforces four rules:
-
-- **Single root**: exactly one self-referential or head=0 relation (excluding terminator)
-- **No circular dependencies**: no word is its own ancestor in the head chain
-- **Valid heads**: all head references point to existing word indices or 0
-- **Sequential indices**: guaranteed by construction
-
-Cycle detection uses an **O(N) White-Gray-Black DFS with memoization**: each word follows
-its head chain to the root, marking nodes IN_PROGRESS (gray) on the way down and NO_CYCLE
-(black) on the way back.  Encountering a gray node means a cycle.
+`validate_generated_gra` admits one structural root outside the terminator,
+refuses dependency cycles, and enforces the head-index upper bound. Primary
+mapping constructs consecutive indices, while the validator can also index
+reordered relations from a proposed splice. See
+[%gra Structural Safeguards](../developer/gra-correctness-guarantee.md) for
+root labels, first-occurrence lookup, and refusal order.
 
 On failure, `validate_generated_gra` (in
 `crates/batchalign-transform/src/morphosyntax/gra_validate.rs`) returns
@@ -626,6 +760,82 @@ mapped item is a `MappedItem`, built a chunk at a time
 `ChunkProvenance`; its fields are private. The builder writes one
 relation per provenance entry, then the terminator's, so the counts
 match by construction rather than by a check after the fact.
+
+Relabeling uses the source word's role before looking up an item. Ordinary
+words require no placement work. A code-switch changes the MOR main chunk
+and retains its relations for the secondary splice. A special form admits
+its single MOR chunk with its corresponding GRA relation. The slot exposes
+only the main word and that relation, preserving chunk coordinates. A
+compound placeholder is declined at this admission. Item-to-chunk offsets
+are calculated on the first special form and reused within the sentence.
+
+```mermaid
+flowchart LR
+    role["Source word role"] -->|Ordinary| unchanged["Keep mapped item"]
+    role -->|Code-switch| secondary["Place secondary placeholder in the main chunk"]
+    role -->|Special form| slot["Admit one chunk and its existing relation"]
+    slot -->|Single chunk| synthesize["Synthesize the main chunk and update ROOT or DEP"]
+    slot -->|Compound item| refusal["Decline the utterance at mapping"]
+```
+
+The mapped sentence stays intact until the next operation consumes it.
+Retokenization pairs it with the model surface and applies each lexicon
+entry once. If all entries leave one piece per item, injection carries the
+original MOR, GRA, and text ownership into the writer. A replacement
+spelling still goes through normal rewrite admission. A true split builds
+a table of written positions for the admitted grammar's original chunks
+and terminator. The consuming plan uses the table to relocate each
+dependency and attach added `FIXED` pieces to the corresponding chunks of
+the first piece. The expansion
+producer appends each nonempty group of spellings and records its end at
+the same time. Adjacent groups share a boundary, so two endpoints can
+relocate any consecutive run. The binding requires one group per original token and
+transfers source-word ownership over those spans. L2 placement combines the
+original token index with the same admitted positions.
+Secondary mapping consumes the same mapped sentence form and drops its
+final, synthesized terminator relation before admitting the splice block.
+
+```mermaid
+flowchart LR
+    chunks["Mapped MOR chunks and their provenance"] --> mapped["Mapped sentence with checked GRA and token index"]
+    surface["Surface tokens and text mapping"] --> pair["Admit one mapped item per surface token"]
+    mapped --> pair
+    pair --> lexicon["Apply lexicon entries once"]
+    lexicon -->|One piece per item| identity["Reuse mapped tiers and text ownership"]
+    lexicon -->|At least one split| groups["Emit nonempty groups and record their spans"]
+    groups --> expand["Bind groups and relocate the admitted GRA by its chunk table"]
+    identity --> retokenized["Admit CHAT rewrite and resolve L2 item positions"]
+    expand --> retokenized
+    mapped --> span["Consume as a span and drop the final terminator relation"]
+    span --> block["Admit the block's rooted grammar before splice"]
+```
+
+`MappedTokenText` carries the extracted source words, model spellings, and
+ownership rows together. A layout change consumes it. The pending expansion
+can supply a new mapped value only after its ranges partition the actual
+replacement tokens, with one nonempty range per input token. Lexicon split
+ranges come from the same loop that writes the pieces and their morphology.
+The rebuild receives the bound value, so a scoped word's piece cannot point
+into a separately supplied or truncated token list.
+
+The adjacent rows of the ordered mapping determine ownership at a merge.
+Their overlap can span several pieces if a lexicon entry expanded a shared
+token. The rebuild uses that same overlap for content boundaries and for
+limiting each word to its own output pieces.
+
+```mermaid
+flowchart LR
+    input["Source words and model surface"] --> bound["Admit text with ownership rows"]
+    bound -->|One piece per item| placement["Compare adjacent row bounds"]
+    bound -->|Layout changes| pending["Consume the original layout"]
+    pending --> partition["Bind replacement text to the complete partition"]
+    partition --> placement
+    placement -->|Disjoint| exclusive["Exclusive placement permits scoped word admission"]
+    placement -->|Overlap| shared["Shared placement carries only pieces first owned here"]
+    shared -->|Crosses content| refuse["Retain source utterance and report the crossing"]
+    shared -->|Adjacent plain words| emit["Emit each piece once in source order"]
+    exclusive --> emit
+```
 
 ## 7. Module Details
 
@@ -732,18 +942,14 @@ change word boundaries (splits, merges, different text). The algorithm:
    validation for Stanza-supplied text that may carry CHAT-significant
    characters)
 6. Inject MOR/GRA tiers (MOR items are per-component via
-   `map_ud_sentence_expanded()`)
+   `map_retokenized()`)
 
 ### UD-to-CHAT mapping module path
 
-The implementation of `map_ud_sentence()` and
-`map_ud_sentence_expanded()` lives in
+Both mapping transitions live in
 `crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs`. The
-older `crates/batchalign/src/chat_ops/nlp/mapping/mod.rs` is a
-re-export shim (`pub use talkbank_transform::morphosyntax::*`) kept so
-existing imports continue to resolve; new consumers should import
-from `talkbank_transform` directly. See [Section 5](#5-ud-to-chat-mapping)
-for the algorithm details.
+`map_ud_sentence()` helper admits an input sentence and uses the preserved
+mapping. See [Section 5](#5-ud-to-chat-mapping) for the mapping rules.
 
 ## 8. The Callback Pattern
 
@@ -981,7 +1187,7 @@ sequenceDiagram
 
     R->>P1: morphotag all utterances<br/>(primary language)
     P1-->>R: UdResponse per utterance
-    R->>R: inject primary results<br/>(@s words get L2|xxx; one walk per utterance)
+    R->>R: inject primary results and L2|xxx<br/>one walk per utterance
     R->>L2: InjectionResult::l2<br/>(positions read from the same walk)
     R->>L2: plan_dispatch_spans(positions)
     L2-->>R: L2SpanPlan per span<br/>(owns its positions + L2Attachment)
@@ -989,7 +1195,7 @@ sequenceDiagram
     P2-->>R: UdResponse with<br/>Range tokens for contractions
     R->>L2: merge_planned_secondary_span(span, sentence)
     L2-->>R: MergedL2Span
-    R->>L2: splice_l2_into_chat(merged spans)<br/>replace L2|xxx, validate, roll back
+    R->>L2: splice_l2_into_chat(merged spans)<br/>prepare, validate, commit the admitted splice
 ```
 
 ### How It Works
@@ -1003,10 +1209,11 @@ sequenceDiagram
 2. **Primary injection** writes `%mor`/`%gra` for the whole utterance; `@s`
    words get `L2|xxx` placeholders.
 3. **Plan dispatch spans** groups contiguous same-language `@s` words into
-   spans that own their positions, and decides each span's attachment from
-   its attachment source, the span word whose primary head lies outside
-   the span (e.g. `los@s:spa niños@s:spa` is one span attached through
-   `los`).
+   nonempty spans. The first position provides the utterance address,
+   language and terminator. Each next position must be the next host word
+   in the same utterance and language. Once that run closes, its endpoints
+   are enough to tell whether a primary head is inside it. The first span
+   word with an outside head supplies the host attachment.
 4. **Secondary dispatch** sends each span to a Stanza worker for its
    language with `retokenize=true`. MWT contractions (`it's`, `don't`)
    come back as Range tokens, which `map_ud_sentence()` assembles into
@@ -1016,9 +1223,40 @@ sequenceDiagram
    particle PART, and checks the source's primary relation against the
    category of the secondary root that carries it, correcting the
    relation (never the category) where they contradict.
-6. **Splice** replaces the span's `L2|xxx` items and relations, attaches
-   the span root to the host, validates the result, and rolls the span
-   back to `L2|xxx` if it breaks a `%gra` invariant.
+6. **Splice** prepares a coordinated change for the span and its attachment.
+   BA3 validates the proposed `%gra` before committing both tiers. A refusal
+   leaves the primary `L2|xxx` items in place.
+
+```mermaid
+flowchart LR
+    extraction["Report L2 extraction findings"] --> work{"Any deferred positions?"}
+    work -->|No| skip["Continue without secondary dispatch"]
+    work -->|Yes| first
+    first["First deferred position"] --> run["Nonempty run"]
+    next["Next deferred position"] --> fits{"Same utterance and language, next host word?"}
+    fits -->|Yes| run
+    fits -->|No| pending["First position of the next run"]
+    run -->|Run closes| plan["Plan with attachment from head positions"]
+    plan --> group["Group spans by target language"]
+    group --> language{"Does the file's Stanza registry serve this language?"}
+    language -->|Yes| prepared["Prepared spans with their language proof"]
+    language -->|No| retain["Report unavailable analysis and keep L2 placeholders"]
+    prepared --> dispatch["Dispatch under the admitted language"]
+    dispatch --> admit{"Worker reply covers the submitted items?"}
+    admit -->|Yes| bound["Ordered replies own their original span plans"]
+    admit -->|No| refusal["Report failure at the original spans"]
+    bound --> merge["Merge each reply with its span"]
+```
+
+Both morphotag entry points hand secondary dispatch a nonempty set of
+deferred positions. Extraction findings are recorded even when every
+position was refused and there is no secondary request to send.
+Each target-language group is admitted once. The prepared batch owns the
+nonempty group and its language proof through worker dispatch, so it can
+use the single-language chunk dispatcher directly.
+Each worker reply is checked against its exact request before the paired
+span and reply can reach merge. A worker failure carries the original spans
+for shortfall reporting. Cancellation aborts the transition.
 
 The design, index spaces and limitations are in
 [L2 Morphotag](l2-morphotag.md).
@@ -1027,9 +1265,10 @@ The design, index spaces and limitations are in
 
 Secondary-language analysis inherits the caller's cancellation authority in
 both ordinary and incremental morphotag. Cancelling the job stops the secondary
-dispatch and its retry waits. The secondary transition returns a typed
-`ServerError::Cancelled`, not a successful `AppliedAnalyses`; the consuming
-pipeline therefore cannot post-validate or write that stopped analysis.
+dispatch and its retry waits. The batch outcome carries cancellation as its
+own terminal case. A worker failure carries the original items so it can
+report each affected span. Cancellation propagates as `ServerError::Cancelled`
+and gives the consuming pipeline no analysis to post-validate or write.
 Unsupported languages and ordinary inference/merge failures still retain the
 documented `L2|xxx` fallback. An explicitly jobless caller remains jobless;
 secondary dispatch never invents a replacement cancellation token.

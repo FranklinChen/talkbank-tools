@@ -99,6 +99,8 @@ metadata but **must not** do filesystem I/O on it directly.
 **Key invariant:** `ClientPath` deliberately does NOT implement `AsRef<Path>`.
 This means passing a `ClientPath` to `tokio::fs::read_to_string()` or
 `std::fs::metadata()` is a compile error. The compiler enforces the boundary.
+Compile-time trait assertions in the path module require `ServerPath`
+to implement `AsRef<Path>` and check that `ClientPath` lacks that trait.
 
 The **only** route from a `ClientPath` to a path the server opens is
 admission by the server's configured paths-mode folders, described in

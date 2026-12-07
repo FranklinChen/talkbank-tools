@@ -32,7 +32,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{DisplayPath, LanguageCode3, UtteranceCount};
 use crate::runner::util::batch_progress::{
-    BackendProgress, BatchChunkIndex, BatchProgressLedger, ProgressReport, SourceProgress,
+    BackendProgress, BatchChunkIndex, BatchGroup, BatchPass, BatchProgressLedger, ProgressReport,
+    SourceProgress,
 };
 use crate::runner::util::{FileStage, RunnerEventSink};
 use crate::types::worker_v2::ProgressEventV2;
@@ -55,7 +56,7 @@ const STALL_REPUBLISH_INTERVAL: Duration = Duration::from_secs(120);
 ///
 /// Reports are throttled per request and a job's chunk count is bounded by the
 /// worker pool, so this is generous; a full channel drops the least useful
-/// event (see [`BackendProgressPort::report`]) rather than blocking inference.
+/// event (see [`DeclaredChunkProgress::report`]) rather than blocking inference.
 const REPORT_CHANNEL_DEPTH: usize = 256;
 
 /// Owns one job's batch-progress accounting and publishing.
@@ -91,6 +92,7 @@ impl BatchProgressReporter {
     pub(crate) fn port(&self, source_id: DisplayPath) -> Option<BackendProgressPort> {
         self.tx.as_ref().map(|tx| BackendProgressPort {
             source_id,
+            pass: BatchPass::Analysis,
             tx: tx.clone(),
         })
     }
@@ -117,23 +119,114 @@ impl BatchProgressReporter {
 #[derive(Clone)]
 pub struct BackendProgressPort {
     source_id: DisplayPath,
+    pass: BatchPass,
     tx: mpsc::Sender<ProgressReport>,
 }
 
 impl BackendProgressPort {
-    /// Declare how many utterances one language group of this file will process.
-    ///
-    /// Called before the group's chunks are dispatched. This is what gives a
-    /// file an exact denominator from the start; inferring it from the chunks
-    /// that have reported makes a file whose first chunk finished look complete.
-    pub(crate) fn declare_group_total(&self, group: &LanguageCode3, total: UtteranceCount) {
-        self.send(ProgressReport::GroupTotal {
-            source_id: self.source_id.clone(),
-            group: group.clone(),
-            total,
-        });
+    /// Keep the division counts separate even when analysis later uses the
+    /// same language and chunk index.
+    pub(crate) fn for_division(&self) -> Self {
+        Self {
+            pass: BatchPass::Division,
+            ..self.clone()
+        }
     }
 
+    /// Announce the batch's whole denominator before any of its chunks start.
+    /// If the reporter cannot accept the declaration, withhold chunk reporting
+    /// authority for the entire batch while allowing inference to continue.
+    pub(crate) fn declare_batch<'a>(
+        &self,
+        groups: impl IntoIterator<Item = (&'a LanguageCode3, UtteranceCount)>,
+    ) -> Option<DeclaredBatchProgress> {
+        let groups: Arc<[(BatchGroup, UtteranceCount)]> = groups
+            .into_iter()
+            .map(|(language, total)| (BatchGroup::new(language, self.pass), total))
+            .collect();
+        if groups.is_empty() {
+            return None;
+        }
+        self.send(ProgressReport::BatchTotals {
+            source_id: self.source_id.clone(),
+            groups: Arc::clone(&groups),
+        })
+        .ok()?;
+        Some(DeclaredBatchProgress {
+            port: self.clone(),
+            groups,
+        })
+    }
+
+    /// Queue one report without ever blocking inference.
+    fn send(
+        &self,
+        report: ProgressReport,
+    ) -> Result<(), mpsc::error::TrySendError<ProgressReport>> {
+        self.tx.try_send(report).inspect_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => tracing::debug!(
+                source_id = %self.source_id,
+                "dropped a batch progress report: channel full"
+            ),
+            mpsc::error::TrySendError::Closed(_) => tracing::debug!(
+                source_id = %self.source_id,
+                "dropped a batch progress report: reporter already finished"
+            ),
+        })
+    }
+}
+
+/// The progress declaration that actually reached the reporter's queue.
+pub(crate) struct DeclaredBatchProgress {
+    port: BackendProgressPort,
+    groups: Arc<[(BatchGroup, UtteranceCount)]>,
+}
+
+impl DeclaredBatchProgress {
+    /// Bind reporting to one of this declaration's language groups.
+    pub(crate) fn for_group(&self, language: &LanguageCode3) -> Option<DeclaredGroupProgress> {
+        let (group, _) = self
+            .groups
+            .iter()
+            .find(|(group, _)| group.language() == language)?;
+        Some(DeclaredGroupProgress {
+            port: self.port.clone(),
+            group: group.clone(),
+        })
+    }
+}
+
+/// Progress authority scoped to one declared language and pass of a file.
+pub(crate) struct DeclaredGroupProgress {
+    port: BackendProgressPort,
+    group: BatchGroup,
+}
+
+impl DeclaredGroupProgress {
+    /// Bind progress to the index and population of the actual request chunk.
+    pub(crate) fn for_chunk(
+        &self,
+        index: BatchChunkIndex,
+        expected: UtteranceCount,
+    ) -> DeclaredChunkProgress {
+        DeclaredChunkProgress {
+            port: self.port.clone(),
+            group: self.group.clone(),
+            index,
+            expected,
+        }
+    }
+}
+
+/// The submitted chunk's identity and exact expected wire total.
+pub(crate) struct DeclaredChunkProgress {
+    port: BackendProgressPort,
+    group: BatchGroup,
+    index: BatchChunkIndex,
+    expected: UtteranceCount,
+}
+
+impl DeclaredChunkProgress {
     /// Report one wire progress event for one chunk of one language group.
     ///
     /// Only a request-scoped event is utterance progress. A chunk's request
@@ -147,46 +240,34 @@ impl BackendProgressPort {
     /// stale second on a display, and the next report supersedes it, because the
     /// ledger stores the latest value per chunk rather than accumulating deltas.
     /// That is a property of the aggregation, not luck.
-    pub(crate) fn report(
-        &self,
-        group: &LanguageCode3,
-        chunk: BatchChunkIndex,
-        event: &ProgressEventV2,
-    ) {
+    pub(crate) fn report(&self, event: &ProgressEventV2) {
         match event {
             ProgressEventV2::Request(request) => {
-                self.send(ProgressReport::Chunk(BackendProgress::from_units(
-                    self.source_id.clone(),
-                    group.clone(),
-                    chunk,
-                    request.progress(),
-                )));
+                let units = request.progress();
+                let Some(admitted) = BackendProgress::admit_units(
+                    &self.port.source_id,
+                    &self.group,
+                    self.index,
+                    self.expected,
+                    units,
+                ) else {
+                    tracing::debug!(
+                        source_id = %self.port.source_id,
+                        chunk = self.index.0,
+                        expected = self.expected.0,
+                        reported = units.total(),
+                        "ignoring changed total in batch progress event"
+                    );
+                    return;
+                };
+                let _ = self.port.send(ProgressReport::Chunk(admitted));
             }
             ProgressEventV2::Load(load) => {
                 tracing::debug!(
-                    source_id = %self.source_id,
+                    source_id = %self.port.source_id,
                     stage = %load.stage,
                     measure = ?load.measure,
                     "model-load progress during a batch request: not utterance progress"
-                );
-            }
-        }
-    }
-
-    /// Queue one report, dropping it rather than ever blocking inference.
-    fn send(&self, report: ProgressReport) {
-        match self.tx.try_send(report) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                tracing::debug!(
-                    source_id = %self.source_id,
-                    "dropped a batch progress report: channel full"
-                );
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                tracing::debug!(
-                    source_id = %self.source_id,
-                    "dropped a batch progress report: reporter already finished"
                 );
             }
         }
@@ -312,6 +393,50 @@ mod tests {
         LanguageCode3::try_new(code).expect("valid test language")
     }
 
+    fn group_port(port: &BackendProgressPort, code: &str, total: u64) -> DeclaredGroupProgress {
+        let language = lang(code);
+        port.declare_batch([(&language, UtteranceCount(total))])
+            .expect("fixture queues its declarations")
+            .for_group(&language)
+            .expect("the requested language was declared")
+    }
+
+    /// Guards: A saturated queue admits neither a partial declaration nor
+    ///   a progress port for a batch whose denominator was dropped.
+    /// Kind: contract
+    /// Not a type: A live channel's available capacity is observed only at
+    ///   the send boundary, before a declared progress value can be issued.
+    /// State: Two input files share a one-entry queue with no drain task.
+    /// Concurrency: The first declaration fills the queue deterministically.
+    #[test]
+    fn saturated_progress_queue_withholds_the_next_batch() {
+        let (tx, mut inbox) = mpsc::channel(1);
+        let first = BackendProgressPort {
+            source_id: DisplayPath::from("first.cha"),
+            pass: BatchPass::Analysis,
+            tx,
+        };
+        let second = BackendProgressPort {
+            source_id: DisplayPath::from("second.cha"),
+            ..first.clone()
+        };
+        let english = lang("eng");
+        let welsh = lang("cym");
+        let _first = group_port(&first, "eng", 4);
+        let denied =
+            second.declare_batch([(&english, UtteranceCount(2)), (&welsh, UtteranceCount(3))]);
+        assert!(denied.is_none());
+        let queued = inbox.try_recv().expect("the first declaration");
+        assert!(matches!(
+            queued,
+            ProgressReport::BatchTotals { source_id, .. } if source_id.as_ref() == "first.cha"
+        ));
+        assert!(matches!(
+            inbox.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
     /// A file whose chunks are all finished must not get another per-file write.
     ///
     /// Its row is about to go terminal and the store refuses progress on a
@@ -330,8 +455,9 @@ mod tests {
         let port = reporter
             .port(DisplayPath::from("done.cha"))
             .expect("port must exist");
-        port.declare_group_total(&lang("eng"), UtteranceCount(100));
-        port.report(&lang("eng"), BatchChunkIndex(0), &event(100, 100));
+        group_port(&port, "eng", 100)
+            .for_chunk(BatchChunkIndex(0), UtteranceCount(100))
+            .report(&event(100, 100));
         reporter.finish().await;
 
         assert!(
@@ -340,32 +466,40 @@ mod tests {
         );
     }
 
-    /// Guards: One reporter publishes the correct independent totals for one and two chunks.
+    /// Guards: A file's division and analysis contribute independent counts even when language and chunk match.
     /// Kind: contract
-    /// Not a type: Asynchronous chunk reports can be summed under the wrong source or overwrite another chunk.
-    /// State: A private reporter task receives two file populations and publishes to a recording sink.
+    /// Not a type: Independently delivered worker counts must be added at publication; a key or type alone cannot test that projection.
+    /// State: A private reporter receives synthetic request events for two passes and independent file/chunk populations, and publishes to a recording sink.
     /// Concurrency: Finish drains the messages before checking each final total.
     #[tokio::test]
-    async fn reporter_sums_single_and_multiple_chunks_per_file() {
+    async fn reporter_sums_distinct_passes_and_chunks_per_file() {
         let sink = Arc::new(RecordingSink::default());
         let reporter = BatchProgressReporter::spawn(sink.clone());
+        let division = reporter
+            .port(DisplayPath::from("single.cha"))
+            .unwrap()
+            .for_division();
+        group_port(&division, "eng", 80)
+            .for_chunk(BatchChunkIndex(0), UtteranceCount(80))
+            .report(&event(80, 80));
         for (name, total, chunks) in [
             ("single.cha", 100, &[(40, 100)][..]),
             ("multiple.cha", 548, &[(150, 274), (120, 274)][..]),
         ] {
             let port = reporter.port(DisplayPath::from(name)).unwrap();
-            port.declare_group_total(&lang("eng"), UtteranceCount(total));
+            let group = group_port(&port, "eng", total);
             for (index, &(current, size)) in chunks.iter().enumerate() {
-                port.report(
-                    &lang("eng"),
-                    BatchChunkIndex(index as u32),
-                    &event(current, size),
-                );
+                group
+                    .for_chunk(
+                        BatchChunkIndex(index as u32),
+                        UtteranceCount(u64::from(size)),
+                    )
+                    .report(&event(current, size));
             }
         }
         reporter.finish().await;
         let writes = sink.progress();
-        for (name, total, current) in [("single.cha", 100, 40), ("multiple.cha", 548, 270)] {
+        for (name, total, current) in [("single.cha", 180, 120), ("multiple.cha", 548, 270)] {
             let write = writes.iter().rfind(|entry| entry.filename == name).unwrap();
             assert_eq!(write.total, Some(total));
             assert_eq!(write.current, Some(current));
@@ -392,8 +526,8 @@ mod tests {
         let port = reporter
             .port(DisplayPath::from("held.cha"))
             .expect("port must exist");
-        port.declare_group_total(&lang("eng"), UtteranceCount(50));
-        port.report(&lang("eng"), BatchChunkIndex(0), &event(5, 50));
+        let chunk = group_port(&port, "eng", 50).for_chunk(BatchChunkIndex(0), UtteranceCount(50));
+        chunk.report(&event(5, 50));
 
         // The port is deliberately still alive here.
         tokio::time::timeout(Duration::from_secs(5), reporter.finish())
@@ -405,39 +539,37 @@ mod tests {
             1,
             "the queued reports must still be published on shutdown"
         );
-        port.report(&lang("eng"), BatchChunkIndex(0), &event(20, 50));
+        chunk.report(&event(20, 50));
+        assert!(
+            port.declare_batch([(&lang("eng"), UtteranceCount(50))])
+                .is_none()
+        );
         assert_eq!(sink.progress().len(), 1, "a retired port has no effect");
     }
 
-    /// A model load the request triggered is not utterance progress: neither
-    /// its growth (KiB, which would read as utterances) nor its phases reach
-    /// the file's counts.
-    /// Guards: Model load growth and phases never overwrite utterance progress.
+    /// Guards: Model load events and counts for a different request total
+    ///   leave the last admitted utterance count in place.
     /// Kind: wire
-    /// Not a type: Worker events may interleave bytes and utterance quantities under the same active chunk.
-    /// State: A private reporter receives one valid count and two typed worker load events.
+    /// Not a type: Worker event scope and whether its total agrees with the
+    ///   submitted work must be observed at the reporting boundary.
+    /// State: A private reporter receives one valid count, two typed worker
+    ///   load events and a well-formed count with the wrong total.
     /// Concurrency: Finish drains all events before reading the sink.
     #[tokio::test]
-    async fn model_load_progress_is_not_utterance_progress() {
+    async fn only_counts_for_the_submitted_chunk_reach_file_progress() {
         let sink = Arc::new(RecordingSink::default());
         let reporter = BatchProgressReporter::spawn(sink.clone());
         let port = reporter
             .port(DisplayPath::from("a.cha"))
             .expect("port must exist");
-        port.declare_group_total(&lang("eng"), UtteranceCount(100));
-        port.report(&lang("eng"), BatchChunkIndex(0), &event(10, 100));
-        port.report(
-            &lang("eng"),
-            BatchChunkIndex(0),
-            &load(LoadMeasureV2::DownloadGrowth { grown_kib: 4_096 }),
-        );
-        port.report(
-            &lang("eng"),
-            BatchChunkIndex(0),
-            &load(LoadMeasureV2::Phase {
-                edge: PhaseEdgeV2::Complete,
-            }),
-        );
+        let chunk =
+            group_port(&port, "eng", 100).for_chunk(BatchChunkIndex(0), UtteranceCount(100));
+        chunk.report(&event(10, 100));
+        chunk.report(&load(LoadMeasureV2::DownloadGrowth { grown_kib: 4_096 }));
+        chunk.report(&load(LoadMeasureV2::Phase {
+            edge: PhaseEdgeV2::Complete,
+        }));
+        chunk.report(&event(11, 12));
         reporter.finish().await;
 
         let writes = sink.progress();

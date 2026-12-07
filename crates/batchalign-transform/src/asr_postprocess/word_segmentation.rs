@@ -169,15 +169,21 @@ impl SegmentationPlan {
                 words.extend(old.by_ref().take(run.start - position));
                 position = run.start + run.len();
                 for token in list {
-                    let span = old
-                        .by_ref()
-                        .take(token.chars().count())
-                        .filter_map(|character| character.timed_interval())
-                        .reduce(AdmittedInterval::covering);
+                    let mut span: Option<AdmittedInterval> = None;
+                    let mut ancestry = super::PreparedTokenAncestry::default();
+                    for character in old.by_ref().take(token.chars().count()) {
+                        if let Some(timed) = character.timed_interval() {
+                            span = Some(span.map_or(timed, |span| span.covering(timed)));
+                        }
+                        ancestry.append_response_tokens(&character.ancestry);
+                    }
                     let (start_ms, end_ms) = span.map_or((None, None), |span| {
                         WordTiming::from_admitted(span).into_optional_millis()
                     });
-                    words.push(AsrWord::new(token, start_ms, end_ms));
+                    words.push(AsrWord {
+                        ancestry,
+                        ..AsrWord::new(token, start_ms, end_ms)
+                    });
                 }
             }
             words.extend(old);

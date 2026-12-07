@@ -352,20 +352,24 @@ search. A packed producer therefore accepts preparation directly, rather than
 accepting a refusal and checking its phase and matching policy again.
 `SurveyedLiteralSearch::observe` consumes that preparation and retains the graph's
 liveness/expiry survey. Its constructor is the only production route to those
-survey facts. Full-row and viable-row admission reuse this same owner; neither
-can rebuild the survey from a borrowed graph. `AdmittedProblem` owns it together
-with the admitted row geometry, with no independently replaceable input/policy.
-The four stride candidates form a fixed nonempty array, so selection starts with
-an actual candidate rather than `usize::MAX` placeholders. The former temporary
-stride vector and a second liveness vector allocation on fallback disappear.
+survey facts. Full-row and viable-row admission reuse this same owner. The
+survey records live forward rows per slot in the same buffer that measured
+reverse liveness.
 
-The checkpoint schedule owns its graph before the survey. A declared test stride
-is a `NonZeroUsize` admitted at this same edge; its real liveness/work/storage are
-projected before execution. There is no mutable geometry accessor or fixture
-constructor taking unrelated reference dimensions. Checkpoint exactness and
-cancellation controls exercise admitted plans, rather than replacing a stride
-after its resources were qualified. The memory-refusal control also owns its
-actual reference population; the fabricated-dimension work assertion is removed.
+Each row representation searches every positive checkpoint spacing that can
+fit its reconstruction storage. For each spacing, the fixed storage and
+checkpoint metadata give a lower bound. The search skips spacings whose
+lower bound exceeds the allowance or the best admitted layout. It sums the
+actual retained rows at the remaining checkpoint positions and minimizes
+storage among layouts that satisfy both memory and work limits. On ties it
+prefers less work. The search checks cancellation during this accounting.
+A refusal returns the surveyed input for the alternate representation. An
+admission transfers the chosen geometry and prepared input and releases
+the liveness buffer before executing the proof.
+
+A declared test stride is a `NonZeroUsize` admitted at the same boundary.
+Checkpoint exactness and cancellation controls exercise the actual plan,
+and an authored episode checks automatic selection against stride enumeration.
 
 ```mermaid
 flowchart TD
@@ -375,10 +379,10 @@ flowchart TD
     band -->|"actual refusal"| refused["Terminal refusal; no correspondence authority"]
     prepared --> survey["Consume into SurveyedLiteralSearch: observe graph once"]
     survey --> choice{"Current full-row eligibility"}
-    choice -->|"eligible"| full["Consume preparation for full-row admission"]
-    choice -->|"otherwise"| viable["Consume preparation for viable-row admission"]
+    choice -->|"eligible"| full["Search feasible full-row checkpoint spacings"]
+    choice -->|"otherwise"| viable["Search feasible viable-row checkpoint spacings"]
     full -->|"metadata rejected: return same surveyed owner"| viable
-    full -->|"admitted"| admitted["AdmittedProblem owns preparation and row geometry"]
+    full -->|"admitted"| admitted["AdmittedProblem owns preparation and chosen geometry"]
     viable -->|"admitted"| admitted
     viable -->|"rejected"| refused
     admitted --> plan["Plan owns forward and reverse literal masks"]
@@ -844,6 +848,53 @@ Automatic selection retains `GlobalUtr`; two-pass requires explicit opt-in.
 Typed overlap markers affect episode continuity and two-pass recovery, not
 automatic selection of a different strategy.
 
+One traversal binds each utterance's lexical units and overlap markers to its
+exact source line and a mutable destination. The overlap density check and
+global planner use this census. When global projection writes a hint, it
+updates that row's timing observation in the same operation. A completed
+global result owns its actual plan, projection summary, and anchors. That
+result can publish global evidence or supply the claim ledger and first-pass
+evidence for two-pass recovery. Empty recognition keeps its plan for
+inspection and returns without local search destinations.
+
+Pass 2 reads the updated census to find each nearest preceding timed turn.
+An untimed spoken utterance supplies one pending destination. A marked
+overlap with lexical units and a predecessor can consume it for a local
+search. The search carries the predecessor and any inferred CA onset into its
+initial window. It inspects the provider's tokens once to find unclaimed
+positions inside the largest allowed window. An expansion admits new
+positions without reprojecting tokens already considered. A smaller window
+or one with the same lexical population issues no proof attempt. In
+particular, a configured large starting window cannot resolve two copies by
+shrinking the search until only one survives.
+
+```mermaid
+flowchart LR
+    scope["Bind unclaimed provider positions to the overlap search"] --> expand["Take the next wider window"]
+    expand -->|Adds lexical evidence| proof["Prove common correspondence and both endpoints"]
+    expand -->|No new lexical evidence| expand
+    proof -->|Incomplete or refused| expand
+    proof -->|Endpoints established| write["Claim tokens and write the pending destination"]
+    expand -->|Windows exhausted| unresolved["Retain the untimed utterance"]
+```
+
+The predecessor observations are fixed before pass 2 writes any bullets, so
+local recovery cannot supply the next search's predecessor. A local match
+consumes the pending destination to write a provisional bullet and emit its
+recovery evidence. The completed local pass tallies unresolved destinations
+and retains each written hint with its exact CHAT line. It then removes the
+superseded first-pass decisions in one pass and publishes the local
+recoveries in source order. An empty recognition counts only untimed spoken
+utterances as unmatched.
+
+A separate global run is needed only when its score could win. With empty
+recognition both outputs are unchanged. When pass 1 includes the same rows
+as global, its output also ties if pass 2 writes no hints. With the same first
+pass and no grouping context, local recovery can only increase the
+timed-utterance count, so the two-pass result is selected directly. An excluded overlap can change the
+global plan, and a local write can change grouping even when the global plan
+is shared. Those cases still compare the two candidates as needed.
+
 ```mermaid
 flowchart TD
     start(["UTR alignment requested"])
@@ -853,9 +904,21 @@ flowchart TD
     scan -->|No| global["GlobalUtr<br/>Joint source-bound correspondence<br/>Monotonic or adjacent-speaker episodes"]
 
     scan -->|Yes| twopass["TwoPassOverlapUtr<br/>(two_pass.rs)"]
-    twopass --> pass1["Pass 1: Global alignment<br/>Participation governed by density policy<br/>Joint source-bound correspondence"]
-    pass1 --> pass2["Pass 2: Bounded overlap recovery<br/>Source-bound correspondence proof<br/>No selected-only timing authority"]
-    pass2 --> compare["Compare with global result<br/>Prefer more injected groups<br/>Then more timed utterances"]
+    twopass --> census["Observe lexical units and bind exact destinations"]
+    census --> pass1["Choose participation by density and project the global plan"]
+    pass1 --> projected{"Completed global result"}
+    projected -->|Empty recognition| result
+    projected -->|Projected recognition| found["Carry projected timing and derive preceding bullets"]
+    found --> ready{"Untimed marked overlap with words and a predecessor?"}
+    ready -->|Yes| pass2["Search with admitted predecessor and optional CA onset"]
+    ready -->|No| tally["Tally spoken utterances still unmatched"]
+    pass2 -->|Match| written["Consume the exact destination and record the written hint"]
+    pass2 -->|No match| tally
+    written --> settled["Retain writes and remove superseded decisions together"]
+    tally --> settled
+    settled --> choice{"Could the global score win?"}
+    choice -->|Yes| compare["Run the independent global candidate and compare groups, then timing"]
+    choice -->|No| result
 
     global --> result
     compare --> result(["UtrResult<br/>injected / skipped / unmatched"])

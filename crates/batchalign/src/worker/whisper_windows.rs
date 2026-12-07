@@ -10,11 +10,19 @@
 //! 2026-11-03 that case refused the whole recording.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
-use batchalign_transform::asr_postprocess::{SeamAmbiguity, WindowOrdinal};
+use batchalign_transform::asr_postprocess::{
+    ResponseTokenOrdinal, RetainedWindowObservation, SeamAmbiguity, WindowObservationAddress,
+    WindowOrdinal, WindowSeamSupport,
+};
 use batchalign_types::api::AudioPositionSeconds;
 use batchalign_types::interval::AdmittedInterval;
-use batchalign_types::worker_v2::{WhisperChunkSpanV2, WhisperObservationsV2};
+use batchalign_types::worker_v2::{WhisperChunkSpanV2, WhisperObservationsV2, WhisperWordOnsetV2};
+
+use super::chunk_spans::MonotoneChunkSpans;
+use crate::api::InvalidAudioPosition;
+use crate::transcribe::types::{AsrToken, RetainedWhisperOnset};
 
 /// A window's offset put one of its observations past any audio position.
 #[derive(Debug, thiserror::Error)]
@@ -25,23 +33,159 @@ pub(super) struct WindowMergeRefusal;
 /// settling made by rule rather than by evidence.
 pub(super) struct Reconciled<'a> {
     /// The observations in recording order, each shared word once.
-    pub(super) spans: Cow<'a, [WhisperChunkSpanV2]>,
+    spans: Cow<'a, [WhisperChunkSpanV2]>,
     /// Each repetition at a seam that was kept once, in recording order.
-    pub(super) seams: Vec<SeamAmbiguity>,
+    seams: Vec<PendingSeam>,
+    /// Span positions with an onset or a seam reference, in emitted order.
+    addressed: Vec<AddressedSpan<'a>>,
 }
 
-struct Observation {
+struct AddressedSpan<'a> {
+    position: usize,
+    address: WindowObservationAddress,
+    onset: Option<WindowOnset<'a>>,
+    seam_reference: bool,
+}
+
+struct WindowOnset<'a> {
+    entry: &'a WhisperWordOnsetV2,
+    start_s: f64,
+    limit_s: f64,
+}
+
+impl WindowOnset<'_> {
+    fn retain(
+        self,
+        source: RetainedWindowObservation,
+    ) -> Result<RetainedWhisperOnset, InvalidAudioPosition> {
+        Ok(RetainedWhisperOnset {
+            source,
+            entry: *self.entry,
+            onset_s: AudioPositionSeconds::try_from(self.start_s + self.entry.at().get())?,
+            window_limit_s: AudioPositionSeconds::try_from(self.limit_s)?,
+        })
+    }
+}
+
+pub(super) struct LoweredWhisperWords {
+    pub(super) tokens: Vec<AsrToken>,
+    pub(super) seams: Vec<SeamAmbiguity>,
+    pub(super) adjusted_boundaries: usize,
+    pub(super) onsets: Vec<RetainedWhisperOnset>,
+}
+
+struct PendingSeam {
+    seam_ms: i64,
+    text: String,
+    kept: AdmittedInterval,
+    dropped: WindowObservationAddress,
+    selected_anchor: WindowObservationAddress,
+    other_compatible: Vec<WindowObservationAddress>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum WindowLoweringRefusal {
+    /// A fitted boundary exceeds the audio position domain.
+    #[error("Whisper chunk boundaries could not be fitted as audio positions: {0}")]
+    Timing(#[from] InvalidAudioPosition),
+    /// A retained span failed to reach the ASR response.
+    #[error("Whisper seam observation {0:?} has no emitted response token")]
+    MissingObservation(WindowObservationAddress),
+}
+
+impl PendingSeam {
+    fn retained_addresses(&self) -> impl Iterator<Item = WindowObservationAddress> + '_ {
+        std::iter::once(self.selected_anchor).chain(self.other_compatible.iter().copied())
+    }
+
+    fn resolve(
+        self,
+        tokens: &BTreeMap<WindowObservationAddress, ResponseTokenOrdinal>,
+    ) -> Result<SeamAmbiguity, WindowLoweringRefusal> {
+        let resolve = |address| {
+            tokens
+                .get(&address)
+                .copied()
+                .map(|token| RetainedWindowObservation::new(address, token))
+                .ok_or(WindowLoweringRefusal::MissingObservation(address))
+        };
+        let selected = resolve(self.selected_anchor)?;
+        let others = self
+            .other_compatible
+            .into_iter()
+            .map(resolve)
+            .collect::<Result<_, _>>()?;
+        Ok(SeamAmbiguity::from_observations(
+            self.seam_ms,
+            &self.text,
+            self.kept,
+            WindowSeamSupport::new(self.dropped, selected, others),
+        ))
+    }
+}
+
+impl Reconciled<'_> {
+    /// Fit the retained spans without reordering them, then bind sparse seam
+    /// evidence as nonblank response tokens are emitted.
+    pub(super) fn lower(self) -> Result<LoweredWhisperWords, WindowLoweringRefusal> {
+        let fitted = MonotoneChunkSpans::project(&self.spans)?;
+        let mut addressed = self.addressed.into_iter().peekable();
+        let mut emitted = BTreeMap::new();
+        let mut onsets = Vec::new();
+        let mut tokens = Vec::with_capacity(self.spans.len());
+        for (index, chunk) in fitted.iter().enumerate() {
+            let address = addressed.next_if(|span| span.position == index);
+            let text = chunk.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if let Some(address) = address {
+                let token = ResponseTokenOrdinal::new(tokens.len());
+                if address.seam_reference {
+                    emitted.insert(address.address, token);
+                }
+                if let Some(onset) = address.onset {
+                    onsets.push(
+                        onset.retain(RetainedWindowObservation::new(address.address, token))?,
+                    );
+                }
+            }
+            tokens.push(AsrToken {
+                text: text.to_owned(),
+                start_s: chunk.start_s,
+                end_s: chunk.end_s,
+                speaker: None,
+                confidence: None,
+            });
+        }
+        let seams = self
+            .seams
+            .into_iter()
+            .map(|seam| seam.resolve(&emitted))
+            .collect::<Result<_, _>>()?;
+        Ok(LoweredWhisperWords {
+            tokens,
+            seams,
+            adjusted_boundaries: fitted.adjusted_boundaries(),
+            onsets,
+        })
+    }
+}
+
+struct Observation<'a> {
+    address: WindowObservationAddress,
     span: WhisperChunkSpanV2,
     window_start: f64,
     window_end: f64,
+    onset: Option<&'a WhisperWordOnsetV2>,
 }
 
-enum SeamObservation {
+enum SeamObservation<'a> {
     Shared(usize),
-    Novel(Observation),
+    Novel(Observation<'a>),
 }
 
-impl Observation {
+impl Observation<'_> {
     /// Whether `other` repeats this observation: same text, both timed, both
     /// inside the audio the two windows share, and intersecting. Answers with
     /// THIS observation's interval, admitted, so a caller that keeps this copy
@@ -78,7 +222,7 @@ impl Observation {
 }
 
 /// Preserve each input sequence, using time only to interleave unmatched words.
-fn interleave(left: Vec<Observation>, right: Vec<Observation>) -> Vec<Observation> {
+fn interleave<'a>(left: Vec<Observation<'a>>, right: Vec<Observation<'a>>) -> Vec<Observation<'a>> {
     let mut left = left.into_iter().peekable();
     let mut right = right.into_iter().peekable();
     let mut next = Vec::new();
@@ -104,12 +248,13 @@ pub(super) fn reconcile(raw: &WhisperObservationsV2) -> Result<Reconciled<'_>, W
             return Ok(Reconciled {
                 spans: Cow::Borrowed(spans),
                 seams: Vec::new(),
+                addressed: Vec::new(),
             });
         }
         WhisperObservationsV2::Windows(windows) => windows,
     };
     let rate = f64::from(windows.sample_rate_hz().0);
-    let mut merged: Vec<Observation> = Vec::new();
+    let mut merged: Vec<Observation<'_>> = Vec::new();
     let mut seams = Vec::new();
     for (ordinal, window) in windows.windows().iter().enumerate() {
         let start = window.start_sample.0 as f64 / rate;
@@ -129,8 +274,10 @@ pub(super) fn reconcile(raw: &WhisperObservationsV2) -> Result<Reconciled<'_>, W
         let incoming = window
             .spans
             .iter()
-            .map(|span| {
+            .enumerate()
+            .map(|(index, span)| {
                 Ok(Observation {
+                    address: WindowObservationAddress::new(WindowOrdinal::new(ordinal), index),
                     span: WhisperChunkSpanV2 {
                         text: span.text.clone(),
                         start_s: shift(span.start_s)?,
@@ -138,6 +285,11 @@ pub(super) fn reconcile(raw: &WhisperObservationsV2) -> Result<Reconciled<'_>, W
                     },
                     window_start: start,
                     window_end: end,
+                    onset: window
+                        .word_onsets
+                        .as_ref()
+                        .and_then(|onsets| onsets.get(index))
+                        .and_then(Option::as_ref),
                 })
             })
             .collect::<Result<Vec<_>, WindowMergeRefusal>>()?;
@@ -158,16 +310,24 @@ pub(super) fn reconcile(raw: &WhisperObservationsV2) -> Result<Reconciled<'_>, W
             // cross: which observation is the repeat cannot be told from the
             // evidence. The earlier window's copy stays, this one is dropped,
             // and the decision is recorded for the transcript and the job.
-            let ambiguous = matches.next().is_some()
+            let another = matches.next();
+            let ambiguous = another.is_some()
                 || used[index]
                 || previous_match.is_some_and(|previous| index <= previous);
             if ambiguous {
-                seams.push(SeamAmbiguity::new(
+                let other_compatible = another
+                    .into_iter()
+                    .chain(matches)
+                    .map(|(position, _)| merged[position].address)
+                    .collect();
+                seams.push(PendingSeam {
                     seam_ms,
-                    &observation.span.text,
-                    WindowOrdinal::new(ordinal),
+                    text: observation.span.text,
                     kept,
-                ));
+                    dropped: observation.address,
+                    selected_anchor: merged[index].address,
+                    other_compatible,
+                });
                 continue;
             }
             used[index] = true;
@@ -199,8 +359,34 @@ pub(super) fn reconcile(raw: &WhisperObservationsV2) -> Result<Reconciled<'_>, W
         ));
         merged = next;
     }
+    let needed: BTreeSet<_> = seams
+        .iter()
+        .flat_map(PendingSeam::retained_addresses)
+        .collect();
+    let mut addressed = Vec::with_capacity(needed.len());
+    let spans = merged
+        .into_iter()
+        .enumerate()
+        .map(|(position, item)| {
+            let seam_reference = needed.contains(&item.address);
+            if seam_reference || item.onset.is_some() {
+                addressed.push(AddressedSpan {
+                    position,
+                    address: item.address,
+                    onset: item.onset.map(|entry| WindowOnset {
+                        entry,
+                        start_s: item.window_start,
+                        limit_s: item.window_end,
+                    }),
+                    seam_reference,
+                });
+            }
+            item.span
+        })
+        .collect();
     Ok(Reconciled {
-        spans: Cow::Owned(merged.into_iter().map(|item| item.span).collect()),
+        spans: Cow::Owned(spans),
         seams,
+        addressed,
     })
 }

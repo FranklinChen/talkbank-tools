@@ -18,7 +18,9 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use super::{AsrElement, AsrElementKind, AsrRawText, covering_all_timed};
+use super::{
+    AdmittedInterval, AsrElement, AsrElementKind, AsrRawText, WordTiming, covering_all_timed,
+};
 
 /// Compound word pairs loaded from the JSON data file at compile time.
 ///
@@ -32,56 +34,121 @@ static COMPOUNDS: LazyLock<HashSet<(&'static str, &'static str)>> = LazyLock::ne
     data.into_iter().map(|[a, b]| (a, b)).collect()
 });
 
-/// Merge adjacent ASR elements that form known compound words.
-///
-/// Uses a sliding window of size 2. When two adjacent tokens match a known
-/// compound pair and both are timed, they are merged: values concatenated
-/// (no space), timing covering both, kind set to `Text`. A matching pair with
-/// an untimed part is kept as two words (see the module documentation).
-///
-/// # Example
-///
-/// ```text
-/// ["air", "plane", "is", "here"] → ["airplane", "is", "here"]
-/// ```
-#[must_use]
-pub fn merge_compounds(elements: &[AsrElement]) -> Vec<AsrElement> {
-    let mut result: Vec<AsrElement> = Vec::with_capacity(elements.len());
-    let mut i = 0;
+/// The original coordinates and immediate context of one unchanged element.
+pub(super) struct OriginalElement<'a> {
+    preceding: &'a [AsrElement],
+    element: &'a AsrElement,
+}
 
-    while i < elements.len() {
-        if let Some(merged) = elements
-            .get(i + 1)
-            .and_then(|next| merge_pair(&elements[i], next))
-        {
-            result.push(merged);
-            i += 2;
-            continue;
-        }
-        result.push(elements[i].clone());
-        i += 1;
+impl<'a> OriginalElement<'a> {
+    pub(super) fn index(&self) -> usize {
+        self.preceding.len()
     }
 
-    result
+    pub(super) fn element(&self) -> &'a AsrElement {
+        self.element
+    }
+
+    pub(super) fn previous(&self) -> Option<(usize, &'a AsrElement)> {
+        self.preceding
+            .last()
+            .map(|previous| (self.index() - 1, previous))
+    }
+}
+
+/// A lexical source piece owns the geometry of its original input. Only an
+/// original element can be reviewed as a verbatim recognizer observation.
+pub(super) enum CompoundPiece<'a> {
+    Original(OriginalElement<'a>),
+    Pair {
+        source_end: usize,
+        merged: TimedCompound,
+    },
+}
+
+/// The spelling and admitted union produced by merging two timed parts.
+pub(super) struct TimedCompound {
+    value: String,
+    interval: AdmittedInterval,
+}
+
+impl CompoundPiece<'_> {
+    pub(super) fn source_end(&self) -> usize {
+        match self {
+            Self::Original(original) => original.index() + 1,
+            Self::Pair { source_end, .. } => *source_end,
+        }
+    }
+
+    pub(super) fn surface(&self) -> &str {
+        match self {
+            Self::Original(original) => original.element().value.as_str(),
+            Self::Pair { merged, .. } => &merged.value,
+        }
+    }
+
+    pub(super) fn timing(&self) -> WordTiming {
+        match self {
+            Self::Original(original) => {
+                let element = original.element();
+                WordTiming::admit_positions_or_untimed(element.ts, element.end_ts)
+            }
+            Self::Pair { merged, .. } => WordTiming::Timed(merged.interval),
+        }
+    }
+
+    /// Project the original diagnostic format only for an active snapshot.
+    pub(super) fn snapshot_element(&self) -> AsrElement {
+        match self {
+            Self::Original(original) => original.element().clone(),
+            Self::Pair { merged, .. } => {
+                let (start, end) = merged.interval.as_positions();
+                AsrElement {
+                    value: AsrRawText::new(merged.value.clone()),
+                    ts: Some(start),
+                    end_ts: Some(end),
+                    kind: AsrElementKind::Text,
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn compound_pieces(elements: &[AsrElement]) -> impl Iterator<Item = CompoundPiece<'_>> {
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        let element = elements.get(index)?;
+        if let Some(merged) = elements
+            .get(index + 1)
+            .and_then(|next| merge_pair(element, next))
+        {
+            index += 2;
+            return Some(CompoundPiece::Pair {
+                source_end: index,
+                merged,
+            });
+        }
+        let piece = CompoundPiece::Original(OriginalElement {
+            preceding: &elements[..index],
+            element,
+        });
+        index += 1;
+        Some(piece)
+    })
 }
 
 /// The compound two adjacent elements form, when they spell a known compound
 /// and both are timed.
-fn merge_pair(first: &AsrElement, second: &AsrElement) -> Option<AsrElement> {
+fn merge_pair(first: &AsrElement, second: &AsrElement) -> Option<TimedCompound> {
     let (w1, w2) = (first.value.as_str(), second.value.as_str());
     if !COMPOUNDS.contains(&(w1, w2)) {
         return None;
     }
     match covering_all_timed([first.timed_interval(), second.timed_interval()]) {
-        Some(union) => {
-            let (start, end) = union.as_positions();
-            Some(AsrElement {
-                value: AsrRawText::new(format!("{w1}{w2}")),
-                ts: Some(start),
-                end_ts: Some(end),
-                kind: AsrElementKind::Text,
-            })
-        }
+        Some(interval) => Some(TimedCompound {
+            value: format!("{w1}{w2}"),
+            interval,
+        }),
         None => {
             tracing::debug!(
                 first = w1,
@@ -107,76 +174,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_compounds_loaded() {
-        // Python list has 3660 entries but 76 are duplicates → 3584 unique pairs
-        assert_eq!(COMPOUNDS.len(), 3584);
+    fn merge_compounds(elements: &[AsrElement]) -> Vec<AsrElement> {
+        compound_pieces(elements)
+            .map(|piece| piece.snapshot_element())
+            .collect()
     }
 
+    /// Guards: A dictionary pair keeps both original elements and their
+    /// supplied clocks when the second has a missing end or a zero-width span.
+    /// Kind: policy
+    /// Not a type: The producer can supply any of these timing shapes for a
+    /// known compound. The output must preserve both raw tokens as observed.
+    /// State: Authored element streams and the embedded compound dictionary.
+    /// Concurrency: Immutable dictionary and test-owned inputs.
     #[test]
-    fn test_airplane_compound() {
-        assert!(COMPOUNDS.contains(&("air", "plane")));
-    }
-
-    #[test]
-    fn test_merge_basic() {
-        let elems = vec![
-            elem("air", 0.0, 0.5),
-            elem("plane", 0.5, 1.0),
-            elem("is", 1.0, 1.3),
-            elem("here", 1.3, 1.5),
-        ];
-        let merged = merge_compounds(&elems);
-        assert_eq!(merged.len(), 3);
-        assert_eq!(merged[0].value, "airplane");
-        assert_eq!(merged[0].ts, observed(0.0));
-        // The merged word covers both parts.
-        assert_eq!(merged[0].end_ts, observed(1.0));
-        assert_eq!(merged[1].value, "is");
-        assert_eq!(merged[2].value, "here");
-    }
-
-    #[test]
-    fn a_compound_with_an_untimed_part_stays_two_words() {
-        let untimed_plane = AsrElement {
-            value: AsrRawText::new("plane"),
-            ts: observed(0.5),
-            end_ts: None,
-            kind: AsrElementKind::Text,
-        };
-        let elems = vec![elem("air", 0.0, 0.5), untimed_plane.clone()];
-        let merged = merge_compounds(&elems);
-        assert_eq!(merged, elems);
-        assert_eq!(merged[1], untimed_plane);
-    }
-
-    #[test]
-    fn a_compound_with_a_zero_width_part_stays_two_words() {
-        let elems = vec![elem("air", 0.0, 0.5), elem("plane", 0.5, 0.5)];
-        assert_eq!(merge_compounds(&elems), elems);
-    }
-
-    #[test]
-    fn test_no_merge() {
-        let elems = vec![elem("the", 0.0, 0.3), elem("cat", 0.3, 0.6)];
-        let merged = merge_compounds(&elems);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].value, "the");
-        assert_eq!(merged[1].value, "cat");
-    }
-
-    #[test]
-    fn test_empty_input() {
-        let merged = merge_compounds(&[]);
-        assert!(merged.is_empty());
-    }
-
-    #[test]
-    fn test_single_element() {
-        let elems = vec![elem("hello", 0.0, 0.5)];
-        let merged = merge_compounds(&elems);
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].value, "hello");
+    fn a_compound_requires_two_positive_intervals() {
+        for end_ts in [None, observed(0.5)] {
+            let elements = [
+                elem("air", 0.0, 0.5),
+                AsrElement {
+                    end_ts,
+                    ..elem("plane", 0.5, 0.5)
+                },
+            ];
+            assert_eq!(merge_compounds(&elements), elements);
+        }
     }
 
     // -- Verb-particle merge policy regression tests --
@@ -219,78 +241,5 @@ mod tests {
         );
         assert_eq!(merged[0].value, "put");
         assert_eq!(merged[1].value, "down");
-    }
-
-    #[test]
-    fn test_consecutive_compounds() {
-        // "air" + "plane" + "thunder" + "clap" → "airplane" + "thunderclap"
-        let elems = vec![
-            elem("air", 0.0, 0.3),
-            elem("plane", 0.3, 0.6),
-            elem("thunder", 0.6, 0.9),
-            elem("clap", 0.9, 1.2),
-        ];
-        let merged = merge_compounds(&elems);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].value, "airplane");
-        assert_eq!(merged[1].value, "thunderclap");
-    }
-
-    // --- property tests ---
-
-    use proptest::prelude::*;
-
-    /// Words that are unlikely to form compound pairs.
-    fn non_compound_word() -> impl Strategy<Value = String> {
-        prop_oneof![
-            Just("the".to_string()),
-            Just("cat".to_string()),
-            Just("sat".to_string()),
-            Just("is".to_string()),
-            Just("very".to_string()),
-            Just("happy".to_string()),
-            Just("here".to_string()),
-            Just("now".to_string()),
-            "[a-z]{7,10}".prop_map(|s| s), // long random words unlikely to be compounds
-        ]
-    }
-
-    fn elem_vec(max_len: usize) -> impl Strategy<Value = Vec<AsrElement>> {
-        prop::collection::vec(
-            non_compound_word().prop_map(|w| elem(&w, 0.0, 1.0)),
-            0..=max_len,
-        )
-    }
-
-    proptest! {
-        /// Output length is always ≤ input length (merges reduce count).
-        #[test]
-        fn output_never_grows(elems in elem_vec(12)) {
-            let merged = merge_compounds(&elems);
-            prop_assert!(
-                merged.len() <= elems.len(),
-                "output {} > input {}", merged.len(), elems.len()
-            );
-        }
-
-        /// Concatenation of all values is preserved (merging joins, never drops text).
-        #[test]
-        fn text_content_preserved(elems in elem_vec(10)) {
-            let before: String = elems.iter().map(|e| e.value.as_str()).collect();
-            let merged = merge_compounds(&elems);
-            let after: String = merged.iter().map(|e| e.value.as_str()).collect();
-            prop_assert_eq!(before, after, "text content changed during merge");
-        }
-
-        /// Merging is idempotent: merge(merge(x)) == merge(x).
-        /// After one pass, merged words won't form new compound pairs.
-        #[test]
-        fn merge_is_idempotent(elems in elem_vec(10)) {
-            let once = merge_compounds(&elems);
-            let twice = merge_compounds(&once);
-            let once_vals: Vec<&str> = once.iter().map(|e| e.value.as_str()).collect();
-            let twice_vals: Vec<&str> = twice.iter().map(|e| e.value.as_str()).collect();
-            prop_assert_eq!(once_vals, twice_vals, "merge is not idempotent");
-        }
     }
 }

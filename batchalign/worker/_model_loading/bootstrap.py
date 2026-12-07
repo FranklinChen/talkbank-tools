@@ -16,6 +16,7 @@ from typing import Literal, assert_never
 
 from pydantic import BaseModel
 
+from batchalign.inference.ud_pieces import divide_batch
 from batchalign.worker._avqi_v2 import avqi_task
 from batchalign.worker._infer_hosts import (
     build_morphosyntax_runner,
@@ -238,7 +239,8 @@ def record_load(
             loads.record(
                 MORPHOSYNTAX_LOAD,
                 LoadedMorphosyntax(
-                    runner=build_morphosyntax_runner(_state.stanza_pipelines)
+                    runner=build_morphosyntax_runner(_state.stanza_pipelines),
+                    divide=divide_batch,
                 ),
             )
         case TaskLoad.UTSEG:

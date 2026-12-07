@@ -13,7 +13,7 @@ with the AST line position, first morphology item, span size, secondary language
 and typed applied/retained disposition. `SpliceOutcome` derives its summary
 counts from those receipts; callers cannot construct a success count separately
 from the producer's decisions. Missing hosts, missing morphology, out-of-range
-positions, unreadable anchors, insertion refusals and grammar rollbacks retain
+positions, unreadable anchors, insertion refusals and grammar refusals retain
 distinct causes. These receipts describe splice attempts, not spans whose
 dispatch or merge failed earlier, and do not by themselves certify complete
 secondary-language analysis.
@@ -172,14 +172,14 @@ path leaves that placeholder, never a partial analysis.
 
 ### The index spaces and the alignment
 
-Four integer spaces meet in this path, and they coincide only in an
-utterance with no contraction:
+The path keeps these coordinates distinct:
 
 | Space | Type | Base | Sequence |
 |-------|------|------|----------|
 | host word | `MorItemIndex` | 0 | alignable words of the utterance, one `%mor` item each |
 | span word | `SpanWordPosition` | 0 | words of one dispatched secondary span |
 | token position | `UdTokenIndex` | 0 | top-level tokens of the walked sentence: a word or a complete multi-word token |
+| component position | `TokenWordPosition` | 0 | a token and the syntactic word's offset within it |
 | UD word id | `UdWordId` | 1 | syntactic words of a UD sentence (`ID` column) |
 | UD row | private to the alignment | 0 | rows of `UdSentence::words`, where a multi-word token's range row sits beside its components |
 
@@ -193,23 +193,29 @@ token, empty nodes and a terminator-punctuation word skipped. It validates
 what every lookup relies on: multi-word tokens followed by their components,
 no repeated or zero id, every head the root or a walked word, and every
 multi-word token's REPRESENTATIVE (its first component whose head lies
-outside the token). The `%mor` mapper (`map_tokens`) consumes the walk, and
+outside the token). Both `%mor` mapping paths use the checked walk, and
 so does `UdAlignment<W>`, the one place a CHAT word is matched to UD words:
 `UdTokens::align` adds one check, one token per CHAT word, and makes the
 alignment generic over the CHAT-side space `W` (`MorItemIndex` for a host
 utterance, `SpanWordPosition` for a secondary span). Because the mapper and
 the alignment read one walk, the `%mor` item a word gets and the UD words
-the alignment reports for it cannot disagree. After that, every lookup goes
-by UD id, and a head is reported as `HeadTarget::{Root, Word(W)}`: the
-sentinel `0` is a variant, and a head is always a CHAT word of the same
-space.
+the alignment reports for it use the same token boundaries. The walk resolves
+the representative's head to either the root or the exact UD row and its
+component position. Preserve mode uses the enclosing token. Retokenization
+uses the component position in the range bounded by consecutive mapped
+item offsets. It relocates that position through any lexicon expansion.
+This keeps an attachment to a later component distinct
+from an attachment to the token's representative.
 
 ```mermaid
 flowchart LR
     HW["host word\nMorItemIndex"] -->|"UdAlignment::word"| TOK["aligned token\nword or MWT"]
     SW["span word\nSpanWordPosition"] -->|"UdAlignment::word"| TOK
     TOK -->|"representative"| ID["UD word\nUdWordId"]
-    ID -->|"head"| HT["HeadTarget\nRoot or a CHAT word"]
+    ID -->|"head resolved during the walk"| HEAD["Root or exact head row and component position"]
+    HEAD -->|"preserve"| HT["HeadTarget\nRoot or a written MOR item"]
+    HEAD -->|"retokenize"| COMPONENT["Resolve the mapped component through expansion"]
+    COMPONENT --> HT
     ID -->|"dependents"| DEP["UD words\n(by id)"]
     HT -->|"plan"| ATT["L2Attachment"]
     MS["MergedL2Span\nfirst host word + mors"] -->|"splice"| CH["%gra chunks\n(chatter's MorTier)"]
@@ -225,9 +231,23 @@ fails with `L2MergeError::Alignment`, reported by the dispatcher.
 Extraction is a step of primary injection, not a pass of its own. For each
 utterance, injection rewrites the primary analysis by the grammatical
 invariants once, walks it once (`UdTokens::walk`), maps that walk to
-`%mor`, and aligns the same walk to the utterance's words. After the
-utterance is injected, the deferral (`L2Extraction::defer_utterance`)
-records, per dispatchable `@s` word, a `L2DeferredPosition`: the `%mor` item
+`%mor`, and aligns the same walk to the utterance's words. After injection,
+the deferral (`L2Extraction::defer_utterance`) classifies the CHAT payload
+once. Only a uniquely resolved marker contributes a dispatch candidate.
+Each candidate carries the source word, its payload position, and the
+resolved target language into placement. Unresolved markers are reported
+separately and retain `L2|xxx`. Only a nonempty candidate set proceeds to
+placement, which reads the primary analysis at the retained positions.
+
+```mermaid
+flowchart LR
+    payload["Classify marked CHAT words once"] -->|Unresolved language| report["Report unresolved words and keep their placeholders"]
+    payload -->|Unique target| ready["Carry source word, position, and target language"]
+    ready --> place["Place the admitted words against the checked UD alignment"]
+    place --> deferred["Emit positions for secondary dispatch"]
+```
+
+Each dispatchable `@s` word produces a `L2DeferredPosition`: the `%mor` item
 it was written as, its target language, its text, the utterance's
 terminator (an input to the secondary model), and `PrimaryStructuralInfo`
 read from the word's representative: relation, head
@@ -244,13 +264,26 @@ wrote (`ItemPlacement`). In preserve mode that is one item per CHAT word. In
 retokenize mode the main tier is rebuilt from the model's tokens, one item
 per model word: an `@s` word's item is the one token the text mapping that
 rebuilds the main tier gives it, cross-checked against the item the
-analysis gives it, and its head is the item of its head word. In
+analysis gives it, and its head is the item of its head word. The admitted
+expansion carries adjacent output boundaries. L2 uses the two endpoints of
+the model token's item span to compare it with the text mapping. It only
+builds a list of indices when it reports a disagreement. In
 `gonna see camino@s:spa .` that makes `camino` item 3 and its head `see`
 (item 2). A word that became several items, or whose two placements
 disagree, is reported (`L2ExtractError::SplitWord`,
 `TokenizationDisagrees`) and stays `L2|xxx`. An utterance that is not
 injected (its analysis does not map, or its item count differs from its word
 count) defers nothing; its decision record reports it.
+
+```mermaid
+flowchart LR
+    analysis["Mapped token item span"] --> relocate["Read its two written boundaries"]
+    relocate --> compare["Compare exact items with the text mapping"]
+    text["Source word's text ownership"] --> compare
+    compare -->|One matching item| dispatch["Defer that written item"]
+    compare -->|Several matching items| split["Report split word"]
+    compare -->|Different items| mismatch["Report both item sequences"]
+```
 
 ### Planning
 
@@ -367,35 +400,47 @@ NOUN `time`, so `out` keeps its ADP.
 
 ### Splice
 
-`splice_l2_into_chat` consumes merged spans through chatter's
-`MorTier::splice_range_coordinated`, including one-word spans. The span's
-relations enter a checked `SplicedBlock`: one ordered relation per chunk,
-bounded heads, exactly one root and no cycle. A missing root, cycle or
-out-of-range head refuses the secondary graph before it can be spliced; BA3
-does not invent a root or clamp a missing dependency to a plausible host. `SplicedBlock::root_chunk()` supplies the admitted
-root in block-relative numbering; the consumer does not rediscover it.
+`splice_l2_into_chat` consumes merged spans, including one-word spans.
+Secondary relations first enter a checked `SplicedBlock` with one ordered
+relation per chunk, bounded heads, one root and no cycles. Its
+`root_chunk()` supplies the admitted root in block-relative numbering.
 
-The caller supplies the root attachment as a `SpanRoot`. A host governor
-is named by its **pre-splice** `SemanticWordIndex1`, with a checked
-`AttachmentRelation` that cannot be `ROOT`; chatter owns translation into
-the resulting tier's numbering. `HostRedirects::PerItem` redirects host
-dependents of the primary attachment source to the block's admitted root.
-Other replaced words follow their counterpart's chunk. Block-relative
-`BlockChunk` values and host indices are distinct types.
+In the coordinated path, Chatter admits one host window and owns translation
+from pre-splice `SemanticWordIndex1` values to the final indices.
+`HostRedirects::PerItem` sends dependents of the primary attachment source
+to the block's root. Other replaced words follow their counterpart's chunk.
+Block-relative `BlockChunk` values and host indices are distinct types.
 
-The primary host tree remains canonical. If the secondary requests the
-utterance root while a primary root survives outside the span, the caller
-explicitly attaches the secondary root there with `DEP`. If a requested
-host anchor lies in, or depends on, the replaced span, the caller may
-request the utterance root instead; this succeeds only when chatter admits
-that root replacement. Refused admission leaves both tiers unchanged and
-retains `L2|xxx`, with a warning. An unreadable attachment source is reported
-as `host_anchor_unreadable`, never converted into an absent anchor.
+A root-placement refusal can ask BA3 for one alternate while Chatter still
+owns the original block and redirects. If an utterance root request would
+displace a surviving root, BA3 proposes attachment to that root with `DEP`.
+If the requested host anchor cannot be placed, BA3 proposes the utterance
+root. Chatter checks the alternate against the same window. An unreadable
+attachment source is reported as `host_anchor_unreadable`.
 
-Every applied span is additionally validated against the generated `%gra`
-invariants and rolled back if it breaks one. `gra_upgraded` counts only
-planned external corrections actually written under their host governor,
-not `DEP` fallback attachments or utterance-root replacements.
+The prepared edit exclusively borrows the original tiers. BA3 validates its
+proposed `%gra` because Chatter can preserve a pre-existing host defect. A
+refusal reads both relation views for the diagnostic and releases the edit.
+Only an admitted edit can commit both tiers. An utterance with `%mor` alone
+can install just the replacement morphology.
+
+```mermaid
+flowchart TD
+    Source["Merged span and actual host tiers"] --> Host["Admit the host window and block"]
+    Host --> Root{"Requested root fits?"}
+    Root -->|Yes| Prepare["Prepare the coordinated edit"]
+    Root -->|Root placement refused| Alternate["Choose one alternate against the same window"]
+    Alternate -->|Admitted| Prepare
+    Alternate -->|Refused| Retain["Retain original tiers and report"]
+    Prepare --> Grammar{"BA3 accepts proposed grammar?"}
+    Grammar -->|Refused| Retain
+    Grammar -->|Accepted| Commit["Consume edit and write both tiers"]
+    Commit --> Evidence["Release evidence of the written attachment"]
+```
+
+The job retains the `GrammarRolledBack` detail spelling for a rejected
+grammar proposal. `gra_upgraded` counts a planned external correction only
+when the consuming commit writes that correction under its requested governor.
 
 ### LanguageResolution policy
 

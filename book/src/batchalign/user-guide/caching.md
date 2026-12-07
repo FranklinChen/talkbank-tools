@@ -347,30 +347,20 @@ updating model files outside of a normal batchalign upgrade.
 
 UTR ASR results are stored under a namespace naming what produced them, the
 timing-recovery engine, AND the models it ran, for example
-`utr-asr-open-begin-v5:decode={"kind":"force","token":"en"}:whisper_utr:whisper|asr=openai/whisper-large-v3@06f233fe...`.
+`utr-asr-word-onsets-v6:decode={"kind":"force","token":"en"}:whisper_utr:whisper|asr=openai/whisper-large-v3@06f233fe...`.
 For stock Whisper the producer includes the decode decision its worker is
 given for the transcript's language, so a change to that decision for a
 language moves only that language's rows.
-Earlier builds stored them under the forced-alignment engine's version instead,
-and then under the recovery engine's name alone. The first `align` run on this
-build therefore misses those older UTR ASR entries once, recomputes them, and
-stores them under the new namespace; later runs hit as before.
-Forced-alignment entries are unaffected, because their namespace did not
-change: it is still exactly the forced-alignment engine name the worker
-reports.
+The stock Whisper namespace changed to retain first-piece onset evidence.
+The first eligible Whisper recovery after the change recomputes and saves a
+result for each needed input with no current row. Later requests can replay
+that result. The forced-alignment, Tencent and Rev namespaces are unchanged
+by this update. Changing recovery model weights also selects a different
+namespace.
 
-Naming the models is what makes an upgrade safe rather than merely noticed.
-Upgrading a recovery model now lands in a different namespace, so results
-produced by the previous weights are never reused for the new ones. Nothing
-reads the older rows: a namespace move makes them unreachable by construction,
-so there is no compatibility path to keep true.
-
-This costs one recompute, not two. The namespace already moved once in this
-release, and the model identity was folded into that same move deliberately.
-
-With `--require-media-cache`, that one recompute is refused like any other
-miss for Whisper and Tencent recovery. Rev recovery can still rebuild the
-entry from retained raw Rev evidence without a new provider call.
+With `--require-media-cache`, a missing current Whisper or Tencent row is
+refused. Rev recovery can rebuild an entry from retained raw Rev evidence
+without a new provider call.
 
 ## Where the caches are stored
 

@@ -1,13 +1,14 @@
 # Decision Evidence
 
 **Status:** Current
-**Last updated:** 2026-09-30 22:57 EDT
+**Last updated:** 2026-12-05 19:06 EST
 
 ## Current policy
 
 Batchalign3 records machine decisions such as timing removal, boundary
-clamping, grouping refusal, and morphosyntax mapping failure as typed
-`DecisionRecord` values. It does **not** write `%xalign` or `%xrev` dependent
+clamping and grouping refusal as typed `DecisionRecord` values. Morphotag
+records mapping failures as typed per-utterance declines and reports them
+in job shortfalls and `%xbatchalign` review notes. It does **not** write `%xalign` or `%xrev` dependent
 tiers. The `align` and `morphotag` serialization paths strip those two
 abandoned legacy tiers if they are present in an input file.
 
@@ -192,14 +193,13 @@ That distinction matters:
 | Command family | Typed outcome/record today | Trace today | Durable per-file decision evidence today |
 |---|---|---|---|
 | Forced alignment | Yes | Yes | Yes, in FA debug evidence when requested |
-| Morphotag | Yes | Yes for anomaly records | No; the injection collection is not yet serialized |
+| Morphotag | `DeclinedUtterance` and installed analysis evidence | Decline and mapping diagnostics | `PrimaryMorphologyIncomplete` job shortfall and `%xbatchalign` review notes |
 | Utterance segmentation | Typed outcomes and adapters exist | Not a complete production sink | No |
 | Coreference | Typed outcomes and adapters exist | Not a complete production sink | No |
 
-Do not describe the common `DecisionRecord` vocabulary as though every command
-already persists it. Extending durable evidence to morphotag, utseg, and coref
-requires a typed result owned by each command and an explicit serialization
-boundary; reintroducing CHAT tiers is not that boundary.
+The morphotag report uses the declines carried by its owned command result.
+`DecisionRecord` supplies structured evidence separately for the commands
+that emit it.
 
 ## CHAT cleanup paths
 

@@ -86,30 +86,41 @@ declared policy reproduce the worker assignments recorded, and that replaying
 the local policy reproduce both the applicable assignments and the exact
 suppressions claimed.
 
-Because admission already refuses a non-parallel prediction, the batch
-application has no length check and no "keeping original" branch. That branch
-was unreachable, and had it ever run it would have produced silently
-unsegmented output where admission produces a failure.
+Worker admission first matches the response to the exact request words.
+Chatter's `UtteranceSplitPlan::for_morphology` then binds the proposed
+partition to the source utterance. BA3 holds a source whole when that plan
+reports a leading separator. Moving the separator or inventing a different
+cut would change the model's stated boundary. The retained outcome carries
+the original utterance and content positions, while lawful partitions
+produce their children and any dependent-tier invalidations.
 
-Worker admission and source-structure admission are separate. Chatter's
-`UtteranceSplitPlan::for_morphology` binds the proposal to this exact source and
-refuses indivisible-content boundaries, disjoint child runs and separator
-stranding. It preserves corroborated `%wor` and complete measured child hulls;
-other boundary-dependent analysis produces explicit invalidation receipts.
-BA3 preflights every selected source utterance before changing any file lines.
-A later refusal therefore leaves earlier utterances untouched. Both per-file
-and pooled text pipelines require successful application before provenance or
-checked output admission can run. A typed partition refusal is a failed
-transform, not a declaration that valid input CHAT is invalid.
+```mermaid
+flowchart TD
+    Reply["Admitted reply for the exact request words"] --> Plan["Plan the source-bound CHAT partition"]
+    Plan --> Whole["An unchanged source stays whole"]
+    Plan --> Retained["A stranded separator retains the source with review evidence"]
+    Plan --> Children["An admitted split owns its children and tier losses"]
+    Plan --> Failed["Other partition refusals stop application"]
+    Whole --> Apply["Splice the planned document"]
+    Retained --> Apply
+    Children --> Apply
+    Apply --> Check["Record review comments and judge the rebuilt CHAT"]
+```
 
-Successful application records invalidated tier labels and original input
-utterance ordinals in an `@Comment`; it does not overwrite contributor `%com`.
-The rebuilt file still passes checked construction before writing. Consumers
-of the Rust adapter must handle its `Result` and retain its invalidation report.
+Planning finishes before any file lines change. A fatal refusal therefore
+leaves the entire input untouched. The retained source keeps its utterance
+bullet and dependent tiers, and can sit beside split neighbors. For actual
+splits, Chatter preserves corroborated `%wor` and complete measured child
+hulls. Analysis that cannot follow a split is recorded by tier and original
+input utterance.
 
-Offline post-CHAT replay calls the same application owner, including the
-deterministic tier-invalidation comment. Only processing provenance is set
-aside by the existing provenance codec; analysis-loss evidence is compared.
+The application report carries retained separator cuts and dependent-tier
+losses. BA3 writes both as opening `@Comment` lines, preserving contributor
+annotations. The retained-cut comment uses one-based input utterance
+numbers and zero-based main-tier content indices. Offline post-CHAT replay
+uses the same application owner and compares these comments with the
+retained output. The provenance codec still sets aside the generated
+processing stamp.
 
 `engine=` carries no placeholder. A boundary model is written
 `<model id>@<revision>` and never by its id alone; the Stanza fallback is

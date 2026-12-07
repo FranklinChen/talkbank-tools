@@ -39,6 +39,10 @@ use super::{AsrNormalizedText, AsrTextLanguage, AsrWord, WordKind, expand_number
 pub fn write_word_forms(words: Vec<AsrWord>, language: AsrTextLanguage<'_>) -> Vec<AsrWord> {
     let mut written = Vec::with_capacity(words.len());
     for word in words {
+        if word.kind == WordKind::UnresolvedNumeric {
+            written.push(word);
+            continue;
+        }
         match WrittenForm::of(word.text.as_str(), language) {
             WrittenForm::AsRecognized => written.push(word),
             WrittenForm::Rewritten { text, rule } => {
@@ -49,6 +53,7 @@ pub fn write_word_forms(words: Vec<AsrWord>, language: AsrTextLanguage<'_>) -> V
                         word.start_ms,
                         word.end_ms,
                         word.kind,
+                        &word.ancestry,
                     ));
                 } else {
                     written.push(AsrWord {
@@ -184,6 +189,7 @@ fn split_expanded_text_into_words(
     start_ms: Option<i64>,
     end_ms: Option<i64>,
     kind: WordKind,
+    ancestry: &super::PreparedTokenAncestry,
 ) -> Vec<AsrWord> {
     let parts: Vec<&str> = expanded.split_whitespace().collect();
     if parts.is_empty() {
@@ -215,7 +221,7 @@ fn split_expanded_text_into_words(
                 start_ms: ps,
                 end_ms: pe,
                 kind,
-                ancestry: Default::default(),
+                ancestry: ancestry.clone(),
             }
         })
         .collect()

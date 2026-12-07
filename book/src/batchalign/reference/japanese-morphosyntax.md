@@ -1,366 +1,235 @@
 # Japanese Morphosyntax Pipeline
 
-**Status:** Current
-**Last updated:** 2026-10-01 08:17 EDT
+**Last modified:** {{git-dates:page}}
 
----
+## Which words does BA3 analyze?
 
-## Overview
+By default, `morphotag` treats the transcriber's Japanese words as the
+analysis units. Use `--retokenize` when a transcript needs particle division.
+The command can add a boundary inside a word. It keeps all existing word
+boundaries, including ones a transcriber chose to put inside a compound.
 
-Japanese is a non-MWT language with a "combined" Stanza package. Unlike
-MWT-capable languages (English, French, Italian) that split contractions into
-syntactic sub-words, Japanese uses a fundamentally different tokenization
-strategy where Stanza's neural models may merge or re-segment CJK characters.
+For TalkBank analysis, the target is the JCHAT convention used with
+Wakachi2002. The Japanese CHILDES guidelines separate case and sentence-final
+particles and keep inflections and affixes with their stems. Japanese
+Universal Dependencies uses a different target, the Short Unit Word. Both
+conventions define meaningful units. Writing every Stanza boundary into CHAT
+would change the units counted by word-based corpus measures and the units
+that `%mor`, `%gra` and `%wor` refer to. [Miyata and MacWhinney, *CHILDES for
+Japanese*, §2.1](https://media.talkbank.org/open/years/2017/MiyataMacW.pdf#page=7) ·
+[Universal Dependencies for Japanese](https://universaldependencies.org/ja/index.html)
 
-Two tokenization modes (`retokenize` vs keep-tokens) behave very differently
-for Japanese, and several Stanza output artifacts require language-specific
-cleanup in the Rust POS mapping layer.
+For example, Stanza can analyze `お母さんが 来た` as the short units
+`お 母 さん が 来 た`. In Japanese CHAT retokenization, the useful new
+boundary is beside `が`. BA3 writes `お母さん が 来た`, then analyzes those
+three written words. Particle division approximates the transcription
+convention. The authored examples here establish the specific decisions
+BA3 reproduces with the current model.
 
-This document explains the full pipeline end-to-end: from Stanza configuration
-through verb form overrides, POS mapping, whitespace artifact handling, and
-current limitations.
+## Stanza configuration
 
----
+Both modes use the Japanese `ja` models from Stanza's `combined` package.
+In the analysis pass, BA3 supplies pretokenized words and Stanza runs POS
+tagging, lemmatization, and dependency parsing on them. The Stanza
+capability catalog for Japanese has no MWT processor. The division pass
+uses the package's tokenizer and POS tagger to propose internal cuts.
+It needs neither lemmatization nor dependency parsing.
 
-## Stanza Configuration
+## Particle division under `--retokenize`
 
-Japanese uses two distinct Stanza configurations depending on the `retokenize`
-flag. Both modes force the `combined` package for all four processors.
+The division model considers each utterance in context. BA3 forces the
+tokenizer to respect the transcriber's original boundaries before POS
+tagging. Rust then groups the observed pieces by source word and admits the
+partition only if the pieces spell that word exactly. This retains the
+context for interpreting a particle while establishing ownership of every
+proposed cut.
 
-### Package Selection
-
-All Japanese Stanza pipelines use `combined` instead of `default`.
-The override is wired in
-`batchalign/worker/_stanza_loading.py:196-209` (the `if alpha2 ==
-"ja"` branch that constructs the `stanza.Pipeline` with an explicit
-`package={...combined...}`):
-
-```python
-if alpha2 == "ja":
-    nlp = stanza.Pipeline(
-        lang=alpha2,
-        processors=processors,
-        download_method=DownloadMethod.REUSE_RESOURCES,
-        tokenize_no_ssplit=True,
-        tokenize_pretokenized=True,
-        package={
-            "tokenize": "combined",
-            "pos": "combined",
-            "lemma": "combined",
-            "depparse": "combined",
-        },
-    )
+```mermaid
+flowchart TD
+    start["Admitted CHAT and payloads"] --> mode{"Divide Japanese?"}
+    mode -->|"Keep existing boundaries"| ready["Original prepared inputs"]
+    mode -->|"Full retokenize"| observe["Stanza tokenizes and tags"]
+    observe --> admitted["Rust admits pieces and roles"]
+    admitted --> decide["Check cuts and dependent tiers"]
+    decide -->|"Main tier reused"| ready
+    decide -->|"Main tier rewritten"| refresh["Refresh rewritten payloads"]
+    ready --> analyze["Analyze admitted words"]
+    refresh --> analyze
+    analyze --> writer["Validate and write CHAT"]
 ```
 
-The `combined` package bundles tokenization, POS tagging, lemmatization, and
-dependency parsing into a single model trained jointly. Using `default` for any
-processor would load a mismatched model.
+The stages have different responsibilities. The first pass observes
+possible boundaries. It supplies text, UPOS, and optional treebank-specific
+POS (XPOS). Rust decides which observations authorize a CHAT rewrite. The
+second pass analyzes the words that will actually be written. Combining the
+short-unit dependency outputs by position would lose the connection between
+a relation and the CHAT word it describes.
 
-### MWT Exclusion
+### Which pieces authorize a cut?
 
-Japanese never loads the `mwt` processor, because its catalog entry
-ships none: the entry is read by `language_capability()` in
-`batchalign/worker/_stanza_loading.py` (see Defect 5 in
-[Stanza Defect Mitigation Map](../architecture/stanza-defect-mitigation-map.md)):
-`mwt` is requested only for a language whose catalog entry ships that
-processor. Japanese falls into the exclusion naturally, its `combined`
-package does not include an `mwt` processor, so its entry reports
-`not has("mwt")` without a per-language rule. The package
-override above is needed regardless of MWT mode, so the two
-concerns stay independent.
+UPOS and XPOS are evidence from the model. The same surface spelling can be
+tagged differently in different contexts. Japanese UD describes `ADP` as a
+class of postpositional particles, including case and binding particles.
+Japanese UD `PART` includes final and adverbial particles as well as some
+derivational suffixes. A raw `PART` tag therefore needs finer evidence.
+[Japanese UD ADP](https://universaldependencies.org/ja/pos/ADP.html) ·
+[Japanese UD PART](https://universaldependencies.org/ja/pos/PART.html) ·
+[Stanza POS and XPOS](https://stanfordnlp.github.io/stanza/pos.html)
 
-### Keep-Tokens Mode (`retokenize=False`)
+| Observed piece | BA3 boundary decision |
+|---|---|
+| `ADP` with no conflicting affix observation | Eligible independent particle, even if XPOS is absent |
+| `PART` with UniDic `助詞-終助詞` or `助詞-副助詞` | Eligible final or adverbial particle |
+| UniDic prefix `接頭辞` or suffix `接尾辞`, including their subtypes | Keep the affix attached on its stem side. This takes precedence over a neighboring particle's proposed cut. |
+| `PART` inside a multi-piece word with missing or unrecognized subtype | Keep the whole word and report the uncertain boundary. |
+| Other UPOS, such as `AUX`, `CCONJ` or `SCONJ` | This piece supplies no new boundary. |
 
-Default mode. Stanza's tokenizer is completely bypassed via
-`tokenize_pretokenized=True`. The CHAT words are passed directly as
-pre-tokenized input, giving a safe 1:1 mapping between input words and Stanza
-tokens. No word merging or splitting can occur.
+Each eligible particle proposes a cut at each side that lies inside the
+source word. A word edge already exists and needs no cut. Adjacent particles
+can share a single boundary. A particle already written as its own word
+keeps those boundaries even if its subtype is unavailable.
 
-### Retokenize Mode (`retokenize=True`)
+These observations were measured with Stanza 1.15.1 and the `combined`
+package. A model upgrade can change the proposed boundaries. Check it
+against the same controls.
 
-Stanza's neural tokenizer runs with `tokenize_no_ssplit=True` (no sentence
-splitting). The `combined` tokenizer may merge adjacent CHAT words or split
-single words into sub-tokens. The Rust retokenize algorithm (`retokenize.rs`)
-then realigns the modified tokenization back onto the CHAT AST using
-character-level DP alignment.
+| Transcriber words | Relevant model evidence | Written words with Japanese division |
+|---|---|---|
+| `ボールを とって` | `を/ADP`, `て/SCONJ` | `ボール を とって` |
+| `お母さんが 来た` | `が/ADP`, `た/AUX` | `お母さん が 来た` |
+| `これ 食べたい` | `たい/AUX` | `これ 食べたい` |
+| `これは 何ですか` | `は/ADP`, `か/PART/助詞-終助詞` | `これ は 何です か` |
+| `経済的 だ` | `的/PART/接尾辞-形状詞的` | `経済的 だ` |
+| `また バナナ くれるの` | `の/PART` without XPOS in this input | `また バナナ くれるの`, with a review finding for the uncertain cut |
+| `は(し)ごを 持って` | `を/ADP` | `は(し)ご を 持って` |
+| `ころ(けど)` | `けど/SCONJ` | `ころ(けど)` |
 
-| Property | Keep-Tokens | Retokenize |
-|----------|-------------|------------|
-| Stanza tokenizer | Bypassed (`pretokenized`) | Runs (`no_ssplit`) |
-| Word boundaries | Preserved | May change |
-| Token mapping | 1:1 | N:M (DP alignment) |
-| Whitespace artifacts | Rare | Common |
-| Use case | Morphotag on existing transcripts | Full re-analysis |
+This policy can leave a genuine final particle attached when the subtype is
+absent. That is preferable to detaching a suffix on the same observation.
+There is a second source of uncertainty. Stanza tagged `と` as `ADP` in both
+`本と ペンを 買った` and `行こうと 言った` in the measured context.
+Japanese UD also uses `CCONJ` for coordinating `と`. BA3 applies the observed
+tag and reports ambiguity it can detect. Linguistic accuracy remains
+dependent on the model.
 
----
+### From admitted cuts to written CHAT
 
-## Stanza Whitespace Artifacts
+`UdPieces` binds the admitted pieces to the source word. A nonempty set
+of eligible boundaries becomes `WordCuts`, which carries that same word.
+`SplitPlan` consumes the cuts and checks them against the carried word's
+typed content. Only the plan can produce newly divided `SplitWords`.
+The rewrite admits the main tier and dependent tiers together.
 
-When Stanza's `combined` tokenizer runs (retokenize mode), it may merge
-adjacent CHAT words into a single token while preserving the ASCII space from
-the join. For example, two CHAT words `ふ` and `す` become a single Stanza
-token `"ふ す"` (with internal space).
-
-This whitespace is a tokenization artifact, not a word boundary. It must be
-stripped, not split, because the space does not represent a separate word.
-
-### Fix 1: Token Text (`crates/batchalign-transform/src/morphosyntax/injection.rs`)
-
-Before passing tokens to the retokenize algorithm, whitespace is stripped from
-token text:
-
-```rust,ignore
-if retokenize {
-    // Stanza's combined tokenizer (e.g. Japanese) sometimes merges
-    // adjacent CHAT words into a single token while preserving the
-    // ASCII space from the join.  Strip any whitespace so the token
-    // text is a valid CHAT word.
-    let tokens: Vec<String> = ud_sentence
-        .words
-        .iter()
-        .map(|w| {
-            if w.text.contains(char::is_whitespace) {
-                w.text.chars().filter(|c| !c.is_whitespace()).collect()
-            } else {
-                w.text.clone()
-            }
-        })
-        .collect();
-    retokenize::retokenize_utterance(utt, &words, &tokens, /* ... */);
-}
+```mermaid
+flowchart TD
+    partition["Exact source-bound pieces"] --> roles{"Internal cut admitted?"}
+    roles -->|"No candidate boundary"| whole["Keep the original word"]
+    roles -->|"PART subtype uncertain"| warning["Keep this word and record a finding"]
+    roles -->|"Yes"| plan{"Can content follow the cut?"}
+    plan -->|"Yes"| split["Keep content with its pieces"]
+    plan -->|"No"| warning
+    whole --> gather["Collect the word outcomes"]
+    warning --> gather
+    split --> gather
+    gather --> tiers{"Authored tier goes stale?"}
+    tiers -->|"Yes"| original["Analyze original words with finding"]
+    tiers -->|"No"| finalWords["Analyze admitted words with findings"]
 ```
 
-### Fix 2: Lemma Text (`crates/batchalign-transform/src/morphosyntax/ud_types.rs:426`)
+A word-local refusal keeps the word whole while eligible neighbors can
+still split. The utterance goes to morphology with its resulting words.
 
-Stanza's lemmatizer can also produce lemmas with internal whitespace
-(e.g., `"ふ す"`). The `sanitize_mor_text()` function strips all
-whitespace before %mor assembly:
+| Authored content | Why the proposed cut can be refused |
+|---|---|
+| `ボー(ルを)` | A cut inside the shortening would change which piece carries the unspoken material. |
+| `ボール(を)` | A cut would turn entirely unspoken material into a separate word. |
+| `ボールを@o` or `ボールを@s:eng` | A form or language marker belongs to the original word. BA3 has no authority to assign it to a particular piece. |
+| `ボールを [*]` or a replacement word | The annotation or replacement has an existing one-word scope. |
 
-```rust
-pub fn sanitize_mor_text(s: &str) -> String {
-    let mut result = s.replace(['|', '#', '-', '&', '$', '~'], "_");
-    result.retain(|c| !c.is_whitespace());
-    result
-}
+A piece sequence that cannot be bound to the word spelling or an unknown
+UPOS withholds the utterance's division. Failure to execute the worker
+request is a worker error. An authored `%pho`, `%mod`, or `%sin` also
+withholds a rewrite that would invalidate it. The latter case still sends
+the original words for analysis. If a successful rewrite makes a `%wor`
+tier stale, BA3 removes that tier, keeps the utterance bullet, and reports
+that it needs `align` to regenerate word timing.
+
+Word and utterance findings appear as `particle_division_incomplete` in
+the job diagnostics. A single [`%xbatchalign` note](xbatchalign-notes.md)
+summarizes the findings at each affected utterance. These findings
+describe the division decision. An actual morphology decline has its own
+diagnostic. Both Stanza passes contribute progress in processing units, so
+an utterance can count once in each pass.
+
+### Incremental runs and language routing
+
+Use a full run with `--retokenize` for Japanese particle division. When
+`--before` and `--retokenize` are combined on a file that requires Japanese
+division, BA3 refuses the file with flag guidance. Use `--before` by itself
+to reuse prior morphology against the transcriber's word boundaries. The
+incremental route has no division stage at which to bind changed words to
+their prepared payloads.
+
+Morphotag reads the language from the transcript and applicable utterance
+precodes. BA3 preserves word-level language markers and the scope of
+code-switched groups during division. Secondary morphology uses the existing
+`@s` dispatch and may retain `L2|xxx` where that analysis is unavailable or
+explicitly disabled. For `@Options: CA`, the default honor policy passes the
+file through. Use `--ca-policy analyze` to request analysis.
+
+## From analysis to tiers
+
+The normal Japanese analysis path writes a `%mor` item per morphology-alignable
+written word. The dependency tier refers to the admitted analyses of those
+words. Japanese uses the same tier format in both modes. A tokenizer piece
+retained inside its source word does not become a separate clitic item.
+
+### Lemmas and categories
+
+After pretokenized analysis, the mapper cleans the observed lemma. A
+standalone Japanese corner quote (`「` or `」`) in the model lemma uses the
+surface text before quote characters are removed. If cleanup leaves the
+lemma empty, it tries the surface text. Chatter's stem constructor
+checks the candidate before it can become a written `%mor` stem.
+
+The Japanese mapper selects a reading from one admitted UD token. A
+curated rule can supply a POS and lemma, as for the interjection
+`はい`. Otherwise the written reading carries the model's POS and cleaned
+lemma. Both go through CHAT stem admission. A substring such as `れる` or
+`だ` supplies no voice or tense evidence. For example, lexical `くれる`
+keeps `verb|くれる`. Surface `だ` writes `aux|だ` for an observed copular
+lemma and `aux|た` for an observed past lemma. Observed auxiliary lemmas
+`れる` and `られる` remain distinct. The curated auxiliary type lists the
+forms a rule can produce, and the other curated rules use a POS type
+without AUX. The writer can therefore get the passive and plain past
+auxiliary spellings only from an observed reading.
+
+```mermaid
+flowchart LR
+    token["Admitted lexical UD token"] --> decision{"Curated rule matches?"}
+    decision -->|Yes| curated["Curated POS and lemma"]
+    decision -->|No| observed["Observed POS and cleaned lemma"]
+    curated --> stem["Admit CHAT stem and write MOR"]
+    observed --> stem
 ```
 
-This also replaces MOR structural separators (`|`, `#`, `-`, `&`, `$`, `~`)
-with underscores, preventing syntactic contamination of the %mor tier.
+Other inherited lexical overrides still apply after the words have been
+chosen. Their decisions are separate from particle division.
 
-### Why Stripping, Not Splitting
+At the lexical mapping stage, Japanese UD `PUNCT` and Japanese commas
+can write the `cm` category. CHAT's utterance terminator is handled in
+tier assembly. Japanese does not create MWT clitic chains from the
+pieces observed during boundary detection.
 
-The internal space is a Stanza artifact from merging two CHAT tokens. The
-merged token is a single linguistic unit, splitting on the space would create
-two %mor entries for what Stanza considers one word, breaking the word↔mor
-alignment. Stripping produces a valid CHAT word that correctly maps to one %mor
-item.
+| Boundary | Implementation |
+|---|---|
+| Model selection and package | `batchalign/worker/_stanza_loading.py` |
+| Original boundaries forced during detection | `batchalign/inference/ud_pieces.py`, `ForcedWordCuts` |
+| Piece admission, particle roles, and typed content cuts | `crates/batchalign-transform/src/retokenize/particles.rs` |
+| Division and reuse of prepared inputs | `crates/batchalign/src/pipeline/morphosyntax/division.rs` and `states.rs` |
+| Final morphology categories and lemma mapping | `crates/batchalign-transform/src/morphosyntax/lang_ja.rs` and `mor_word.rs` |
+| Measured model observations | `batchalign/tests/pipelines/morphosyntax/test_ud_pieces_golden.py` |
 
----
-
-## Lemma Cleaning
-
-The `clean_lemma()` function
-(`crates/batchalign-transform/src/morphosyntax/mor_word.rs:81`)
-performs generic lemma cleanup, but several rules are
-Japanese-relevant:
-
-### Japanese Quote Fallback
-
-When Stanza returns a Japanese bracket quote as the lemma, the
-function falls back to the surface text (in the body of `clean_lemma`
-at `mor_word.rs:81`):
-
-```text
-// Handle Japanese quotes
-if target.trim() == "\u{300D}" || target.trim() == "\u{300C}" {  // 」 or 「
-    target = text.to_string();
-}
-```
-
-After the fallback, any remaining quote characters are stripped:
-
-```text
-target = target.replace('\u{300D}', ""); // 」
-target = target.replace('\u{300C}', ""); // 「
-```
-
-### Smart Quote Handling
-
-If the lemma contains a left smart quote (U+201C `"`), the function
-falls back to the surface text (within `clean_lemma` at
-`mor_word.rs:81`). This catches cases where Stanza's lemmatizer
-produces a quote character instead of the actual lemma.
-
-### Empty Lemma Safeguard
-
-After all cleaning, if the lemma is empty, the function falls back
-to the surface text. If the surface text is also empty, it uses
-`"x"` as a placeholder (still within `clean_lemma` at
-`mor_word.rs:81`). This prevents the E342 "bare pipe" parse error
-(`pos|` with no stem).
-
----
-
-## POS Mapping
-
-The `map_ud_word()` function
-(`crates/batchalign-transform/src/morphosyntax/mor_word.rs:13`) applies
-Japanese-specific overrides in steps 3-4.
-
-### Step 3: Verb Form Overrides
-
-If the language is Japanese, verb form overrides run before generic
-POS mapping (inside `map_ud_word` in `mor_word.rs`). The category a word is
-written with is a typed `MorPos` (a UD category, or Japanese `cm`), so the
-override returns a `UniversalPos`, never a category name:
-
-```rust,ignore
-let mut written = MorPos::Upos(tagged);
-if lang2(&ctx.lang) == "ja" {
-    if let Some(ovr) = japanese_verbform(tagged, &cleaned_lemma, &ud.text) {
-        written = MorPos::Upos(ovr.pos);
-        cleaned_lemma = ovr.lemma.replace(',', "cm");
-    }
-    // Step 4 below.
-}
-```
-
-The comma→`"cm"` replacement handles the case where a verb form override
-produces a lemma containing a comma (which would be illegal in a %mor stem).
-
-### Step 4: PUNCT → cm
-
-All Japanese `PUNCT` tokens map to the `cm` (comma marker) POS
-category, and Japanese commas (both full-width `、` and ASCII `,`)
-also map to `cm` (still inside `map_ud_word`):
-
-```rust,ignore
-if matches!(ud.upos, UdPunctable::Value(UniversalPos::Punct))
-    || ud.lemma == "、"
-    || ud.lemma == ","
-{
-    written = MorPos::JapaneseComma;
-}
-```
-
-| Input | UPOS | Resulting POS |
-|-------|------|---------------|
-| `。` | PUNCT | `cm` |
-| `、` | PUNCT | `cm` |
-| `,` | PUNCT | `cm` |
-| `「` | PUNCT | `cm` |
-
-This differs from other languages where `PUNCT` maps to `punct` and only
-actual commas map to `cm`.
-
----
-
-## Verb Form Overrides
-
-The `japanese_verbform()` function
-(`crates/batchalign-transform/src/morphosyntax/lang_ja.rs`, 65 override
-rules) is ported from the BA2 Python verb-form override file.
-
-### Structure
-
-```rust,ignore
-pub struct JaOverride {
-    pub pos: UniversalPos,   // New POS category
-    pub lemma: &'static str, // New lemma
-}
-
-pub fn japanese_verbform(upos: UniversalPos, target: &str, text: &str) -> Option<JaOverride>
-```
-
-The function takes Stanza's UPOS, the cleaned lemma, and the surface text.
-It returns `Some(JaOverride)` if a match is found, `None` otherwise.
-
-### Categories
-
-The 65 rules cover these categories (in match order):
-
-| Category | Count | Examples |
-|----------|-------|---------|
-| Conditional/subjunctive conjunctions | 3 | ちゃ→ば, なきゃ, じゃ |
-| Auxiliary verbs | ~8 | られる, ちゃう, おう, たら |
-| Interjections | ~9 | はい, うん, おっ, ほら, あのね |
-| Pronouns | ~2 | あたし |
-| Verb lemma corrections | ~11 | 撮る, 貼る, 混ぜる, 釣る, 帰る |
-| Noun overrides | ~8 | バツ, ブラシ, 引き出し, マヨネーズ |
-| Adjective specializations | ~3 | 速い |
-| 為る context overrides | ~5 | Verb/noun/aux disambiguation |
-| Participles and other | ~16 | Various form-specific overrides |
-
-### Order Dependence
-
-**Order is significant.** The function mirrors the original
-Python's exact `if/elif` chain in
-`crates/batchalign-transform/src/morphosyntax/lang_ja.rs`: earlier
-rules take precedence. For example, a word containing both `ちゃ`
-and `なきゃ` would match the `ちゃ` rule because it appears first.
-
-### Execution Timing
-
-Verb form overrides run **before** POS mapping (inside
-`map_ud_word` at
-`crates/batchalign-transform/src/morphosyntax/mor_word.rs:13`). This
-means they can change both the POS category and lemma that flow
-into feature computation and %mor assembly.
-
----
-
-## No Clitic Detection
-
-The `is_clitic()` function
-(`crates/batchalign-transform/src/morphosyntax/mor_word.rs:200`)
-identifies MWT sub-tokens that are clitics (e.g., English `n't`,
-`'s`; French `l'`, `-ce`). Japanese has no entries, the function
-returns `false` for all Japanese tokens:
-
-```rust,ignore
-fn is_clitic(text: &str, ctx: &MappingContext) -> bool {
-    match lang2(&ctx.lang) {
-        "en" => text == "n't" || text == "'s" || text == "'ve" || text == "'ll",
-        "fr" => text.ends_with('\'') || text == "-ce" || text == "-être" || text == "-là",
-        "it" => text.ends_with('\''),
-        _ => false,  // Japanese falls through here
-    }
-}
-```
-
-This is correct: Japanese does not use MWT expansion, so there are no clitic
-sub-tokens to identify.
-
----
-
-## Per-Word Language Routing: Current Limitation
-
-CHAT supports per-word language markers (`@s:jpn`) for code-switching. The
-Rust extraction layer (`extract.rs`) correctly extracts these markers into a
-`WordLanguageMarker` enum with variants for bare (`@s`), explicit
-(`@s:jpn`), multiple (`@s:eng+jpn`), and ambiguous (`@s:eng&jpn`).
-
-However, the language code is currently discarded at the Rust→Python boundary
-during morphosyntax processing. All language-marked words become `L2|xxx` in
-the `%mor` output regardless of the specified language. Per-utterance language
-routing is the current supported boundary; per-word language routing is not part
-of the current public runtime contract.
-
----
-
-## Code Reference
-
-| Concept | File | Anchor |
-|---------|------|--------|
-| Capability-driven MWT exclusion (the catalog entry, no exclusion list) | `batchalign/worker/_stanza_loading.py` | `language_capability()` |
-| `combined` package forcing for Japanese | `batchalign/worker/_stanza_loading.py` | :196-209 (`if alpha2 == "ja"` branch) |
-| Stanza config (keep-tokens vs no-MWT) modes | `batchalign/worker/_stanza_loading.py` | `load_stanza_models()` @126 |
-| Token text whitespace strip | `crates/batchalign-transform/src/morphosyntax/injection.rs` | retokenize-mode token sanitizer |
-| Lemma whitespace strip | `crates/batchalign-transform/src/morphosyntax/ud_types.rs` | `sanitize_mor_text()` @426 |
-| `clean_lemma()` (quote handling) | `crates/batchalign-transform/src/morphosyntax/mor_word.rs` | @81 |
-| `map_ud_word()` (JA overrides) | `crates/batchalign-transform/src/morphosyntax/mor_word.rs` | @13 |
-| Japanese PUNCT → cm | `crates/batchalign-transform/src/morphosyntax/mor_word.rs` | inside `map_ud_word` @13 |
-| `is_clitic()` (no JA entries) | `crates/batchalign-transform/src/morphosyntax/mor_word.rs` | @200 |
-| Verb form overrides | `crates/batchalign-transform/src/morphosyntax/lang_ja.rs` | `japanese_verbform()` |
-| Retokenize algorithm | `crates/batchalign-transform/src/retokenize.rs` (+ `retokenize/{rebuild,parse_helpers}.rs`) | full module |
-| `@s:` marker extraction | `../chatter/crates/talkbank-transform/src/extract.rs` | `WordLanguageMarker` extraction |
+See the [morphotag command guide](../user-guide/commands/morphotag.md) for
+flags and the [worker protocol](../developer/worker-protocol-v2.md) for the
+wire contract.

@@ -1,7 +1,7 @@
 # morphotag: Developer Reference
 
 **Status:** Current
-**Last updated:** 2026-10-25 08:12 EDT
+**Last updated:** 2026-12-05 19:21 EST
 
 Implementation guide for the `morphotag` command. For user-facing
 documentation, see [User Guide: morphotag](../../user-guide/commands/morphotag.md).
@@ -41,7 +41,10 @@ flowchart LR
     P --> A["MOR/GRA removed; all retained CHAT admitted"]
     A --> B["Collected payloads and hint evidence"]
     B --> I["Inferred: matching responses or NoWork"]
-    I --> R["Applied morphology"]
+    I -->|Source order| O["Borrow requested CHAT lines from the remaining suffix"]
+    I -->|Caller order differs| D["Bind unique destinations in caller order"]
+    O --> R["Apply morphology after all destinations bind"]
+    D --> R
     R --> K["PostChecked"]
     K --> S["Provenance, placeholder cleanup, serialization"]
 ```
@@ -52,14 +55,50 @@ reach payload collection, and injection requires an inferred phase carrying
 its payloads and matching response count. `HintPlan` contains captured evidence
 when requested; there is no separate flag permitting a missing evidence value.
 The shared transform boundary now owns `MatchedMorphosyntaxResponses`:
-construction rejects missing or extra utterance responses, and binding to the
-mutable CHAT document checks every destination index before any injection.
+construction rejects missing or extra utterance responses. Before injection,
+binding checks every destination and borrows its utterance exclusively. In
+source order a cursor jumps directly to the next requested line and consumes
+the skipped prefix. An incremental request can therefore bind sparse changes
+without indexing the unchanged utterances. A caller that supplies a different
+order uses indexed binding and keeps that order for writeback and evidence.
 The existing `inject_results` entry point admits through the same type, while
 the typed pipeline carries the admitted batch directly into its consuming
 `inject` method. This prevents `zip` truncation and stale-index panics. Batch
 admission is distinct from the existing per-token linguistic mismatch policy,
 which still records diagnostics. Equal counts and valid indices do not prove
 response ordering or linguistic correctness.
+
+After checking the batch count, Rust pairs each reply with the corresponding
+item in the prepared attachment. An analyzed reply must report the item's
+effective language. A mismatch declines that item and leaves its siblings
+available for writeback. The worker's ordering contract supplies the
+association among replies in the same language.
+
+An analyzed reply must contain exactly one sentence with at least one UD row.
+Rust checks that shape before decoding the rows. The managed decoder uses the
+worker's supplied lemma, POS and relation, and declines malformed rows such as
+a missing lemma. Offline Stanza dumps still use the raw compatibility parser.
+An explicit `no_words` reply can support CHAT synthesis. The primary writer
+credits producer and repair evidence after installing the model analysis.
+The secondary path carries that evidence through span merge and releases it
+after the coordinated splice commits.
+
+```mermaid
+flowchart LR
+    Reply["Count-checked worker reply paired with its submitted item"] -->|Analyzed| Model["Check reported model language against the item"]
+    Model -->|Matches| Admit["Admit one populated UD sentence"]
+    Model -->|Wrong language| Decline["Record local refusal"]
+    Reply -->|No words| Empty["CHAT synthesis or local decline"]
+    Reply -->|Failed| Decline
+    Admit -->|Decoded| Sentence["Sentence owns model and repair evidence"]
+    Admit -->|Wrong count, empty or malformed| Decline
+    Sentence -->|Primary analysis| Primary["Install MOR and GRA"]
+    Sentence -->|Secondary span| Secondary["Merge and commit the splice"]
+    Primary -->|Installed| Stamp["Credit producer and repairs"]
+    Secondary -->|Installed| Stamp
+    Primary -->|Refused| Decline
+    Secondary -->|Refused| Decline
+```
 
 Job-level language is excluded from the immutable run options. The two language
 representations needed by the worker and model APIs are resolved once.
@@ -327,13 +366,13 @@ sequenceDiagram
     Orch->>L2: inject primary results
     L2-->>Orch: InjectionResult::l2<br/>(positions + unaligned utterances)
     Orch->>Spans: plan_dispatch_spans(positions)
-    Spans-->>Orch: Vec&lt;L2SpanPlan&gt;<br/>(contiguous same-lang, own their positions)
+    Spans-->>Orch: Ordered span plans with their CHAT positions
     loop For each target language
         Orch->>Secondary: infer_batch(retokenize=true)<br/>one sentence per span
-        Secondary-->>Orch: Vec&lt;UdResponse&gt;
+        Secondary-->>Orch: Ordered UD replies
         loop For each span
             Orch->>Merge: merge_planned_secondary_span(span, sentence)
-            Note over Merge: secondary owns category, lemma,<br/>features, in-span relations;<br/>external relation checked against<br/>the secondary root's category
+            Note over Merge: Secondary supplies category, lemma,<br/>features, and in-span relations.<br/>Check the external relation against<br/>the secondary root's category.
             Merge-->>Orch: MergedL2Span
         end
     end
@@ -350,7 +389,7 @@ sequenceDiagram
 | `plan.rs` | Groups deferred positions into contiguous same-language spans that own them, and decides each span's `L2Attachment`. |
 | `merge.rs` | Merges a span with its secondary analysis into a `MergedL2Span`: the secondary's items and in-span relations, PART for a phrasal particle, the external relation checked against the secondary root's category. |
 | `deprel.rs` | `UdDeprel` newtype, relation-to-category check, relation inference from a category. |
-| `splice.rs` | Replaces `L2\|xxx` with each merged span in the CHAT AST, validates, rolls back. |
+| `splice.rs` | Prepares the replacement MOR/GRA pair, validates the proposed relations, then commits the admitted pair. |
 | `crates/batchalign/src/morphosyntax/batch.rs` | Thin adapter that submits the planned secondary spans to workers and hands the results back to the transform-layer seam. |
 
 **Dispatch wiring:** `crates/batchalign/src/morphosyntax/batch.rs::dispatch_secondary_l2`.
@@ -379,28 +418,60 @@ for the design rationale and merge algorithm details.
 
 ---
 
+## Transcriber isolation evidence
+
+Isolation records the breaks beside a payload word. Projection compares the
+CHAT walk with the extracted payload from that utterance. Only a complete
+projection supplies isolation for grammatical overrides or for comparing
+morphology inputs. A mismatch or missing suffix discards the partial
+observation. Morphology still follows ordinary analysis admission and only
+uses the source-aware override when isolation is available.
+
+```mermaid
+flowchart LR
+    Input["CHAT content and extracted MOR words"] --> Observe["Observe the next payload slot"]
+    Observe -->|"Match with slots remaining"| Observe
+    Observe -->|"Whole payload observed"| Complete["Complete isolation"]
+    Observe -->|"Mismatch or early end"| Refusal["Refused projection"]
+    Complete --> Use["Isolation-aware rewrite or reuse comparison"]
+    Refusal --> Fresh["Fresh analysis without an isolation override"]
+```
+
 ## Transcriber `$POS` hint post-pass (enabled by default)
 
-After injection completes, if `--respect-pos-hints` is enabled (default; opt-out
-via `--no-pos-hints`), the morphotag pipeline walks the ChatFile and overrides
-`%mor` POS categories that disagree with transcriber `$POS` annotations.
+With `--respect-pos-hints` (the default), morphotag captures each `$POS`
+annotation at its original CHAT morphology position before retokenization.
+Use `--no-pos-hints` to omit capture and application.
 
-The post-pass preserves:
-- Lemma (from Stanza)
-- Morphological features (from Stanza)
+After primary writeback, a placed hint carries its target `%mor` item. For
+a rewritten utterance, it takes the first token in the installed mapping
+for the source word. If the mapping has no descendant, the hint has no
+destination. Without a rewrite, the original morphology position is used.
+The source-ordered path joins hint lines and rewrite traces with a forward
+cursor. Reordered caller traces are indexed once, with the first trace for
+a given utterance taking precedence.
 
-Only the POS category (UPOS → CLAN notation) is checked and potentially overridden.
-Lemma and features from Stanza remain intact.
+```mermaid
+flowchart LR
+    Source["Original CHAT morphology positions"] --> Capture["Captured POS hints"]
+    Primary["Installed primary rewrite mappings"] --> Place["Resolve MOR positions"]
+    Capture --> Place
+    Place --> Placed["Placed POS hints"]
+    Placed --> Apply["Apply POS overrides"]
+    Secondary["Secondary splices preserving item positions"] --> Apply
+    Apply --> Check["Validate final morphology"]
+```
 
-The outcome tracks 5 categories:
-- `hints_considered`: total `$POS` annotations found
-- `hints_agreed`: transcriber POS matched Stanza output (no change needed)
-- `hints_overridden`: Stanza POS overridden by transcriber annotation
-- `hints_unmapped`: transcriber POS code not in the CLAN↔UPOS mapping table
-- `hints_skipped_no_mor`: utterance had no `%mor` tier to override
+Secondary analysis can replace the target item in place. The final pass
+consumes the placed hints after secondary splicing and compares the hints
+with the resulting POS categories. It preserves lemmas and morphological
+features. Both full-file and incremental morphotag use this order.
 
-Implementation: `crates/batchalign-transform/src/morphosyntax/pos_hints.rs`,
-`batchalign/src/morphosyntax/batch.rs:509-521`.
+`HintOutcome` counts considered, agreeing, overridden and unmapped hints.
+Its `hints_skipped_no_mor` count also includes absent items and rewritten
+source words with no mapped token.
+
+Implementation is in `crates/batchalign-transform/src/morphosyntax/pos_hints.rs`.
 
 ---
 
@@ -420,7 +491,7 @@ leaks) that escape the ingress filter.
 Implementation: post-injection alignment validation lives in
 `crates/batchalign-transform/src/morphosyntax/injection.rs` (the module
 top comment names the responsibility, and the typed
-`MisalignmentBug` / `MisalignmentDiagnostic` paths fire at the result
+`DeclineCause::Misaligned` and `MisalignmentDiagnostic` paths fire at the result
 sites in that file). The batchalign-side `morphosyntax/worker.rs`
 calls the injection path and propagates the validation outcomes.
 

@@ -67,6 +67,10 @@ pub struct AsrResponse {
     /// evidence then, so earlier `_asr_response.json` files still read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seam_ambiguities: Vec<batchalign_transform::asr_postprocess::SeamAmbiguity>,
+    /// Measured first-piece entries bound to surviving response tokens. These
+    /// observations carry a search limit but cannot supply a word end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) whisper_onsets: Vec<RetainedWhisperOnset>,
     /// Optional provider-shaped monologues preserved from the ASR boundary.
     ///
     /// BA2 parity depends on not discarding provider punctuation elements and
@@ -86,6 +90,17 @@ pub struct AsrResponse {
     /// commit it actually loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<crate::types::worker_v2::AsrModelIdentityV2>,
+}
+
+/// An independently observed onset carried through Whisper's seam lowering.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RetainedWhisperOnset {
+    pub(crate) source: batchalign_transform::asr_postprocess::RetainedWindowObservation,
+    pub(crate) entry: crate::types::worker_v2::WhisperWordOnsetV2,
+    /// Position on the submitted waveform, before any UTR excerpt offset.
+    pub(crate) onset_s: AudioPositionSeconds,
+    /// Upper search limit from the end of the physical decode window.
+    pub(crate) window_limit_s: AudioPositionSeconds,
 }
 
 /// Which runtime boundary owns raw ASR inference for one command execution.
@@ -332,6 +347,16 @@ impl AsrIdentity {
         Self {
             engine: producer.provenance_name(),
             model: None,
+        }
+    }
+
+    /// Name the model carried from an admitted stock Whisper receipt.
+    pub(crate) fn of_prepared_whisper_replay(
+        model: super::whisper_reprojection::ObservedStockWhisper,
+    ) -> Self {
+        Self {
+            engine: const { crate::api::StampSafeText::from_static("whisper") },
+            model: Some(model.into_model()),
         }
     }
 

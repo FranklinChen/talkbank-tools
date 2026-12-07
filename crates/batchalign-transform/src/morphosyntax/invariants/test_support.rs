@@ -2,10 +2,11 @@
 //! returns it, with an explicit id, a punctuation token, and the production seam (dispatcher
 //! plus mapping) rendered to `%mor` strings.
 
+use super::EnglishGrammar;
 use crate::morphosyntax::evidence::UtteranceEvidence;
 use crate::morphosyntax::{
     MappingContext, UdId, UdPunctable, UdSentence, UdWord, UdWordAnalysis, UniversalPos,
-    apply_grammatical_invariants, map_ud_sentence,
+    map_ud_sentence,
 };
 
 /// A word with the given UD id, as the analysis returns it.
@@ -51,7 +52,9 @@ pub fn english() -> MappingContext {
 /// render each `%mor` item.
 pub fn mor_texts(sentence: &UdSentence, evidence: UtteranceEvidence) -> Vec<String> {
     let ctx = english();
-    let rewritten = apply_grammatical_invariants(sentence, &ctx, || evidence);
+    let rewritten = EnglishGrammar::for_context(&ctx)
+        .expect("English fixture")
+        .rewrite(sentence.clone(), || evidence);
     let (mors, _gras) = map_ud_sentence(&rewritten, &ctx).expect("mapping succeeds");
     mors.iter()
         .map(|m| {

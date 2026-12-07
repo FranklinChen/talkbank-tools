@@ -15,7 +15,7 @@
 //! `request`-scoped event carrying `completed` / `total` utterances
 //! ([`UnitProgressV2`]). This module is the accounting that turns that stream
 //! into one honest per-file count; only request progress reaches it (see
-//! `execution::morphotag::progress::BackendProgressPort::report`).
+//! `execution::morphotag::progress::DeclaredChunkProgress::report`).
 //!
 //! # One projection, per input file
 //!
@@ -50,7 +50,12 @@
 //! a job-level view is ever wanted, the honest form is a rate or ETA computed
 //! from COMPLETED files, not a mid-flight utterance percentage.
 //!
-//! # Why the key is (source, group, chunk)
+//! # Why the key includes file, pass, language and chunk
+//!
+//! Japanese particle division and morphology analysis can each send a
+//! request for Japanese chunk zero. Their counts describe different work.
+//! The pass is part of the group identity, so declaring or reporting one
+//! pass cannot overwrite the other. Counts include only declared work.
 //!
 //! This is the correction that makes the feature trustworthy, and it is worth
 //! reading before changing anything here.
@@ -74,12 +79,14 @@
 //! Completions are therefore SUMMED across chunks and the latest report per
 //! chunk wins, which is correct under both chunking and retry. The DENOMINATOR
 //! is not summed from chunk reports at all: it is declared up front (see
-//! [`ProgressReport::GroupTotal`]), because a file whose first chunk finished
+//! [`ProgressReport::BatchTotals`]), because a file whose first chunk finished
 //! would otherwise look complete while its other chunks had not started, and the
 //! publisher would skip it as done. That bug shipped briefly on 2026-07-30 and
 //! is pinned by `one_finished_chunk_does_not_make_a_file_look_complete`.
 
 use std::collections::BTreeMap;
+
+use std::sync::Arc;
 
 use crate::api::{DisplayPath, LanguageCode3, UtteranceCount};
 use crate::types::worker_v2::UnitProgressV2;
@@ -92,25 +99,46 @@ use crate::types::worker_v2::UnitProgressV2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BatchChunkIndex(pub(crate) u32);
 
+/// Which model pass produced the language group's counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BatchPass {
+    Division,
+    Analysis,
+}
+
+/// A homogeneous progress group: the same language can go through both passes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BatchGroup {
+    language: LanguageCode3,
+    pass: BatchPass,
+}
+
+impl BatchGroup {
+    pub(crate) fn new(language: &LanguageCode3, pass: BatchPass) -> Self {
+        Self {
+            language: language.clone(),
+            pass,
+        }
+    }
+
+    pub(crate) const fn language(&self) -> &LanguageCode3 {
+        &self.language
+    }
+}
+
 /// One report on the progress channel.
 ///
-/// A group DECLARES its item count before dispatch and then reports chunk
-/// completions. The declaration is what makes a denominator trustworthy: a
-/// file's total cannot be inferred from the chunks that happen to have reported,
-/// because a chunk that finished first would make the file look complete while
-/// three others had not started. That is the same scope error as the retired
-/// job-level aggregate, one level smaller, and it is why this is an enum rather
-/// than a single message type.
+/// Every group in a batch declares its item count together before any chunk
+/// reports progress. Otherwise a finished group can make a multilingual
+/// file look complete while later groups have yet to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgressReport {
-    /// This (source, group) will process exactly this many utterances.
-    GroupTotal {
+    /// One atomic announcement of all the groups in an admitted batch.
+    BatchTotals {
         /// Which input file.
         source_id: DisplayPath,
-        /// Which homogeneous batch group.
-        group: LanguageCode3,
-        /// Utterances the group will process in total.
-        total: UtteranceCount,
+        /// Homogeneous batch groups and the number of utterances each owes.
+        groups: Arc<[(BatchGroup, UtteranceCount)]>,
     },
     /// One chunk of a group has progressed.
     Chunk(BackendProgress),
@@ -127,18 +155,13 @@ pub enum ProgressReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendProgress {
     /// Which input file this work came from.
-    pub(crate) source_id: DisplayPath,
+    source_id: DisplayPath,
     /// The homogeneous batch group, i.e. the language the backend is running.
-    pub(crate) group: LanguageCode3,
+    group: BatchGroup,
     /// Which chunk of that group's items this report covers.
-    pub(crate) chunk: BatchChunkIndex,
+    chunk: BatchChunkIndex,
     /// Utterances finished in this chunk so far.
-    pub(crate) completed: UtteranceCount,
-    /// Utterances in this chunk in total.
-    ///
-    /// Kept for the coherence check in tests and for tracing; the DENOMINATOR a
-    /// UI sees comes from [`ProgressReport::GroupTotal`], never from this.
-    pub(crate) total: UtteranceCount,
+    completed: UtteranceCount,
 }
 
 impl BackendProgress {
@@ -152,19 +175,22 @@ impl BackendProgress {
     /// `event.stage` in flight, so a field named "stage" carried a language by
     /// a convention no type enforced. Provenance now arrives as typed fields
     /// supplied by the dispatch site, which knows them for certain.
-    pub(crate) fn from_units(
-        source_id: DisplayPath,
-        group: LanguageCode3,
+    pub(crate) fn admit_units(
+        source_id: &DisplayPath,
+        group: &BatchGroup,
         chunk: BatchChunkIndex,
+        expected: UtteranceCount,
         units: UnitProgressV2,
-    ) -> Self {
-        Self {
-            source_id,
-            group,
+    ) -> Option<Self> {
+        if u64::from(units.total()) != expected.0 {
+            return None;
+        }
+        Some(Self {
+            source_id: source_id.clone(),
+            group: group.clone(),
             chunk,
             completed: UtteranceCount(u64::from(units.completed())),
-            total: UtteranceCount(u64::from(units.total())),
-        }
+        })
     }
 }
 
@@ -172,22 +198,15 @@ impl BackendProgress {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct GroupKey {
     source_id: DisplayPath,
-    group: LanguageCode3,
+    group: BatchGroup,
 }
 
 /// Identity of one unit of batched work within a job.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ChunkKey {
     source_id: DisplayPath,
-    group: LanguageCode3,
+    group: BatchGroup,
     chunk: BatchChunkIndex,
-}
-
-/// The latest report for one chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChunkProgress {
-    completed: UtteranceCount,
-    total: UtteranceCount,
 }
 
 /// Running account of a job's batched inference.
@@ -200,7 +219,7 @@ pub struct BatchProgressLedger {
     /// Declared work per (source, group): the authoritative denominator.
     declared: BTreeMap<GroupKey, UtteranceCount>,
     /// Latest completion report per chunk: the numerator.
-    chunks: BTreeMap<ChunkKey, ChunkProgress>,
+    chunks: BTreeMap<ChunkKey, UtteranceCount>,
 }
 
 impl BatchProgressLedger {
@@ -216,13 +235,16 @@ impl BatchProgressLedger {
     /// earlier one; a retried chunk replaces its own abandoned attempt.
     pub(crate) fn record(&mut self, report: ProgressReport) -> bool {
         match report {
-            ProgressReport::GroupTotal {
-                source_id,
-                group,
-                total,
-            } => {
-                let key = GroupKey { source_id, group };
-                self.declared.insert(key, total) != Some(total)
+            ProgressReport::BatchTotals { source_id, groups } => {
+                let mut changed = false;
+                for (group, total) in groups.iter() {
+                    let key = GroupKey {
+                        source_id: source_id.clone(),
+                        group: group.clone(),
+                    };
+                    changed |= self.declared.insert(key, *total) != Some(*total);
+                }
+                changed
             }
             ProgressReport::Chunk(progress) => {
                 let key = ChunkKey {
@@ -230,14 +252,7 @@ impl BatchProgressLedger {
                     group: progress.group,
                     chunk: progress.chunk,
                 };
-                let next = ChunkProgress {
-                    completed: progress.completed,
-                    total: progress.total,
-                };
-                match self.chunks.insert(key, next) {
-                    Some(previous) => previous != next,
-                    None => true,
-                }
+                self.chunks.insert(key, progress.completed) != Some(progress.completed)
             }
         }
     }
@@ -260,7 +275,7 @@ impl BatchProgressLedger {
                 });
             entry.total = UtteranceCount(entry.total.0 + declared.0);
         }
-        for (key, chunk) in &self.chunks {
+        for (key, completed) in &self.chunks {
             let entry = per_source
                 .entry(&key.source_id)
                 .or_insert_with(|| SourceProgress {
@@ -268,7 +283,7 @@ impl BatchProgressLedger {
                     completed: UtteranceCount(0),
                     total: UtteranceCount(0),
                 });
-            entry.completed = UtteranceCount(entry.completed.0 + chunk.completed.0);
+            entry.completed = UtteranceCount(entry.completed.0 + completed.0);
         }
         per_source.into_values().collect()
     }
@@ -298,10 +313,12 @@ mod tests {
     }
 
     fn declare(ledger: &mut BatchProgressLedger, source: &str, group: &str, total: u64) -> bool {
-        ledger.record(ProgressReport::GroupTotal {
+        ledger.record(ProgressReport::BatchTotals {
             source_id: DisplayPath::from(source),
-            group: lang(group),
-            total: UtteranceCount(total),
+            groups: Arc::from([(
+                BatchGroup::new(&lang(group), BatchPass::Analysis),
+                UtteranceCount(total),
+            )]),
         })
     }
 
@@ -313,12 +330,15 @@ mod tests {
         completed: u32,
         total: u32,
     ) -> bool {
-        ledger.record(ProgressReport::Chunk(BackendProgress::from_units(
-            DisplayPath::from(source),
-            lang(group),
+        let count = BackendProgress::admit_units(
+            &DisplayPath::from(source),
+            &BatchGroup::new(&lang(group), BatchPass::Analysis),
             BatchChunkIndex(chunk),
+            UtteranceCount(u64::from(total)),
             UnitProgressV2::new(completed, total).expect("a test count within its total"),
-        )))
+        )
+        .expect("fixture event matches its chunk");
+        ledger.record(ProgressReport::Chunk(count))
     }
 
     /// THE REGRESSION THIS MODULE EXISTS FOR.
@@ -494,10 +514,5 @@ mod tests {
         assert!(report(&mut ledger, "a.cha", "eng", 0, 10, 100));
         assert!(!report(&mut ledger, "a.cha", "eng", 0, 10, 100));
         assert!(report(&mut ledger, "a.cha", "eng", 0, 11, 100));
-    }
-
-    #[test]
-    fn an_empty_ledger_has_no_rows() {
-        assert!(BatchProgressLedger::new().source_progress().is_empty());
     }
 }

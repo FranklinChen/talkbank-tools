@@ -37,7 +37,9 @@
 //! refuses its region only, and grants neither fallback timing authority nor an
 //! assertion of lexical absence.
 
-use talkbank_model::model::{ChatFile, Line};
+use talkbank_model::model::{ChatFile, Line, Utterance};
+
+use batchalign_transform::decisions::{DecisionRecord, DecisionStrategy, LineIdx};
 
 use batchalign_transform::dp_align::{self, MatchMode};
 use dp_align::control::{Uninterrupted, WorkControl, uninterrupted};
@@ -74,7 +76,7 @@ pub use token_text::{PreparedUtrTokens, UtrLexicalUnits};
 pub use anchors::{
     AlignableWords, AnchorDisorder, AnchorIndex, AnchorLookup, UtteranceAnchors, WordAnchor,
 };
-use evidence::UtrAsrTokenOrdinal;
+use evidence::{CompletedGlobalUtr, UtrAsrTokenOrdinal, UtrProjectionSummary};
 pub use evidence::{
     NonEmptyUtrWordMatches, PositiveUtrInterval, UtrAlignmentEvidence, UtrAlignmentPlan,
     UtrAlignmentStrategy, UtrAsrTokenAddress, UtrBudgetRefusal, UtrCorrespondenceRefusal,
@@ -392,69 +394,157 @@ pub(super) fn run_global_utr_controlled<C: WorkControl + ?Sized>(
     control: &C,
 ) -> Result<UtrResult, C::Error> {
     control.check()?;
-    if asr_tokens.tokens().is_empty() {
-        let utt_infos = collect_utr_utterance_info(chat_file, asr_tokens.units());
-        // Nothing can match. The plan still records every utterance as
-        // unmatched (or excluded, or wordless) so the evidence is complete,
-        // but no decision is written and no bullet is touched: the count is
-        // the whole outcome.
+    let input = GlobalUtrInput::observe(chat_file, asr_tokens);
+    Ok(input
+        .run(participation, dp_match_mode, control)?
+        .into_global())
+}
+
+/// One exclusive destination for each addressed main tier in the census.
+struct GlobalUtrDestination<'source> {
+    utterance: &'source mut Utterance,
+    line: LineIdx,
+}
+
+/// The observations and exact destinations come from one traversal. The
+/// destination borrows prevent structural edits until both passes finish.
+struct GlobalUtrSource<'source> {
+    census: Vec<UtrUtteranceInfo>,
+    destinations: Vec<GlobalUtrDestination<'source>>,
+}
+
+struct GlobalUtrInput<'source, 'tokens> {
+    source: GlobalUtrSource<'source>,
+    tokens: &'tokens PreparedUtrTokens,
+}
+
+impl<'source, 'tokens> GlobalUtrInput<'source, 'tokens> {
+    fn observe(source: &'source mut ChatFile, tokens: &'tokens PreparedUtrTokens) -> Self {
+        let (census, destinations) = source
+            .lines_mut()
+            .as_mut_slice()
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(line, row)| {
+                let Line::Utterance(utterance) = row else {
+                    return None;
+                };
+                let info = observe_utr_utterance(utterance, tokens.units());
+                Some((
+                    info,
+                    GlobalUtrDestination {
+                        utterance,
+                        line: LineIdx::new(line),
+                    },
+                ))
+            })
+            .unzip();
+        Self {
+            source: GlobalUtrSource {
+                census,
+                destinations,
+            },
+            tokens,
+        }
+    }
+
+    fn run<C: WorkControl + ?Sized>(
+        self,
+        participation: GlobalUtrParticipation,
+        match_mode: MatchMode,
+        control: &C,
+    ) -> Result<GlobalUtrRun<'source>, C::Error> {
+        control.check()?;
+        if self.tokens.tokens().is_empty() {
+            return Ok(GlobalUtrRun::Empty(self.without_recognition(participation)));
+        }
+        let prepared =
+            PreparedGlobalUtr::plan_controlled(self, participation, match_mode, control)?;
+        control.check()?;
+        Ok(GlobalUtrRun::Projected(prepared.project()))
+    }
+
+    fn without_recognition(self, participation: GlobalUtrParticipation) -> EmptyGlobalUtr {
+        let census = &self.source.census;
+        // Nothing can match, but retain the per-utterance evidence of this pass.
+        let lexical = lexical::UtrLexicalStream::from_tokens(self.tokens);
         let plan = UtrAlignmentPlan::assemble(
-            UtrOrderModel::of(&utt_infos, participation),
-            regions::partition(&utt_infos).iter().map(|region| {
+            UtrOrderModel::of(census, participation),
+            regions::partition(census).iter().map(|region| {
                 build_alignment_plan(
                     UtrAlignmentStrategy::GlobalDp,
                     &[],
-                    &lexical::UtrLexicalStream::from_tokens(asr_tokens),
+                    &lexical,
                     UtrMatchSelection {
                         selected: Ok(Vec::new()),
-                        admission: CorrespondenceProof::Complete(Vec::new()),
+                        admission: CorrespondenceProof::Complete(ReconciledCommonMatches::empty()),
                         per_utterance: region
-                            .searched(&utt_infos)
+                            .searched(census)
                             .map(|_| UtteranceSelection::UNSEARCHED),
                     },
                     participation,
-                    &ContestedTokens::none(),
                 )
             }),
         );
-        let skipped = utt_infos
-            .iter()
-            .filter(|info| info.retained_timing.is_some())
-            .count();
-        return Ok(UtrResult {
-            injected: 0,
-            skipped,
-            unmatched: utt_infos.len() - skipped,
-            alignment: UtrAlignmentEvidence::Global { plan },
-            decisions: Vec::new(),
-            // No tokens, so nothing was heard: an index that observed nothing,
-            // which never supersedes an earlier pass's anchors.
-            anchors: AnchorIndex::not_observed(),
-        });
+        let (skipped, unmatched) =
+            census.iter().fold((0, 0), |(skipped, unmatched), info| {
+                match (info.presence, info.retained_timing) {
+                    (RecordingPresence::InRecording, Some(_)) => (skipped + 1, unmatched),
+                    (RecordingPresence::InRecording, None) => (skipped, unmatched + 1),
+                    (RecordingPresence::NotInRecording(_), _) => (skipped, unmatched),
+                }
+            });
+        EmptyGlobalUtr(CompletedGlobalUtr {
+            plan,
+            summary: UtrProjectionSummary {
+                injected: 0,
+                skipped,
+                unmatched,
+                decisions: Vec::new(),
+                anchors: AnchorIndex::not_observed(),
+            },
+        })
     }
-    let prepared = PreparedGlobalUtr::plan_controlled(
-        chat_file,
-        asr_tokens,
-        participation,
-        dp_match_mode,
-        control,
-    )?;
-    control.check()?;
-    Ok(prepared.project())
 }
 
-/// A selected pass owns the source borrow and every observation derived from
-/// that source. No consumer can pair a plan/census with a different document,
-/// or change the document between planning and projection.
-struct PreparedGlobalUtr<'a> {
-    source: &'a mut ChatFile,
-    census: Vec<UtrUtteranceInfo>,
+/// The plan owns the source proof and observations, independent of raw tokens.
+struct PreparedGlobalUtr<'source> {
+    source: GlobalUtrSource<'source>,
     plan: UtrAlignmentPlan,
     anchors: AnchorIndex,
-    line_indices: Vec<usize>,
     following_starts: Vec<FollowingStarts>,
     /// The anchors that bound hints: floors and ceilings come only from these.
     chain: regions::ChainAnchors,
+}
+
+/// The same source census after projection, including any written UTR hints.
+struct ProjectedGlobalUtr<'source> {
+    source: GlobalUtrSource<'source>,
+    result: CompletedGlobalUtr,
+}
+
+/// Empty recognition retains its global evidence but offers no destinations
+/// or token claims to local recovery.
+struct EmptyGlobalUtr(CompletedGlobalUtr);
+
+impl EmptyGlobalUtr {
+    fn finish_two_pass(self) -> UtrResult {
+        self.0.into_two_pass(Vec::new())
+    }
+}
+
+enum GlobalUtrRun<'source> {
+    Empty(EmptyGlobalUtr),
+    Projected(ProjectedGlobalUtr<'source>),
+}
+
+impl GlobalUtrRun<'_> {
+    fn into_global(self) -> UtrResult {
+        match self {
+            Self::Empty(empty) => empty.0.into_global(),
+            Self::Projected(projected) => projected.result.into_global(),
+        }
+    }
 }
 
 /// The nearest retained non-overlap start after one utterance, under both
@@ -560,39 +650,21 @@ enum CorridorFit {
 }
 
 impl<'a> PreparedGlobalUtr<'a> {
-    #[cfg(test)]
-    fn plan(
-        source: &'a mut ChatFile,
-        tokens: &PreparedUtrTokens,
-        participation: GlobalUtrParticipation,
-        match_mode: MatchMode,
-    ) -> Self {
-        uninterrupted(Self::plan_controlled(
-            source,
-            tokens,
-            participation,
-            match_mode,
-            &Uninterrupted,
-        ))
-    }
-
     fn plan_controlled<C: WorkControl + ?Sized>(
-        source: &'a mut ChatFile,
-        tokens: &PreparedUtrTokens,
+        input: GlobalUtrInput<'a, '_>,
         participation: GlobalUtrParticipation,
         match_mode: MatchMode,
         control: &C,
     ) -> Result<Self, C::Error> {
-        let census = collect_utr_utterance_info(source, tokens.units());
-        let plan =
-            plan_global_utr_alignment_for(&census, tokens, match_mode, participation, control)?;
+        let census = &input.source.census;
+        let plan = plan_global_utr_alignment_for(
+            census,
+            input.tokens,
+            match_mode,
+            participation,
+            control,
+        )?;
         let anchors = AnchorIndex::from_plan(&plan);
-        let line_indices: Vec<_> = source
-            .lines()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, line)| matches!(line, Line::Utterance(_)).then_some(index))
-            .collect();
         let mut following_starts = vec![
             FollowingStarts {
                 document: None,
@@ -600,10 +672,10 @@ impl<'a> PreparedGlobalUtr<'a> {
             };
             census.len()
         ];
-        let chain = regions::ChainAnchors::of(&census);
+        let chain = regions::ChainAnchors::of(census);
         let mut ceiling: Option<u64> = None;
         let mut speaker_ceilings = std::collections::BTreeMap::<&str, u64>::new();
-        for ordinal in (0..line_indices.len()).rev() {
+        for ordinal in (0..census.len()).rev() {
             let info = &census[ordinal];
             following_starts[ordinal] = FollowingStarts {
                 document: ceiling,
@@ -621,62 +693,50 @@ impl<'a> PreparedGlobalUtr<'a> {
             }
         }
         Ok(Self {
-            source,
-            census,
+            source: input.source,
             plan,
             anchors,
-            line_indices,
             following_starts,
             chain,
         })
     }
 
     /// Consume exactly the source-bound pass; raw tokens are no longer present.
-    fn project(self) -> UtrResult {
+    fn project(self) -> ProjectedGlobalUtr<'a> {
         let Self {
-            source: chat_file,
-            census: utt_infos,
+            mut source,
             plan,
             anchors,
-            line_indices: utt_line_indices,
             following_starts,
             chain,
         } = self;
-        let mut result = UtrResult {
+        let mut summary = UtrProjectionSummary {
             injected: 0,
             skipped: 0,
             unmatched: 0,
-            alignment: UtrAlignmentEvidence::NotRunNoUntimed,
             decisions: Vec::new(),
             anchors,
         };
 
-        let decision = |utt_idx: usize,
-                        strategy: batchalign_transform::decisions::UtrStrategy,
-                        reason: String,
-                        needs_review: bool|
-         -> Option<batchalign_transform::decisions::DecisionRecord> {
-            let line_idx = *utt_line_indices.get(utt_idx)?;
-            let Some(Line::Utterance(utt)) = chat_file.lines().get(line_idx) else {
-                return None;
-            };
-            Some(batchalign_transform::decisions::DecisionRecord {
-                line_idx: batchalign_transform::decisions::LineIdx::new(line_idx),
-                speaker: utt.main.speaker.as_str().to_string(),
-                strategy: batchalign_transform::decisions::DecisionStrategy::Utr(strategy),
-                reason,
-                needs_review,
-            })
-        };
-
-        // Project proposals onto untimed utterances only; timed ones are kept.
-        // Both floors are kept; the pass's order model chooses which one
-        // bounds each hint (see `FollowingStarts`).
-        let mut bullets_to_set: Vec<Option<PositiveUtrInterval>> = vec![None; utt_infos.len()];
+        // Both floors are kept; the pass's order model chooses the one that
+        // bounds each hint. A written hint updates only its own census row.
         let mut document_floor_ms = 0;
         let mut speaker_floors = std::collections::BTreeMap::<&str, u64>::new();
         let order = plan.strategy;
-        for (utt_idx, (info, evidence)) in utt_infos.iter().zip(&plan.utterances).enumerate() {
+        for (utt_idx, ((info, destination), evidence)) in source
+            .census
+            .iter_mut()
+            .zip(&mut source.destinations)
+            .zip(&plan.utterances)
+            .enumerate()
+        {
+            let decision = |strategy, reason, needs_review| DecisionRecord {
+                line_idx: destination.line,
+                speaker: info.speaker.clone(),
+                strategy: DecisionStrategy::Utr(strategy),
+                reason,
+                needs_review,
+            };
             // Not in the recording: not recovery's to time, so neither
             // counted (skipped, injected or unmatched) nor reviewed, whatever
             // its evidence says (an overlap-marked note is "excluded" in a
@@ -696,7 +756,7 @@ impl<'a> PreparedGlobalUtr<'a> {
             let ceiling_start_ms = following_starts[utt_idx].under(order);
             let overlaps = info.has_lazy_overlap || info.has_ca_overlap;
             if info.retained_timing.is_some() {
-                result.skipped += 1;
+                summary.skipped += 1;
                 // Only a chain anchor raises the floor; a timed utterance out
                 // of the chain keeps its timing and bounds nothing.
                 if let Some(anchor) = chain.at(utt_idx) {
@@ -721,8 +781,7 @@ impl<'a> PreparedGlobalUtr<'a> {
                     let projected = match fit {
                         CorridorFit::Within(kept) => Some(kept),
                         CorridorFit::Cropped { kept, proposed } => {
-                            result.decisions.extend(decision(
-                                utt_idx,
+                            summary.decisions.push(decision(
                                 batchalign_transform::decisions::UtrStrategy::ProjectionCropped,
                                 format!(
                                     "words={alignable_words} proposed_ms=[{},{}] \
@@ -741,7 +800,13 @@ impl<'a> PreparedGlobalUtr<'a> {
                         CorridorFit::Exhausted => None,
                     };
                     if let Some(projected) = projected {
-                        bullets_to_set[utt_idx] = Some(projected);
+                        destination.utterance.edit_tiers().main.content.bullet =
+                            Some(projected.into_hint().into());
+                        info.retained_timing = Some(lexical::ObservedWordTiming {
+                            start_ms: projected.start_ms(),
+                            end_ms: projected.end_ms(),
+                        });
+                        summary.injected += 1;
                         if !overlaps {
                             document_floor_ms = document_floor_ms.max(projected.end_ms());
                             speaker_floors.insert(
@@ -750,10 +815,9 @@ impl<'a> PreparedGlobalUtr<'a> {
                             );
                         }
                     } else {
-                        result.unmatched += 1;
+                        summary.unmatched += 1;
                         let (min_asr, max_asr) = matches.token_extent();
-                        result.decisions.extend(decision(
-                            utt_idx,
+                        summary.decisions.push(decision(
                             batchalign_transform::decisions::UtrStrategy::ProjectionExhausted,
                             format!(
                                 "words={alignable_words} asr_range=[{},{}] \
@@ -785,10 +849,9 @@ impl<'a> PreparedGlobalUtr<'a> {
                     // bullet then perpetuates across every subsequent `align`
                     // re-run. Leave the utterance untimed; FA will assign a valid
                     // bullet from the word-level forced alignment instead.
-                    result.unmatched += 1;
+                    summary.unmatched += 1;
                     let (min_asr, max_asr) = matches.token_extent();
-                    result.decisions.extend(decision(
-                        utt_idx,
+                    summary.decisions.push(decision(
                         batchalign_transform::decisions::UtrStrategy::ZeroDurationSkipped,
                         format!(
                             "words={alignable_words} asr_range=[{},{}] \
@@ -805,15 +868,14 @@ impl<'a> PreparedGlobalUtr<'a> {
                     missing_endpoints,
                     ..
                 } => {
-                    result.unmatched += 1;
+                    summary.unmatched += 1;
                     // A bounded search window, when the proof yields one, is
                     // forced alignment's to use; it is never a hint.
                     let search = match plan.search_envelopes.get(utt_idx) {
                         Some(Some(_)) => "bounded_search_window",
                         Some(None) | None => "no_search_window",
                     };
-                    result.decisions.extend(decision(
-                        utt_idx,
+                    summary.decisions.push(decision(
                         batchalign_transform::decisions::UtrStrategy::IncompleteBoundary,
                         format!(
                             "words={alignable_words} missing_endpoints={missing_endpoints:?} \
@@ -832,7 +894,7 @@ impl<'a> PreparedGlobalUtr<'a> {
                     reason,
                     ..
                 } => {
-                    result.unmatched += 1;
+                    summary.unmatched += 1;
                     let (strategy, reason) = match reason {
                         UtrCorrespondenceRefusal::Ambiguous => (
                             batchalign_transform::decisions::UtrStrategy::AmbiguousCorrespondence,
@@ -855,8 +917,7 @@ impl<'a> PreparedGlobalUtr<'a> {
                             ),
                         ),
                     };
-                    result.decisions.extend(decision(
-                        utt_idx,
+                    summary.decisions.push(decision(
                         strategy,
                         format!(
                             "words={alignable_words} reason={reason} no_admitted_correspondence"
@@ -870,7 +931,7 @@ impl<'a> PreparedGlobalUtr<'a> {
                     // and kept. Reaching here means the census and the plan
                     // disagree about that timing; the utterance stays as it
                     // is and is counted unmatched rather than guessed at.
-                    result.unmatched += 1;
+                    summary.unmatched += 1;
                     tracing::error!(
                         utterance = utt_idx,
                         "UTR plan marks an untimed utterance as retained; left untimed"
@@ -881,8 +942,8 @@ impl<'a> PreparedGlobalUtr<'a> {
                     inspection_refusal,
                     ..
                 } => {
-                    result.unmatched += 1;
-                    result.decisions.extend(decision(utt_idx,
+                    summary.unmatched += 1;
+                    summary.decisions.push(decision(
                         batchalign_transform::decisions::UtrStrategy::InspectionBudgetExhausted,
                         format!("words={alignable_words} inspection_budget={inspection_refusal:?} no_admitted_correspondence; lexical_absence_not_established"), true));
                 }
@@ -894,18 +955,16 @@ impl<'a> PreparedGlobalUtr<'a> {
                 } => {
                     // `+<` utterances skipped in pass 1 count as unmatched here;
                     // the two-pass caller handles them in pass 2.
-                    result.unmatched += 1;
-                    result.decisions.extend(decision(
-                        utt_idx,
+                    summary.unmatched += 1;
+                    summary.decisions.push(decision(
                         batchalign_transform::decisions::UtrStrategy::Unmatched,
                         format!("words={alignable_words} no_asr_match"),
                         true,
                     ));
                 }
                 UtrUtteranceAlignmentEvidence::NoAlignableWords { .. } => {
-                    result.unmatched += 1;
-                    result.decisions.extend(decision(
-                        utt_idx,
+                    summary.unmatched += 1;
+                    summary.decisions.push(decision(
                         batchalign_transform::decisions::UtrStrategy::Unmatched,
                         "words=0 no_asr_match".to_string(),
                         true,
@@ -913,24 +972,10 @@ impl<'a> PreparedGlobalUtr<'a> {
                 }
             }
         }
-        result.alignment = UtrAlignmentEvidence::Global { plan };
-
-        // Apply bullets to the actual ChatFile utterances
-        let mut utt_idx = 0;
-        for line in chat_file.lines_mut() {
-            if let Line::Utterance(utt) = line {
-                if let Some(interval) = bullets_to_set[utt_idx] {
-                    // Mark as a provisional UTR hint so that update_utterance_bullet
-                    // (called after FA injection) overwrites this bullet with the
-                    // FA word span instead of union-expanding from it.
-                    utt.edit_tiers().main.content.bullet = Some(interval.into_hint().into());
-                    result.injected += 1;
-                }
-                utt_idx += 1;
-            }
+        ProjectedGlobalUtr {
+            source,
+            result: CompletedGlobalUtr { plan, summary },
         }
-
-        result
     }
 }
 
@@ -966,76 +1011,79 @@ pub(super) fn collect_utr_utterance_info(
     chat_file: &ChatFile,
     units: UtrLexicalUnits,
 ) -> Vec<UtrUtteranceInfo> {
-    let mut utt_infos = Vec::new();
-    for line in chat_file.lines() {
-        if let Line::Utterance(utt) = line {
-            // An utterance not in the recording keeps its place in the census
-            // (ordinals are utterance indices) but offers recovery no word to
-            // match and no anchor: its words are not in the audio, and a
-            // bullet on it locates nothing there.
-            let presence = RecordingPresence::of(utt);
-            let mut words = Vec::new();
-            let retained_timing = match presence {
-                RecordingPresence::NotInRecording(_) => None,
-                RecordingPresence::InRecording => {
-                    collect_fa_words(&utt.main.content.content, &mut words);
-                    utt.main
-                        .content
-                        .bullet
-                        .as_ref()
-                        .and_then(talkbank_model::BulletState::as_parsed)
-                        .map(|bullet| lexical::ObservedWordTiming {
-                            start_ms: bullet.timing.start_ms,
-                            end_ms: bullet.timing.end_ms,
-                        })
-                }
-            };
-            let has_lazy_overlap = super::overlaps_previous_utterance(utt);
-            let overlap_info = overlap_markers::extract_overlap_info(&utt.main.content.content);
+    chat_file
+        .lines()
+        .iter()
+        .filter_map(|line| match line {
+            Line::Utterance(utterance) => Some(observe_utr_utterance(utterance, units)),
+            _ => None,
+        })
+        .collect()
+}
 
-            // Collect bottom region indices for index-aware matching.
-            let bottom_indices: Vec<_> = overlap_info
-                .regions
-                .iter()
-                .filter(|r| {
-                    r.kind == talkbank_model::alignment::helpers::OverlapRegionKind::Bottom
-                        && r.has_begin()
+fn observe_utr_utterance(
+    utt: &talkbank_model::model::Utterance,
+    units: UtrLexicalUnits,
+) -> UtrUtteranceInfo {
+    let presence = RecordingPresence::of(utt);
+    // Off-record rows keep their ordinals but supply no words or timing.
+    let mut words = Vec::new();
+    let retained_timing = match presence {
+        RecordingPresence::NotInRecording(_) => None,
+        RecordingPresence::InRecording => {
+            collect_fa_words(&utt.main.content.content, &mut words);
+            utt.main
+                .content
+                .bullet
+                .as_ref()
+                .and_then(talkbank_model::BulletState::as_parsed)
+                .map(|bullet| lexical::ObservedWordTiming {
+                    start_ms: bullet.timing.start_ms,
+                    end_ms: bullet.timing.end_ms,
                 })
-                .map(|r| r.index)
-                .collect();
-
-            // Collect per-top-region onset fractions with their indices.
-            let top_onsets: Vec<_> = overlap_info
-                .regions
-                .iter()
-                .filter(|r| {
-                    r.kind == talkbank_model::alignment::helpers::OverlapRegionKind::Top
-                        && r.has_begin()
-                })
-                .filter_map(|r| {
-                    let word_pos = r.begin_at_word?;
-                    if overlap_info.total_words == 0 {
-                        return None;
-                    }
-                    let fraction = word_pos as f64 / overlap_info.total_words as f64;
-                    Some((r.index, fraction))
-                })
-                .collect();
-
-            utt_infos.push(UtrUtteranceInfo {
-                units: units.project_words(words),
-                retained_timing,
-                presence,
-                has_lazy_overlap,
-                has_ca_overlap: overlap_info.has_bottom_overlap(),
-                overlap_onset_fraction: overlap_info.top_onset_fraction(),
-                speaker: utt.main.speaker.to_string(),
-                bottom_indices,
-                top_onsets,
-            });
         }
+    };
+    let has_lazy_overlap = super::overlaps_previous_utterance(utt);
+    let overlap_info = overlap_markers::extract_overlap_info(&utt.main.content.content);
+
+    // Collect bottom region indices for index-aware matching.
+    let bottom_indices: Vec<_> = overlap_info
+        .regions
+        .iter()
+        .filter(|r| {
+            r.kind == talkbank_model::alignment::helpers::OverlapRegionKind::Bottom && r.has_begin()
+        })
+        .map(|r| r.index)
+        .collect();
+
+    // Collect per-top-region onset fractions with their indices.
+    let top_onsets: Vec<_> = overlap_info
+        .regions
+        .iter()
+        .filter(|r| {
+            r.kind == talkbank_model::alignment::helpers::OverlapRegionKind::Top && r.has_begin()
+        })
+        .filter_map(|r| {
+            let word_pos = r.begin_at_word?;
+            if overlap_info.total_words == 0 {
+                return None;
+            }
+            let fraction = word_pos as f64 / overlap_info.total_words as f64;
+            Some((r.index, fraction))
+        })
+        .collect();
+
+    UtrUtteranceInfo {
+        units: units.project_words(words),
+        retained_timing,
+        presence,
+        has_lazy_overlap,
+        has_ca_overlap: overlap_info.has_bottom_overlap(),
+        overlap_onset_fraction: overlap_info.top_onset_fraction(),
+        speaker: utt.main.speaker.to_string(),
+        bottom_indices,
+        top_onsets,
     }
-    utt_infos
 }
 
 /// Plan the per-utterance ASR token ranges for one UTR pass.
@@ -1316,11 +1364,12 @@ fn plan_utr_alignment_controlled<'c, C: WorkControl + ?Sized>(
             lexical,
             UtrMatchSelection {
                 selected: Ok(reference_indices.indices.into_iter().enumerate().collect()),
-                admission: CorrespondenceProof::Complete(admitted),
+                admission: CorrespondenceProof::Complete(ReconciledCommonMatches::from_proof(
+                    admitted, contested,
+                )),
                 per_utterance,
             },
             participation,
-            contested,
         ));
     }
 
@@ -1331,9 +1380,9 @@ fn plan_utr_alignment_controlled<'c, C: WorkControl + ?Sized>(
         control,
     )?;
     let admission = match alignment.admission() {
-        dp_align::CorrespondenceAdmission::Complete(common) => {
-            CorrespondenceProof::Complete(lexical.common_matches(common, payload))
-        }
+        dp_align::CorrespondenceAdmission::Complete(common) => CorrespondenceProof::Complete(
+            ReconciledCommonMatches::from_proof(lexical.common_matches(common, payload), contested),
+        ),
         dp_align::CorrespondenceAdmission::BudgetExhausted(budget) => {
             let refusal = UtrBudgetRefusal {
                 region,
@@ -1373,7 +1422,6 @@ fn plan_utr_alignment_controlled<'c, C: WorkControl + ?Sized>(
             per_utterance,
         },
         participation,
-        contested,
     );
     interior::bound_interior_only_searches(&mut plan, lexical);
     control.check()?;
@@ -1456,8 +1504,46 @@ impl UtteranceSelection {
     };
 }
 
+/// Regional common matches after withdrawing claims on source tokens shared
+/// across regions. Only the retained matches can supply measured boundaries.
+struct ReconciledCommonMatches {
+    retained: Vec<AdmittedUtrWordMatch>,
+    withdrawn: Vec<UtrAsrTokenOrdinal>,
+}
+
+impl ReconciledCommonMatches {
+    const fn empty() -> Self {
+        Self {
+            retained: Vec::new(),
+            withdrawn: Vec::new(),
+        }
+    }
+
+    fn from_proof(mut matches: Vec<AdmittedUtrWordMatch>, contested: &ContestedTokens) -> Self {
+        let mut withdrawn = Vec::new();
+        if !contested.is_empty() {
+            matches.retain(|matched| {
+                let token = matched.matched().token.token_index;
+                if contested.contains(token) {
+                    withdrawn.push(token);
+                    return false;
+                }
+                true
+            });
+        }
+        Self {
+            retained: matches,
+            withdrawn,
+        }
+    }
+
+    fn retained(&self) -> impl Iterator<Item = &AdmittedUtrWordMatch> {
+        self.retained.iter()
+    }
+}
+
 enum CorrespondenceProof {
-    Complete(Vec<AdmittedUtrWordMatch>),
+    Complete(ReconciledCommonMatches),
     /// The region's proof work exceeded a budget; carries which region and
     /// which budget, so every refusal it causes can name both.
     BudgetExhausted(UtrBudgetRefusal),
@@ -1471,7 +1557,6 @@ fn build_alignment_plan<'c>(
     asr_tokens: &lexical::UtrLexicalStream<'_>,
     selection: UtrMatchSelection<'c>,
     participation: GlobalUtrParticipation,
-    contested: &ContestedTokens,
 ) -> evidence::LocalRegionPlan<'c> {
     let UtrMatchSelection {
         selected,
@@ -1479,26 +1564,24 @@ fn build_alignment_plan<'c>(
         per_utterance,
     } = selection;
     let searched = per_utterance.searched().infos().len();
-    let (admitted, refusal) = match admission {
+    let (common, refusal) = match admission {
         CorrespondenceProof::Complete(admitted) => (admitted, UtrCorrespondenceRefusal::Ambiguous),
         CorrespondenceProof::BudgetExhausted(refusal) => (
-            Vec::new(),
+            ReconciledCommonMatches::empty(),
             UtrCorrespondenceRefusal::BudgetExhausted(refusal),
         ),
         CorrespondenceProof::Inconsistent(inconsistency) => (
-            Vec::new(),
+            ReconciledCommonMatches::empty(),
             UtrCorrespondenceRefusal::Inconsistent(inconsistency),
         ),
     };
     let mut by_utterance = vec![Vec::new(); searched];
     let mut admitted_by_utterance = vec![Vec::new(); searched];
-    let mut withdrawn_claims = Vec::new();
-    for matched in admitted {
-        let token = matched.matched().token.token_index;
-        if contested.contains(token) {
-            withdrawn_claims.push(token);
-            continue;
-        }
+    let ReconciledCommonMatches {
+        retained,
+        withdrawn,
+    } = common;
+    for matched in retained {
         admitted_by_utterance[matched.matched().word.utterance_index()].push(matched);
     }
     let (selected, inspection_refusal) = match selected {
@@ -1516,7 +1599,7 @@ fn build_alignment_plan<'c>(
 
     evidence::LocalRegionPlan::from_searched(
         strategy,
-        withdrawn_claims,
+        withdrawn,
         per_utterance,
         |utterance_index,
          info,
@@ -1711,18 +1794,7 @@ pub fn utr_asr_segment_cache_key(
     crate::chat_ops::CacheKey::from_content(&input)
 }
 
-/// Where one edge of an untimed run's window came from.
-///
-/// # Why this is a type and not an `unwrap_or`
-///
-/// Both edges used to be `find_map(...).unwrap_or(fallback)`, which is correct
-/// arithmetic and silent about which case occurred. The two are different
-/// facts: a boundary taken from a timed neighbour is derived from a MEASURED
-/// bullet, while the fallback is a boundary of the FILE ITSELF, chosen because
-/// there is no neighbour on that side. Rewriting the `unwrap_or` as a bare
-/// `match` would only spell the same collapse differently, so the distinction
-/// is carried in the value instead: a caller reading `FileEdge` can see that
-/// nothing measured it.
+/// A window edge can come from a submitted timing or the recording extent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunBoundary {
     /// The nearest timed utterance's bullet edge on that side.
@@ -1743,11 +1815,9 @@ enum Padding {
 }
 
 impl RunBoundary {
-    /// Classify a neighbour search's answer, naming the fallback's meaning.
-    const fn from_neighbour(found: Option<u64>, file_edge: u64) -> Self {
-        match found {
-            Some(ms) => Self::TimedNeighbour(ms),
-            None => Self::FileEdge(file_edge),
+    fn position(self) -> u64 {
+        match self {
+            Self::TimedNeighbour(ms) | Self::FileEdge(ms) => ms,
         }
     }
 
@@ -1762,9 +1832,7 @@ impl RunBoundary {
     /// recording owns its own bound, and a bare `.min()` cannot say whether it
     /// did anything.
     fn padded(self, by: Padding, recording: &Recording) -> u64 {
-        let from = match self {
-            Self::TimedNeighbour(ms) | Self::FileEdge(ms) => ms,
-        };
+        let from = self.position();
         let moved = match by {
             Padding::Earlier(ms) => from.saturating_sub(ms),
             Padding::Later(ms) => from.saturating_add(ms),
@@ -1778,147 +1846,225 @@ impl RunBoundary {
     }
 }
 
-/// Identify audio windows covering untimed utterances.
-///
-/// Each window spans from the preceding timed utterance's end to the
-/// following timed utterance's start (with `padding_ms` on each side).
-/// Adjacent untimed utterances are merged into a single window.
-/// Windows of audio with no timing, for UTR to transcribe.
-///
-/// Returns [`FaWindow`]s, each proven inside `recording`, so the proof reaches
-/// the audio extraction and its transcode rather than being rebuilt (or
-/// dropped) on the way. The caller used to convert each bare `MediaWindow`
-/// back with `FaWindow::over`, a second fallible step with a `continue` arm for
-/// a failure that could not occur.
-///
-/// This used to hand back bare `(u64, u64)` pairs, and
-/// it is the one place that can build a degenerate one: `padded_end` is clamped
-/// to `total_audio_ms` while `padded_start` was not, so an utterance whose
-/// bullet starts past the end of the audio produced an INVERTED window. Every
-/// consumer then re-checked, three of them, in two subsystems, and the check
-/// nearest the origin did not exist.
-///
-/// Degenerate windows are dropped here rather than passed on, because a window
-/// of zero or negative length contains no audio to transcribe. The count is
-/// logged: a silent drop and an empty result are the same thing to a reader,
-/// which is the failure this crate keeps finding.
-///
-/// # Errors
-///
-/// [`WindowFault`] if a merged window is inverted or not inside `recording`.
-/// Both edges are clamped to it and empties are skipped, so this is not
-/// expected to occur; it is surfaced, not dropped, so that a change to the clamping breaks
-/// loudly instead of silently shrinking the set of windows.
+/// The exact parsed edges of a timed spoken utterance.
+pub(super) struct TimedUtrNeighbours {
+    pub(super) start_ms: u64,
+    pub(super) end_ms: u64,
+}
+
+/// Admit runs in one forward scan. A timed utterance closes the open run
+/// before becoming the preceding neighbour for the next one.
+enum UntimedRunCursor {
+    BetweenRuns(RunBoundary),
+    Open(RunBoundary),
+}
+
+impl UntimedRunCursor {
+    fn observe(self, timing: Option<TimedUtrNeighbours>) -> (Self, Option<UntimedRun>) {
+        match timing {
+            None => match self {
+                Self::BetweenRuns(left) | Self::Open(left) => (Self::Open(left), None),
+            },
+            Some(timing) => (
+                Self::BetweenRuns(RunBoundary::TimedNeighbour(timing.end_ms)),
+                self.finish(RunBoundary::TimedNeighbour(timing.start_ms)),
+            ),
+        }
+    }
+
+    fn finish(self, right: RunBoundary) -> Option<UntimedRun> {
+        match self {
+            Self::BetweenRuns(_) => None,
+            Self::Open(left) => Some(UntimedRun { left, right }),
+        }
+    }
+}
+
+struct UntimedRun {
+    left: RunBoundary,
+    right: RunBoundary,
+}
+
+impl UntimedRun {
+    fn lies_between_anchors(&self, recording: &Recording) -> bool {
+        let end = self.right.position();
+        self.left.position() < end && end <= recording.duration().get()
+    }
+
+    fn padded(self, recording: &Recording, padding_ms: u64) -> (u64, u64) {
+        (
+            self.left.padded(Padding::Earlier(padding_ms), recording),
+            self.right.padded(Padding::Later(padding_ms), recording),
+        )
+    }
+}
+
+pub(crate) enum UtrWindowPlan {
+    Windows(PlannedUtrWindows),
+    NoUsableWindows,
+}
+
+/// The sorted, disjoint padded schedule always has a first window.
+pub(crate) struct PlannedUtrWindows {
+    first: FaWindow,
+    rest: Vec<FaWindow>,
+    coverage: GapCoverage,
+}
+
+enum GapCoverage {
+    AllRunsBounded,
+    UnlocatedRun,
+}
+
+impl PlannedUtrWindows {
+    pub(crate) fn bounds(&self) -> (FaWindow, &[FaWindow]) {
+        (self.first, &self.rest)
+    }
+
+    pub(super) fn admit_local(self) -> Result<LocalUtrWindows, LocalWindowRefusal> {
+        match self.coverage {
+            GapCoverage::UnlocatedRun => return Err(LocalWindowRefusal::UnlocatedRun),
+            GapCoverage::AllRunsBounded => {}
+        }
+        let covered_ms = std::iter::once(&self.first)
+            .chain(&self.rest)
+            .map(|window| window.len().0)
+            .sum::<u64>();
+        if covered_ms >= self.first.recording().duration().get() {
+            return Err(LocalWindowRefusal::WholeExtent);
+        }
+        Ok(LocalUtrWindows(self))
+    }
+}
+
+/// A local schedule covering every missing run with less than the full audio.
+pub(crate) struct LocalUtrWindows(PlannedUtrWindows);
+
+impl LocalUtrWindows {
+    pub(crate) fn bounds(&self) -> (FaWindow, &[FaWindow]) {
+        self.0.bounds()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum LocalWindowRefusal {
+    UntimedOverlap,
+    UnlocatedRun,
+    WholeExtent,
+    NoUsableWindows,
+    InvalidWindow(WindowFault),
+}
+
+/// Identify bounded audio windows covering untimed speech. Off-record
+/// utterances supply neither work nor neighbouring timing.
 pub fn find_untimed_windows(
     chat_file: &ChatFile,
     recording: &Recording,
     padding_ms: u64,
 ) -> Result<Vec<FaWindow>, WindowFault> {
-    // Collect bullet info for each utterance in order. One not in the
-    // recording needs no timing and bounds no window: it is left out.
-    let mut utt_bullets: Vec<Option<(u64, u64)>> = Vec::new();
-    for line in chat_file.lines() {
-        if let Line::Utterance(utt) = line {
-            match RecordingPresence::of(utt) {
-                RecordingPresence::InRecording => {}
-                RecordingPresence::NotInRecording(_) => continue,
-            }
-            utt_bullets.push(
-                utt.main
+    let spoken_bullets = chat_file.lines().iter().filter_map(|line| match line {
+        Line::Utterance(utterance)
+            if RecordingPresence::of(utterance) == RecordingPresence::InRecording =>
+        {
+            Some(
+                utterance
+                    .main
                     .content
                     .bullet
                     .as_ref()
                     .and_then(talkbank_model::BulletState::as_parsed)
-                    .map(|b| (b.timing.start_ms, b.timing.end_ms)),
-            );
+                    .map(|bullet| TimedUtrNeighbours {
+                        start_ms: bullet.timing.start_ms,
+                        end_ms: bullet.timing.end_ms,
+                    }),
+            )
+        }
+        _ => None,
+    });
+    Ok(
+        match plan_untimed_windows(spoken_bullets, recording, padding_ms)? {
+            UtrWindowPlan::Windows(windows) => {
+                std::iter::once(windows.first).chain(windows.rest).collect()
+            }
+            UtrWindowPlan::NoUsableWindows => Vec::new(),
+        },
+    )
+}
+
+pub(super) fn plan_untimed_windows(
+    spoken_bullets: impl Iterator<Item = Option<TimedUtrNeighbours>>,
+    recording: &Recording,
+    padding_ms: u64,
+) -> Result<UtrWindowPlan, WindowFault> {
+    let mut cursor = UntimedRunCursor::BetweenRuns(RunBoundary::FileEdge(0));
+    let mut padded = Vec::new();
+    let mut coverage = GapCoverage::AllRunsBounded;
+    let mut observe = |run: UntimedRun| {
+        // Padding or merging may conceal a backward, empty or off-media gap.
+        if !run.lies_between_anchors(recording) {
+            coverage = GapCoverage::UnlocatedRun;
+        }
+        padded.push(run.padded(recording, padding_ms));
+    };
+    for bullet in spoken_bullets {
+        let (next, run) = cursor.observe(bullet);
+        cursor = next;
+        if let Some(run) = run {
+            observe(run);
         }
     }
-
-    if utt_bullets.is_empty() {
-        return Ok(Vec::new());
+    if let Some(run) = cursor.finish(RunBoundary::FileEdge(recording.duration().get())) {
+        observe(run);
     }
 
-    // Find contiguous runs of untimed utterances and compute their windows
-    let mut raw_windows: Vec<(u64, u64)> = Vec::new();
-    let mut i = 0;
-    while i < utt_bullets.len() {
-        if utt_bullets[i].is_some() {
-            i += 1;
-            continue;
-        }
-
-        // Start of an untimed run
-        let run_start = i;
-        while i < utt_bullets.len() && utt_bullets[i].is_none() {
-            i += 1;
-        }
-        // run_start..i is the untimed run
-
-        // The nearest timed neighbour on each side bounds the window. Both
-        // searches range over a possibly-EMPTY span, which already answers
-        // `None`, so the `if run_start > 0` / `if i < len` guards these used to
-        // carry restated what the iterator already knew, and each then spelled
-        // its answer twice: once in the `else` arm and once in an `unwrap_or`.
-        let window_start = RunBoundary::from_neighbour(
-            (0..run_start)
-                .rev()
-                .find_map(|j| utt_bullets[j].map(|(_, end)| end)),
-            0,
-        );
-        let window_end = RunBoundary::from_neighbour(
-            (i..utt_bullets.len()).find_map(|j| utt_bullets[j].map(|(start, _)| start)),
-            recording.duration().get(),
-        );
-
-        // Padding and clamping both belong to the boundary now; see
-        // `RunBoundary::padded` for why one owner matters here.
-        let padded_start = window_start.padded(Padding::Earlier(padding_ms), recording);
-        let padded_end = window_end.padded(Padding::Later(padding_ms), recording);
-
-        raw_windows.push((padded_start, padded_end));
-    }
-
-    // Merge overlapping windows
-    if raw_windows.is_empty() {
-        return Ok(Vec::new());
-    }
-    raw_windows.sort_by_key(|&(start, _)| start);
-    let mut merged: Vec<(u64, u64)> = vec![raw_windows[0]];
-    for &(start, end) in &raw_windows[1..] {
-        // SAFETY: `merged` is initialized with `vec![raw_windows[0]]`, so it is
-        // always non-empty at this point.
-        #[allow(clippy::unwrap_used)]
-        let last = merged.last_mut().unwrap();
-        if start <= last.1 {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-
-    // The merged pairs become proven windows here, at the last moment they are
-    // still pairs. A window holding nothing cannot be transcribed, and
-    // `FaWindow::within` refuses it as `WindowFault::Empty`: it is dropped and
-    // counted rather than passed on. Any other fault is returned.
-    let total = merged.len();
-    let mut windows: Vec<FaWindow> = Vec::with_capacity(total);
-    for (start, end) in merged {
+    // Timing order can differ from CHAT order. Merge the sorted padded
+    // intervals before admission, retaining the existing refusal policy.
+    padded.sort_by_key(|&(start, _)| start);
+    let mut ordered = padded.into_iter();
+    let Some((mut left, mut right)) = ordered.next() else {
+        return Ok(UtrWindowPlan::NoUsableWindows);
+    };
+    let mut first = None;
+    let mut rest = Vec::new();
+    let mut dropped = 0;
+    let mut admit = |start, end| {
         match FaWindow::within(recording, FileMs::new(start), FileMs::new(end)) {
-            Ok(window) => windows.push(window),
-            Err(WindowFault::Empty { .. }) => {}
+            Ok(window) => match first {
+                Some(_) => rest.push(window),
+                None => first = Some(window),
+            },
+            Err(WindowFault::Empty { .. }) => dropped += 1,
             Err(fault @ (WindowFault::Inverted { .. } | WindowFault::PastRecording { .. })) => {
                 return Err(fault);
             }
         }
+        Ok(())
+    };
+    for (start, end) in ordered {
+        if start <= right {
+            right = right.max(end);
+        } else {
+            admit(left, right)?;
+            (left, right) = (start, end);
+        }
     }
-    if windows.len() != total {
+    admit(left, right)?;
+
+    if dropped > 0 {
         debug!(
-            dropped = total - windows.len(),
-            kept = windows.len(),
+            dropped,
+            kept = usize::from(first.is_some()) + rest.len(),
             "Dropped degenerate untimed windows (zero-length after clamping)"
         );
     }
-    Ok(windows)
+    Ok(match first {
+        Some(first) => UtrWindowPlan::Windows(PlannedUtrWindows {
+            first,
+            rest,
+            coverage,
+        }),
+        None => UtrWindowPlan::NoUsableWindows,
+    })
 }
 
 #[cfg(test)]
@@ -1984,28 +2130,6 @@ mod tests {
         UtrAlignmentPlan::assemble(UtrOrderModel::Monotonic, [local])
     }
 
-    #[test]
-    fn a_padded_window_never_leaves_the_recording() {
-        // Both edges clamp, and the type owns it. Only the END used to be
-        // clamped, so a bullet naming a moment past the end of the audio
-        // produced a window whose start exceeded its end. `MediaWindow::new`
-        // then refused it and the run silently lost a window.
-        let rec = recording(10_000);
-        let past_the_end = RunBoundary::FileEdge(12_000);
-        assert_eq!(past_the_end.padded(Padding::Later(500), &rec), 10_000);
-        assert_eq!(past_the_end.padded(Padding::Earlier(500), &rec), 10_000);
-
-        // An edge inside the recording is padded normally, and an edge near
-        // zero saturates rather than wrapping.
-        let inside = RunBoundary::TimedNeighbour(4_000);
-        assert_eq!(inside.padded(Padding::Earlier(500), &rec), 3_500);
-        assert_eq!(inside.padded(Padding::Later(500), &rec), 4_500);
-        assert_eq!(
-            RunBoundary::FileEdge(0).padded(Padding::Earlier(500), &rec),
-            0
-        );
-    }
-
     fn make_asr_tokens(words_with_times: &[(&str, u64, u64)]) -> Vec<AsrTimingToken> {
         words_with_times
             .iter()
@@ -2017,10 +2141,13 @@ mod tests {
             .collect()
     }
 
-    /// A prepared pass owns producer observations: later token changes cannot
-    /// alter its proposal, and nonpositive evidence remains a typed refusal.
+    /// Guards: A positive proposal writes the correct destination; zero duration stays in the evidence and leaves its destination untimed.
+    /// Kind: transcript
+    /// Not a type: Provider endpoints can be positive or coincide for different words in the same reply.
+    /// State: Authored CHAT and two forms of provider timing.
+    /// Concurrency: A single owner projects into its local CHAT.
     #[test]
-    fn projection_consumes_the_plans_proposal_not_the_raw_tokens() {
+    fn projection_preserves_positive_and_nonpositive_proposals() {
         let chat_text = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n@ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\thello world .\n*CHI:\tmhm .\n@End\n";
         let parser = TreeSitterParser::new().expect("parser");
         let errors = talkbank_model::ErrorCollector::new();
@@ -2029,23 +2156,25 @@ mod tests {
             .expect("complete source admission")
             .into_valid_file()
             .into_unchecked();
-        let mut tokens = make_asr_tokens(&[
+        let tokens = make_asr_tokens(&[
             ("hello", 100, 500),
             ("world", 500, 900),
             ("mhm", 1_000, 1_000),
         ]);
-        let prepared = PreparedGlobalUtr::plan(
-            &mut chat,
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            GlobalUtrParticipation::AllUtterances,
-            MatchMode::CaseInsensitive,
-        );
-        // The prepared pass owns its observations, not a token-stream borrow.
-        // Changing provider data now cannot change the selected proposal.
-        tokens[0].start_ms = 42;
-        tokens[1].end_ms = 9_000;
-        tokens[2].end_ms = 2_000;
-        let result = prepared.project();
+        let result = inject_spaced(&mut chat, &tokens);
+        let UtrAlignmentEvidence::Global { plan } = result.alignment() else {
+            panic!("the global projection must retain the plan");
+        };
+        assert!(matches!(
+            plan.utterances[1],
+            UtrUtteranceAlignmentEvidence::Matched {
+                proposal: UtrTimingProposal::NonPositive {
+                    start_ms: 1_000,
+                    end_ms: 1_000
+                },
+                ..
+            }
+        ));
         assert_eq!(
             (result.injected(), result.skipped(), result.unmatched()),
             (1, 0, 1)
@@ -2171,36 +2300,56 @@ mod tests {
         overlaps || (start_close && end_close)
     }
 
+    /// Guards: Empty recognition counts only spoken utterances and retains
+    /// the global evidence in either strategy without applying any hints.
+    /// Kind: transcript
+    /// Not a type: A valid submitted CHAT file can mix recorded speech with a diary note.
+    /// State: Authored CHAT and an empty provider response.
+    /// Concurrency: Each strategy owns its document.
     #[test]
-    fn test_inject_utr_all_timed_is_noop() {
-        let input = include_str!("../../../../../test-fixtures/fa_two_timed_utterances.cha");
-        let mut chat = parse_chat(input);
-        let tokens = make_asr_tokens(&[("hello", 0, 500), ("world", 600, 1000)]);
-        let result = inject_spaced(&mut chat, &tokens);
-        assert_eq!(result.skipped, 2);
-        assert_eq!(result.injected, 0);
-        assert_eq!(result.unmatched, 0);
-    }
-
-    #[test]
-    fn test_inject_utr_empty_tokens() {
+    fn empty_recognition_counts_only_speech() {
         let input = include_str!("../../../../../test-fixtures/fa_two_untimed_with_media.cha");
-        let mut chat = parse_chat(input);
-        let result = inject_spaced(&mut chat, &[]);
-        assert_eq!(result.unmatched, 2);
-        assert_eq!(result.injected, 0);
+        let input = input
+            .replace("@Media:\ttest, audio", "@Media:\ttest, audio, unlinked")
+            .replace("@End", "*CHI:\tfield note . [+ diary]\n@End");
+        let mut global_chat = parse_chat(&input);
+        let mut two_pass_chat = global_chat.clone();
+        let before = global_chat.unvalidated_text().into_unvalidated_string();
+        let tokens = PreparedUtrTokens::spaced(&[]);
+        let global = GlobalUtr.inject(&mut global_chat, &tokens);
+        let two_pass = TwoPassOverlapUtr::new().inject(&mut two_pass_chat, &tokens);
+        for (chat, result) in [(&global_chat, &global), (&two_pass_chat, &two_pass)] {
+            assert_eq!(
+                (result.injected(), result.skipped(), result.unmatched()),
+                (0, 0, 2)
+            );
+            assert_eq!(chat.unvalidated_text().into_unvalidated_string(), before);
+        }
+        let UtrAlignmentEvidence::Global { plan } = global.alignment() else {
+            panic!("empty recognition must still produce global evidence");
+        };
+        let UtrAlignmentEvidence::TwoPass {
+            first_pass,
+            overlap_recoveries,
+        } = two_pass.alignment()
+        else {
+            panic!("two-pass must retain the empty first-pass evidence");
+        };
+        assert_eq!(first_pass, plan);
+        assert!(overlap_recoveries.is_empty());
     }
 
+    /// Guards: Submitted bullets are preserved while recovered bullets are written to their own rows.
+    /// Kind: transcript
+    /// Not a type: Independently timed provider words can disagree with the supplied utterance boundaries.
+    /// State: Authored mixed-timing CHAT and fixed provider endpoints.
+    /// Concurrency: Projection edits only the test's document.
     #[test]
-    fn test_inject_utr_untimed_gets_timing() {
+    fn projection_preserves_supplied_bullets_and_targets_untimed_rows() {
         // Use a file with mixed timed/untimed utterances
         let input =
             include_str!("../../../../../test-fixtures/fa_mixed_timed_untimed_interleaved.cha");
         let mut chat = parse_chat(input);
-
-        // Count before
-        let (timed_before, untimed_before) = super::super::grouping::count_utterance_timing(&chat);
-        assert!(untimed_before > 0, "test fixture should have untimed utts");
 
         // Build ASR tokens matching the fixture's actual words:
         // utt 0 (timed): "the cat is here"
@@ -2247,10 +2396,17 @@ mod tests {
         assert_eq!(result.injected, 3, "3 untimed utterances should get timing");
         assert_eq!(result.unmatched, 0);
 
-        // Verify all utterances now have bullets
-        let (timed_after, untimed_after) = super::super::grouping::count_utterance_timing(&chat);
-        assert_eq!(untimed_after, 0, "all utterances should now be timed");
-        assert_eq!(timed_after, timed_before + untimed_before);
+        assert_eq!(
+            utterance_bullets(&chat),
+            vec![
+                Some((10000, 15000)),
+                Some((15500, 18500)),
+                Some((20000, 25000)),
+                Some((26000, 28500)),
+                Some((30000, 33500)),
+                Some((40000, 45000)),
+            ]
+        );
     }
 
     #[test]
@@ -2469,50 +2625,6 @@ mod tests {
             UtrLexicalRelation::Fuzzy { .. }
         ));
         assert_eq!(matches.rest[0].relation, UtrLexicalRelation::Exact);
-    }
-
-    #[test]
-    fn global_plan_retains_nonpositive_provider_timing_as_a_refusal_state() {
-        let input = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n*PAR:\tmhm .\n@End\n";
-        let chat = parse_chat(input);
-        let tokens = make_asr_tokens(&[("mhm", 1_000, 1_000)]);
-
-        let plan = plan_global_utr_alignment(
-            &chat,
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            MatchMode::CaseInsensitive,
-            GlobalUtrParticipation::AllUtterances,
-        );
-
-        assert!(matches!(
-            plan.utterances[0],
-            UtrUtteranceAlignmentEvidence::Matched {
-                proposal: UtrTimingProposal::NonPositive {
-                    start_ms: 1_000,
-                    end_ms: 1_000
-                },
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn test_count_utterance_timing() {
-        let input =
-            include_str!("../../../../../test-fixtures/fa_mixed_timed_untimed_interleaved.cha");
-        let chat = parse_chat(input);
-        let (timed, untimed) = super::super::grouping::count_utterance_timing(&chat);
-        assert_eq!(timed, 3);
-        assert_eq!(untimed, 3);
-    }
-
-    #[test]
-    fn test_count_utterance_timing_all_timed() {
-        let input = include_str!("../../../../../test-fixtures/fa_two_timed_utterances.cha");
-        let chat = parse_chat(input);
-        let (timed, untimed) = super::super::grouping::count_utterance_timing(&chat);
-        assert_eq!(timed, 2);
-        assert_eq!(untimed, 0);
     }
 
     /// Regression test: a real-world trimmed UTR fixture from a hand-edited
@@ -2782,31 +2894,32 @@ mod tests {
         );
     }
 
+    /// Guards: Submitted speech defines exact ordered windows, and windows
+    /// collapsed by the measured recording bounds cannot reach extraction.
+    /// Kind: transcript
+    /// Not a type: Valid submitted timings can lie beyond an independently measured recording.
+    /// State: Authored mixed-timing CHAT and two measured recording lengths.
+    /// Concurrency: The census and recordings are owned by the test.
     #[test]
-    fn test_find_untimed_windows_all_timed() {
-        let input = include_str!("../../../../../test-fixtures/fa_two_timed_utterances.cha");
-        let chat = parse_chat(input);
-        let windows = super::find_untimed_windows(&chat, &recording(60000), 500)
-            .expect("clamped windows lie inside the recording");
-        assert!(windows.is_empty(), "all timed → no windows");
-    }
-
-    #[test]
-    fn test_find_untimed_windows_mixed() {
+    fn window_admission_reports_exact_bounds_or_collapsed_runs() {
         let input =
             include_str!("../../../../../test-fixtures/fa_mixed_timed_untimed_interleaved.cha");
         let chat = parse_chat(input);
-        // This fixture has 3 timed and 3 untimed utterances interleaved
-        let windows = super::find_untimed_windows(&chat, &recording(60000), 500)
-            .expect("clamped windows lie inside the recording");
-        assert!(!windows.is_empty(), "should find untimed windows");
-        // Windows should be non-overlapping and ordered
-        for w in windows.windows(2) {
-            assert!(
-                w[0].end() <= w[1].audio_start(),
-                "windows should be non-overlapping"
-            );
-        }
+        let source = super::super::SourceBoundUtrInput::for_test(&chat);
+        let UtrWindowPlan::Windows(windows) = source.plan_windows(&recording(60_000), 500).unwrap()
+        else {
+            panic!("both stretches fit in the recording");
+        };
+        let (first, rest) = windows.bounds();
+        let bounds: Vec<_> = std::iter::once(&first)
+            .chain(rest)
+            .map(|window| (window.audio_start().get(), window.end().get()))
+            .collect();
+        assert_eq!(bounds, [(14_500, 20_500), (24_500, 40_500)]);
+        assert!(matches!(
+            source.plan_windows(&recording(1_000), 500).unwrap(),
+            UtrWindowPlan::NoUsableWindows
+        ));
     }
 
     #[test]

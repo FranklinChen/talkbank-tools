@@ -165,19 +165,6 @@ fn test_split_multiword_tokens_splits_embedded_sentence_punctuation() {
 }
 
 #[test]
-fn test_hyphen_joining() {
-    let words = vec![
-        AsrWord::new("hello", Some(0), Some(500)),
-        AsrWord::new("-world", Some(500), Some(1000)),
-    ];
-    let result = split_multiword_tokens(words, "eng");
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].text, "hello-world");
-    assert_eq!(result[0].start_ms, Some(0));
-    assert_eq!(result[0].end_ms, Some(1000));
-}
-
-#[test]
 fn test_split_long_turns() {
     let words: Vec<AsrWord> = (0..650)
         .map(|i| AsrWord::new(format!("word{i}"), Some(i as i64), Some(i as i64 + 1)))
@@ -373,19 +360,6 @@ fn test_retokenize_an_unwritable_ending_mark_is_a_synthesized_end() {
     }
 }
 
-/// A CHAT terminator that is itself a run of periods (`+...`, trailing off)
-/// stays the observed terminator it is.
-#[test]
-fn test_retokenize_trailing_off_is_observed_not_an_ellipsis() {
-    let words = vec![
-        AsrWord::new("hello", Some(0), Some(500)),
-        AsrWord::new("+...", None, None),
-    ];
-    let utts = retokenize(SpeakerIndex(0), words, SynthesisCause::NoMark);
-    assert_eq!(utts.len(), 1);
-    assert_eq!(utts[0].end, end("+..."));
-}
-
 /// RED FIRST: stage 3 split every `.` into its own token, so a provider's
 /// `so...` reached retokenization as `so . . .`: the first period closed the
 /// utterance as an OBSERVED `.` the provider never wrote, and the other two
@@ -486,31 +460,88 @@ fn test_process_raw_asr_golden_simple() {
     );
 }
 
-/// Golden test: compound merging in pipeline.
+/// Guards: Consecutive compound pairs consume each input once and keep
+/// the union of each pair's timing. Tracked window observations on both
+/// parts land on their compound, in reconciled response order.
+/// Kind: contract
+/// Not a type: Distinct input intervals and raw window addresses have to
+/// survive the lexical rewrite, including when the run begins after a speaker change.
+/// State: Authored reconciled tokens enter the production preparation transition.
+/// Concurrency: Local inputs and the immutable compound dictionary.
 #[test]
-fn test_process_raw_asr_golden_compound() {
-    let output = AsrOutput {
-        monologues: vec![AsrMonologue {
-            speaker: SpeakerIndex(0),
-            elements: vec![
-                elem("the", 0.0, 0.3),
-                elem("air", 0.3, 0.6),
-                elem("plane", 0.6, 0.9),
-                AsrElement {
-                    value: AsrRawText::new("."),
-                    ts: observed(0.9),
-                    end_ts: observed(1.0),
-                    kind: AsrElementKind::Punctuation,
-                },
-            ],
-        }],
+fn compound_preparation_carries_timing_and_sparse_response_ancestry() {
+    let grouped = GroupedFlatAsr::from_tokens([
+        (SpeakerIndex(0), elem("well", 0.0, 0.3)),
+        (SpeakerIndex(1), elem("air", 0.3, 0.6)),
+        (SpeakerIndex(1), elem("plane", 0.6, 0.9)),
+        (SpeakerIndex(1), elem("thunder", 0.9, 1.2)),
+        (SpeakerIndex(1), elem("clap", 1.2, 1.5)),
+    ]);
+    let seam = |ordinal, text, start, end| {
+        let kept = elem(text, start, end)
+            .timed_interval()
+            .expect("observed span");
+        SeamAmbiguity::from_observations(
+            600,
+            text,
+            kept,
+            WindowSeamSupport::new(
+                WindowObservationAddress::new(WindowOrdinal::new(1), ordinal),
+                RetainedWindowObservation::new(
+                    WindowObservationAddress::new(WindowOrdinal::new(0), ordinal),
+                    ResponseTokenOrdinal::new(ordinal),
+                ),
+                Vec::new(),
+            ),
+        )
     };
-    let utts = process_raw_asr(&output, "eng")
-        .expect("test: ASR post-processing must not refuse this input");
-    assert_eq!(utts.len(), 1);
-    // Utterance-initial cap (2026-04-23 rule) uppercases `The`.
-    assert_eq!(utts[0].words[0].text, "The");
-    assert_eq!(utts[0].words[1].text, "airplane");
+    let prepared = TrackedFlatAsr::admit(
+        grouped,
+        &[
+            seam(1, "air", 0.3, 0.6),
+            seam(2, "plane", 0.6, 0.9),
+            seam(4, "clap", 1.2, 1.5),
+        ],
+    )
+    .expect("each retained observation names a response token")
+    .prepare(
+        AsrTextLanguage::One("eng"),
+        None,
+        AsrPreparationRevision::CURRENT,
+    )
+    .expect("English lexical preparation");
+
+    let (mut runs, _) = prepared.into_parts();
+    let compounds = runs.pop().expect("second speaker run");
+    let observed: Vec<_> = compounds
+        .words
+        .into_iter()
+        .map(|word| {
+            (
+                word.text.as_str().to_owned(),
+                word.start_ms,
+                word.end_ms,
+                word.ancestry.into_response_tokens().into_vec(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            (
+                "airplane".to_owned(),
+                Some(300),
+                Some(900),
+                vec![ResponseTokenOrdinal::new(1), ResponseTokenOrdinal::new(2)]
+            ),
+            (
+                "thunderclap".to_owned(),
+                Some(900),
+                Some(1500),
+                vec![ResponseTokenOrdinal::new(4)]
+            ),
+        ],
+    );
 }
 
 /// Golden test: number expansion in pipeline.

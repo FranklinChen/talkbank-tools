@@ -1,8 +1,99 @@
 //! Word extraction for forced alignment (Wor domain).
 
+use std::convert::Infallible;
+use std::ops::ControlFlow;
 use talkbank_model::alignment::WorSlotMembershipPolicy;
-use talkbank_model::alignment::helpers::{WordItem, walk_words};
-use talkbank_model::model::{UtteranceContent, Word};
+
+use talkbank_model::alignment::helpers::{WordItem, try_walk_words};
+use talkbank_model::model::{Utterance, UtteranceContent, Word, WordCategory};
+
+/// One lexical CHAT slot before it is expanded into model labels. Its
+/// treatment stays attached to the cleaned form across source admission.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ModelWord<Text> {
+    text: Text,
+    kind: ModelWordKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelWordKind {
+    Lexical,
+    Filler,
+}
+
+impl<'a> ModelWord<&'a str> {
+    pub(super) fn of(word: &'a Word) -> Self {
+        Self {
+            text: word.cleaned_text(),
+            kind: if word.category() == Some(&WordCategory::Filler) {
+                ModelWordKind::Filler
+            } else {
+                ModelWordKind::Lexical
+            },
+        }
+    }
+
+    pub(super) fn into_owned(self) -> ModelWord<Box<str>> {
+        ModelWord {
+            text: self.text.into(),
+            kind: self.kind,
+        }
+    }
+
+    pub(super) fn parts(self) -> impl Iterator<Item = &'a str> {
+        let compound = self.kind == ModelWordKind::Filler && self.text.contains('_');
+        let unsplit = (!compound).then_some(self.text);
+        let split = compound.then(|| self.text.split('_').filter(|part| !part.is_empty()));
+        unsplit.into_iter().chain(split.into_iter().flatten())
+    }
+}
+
+impl ModelWord<Box<str>> {
+    pub(super) fn as_borrowed(&self) -> ModelWord<&str> {
+        ModelWord {
+            text: self.text.as_ref(),
+            kind: self.kind,
+        }
+    }
+}
+
+/// The ordered CHAT word slots used by alignment. Compound fillers keep
+/// their single destination here and expand only when preparing labels.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LexicalSlots(Box<[ModelWord<Box<str>>]>);
+
+impl LexicalSlots {
+    pub(crate) fn capture(utterance: &Utterance) -> Self {
+        let mut words = Vec::new();
+        walk_wor_units(&utterance.main.content.content, &mut |word| {
+            words.push(ModelWord::of(word).into_owned());
+        });
+        Self(words.into_boxed_slice())
+    }
+
+    pub(crate) fn matches(&self, utterance: &Utterance) -> bool {
+        let mut stored = self.0.iter();
+        let compared = try_walk_wor_units(&utterance.main.content.content, |word| {
+            if stored
+                .next()
+                .is_some_and(|slot| slot.as_borrowed() == ModelWord::of(word))
+            {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        });
+        compared.is_continue() && stored.next().is_none()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn labels(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().flat_map(|word| word.as_borrowed().parts())
+    }
+}
 
 /// Collect alignable word texts from utterance content for forced alignment.
 ///
@@ -20,8 +111,8 @@ pub fn collect_fa_words(content: &[UtteranceContent], out: &mut Vec<String>) {
     walk_wor_units(content, &mut |word| push_fa_word(word, out));
 }
 
-/// Call `f` for each word that occupies a `%wor` slot, in main-tier order:
-/// the one walk every FA pass that asks "which words does FA align" uses.
+/// Call `f` for each lexical word that occupies a `%wor` slot, in
+/// main-tier order, when a binding does not already supply the projection.
 ///
 /// # Why this exists
 ///
@@ -36,33 +127,42 @@ pub fn collect_fa_words(content: &[UtteranceContent], out: &mut Vec<String>) {
 /// word" and hid a leading filler from the edge-filler pass. Owning the walk
 /// and the predicate together here removes that choice from every caller.
 ///
-/// A replaced word's FA unit is the word the transcriber wrote, not its
-/// replacement; separators are never FA units. Containers are walked with
-/// no domain, as extraction always has: FA aligns retraced words too. (The
-/// `%wor` domain enters exactly the same containers, so this walk visits the
-/// projection's words; the projection lends no words of its own to walk.)
+/// A replaced word's FA unit is the original word. The walk includes
+/// retraced words and skips separators.
 pub fn walk_wor_units<'a>(content: &'a [UtteranceContent], f: &mut impl FnMut(&'a Word)) {
-    walk_words(content, None, &mut |leaf| {
+    let _: ControlFlow<Infallible> = try_walk_wor_units(content, |word| {
+        f(word);
+        ControlFlow::Continue(())
+    });
+}
+
+/// Use the same membership rule for queries that stop at the first witness.
+pub(super) fn try_walk_wor_units<'a, B>(
+    content: &'a [UtteranceContent],
+    mut f: impl FnMut(&'a Word) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    try_walk_words(content, None, &mut |leaf| {
         let word = match leaf {
             WordItem::Word(word) => word,
             WordItem::ReplacedWord(replaced) => &replaced.word,
-            WordItem::Separator(_) => return,
+            WordItem::Separator(_) => return ControlFlow::Continue(()),
         };
         if WorSlotMembershipPolicy::FilteredLexicalV1.admits(word) {
-            f(word);
+            f(word)
+        } else {
+            ControlFlow::Continue(())
         }
-    });
+    })
 }
 
 /// Push a word's cleaned text to the FA word list, splitting compound fillers
 /// at underscores so each part aligns separately against ASR output.
 fn push_fa_word(word: &Word, out: &mut Vec<String>) {
-    out.extend(super::model_word_parts(word).map(str::to_owned));
+    out.extend(ModelWord::of(word).parts().map(str::to_owned));
 }
 
 #[cfg(test)]
 mod tests {
-    use talkbank_model::alignment::WorSlotMembershipPolicy;
     use talkbank_model::model::Line;
     use talkbank_parser_tests::test_error::ParseProductTestExt;
 
@@ -93,7 +193,9 @@ mod tests {
 
     /// Guards: The words forced alignment sends for an utterance are exactly the `%wor` projection's slots, in order, for every word kind whose membership differs (fillers, a compound filler, `xxx`, a fragment, a retrace, a replaced word and a whole `digits_digits` spelling), so FA timing lands on the slots `%wor` writes.
     /// Kind: contract
-    /// Not a type: The `%wor` projection lends no words, only root positions and a count, so BA3 walks the main tier itself to hand words to the aligner; that its walk and Chatter's projection select the same words is observable only by running both over real parsed content.
+    /// Not a type: FA uses the streaming walk where it needs no buffered
+    /// projection. Only parsed content can establish that the streaming
+    /// traversal enters the same containers and visits the same lexical slots.
     /// State: none
     /// Concurrency: none
     #[test]
@@ -105,13 +207,10 @@ mod tests {
         });
         let projection = utterance.main.wor_projection();
         assert_eq!(units.len(), projection.slot_count().get());
-        let slots: Vec<String> = projection
-            .generate_tier()
-            .words()
-            .filter(|word| WorSlotMembershipPolicy::FilteredLexicalV1.admits(word))
-            .map(|word| word.cleaned_text().to_owned())
+        let slots: Vec<_> = projection
+            .source_slots()
+            .map(|slot| slot.main_word().cleaned_text())
             .collect();
         assert_eq!(units, slots);
-        assert!(!units.iter().any(|unit| unit == "100_200"), "{units:?}");
     }
 }

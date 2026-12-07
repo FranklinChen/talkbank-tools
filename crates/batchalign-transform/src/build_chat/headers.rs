@@ -11,8 +11,7 @@ use super::TranscriptDescription;
 /// What a fresh transcript writes in the `@ID` corpus field.
 ///
 /// Nobody knows, when a recording is transcribed, which corpus the transcript
-/// will end up in; the corpus is assigned when the transcript enters one
-/// (tb-merge does this for IISRP and MichiganChild donors). CHAT has no way
+/// will end up in. The corpus is assigned when the transcript enters one. CHAT has no way
 /// to say "not yet assigned": a blank field is invalid (E514, CHECK error
 /// 63), and an invalid generated file would stop every later stage. So the
 /// field holds this fixed, recognizable name until the transcript is filed.

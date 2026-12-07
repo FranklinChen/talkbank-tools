@@ -3,16 +3,23 @@
 use super::resolve_per_file_lang;
 use crate::chat_ops::morphosyntax_ops::{
     CollectedUtterance, MultilingualPolicy, MwtDict, PosHintEvidence, TokenizationMode,
-    apply_pos_hint_evidence, collect_payloads, collect_pos_hints, declared_languages,
+    collect_payloads, collect_pos_hints, declared_languages,
     remove_empty_morphosyntax_placeholders, validate_mor_alignment,
 };
 use crate::chat_ops::{ChatFile, LanguageCode};
-use crate::morphosyntax::identity::{AdmittedMorphosyntaxResponse, AppliedAnalyses};
-use crate::morphosyntax::infer_batch;
+use crate::morphosyntax::identity::{
+    AdmittedMorphosyntaxResponse, AppliedAnalyses, PrimaryModelEvidence,
+};
+use crate::morphosyntax::{infer_batch, report::PrimaryReport};
 use crate::pipeline::post_validate::{DiagnosedOutput, LocalizedDiagnosis, PostValidated};
 use crate::stanza_registry::{Admitted as AdmittedLanguage, Morphosyntax, StanzaRegistryLookup};
 use crate::{error::ServerError, pipeline::PipelineServices};
-use batchalign_transform::morphosyntax::{DeclinedUtterance, MatchedMorphosyntaxResponses};
+use batchalign_transform::AdmittedSourceChat;
+use batchalign_transform::diff::{DiffSummary, UtteranceDelta, diff_chat};
+use batchalign_transform::morphosyntax::{
+    DeclinedUtterance, IncrementalSelection, MatchedMorphosyntaxResponses, MorphologyLanguages,
+    select_incremental_morphology,
+};
 use talkbank_model::model::{Header, TranscriptName};
 use talkbank_model::validation::ValidChatFile;
 use talkbank_parser::ReplacementTiers;
@@ -165,7 +172,9 @@ impl AnalysisScope for OutsideHeldOut {
 }
 
 pub struct Admitted;
-pub(super) struct Collected {
+pub(super) struct Collected<'run> {
+    options: &'run RunOptions<'run>,
+    languages: MorphologyLanguages,
     items: Vec<CollectedUtterance>,
     /// Utterances the scope analyzes that collection declined before any
     /// model saw them (a main tier with no terminator). Recorded with the
@@ -173,17 +182,25 @@ pub(super) struct Collected {
     declined: Vec<DeclinedUtterance>,
     hints: HintPlan,
 }
-pub(super) struct Inferred {
+/// Collected after particle division: the only phase analysis by a model is
+/// reachable from, so a `--retokenize` run on a divided language cannot send
+/// its words to the model undivided.
+pub(super) struct Divided<'run> {
+    collected: Collected<'run>,
+    division: PrimaryReport,
+}
+pub(super) struct Inferred<'run> {
+    options: &'run RunOptions<'run>,
     work: InferenceWork,
-    /// What the workers reported about the admitted responses, before any L2
-    /// re-analysis.
-    applied: AppliedAnalyses,
+    /// Declines and timing observations already established before inference.
+    primary: PrimaryReport,
 }
 /// Applied, carrying what every analysis that reached the document reported:
 /// the models, which the provenance comment names, and the relation and
 /// feature repairs made inside them, which it counts.
 pub(super) struct Applied {
     applied: AppliedAnalyses,
+    tokenization: TokenizationMode,
 }
 
 /// The terminal phase: the document is finished AND judged by its scope (for
@@ -204,7 +221,7 @@ enum HintPlan {
 enum InferenceWork {
     NoWork,
     Responses {
-        batch: MatchedMorphosyntaxResponses,
+        batch: MatchedMorphosyntaxResponses<PrimaryModelEvidence>,
         hints: HintPlan,
     },
 }
@@ -337,36 +354,158 @@ fn declines_ca(chat: &ChatFile, policy: crate::options::CaMorphotagPolicy) -> bo
     }
 }
 
+/// The current file admits a tokenization mode that the incremental
+/// machinery can carry through both inference and injection.
+pub(crate) struct IncrementalAdmitted {
+    tokenization: TokenizationMode,
+    multilingual: MultilingualPolicy,
+}
+
 impl Analysis<Admitted> {
-    pub(crate) const fn document(&self) -> &ChatFile {
-        &self.chat
+    pub(crate) fn admit_incremental(
+        self,
+        tokenization: TokenizationMode,
+        multilingual: MultilingualPolicy,
+    ) -> Result<Analysis<IncrementalAdmitted>, ServerError> {
+        if tokenization == TokenizationMode::StanzaRetokenize {
+            let primary = &self.language.model;
+            for line in self.chat.lines() {
+                let talkbank_model::Line::Utterance(utterance) = line else {
+                    continue;
+                };
+                let language = utterance
+                    .main
+                    .content
+                    .language_code
+                    .as_ref()
+                    .map_or(primary, |precode| &precode.code);
+                if multilingual.should_skip_non_primary() && language != primary {
+                    continue;
+                }
+                if tokenization.divides(language.as_str()).is_some() {
+                    return Err(ServerError::IncrementalParticleDivision {
+                        language: language.clone(),
+                    });
+                }
+            }
+        }
+        Ok(Analysis {
+            chat: self.chat,
+            language: self.language,
+            scope: self.scope,
+            state: IncrementalAdmitted {
+                tokenization,
+                multilingual,
+            },
+        })
+    }
+}
+
+impl Analysis<IncrementalAdmitted> {
+    /// Compare the two exact admitted CHAT revisions once. The deltas stay
+    /// private to their comparison so callers cannot substitute either file.
+    pub(crate) fn compare<'prior>(
+        self,
+        prior: &'prior AdmittedSourceChat<'prior>,
+    ) -> ComparedIncremental<'prior> {
+        let deltas = diff_chat(prior.document(), &self.chat);
+        let summary = DiffSummary::from_deltas(&deltas);
+        ComparedIncremental {
+            current: self,
+            prior,
+            deltas,
+            summary,
+        }
     }
 
-    /// Editing consumes admission; language remains bound to the same file.
-    pub(crate) fn into_incremental(self) -> IncrementalInput {
-        IncrementalInput {
+    /// Without a usable prior, the admitted current CHAT can run the full
+    /// path without parsing or resolving the file language again.
+    pub(crate) fn into_full(self) -> Analysis<Admitted> {
+        Analysis {
             chat: self.chat,
-            language: self.language.model,
-            admitted: self.language.admitted,
+            language: self.language,
+            scope: self.scope,
+            state: Admitted,
         }
     }
 }
 
-pub struct IncrementalInput {
-    pub(crate) chat: ChatFile,
-    pub(crate) language: LanguageCode,
-    /// The file's admitted primary language.
-    pub(crate) admitted: AdmittedLanguage<Morphosyntax>,
+/// A completed diff tied to its exact revisions and the admitted policy.
+pub(crate) struct ComparedIncremental<'prior> {
+    current: Analysis<IncrementalAdmitted>,
+    prior: &'prior AdmittedSourceChat<'prior>,
+    deltas: Vec<UtteranceDelta>,
+    summary: DiffSummary,
+}
+
+impl<'prior> ComparedIncremental<'prior> {
+    /// Read the summary computed from this comparison.
+    pub(crate) const fn summary(&self) -> &DiffSummary {
+        &self.summary
+    }
+
+    /// Consume the comparison for full regeneration when prior reuse is skipped.
+    pub(crate) fn into_full(self) -> Analysis<Admitted> {
+        self.current.into_full()
+    }
+
+    /// Select prior pairs and fresh work using the policy admitted for this
+    /// comparison's current file.
+    pub(crate) fn select(self) -> Result<SelectedIncremental<'prior>, ServerError> {
+        let Analysis {
+            mut chat,
+            language,
+            state,
+            ..
+        } = self.current;
+        batchalign_transform::decisions::strip_decision_tiers(&mut chat);
+        let selection = select_incremental_morphology(
+            self.prior,
+            chat,
+            &self.deltas,
+            &language.model,
+            state.multilingual,
+        )
+        .map_err(|error| {
+            ServerError::Validation(format!("unusable @Languages declaration: {error}"))
+        })?;
+        Ok(SelectedIncremental {
+            selection,
+            language: language.admitted,
+            tokenization: state.tokenization,
+        })
+    }
+}
+
+/// Reuse and pending inference, with the current file's admitted language
+/// and the tokenization mode shared by inference and writeback.
+pub(crate) struct SelectedIncremental<'prior> {
+    selection: IncrementalSelection<'prior>,
+    language: AdmittedLanguage<Morphosyntax>,
+    tokenization: TokenizationMode,
+}
+
+impl<'prior> SelectedIncremental<'prior> {
+    /// Release the work with the language and tokenization admitted for it.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        IncrementalSelection<'prior>,
+        AdmittedLanguage<Morphosyntax>,
+        TokenizationMode,
+    ) {
+        (self.selection, self.language, self.tokenization)
+    }
 }
 
 impl<D: AnalysisScope> Analysis<Admitted, D> {
     /// Collect the payload of every utterance the scope analyzes. An
     /// utterance outside it is never sent to a worker, so it gets no
     /// analysis to inject.
-    pub(super) fn collect(
+    pub(super) fn collect<'run>(
         self,
-        options: &RunOptions<'_>,
-    ) -> Result<Analysis<Collected, D>, ServerError> {
+        options: &'run RunOptions<'run>,
+    ) -> Result<Analysis<Collected<'run>, D>, ServerError> {
         let languages = declared_languages(&self.chat, &self.language.model).map_err(|error| {
             ServerError::Validation(format!("unusable @Languages declaration: {error}"))
         })?;
@@ -393,12 +532,13 @@ impl<D: AnalysisScope> Analysis<Admitted, D> {
             .into_iter()
             .filter(|declined| self.scope.analyzes(declined.address.utterance().raw()))
             .collect();
-        // Per-file reporting of collected.not_applicable remains a separate concern.
         Ok(Analysis {
             chat: self.chat,
             language: self.language,
             scope: self.scope,
             state: Collected {
+                options,
+                languages,
                 items,
                 declined,
                 hints,
@@ -407,64 +547,142 @@ impl<D: AnalysisScope> Analysis<Admitted, D> {
     }
 }
 
-impl<D: AnalysisScope> Analysis<Collected, D> {
-    pub(super) async fn infer(
+impl<'run, D: AnalysisScope> Analysis<Collected<'run>, D> {
+    /// Divide the words of every collected utterance whose language the
+    /// run's tokenization divides (Japanese under `--retokenize`). Retain
+    /// the original preparation for every unchanged utterance; only a
+    /// rewritten main tier invalidates its payload.
+    pub(super) async fn divide(mut self) -> Result<Analysis<Divided<'run>, D>, ServerError> {
+        let options = self.state.options;
+        let report = super::division::divide_collected(
+            &mut self.chat,
+            &self.state.items,
+            options.tokenization,
+            options.services.pool,
+            options.progress,
+            options.cancellation,
+        )
+        .await?;
+        if !report.rewritten.is_empty() {
+            let languages = self.state.languages.as_ref();
+            self.state.items = self
+                .state
+                .items
+                .into_iter()
+                .map(|item| {
+                    let address = item.address();
+                    if report.rewritten.contains(&address) {
+                        item.recollect_after_rewrite(&self.chat, languages)
+                            .ok_or_else(|| {
+                                ServerError::ModelOutputInvalid(format!(
+                                    "particle division lost the morphology input at line {}",
+                                    address.line().raw()
+                                ))
+                            })
+                    } else {
+                        Ok(item)
+                    }
+                })
+                .collect::<Result<_, _>>()?;
+            if let HintPlan::Captured(_) = self.state.hints {
+                self.state.hints = HintPlan::Captured(collect_pos_hints(&self.chat));
+            }
+        }
+        Ok(Analysis {
+            chat: self.chat,
+            language: self.language,
+            scope: self.scope,
+            state: Divided {
+                collected: self.state,
+                division: report.primary,
+            },
+        })
+    }
+}
+
+impl<'run, D: AnalysisScope> Analysis<Collected<'run>, D> {
+    /// Substitute responses for worker inference in fixtures. The normal
+    /// division transition still runs on the fixture's own preparation.
+    #[cfg(test)]
+    pub(super) async fn with_responses(
         self,
-        options: &RunOptions<'_>,
-    ) -> Result<Analysis<Inferred, D>, ServerError> {
-        let responses = if self.state.items.is_empty() {
+        responses: Vec<AdmittedMorphosyntaxResponse>,
+    ) -> Result<Analysis<Inferred<'run>, D>, ServerError> {
+        self.divide().await?.finish_responses(responses)
+    }
+}
+
+impl<'run, D: AnalysisScope> Analysis<Divided<'run>, D> {
+    pub(super) async fn infer(self) -> Result<Analysis<Inferred<'run>, D>, ServerError> {
+        let collected = &self.state.collected;
+        let options = collected.options;
+        let responses = if collected.items.is_empty() {
             Vec::new()
         } else {
             infer_batch(
                 options.services.pool,
-                &self.state.items,
+                &collected.items,
                 &self.language.admitted,
                 options.mwt,
-                options.tokenization == TokenizationMode::StanzaRetokenize,
+                options.tokenization,
                 options.progress,
                 options.cancellation,
             )
             .await?
         };
-        self.with_responses(responses)
+        self.finish_responses(responses)
     }
 
-    /// Admit the worker boundary once, retaining payloads with their responses
-    /// and what the workers reported about them.
-    pub(super) fn with_responses(
+    /// Bind responses to the prepared words after the division decision.
+    /// Carry the same configuration into writeback.
+    fn finish_responses(
         self,
         responses: Vec<AdmittedMorphosyntaxResponse>,
-    ) -> Result<Analysis<Inferred, D>, ServerError> {
-        let (responses, mut applied) = AppliedAnalyses::take_applied(responses);
-        let batch = MatchedMorphosyntaxResponses::from_admitted(self.state.items, responses)
+    ) -> Result<Analysis<Inferred<'run>, D>, ServerError> {
+        let Divided {
+            collected,
+            division: mut primary,
+        } = self.state;
+        let responses = responses
+            .into_iter()
+            .map(AdmittedMorphosyntaxResponse::into_primary)
+            .collect();
+        let batch = MatchedMorphosyntaxResponses::from_admitted(collected.items, responses)
             .map_err(batchalign_transform::morphosyntax::InjectionError::from)?;
         // Collection's declines take the route injection's do, so the job
         // record and the `%xbatchalign` notes name them, even when no
         // utterance was left to send.
-        applied.primary_outcome(self.state.declined, Vec::new());
-        let work = if batch.items().is_empty() {
+        primary.record(collected.declined, Vec::new());
+        let work = if batch.is_empty() {
             InferenceWork::NoWork
         } else {
             InferenceWork::Responses {
                 batch,
-                hints: self.state.hints,
+                hints: collected.hints,
             }
         };
         Ok(Analysis {
             chat: self.chat,
             language: self.language,
             scope: self.scope,
-            state: Inferred { work, applied },
+            state: Inferred {
+                options: collected.options,
+                work,
+                primary,
+            },
         })
     }
 }
 
-impl<D: AnalysisScope> Analysis<Inferred, D> {
-    pub(super) async fn apply(
-        mut self,
-        options: &RunOptions<'_>,
-    ) -> Result<Analysis<Applied, D>, ServerError> {
-        let Inferred { work, mut applied } = self.state;
+impl<D: AnalysisScope> Analysis<Inferred<'_>, D> {
+    pub(super) async fn apply(mut self) -> Result<Analysis<Applied, D>, ServerError> {
+        let Inferred {
+            options,
+            work,
+            primary,
+        } = self.state;
+        let mut applied = AppliedAnalyses::none();
+        applied.extend_primary(primary);
         match work {
             InferenceWork::NoWork => {}
             InferenceWork::Responses { batch, hints } => {
@@ -478,19 +696,15 @@ impl<D: AnalysisScope> Analysis<Inferred, D> {
                     .map_err(ServerError::MorphosyntaxInjection)?;
                 // The `@s` positions come from the analysis injection mapped,
                 // in the items it wrote.
-                let batchalign_transform::morphosyntax::InjectionParts {
-                    retokenization_traces,
-                    l2,
-                    declined,
-                    align_owed,
-                } = injection.into_parts();
-                applied.primary_outcome(declined, align_owed);
-                let deferred = if options.l2.should_analyze() {
-                    applied.secondary_positions(l2)
-                } else {
-                    Vec::new()
+                let (retokenization_traces, l2) = applied.record_primary(injection);
+                let placed_hints = match hints {
+                    HintPlan::Captured(evidence) => Some(evidence.place(&retokenization_traces)),
+                    HintPlan::Ignored => None,
                 };
-                if !deferred.is_empty() {
+                drop(retokenization_traces);
+                if options.l2.should_analyze()
+                    && let Some(deferred) = applied.secondary_positions(l2)
+                {
                     applied.extend(
                         crate::morphosyntax::dispatch_secondary_l2(
                             &mut self.chat,
@@ -503,9 +717,8 @@ impl<D: AnalysisScope> Analysis<Inferred, D> {
                         .await?,
                     );
                 }
-                if let HintPlan::Captured(evidence) = hints {
-                    let outcome =
-                        apply_pos_hint_evidence(&mut self.chat, evidence, &retokenization_traces);
+                if let Some(hints) = placed_hints {
+                    let outcome = hints.apply(&mut self.chat);
                     tracing::debug!(?outcome, "Applied transcriber POS hints");
                 }
                 for warning in validate_mor_alignment(&self.chat) {
@@ -517,7 +730,10 @@ impl<D: AnalysisScope> Analysis<Inferred, D> {
             chat: self.chat,
             language: self.language,
             scope: self.scope,
-            state: Applied { applied },
+            state: Applied {
+                applied,
+                tokenization: options.tokenization,
+            },
         })
     }
 }
@@ -538,7 +754,6 @@ impl<D: AnalysisScope> Analysis<Applied, D> {
     /// adds the `%mor`-item-count check that is specific to morphotag.
     pub(super) fn postcheck(
         mut self,
-        options: &RunOptions<'_>,
     ) -> Result<PostChecked<crate::morphosyntax::report::MorphosyntaxOutput<D::Judged>>, ServerError>
     {
         batchalign_transform::decisions::strip_decision_tiers(&mut self.chat);
@@ -556,8 +771,8 @@ impl<D: AnalysisScope> Analysis<Applied, D> {
         }
         let provenance = crate::provenance::morphotag_provenance(
             self.language.admitted.language(),
-            &self.state.applied,
-            options.tokenization == TokenizationMode::StanzaRetokenize,
+            crate::provenance::MorphotagEvidence::from_applied(&self.state.applied),
+            self.state.tokenization,
         );
         crate::provenance::inject_provenance(&mut self.chat, &provenance)?;
         self.state.applied.annotate(&mut self.chat)?;

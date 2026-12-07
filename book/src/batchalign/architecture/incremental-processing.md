@@ -1,7 +1,7 @@
 # Incremental Processing
 
 **Status:** Current
-**Last updated:** 2026-11-03 23:37 EST
+**Last updated:** 2026-12-05 19:21 EST
 
 Incremental processing allows batchalign to reprocess only the utterances that
 changed after a user edits a CHAT file, preserving cached dependent tiers
@@ -71,6 +71,36 @@ a fresh analysis that replaces the old morphology can discard its provenance
 shortfall. Prior stamps do not contribute when none of their tiers were reused.
 Clean mixed runs retain the existing combined-stamp representation.
 
+### Ownership of reused morphology
+
+An admitted prior pair must contain morphology items and a corresponding
+grammar tier. A terminator-only pair contributes no word analysis. A current
+utterance with analyzable words and no reusable morphology stays eligible for
+fresh inference.
+
+Current-file admission binds tokenization and multilingual policy together.
+For example, a Japanese precode skipped at admission stays skipped when
+fresh work is collected. The comparison owns its current revision, borrows
+the exact admitted prior, and keeps their computed diff private. Full
+regeneration can consume that comparison and reuse the current admission.
+
+Selection keeps each installed pair disjoint from fresh work. A pending
+document carries at least one prepared item. The document and its exact
+prior-use evidence travel together through selection and primary injection
+before they reach final writeback.
+
+```mermaid
+flowchart TD
+    current["Current CHAT admitted with tokenization and language policy"] --> compared["Compared revisions and their diff"]
+    prior["Admitted prior CHAT"] --> compared
+    compared -->|No reuse candidates| full["Full analysis of the admitted current file"]
+    compared -->|Candidates present| selection["Select compatible pairs and fresh work"]
+    selection -->|No work owed| ready["Ready document and prior-use evidence"]
+    selection -->|Fresh work owed| pending["Pending document and nonempty prepared items"]
+    pending -->|Inject fresh results into their items| ready
+    ready --> published["Stamp the written morphology and validate CHAT"]
+```
+
 Missing companions and invalid prior contents are distinct: morphotag can
 discard an invalid prior and freshly analyze its independently admitted current
 document. Internal admission failures remain errors, not evidence of an
@@ -135,12 +165,17 @@ dependent tiers have no replacement exemption: they may be copied into output.
 flowchart TD
     Inputs["Admitted prior and working CHAT"] --> Diff["Find candidate correspondences"]
     Diff --> Prepare["Walk the working document and prepare each candidate or owed input once"]
-    Prepare --> Reuse["Install compatible prior MOR and GRA"]
-    Prepare --> Pending["Carry remaining work with its exact document"]
+    Prepare --> Compare["Check input compatibility against the admitted prior pair"]
+    Compare -->|"Equivalent"| Compatible["CompatiblePair"]
+    Compatible --> Reuse["Consume pair to install prior MOR and GRA"]
+    Compare -->|"Different"| Fresh["Current input with any observed isolation"]
+    Prepare -->|"No prior pair"| Fresh
+    Fresh --> Pending["Pending work owns its document and prepared inputs"]
     Reuse --> Pending
-    Reuse -->|No inference owed| Finish["Finalize provenance and validate output"]
-    Pending --> Inference["Run Stanza and bind responses to collected document"]
-    Inference --> Finish
+    Reuse -->|"No inference owed"| Finish["Finalize provenance and validate output"]
+    Pending --> Inference["Run Stanza and bind responses"]
+    Inference --> Write["Write fresh morphology with current isolation evidence"]
+    Write --> Finish
 ```
 
 Only utterances with outstanding analysis are sent to the Stanza worker.
@@ -149,12 +184,17 @@ Nor does word equality establish equivalent analysis inputs: the canonical
 `MorphologyInput` producer is shared with fresh payload collection. Reuse
 requires matching resolved utterance language, typed terminator, ordered word
 texts and roles (including special forms and resolved own/span code-switches),
-and transcriber POS hints and isolation evidence used by grammatical rewrites.
+transcriber POS hints, and equivalent complete isolation evidence.
 Changing a language declaration, precode, form marker, question terminator or meaningful
 pause can therefore require inference without changing the cleaned words.
 The selector compares against the same destination it edits. A prepared input
 that cannot reuse a prior pair moves directly into the worker batch, without
-extracting words and resolving language roles again. Any pending plan owns the
+extracting words and resolving language roles again. If the comparison
+already observed the current utterance's isolation, the pending item
+carries it into grammatical rewrites. For other items, writeback reads
+isolation only if a rewrite uses it. Recollection after a main-tier rewrite
+consumes the prior payload and its observations.
+Any pending plan owns the
 exact document behind its collected line addresses. It exposes only shared
 views for inference and consumes its responses to inject into that document.
 Only then can the orchestrator edit stamps, which can shift line addresses.

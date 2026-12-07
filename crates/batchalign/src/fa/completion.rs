@@ -24,8 +24,9 @@
 //! given bullets, is an internal failure.
 
 use crate::api::OffRecordPostcode;
-use crate::chat_ops::fa::RecordingPresence;
-use crate::chat_ops::fa::{has_existing_fa_word_timing, model_word_parts};
+use crate::chat_ops::fa::{
+    LexicalSlots, RecordingPresence, SourceBoundDocument, SourceCensus, has_existing_fa_word_timing,
+};
 use crate::error::{AlignmentCompletionFailure, ServerError};
 use crate::pipeline::post_validate::AppliedAlignOutput;
 use crate::types::results::{FaResult, FaRunEvidence};
@@ -34,33 +35,19 @@ use batchalign_transform::decisions::{DecisionStrategy, FaStrategy, LineIdx};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use talkbank_model::alignment::WorSlotMembershipPolicy;
-use talkbank_model::model::{Line, Utterance};
+use talkbank_model::model::dependent_tier::{WorItem, WorTier};
+use talkbank_model::model::{Line, UntranscribedStatus, Utterance};
 use talkbank_model::{UtteranceIdx, WordIdx, WrittenTiming};
 
-/// Captured by input admission, shared across retries without copying labels.
-/// One entry per source utterance, in order.
+/// Captured before the working edit, shared by alignment attempts.
 #[derive(Clone)]
-pub(super) struct RequiredFaTiming(Arc<[UtteranceObligation]>);
+pub(super) struct RequiredFaTiming(Arc<TimingObligations>);
 
-/// What one source utterance obliges the output to carry.
-struct UtteranceObligation {
-    /// Its lexical words. One entry is one typed CHAT word, even when FA
-    /// splits a compound filler.
-    words: Vec<Vec<String>>,
-    presence: ObligedPresence,
-}
-
-/// Whether the output may time the utterance at all.
-enum ObligedPresence {
-    /// Speech in the recording: every word is owed a positive interval.
-    InRecording,
-    /// Not in the recording: no word may be timed, and the only bullet it
-    /// may carry is the one the input gave it, under a policy that keeps
-    /// given bullets. Anything else is a producer fault, never output.
-    NotInRecording {
-        postcode: OffRecordPostcode,
-        permitted_bullet: Option<BulletExtent>,
-    },
+struct TimingObligations {
+    submitted: SourceCensus,
+    /// The input bullets the policy lets off-record utterances keep.
+    /// An absent binding grants no permission to write a bullet.
+    permitted_off_record: BTreeMap<UtteranceIdx, BulletExtent>,
 }
 
 /// A bullet's two endpoints as written, compared exactly.
@@ -589,16 +576,6 @@ impl<'a> FinalUntimedSlots<'a> {
     }
 }
 
-/// The FA units of an utterance, each as the parts FA sends for it: the one
-/// `%wor` walk extraction uses.
-fn lexical_shape(utterance: &Utterance) -> Vec<Vec<String>> {
-    let mut words = Vec::new();
-    crate::chat_ops::fa::walk_wor_units(&utterance.main.content.content, &mut |word| {
-        words.push(model_word_parts(word).map(str::to_owned).collect());
-    });
-    words
-}
-
 /// The lexical/timing projection a completion account actually described.
 /// Retained in output admission so later cosmetic transforms cannot change
 /// that projection while carrying the old complete/partial account to disk.
@@ -608,15 +585,32 @@ pub struct DurableFaTimingCensus(Arc<[UtteranceProjection]>);
 #[derive(Debug, PartialEq, Eq)]
 struct UtteranceProjection {
     speaker: talkbank_model::model::SpeakerCode,
-    words: Vec<Vec<String>>,
+    words: LexicalSlots,
     bullet: Option<BulletExtent>,
-    wor: Option<Vec<WordProjection>>,
-    off_record: Option<OffRecordPostcode>,
+    wor: Option<WrittenWorSlots>,
+    presence: RecordingPresence,
+}
+
+/// Admitted sidecar slots in written order. A stretch belongs to a specific
+/// gap among these words, but never occupies their lexical index domain.
+#[derive(Debug, PartialEq, Eq)]
+struct WrittenWorSlots(Box<[WrittenWorSlot<Box<str>>]>);
+
+#[derive(Debug, PartialEq, Eq)]
+enum WrittenWorSlot<Text> {
+    Word(WordProjection<Text>),
+    Stretch(WrittenStretch),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WrittenStretch {
+    kind: UntranscribedStatus,
+    interval: Option<WrittenTiming>,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
-struct WordProjection {
-    text: String,
+struct WordProjection<Text> {
+    text: Text,
     /// Literal output coordinates, in any order: the census is also taken
     /// of an output not yet validated. Provenance is not recoverable from a
     /// CHAT bullet.
@@ -625,41 +619,101 @@ struct WordProjection {
     purpose: WorSlotPurpose,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorSlotPurpose {
     Required,
     Other,
+}
+
+impl WrittenWorSlots {
+    fn observe(tier: &WorTier) -> impl Iterator<Item = WrittenWorSlot<&str>> {
+        tier.items.iter().filter_map(|item| match item {
+            WorItem::Word(word) => Some(WrittenWorSlot::Word(WordProjection {
+                text: word.cleaned_text(),
+                interval: word.inline_bullet.as_ref().map(|bullet| bullet.timing),
+                purpose: if WorSlotMembershipPolicy::FilteredLexicalV1.admits(word) {
+                    WorSlotPurpose::Required
+                } else {
+                    WorSlotPurpose::Other
+                },
+            })),
+            WorItem::Untranscribed(stretch) => Some(WrittenWorSlot::Stretch(WrittenStretch {
+                kind: stretch.kind(),
+                interval: stretch.bullet().map(|bullet| bullet.timing),
+            })),
+            WorItem::Separator { .. } => None,
+        })
+    }
+
+    fn of(tier: &WorTier) -> Self {
+        Self(
+            Self::observe(tier)
+                .map(|slot| match slot {
+                    WrittenWorSlot::Word(word) => WrittenWorSlot::Word(WordProjection {
+                        text: word.text.into(),
+                        interval: word.interval,
+                        purpose: word.purpose,
+                    }),
+                    WrittenWorSlot::Stretch(stretch) => WrittenWorSlot::Stretch(stretch),
+                })
+                .collect(),
+        )
+    }
+
+    fn is_preserved_in(&self, tier: &WorTier) -> bool {
+        self.0
+            .iter()
+            .map(|slot| match slot {
+                WrittenWorSlot::Word(word) => WrittenWorSlot::Word(WordProjection {
+                    text: word.text.as_ref(),
+                    interval: word.interval,
+                    purpose: word.purpose,
+                }),
+                WrittenWorSlot::Stretch(stretch) => WrittenWorSlot::Stretch(*stretch),
+            })
+            .eq(Self::observe(tier))
+    }
+
+    fn words(&self) -> impl Iterator<Item = &WordProjection<Box<str>>> {
+        self.0.iter().filter_map(|slot| match slot {
+            WrittenWorSlot::Word(word) => Some(word),
+            WrittenWorSlot::Stretch(_) => None,
+        })
+    }
 }
 
 impl UtteranceProjection {
     fn of(utterance: &Utterance) -> Self {
         Self {
             speaker: utterance.main.speaker.clone(),
-            words: lexical_shape(utterance),
+            words: LexicalSlots::capture(utterance),
             bullet: utterance
                 .main
                 .content
                 .bullet
                 .as_ref()
                 .map(BulletExtent::of_state),
-            wor: utterance.wor_tier().map(|tier| {
-                tier.words()
-                    .map(|word| WordProjection {
-                        text: word.cleaned_text().to_owned(),
-                        purpose: if WorSlotMembershipPolicy::FilteredLexicalV1.admits(word) {
-                            WorSlotPurpose::Required
-                        } else {
-                            WorSlotPurpose::Other
-                        },
-                        interval: word.inline_bullet.as_ref().map(|bullet| bullet.timing),
-                    })
-                    .collect()
-            }),
-            off_record: match RecordingPresence::of(utterance) {
-                RecordingPresence::InRecording => None,
-                RecordingPresence::NotInRecording(postcode) => Some(postcode),
-            },
+            wor: utterance.wor_tier().map(WrittenWorSlots::of),
+            presence: RecordingPresence::of(utterance),
         }
+    }
+
+    fn is_preserved_in(&self, utterance: &Utterance) -> bool {
+        self.speaker == utterance.main.speaker
+            && self.words.matches(utterance)
+            && self.bullet
+                == utterance
+                    .main
+                    .content
+                    .bullet
+                    .as_ref()
+                    .map(BulletExtent::of_state)
+            && self.presence == RecordingPresence::of(utterance)
+            && match (&self.wor, utterance.wor_tier()) {
+                (None, None) => true,
+                (Some(written), Some(candidate)) => written.is_preserved_in(candidate),
+                (None, Some(_)) | (Some(_), None) => false,
+            }
     }
 
     /// Both diagnostics and the receipt read the emitted `%wor` tier.
@@ -671,7 +725,7 @@ impl UtteranceProjection {
         let mut seen = 0;
         let mut missing = Vec::new();
         for slot in tier
-            .iter()
+            .words()
             .filter(|slot| slot.purpose == WorSlotPurpose::Required)
         {
             if !slot
@@ -695,11 +749,12 @@ impl DurableFaTimingCensus {
     pub(crate) fn is_preserved_in(&self, file: &talkbank_model::ChatFile) -> bool {
         // The checker visits one candidate utterance at a time. Keep the
         // admitted census, without constructing another file-sized copy.
-        let mut after = file.utterances().map(UtteranceProjection::of);
-        self.0
-            .iter()
-            .all(|before| after.next().as_ref() == Some(before))
-            && after.next().is_none()
+        let mut after = file.utterances();
+        self.0.iter().all(|before| {
+            after
+                .next()
+                .is_some_and(|after| before.is_preserved_in(after))
+        }) && after.next().is_none()
     }
 
     /// Project the already checked census. Positional indices are in final
@@ -710,14 +765,24 @@ impl DurableFaTimingCensus {
         #[derive(serde::Serialize)]
         struct UtteranceTiming<'a> {
             speaker: &'a str,
-            wor: Option<&'a [WordProjection]>,
+            wor: Option<WrittenWords<'a>>,
+        }
+
+        // The existing receipt indexes the lexical iterator. Stretch
+        // placement is a write-gate check and does not change that schema.
+        struct WrittenWords<'a>(&'a WrittenWorSlots);
+
+        impl serde::Serialize for WrittenWords<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.words())
+            }
         }
 
         impl serde::Serialize for UtteranceTimings<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 serializer.collect_seq(self.0.iter().map(|utterance| UtteranceTiming {
                     speaker: utterance.speaker.as_str(),
-                    wor: utterance.wor.as_deref(),
+                    wor: utterance.wor.as_ref().map(WrittenWords),
                 }))
             }
         }
@@ -742,7 +807,7 @@ impl DurableFaTimingCensus {
             &'a crate::chat_ops::fa::WrittenBoundaryOrigins,
         );
         struct Tier<'a>(
-            &'a [WordProjection],
+            &'a WrittenWorSlots,
             Option<&'a std::collections::BTreeMap<usize, BoundaryPair>>,
         );
 
@@ -762,7 +827,7 @@ impl DurableFaTimingCensus {
                 serializer.collect_seq(self.0.iter().enumerate().map(|(index, utterance)| {
                     utterance
                         .wor
-                        .as_deref()
+                        .as_ref()
                         .map(|tier| Tier(tier, self.1.slots(UtteranceIdx::new(index))))
                 }))
             }
@@ -770,7 +835,7 @@ impl DurableFaTimingCensus {
 
         impl serde::Serialize for Tier<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_seq(self.0.iter().enumerate().map(|(word, slot)| {
+                serializer.collect_seq(self.0.words().enumerate().map(|(word, slot)| {
                     let Some(interval) = slot
                         .interval
                         .as_ref()
@@ -806,37 +871,23 @@ impl RequiredFaTiming {
     /// The binding was made from a different document (an utterance it does
     /// not cover): an internal fault.
     pub(super) fn bind(
-        source: &talkbank_model::ChatFile,
+        source: &SourceBoundDocument,
         main_bullets: &crate::chat_ops::fa::MainBulletAuthority,
     ) -> Result<Self, crate::chat_ops::fa::KeptBulletError> {
-        Ok(Self(
-            source
-                .lines()
-                .iter()
-                .filter_map(|line| match line {
-                    Line::Utterance(utterance) => Some(utterance),
-                    _ => None,
-                })
-                .enumerate()
-                .map(|(ordinal, utterance)| {
-                    Ok(UtteranceObligation {
-                        words: lexical_shape(utterance),
-                        presence: match RecordingPresence::of(utterance) {
-                            RecordingPresence::InRecording => ObligedPresence::InRecording,
-                            RecordingPresence::NotInRecording(postcode) => {
-                                ObligedPresence::NotInRecording {
-                                    postcode,
-                                    permitted_bullet: main_bullets
-                                        .off_record_bullet(UtteranceIdx::new(ordinal))?
-                                        .as_ref()
-                                        .map(BulletExtent::of),
-                                }
-                            }
-                        },
-                    })
-                })
-                .collect::<Result<_, crate::chat_ops::fa::KeptBulletError>>()?,
-        ))
+        let submitted = source.submitted_census().clone();
+        let mut permitted_off_record = BTreeMap::new();
+        for (ordinal, utterance) in submitted.utterances().iter().enumerate() {
+            let index = UtteranceIdx::new(ordinal);
+            if let RecordingPresence::NotInRecording(_) = utterance.presence()
+                && let Some(bullet) = main_bullets.off_record_bullet(index)?
+            {
+                permitted_off_record.insert(index, BulletExtent::of(&bullet));
+            }
+        }
+        Ok(Self(Arc::new(TimingObligations {
+            submitted,
+            permitted_off_record,
+        })))
     }
 
     /// Measure `result` against the source's obligations.
@@ -883,7 +934,6 @@ impl RequiredFaTiming {
                     )
                     | DecisionStrategy::Utr(_)
                     | DecisionStrategy::Monotonicity(_)
-                    | DecisionStrategy::Morphosyntax(_)
                     | DecisionStrategy::Coref(_)
                     | DecisionStrategy::Utseg(_) => return None,
                 };
@@ -932,20 +982,22 @@ impl RequiredFaTiming {
         let mut required_words = 0;
         let mut untimed = RecordedBuilder::new(document);
         let mut excluded = RecordedBuilder::new(document);
-        for (ordinal, expected) in self.0.iter().enumerate() {
+        let submitted = self.0.submitted.utterances();
+        for (ordinal, expected) in submitted.iter().enumerate() {
             let index = UtteranceIdx::new(ordinal);
             let Some(((line, utterance), written)) = utterances.next() else {
                 return Err(AlignmentCompletionFailure::SourceChanged { utterance: index }.into());
             };
-            if written.words != expected.words {
+            if !expected.matches_output(&written.speaker, written.presence, &written.words) {
                 return Err(AlignmentCompletionFailure::SourceChanged { utterance: index }.into());
             }
-            let Some(missing) = written.missing_slots(expected.words.len()) else {
+            let word_count = expected.word_count();
+            let Some(missing) = written.missing_slots(word_count) else {
                 return Err(AlignmentCompletionFailure::SourceChanged { utterance: index }.into());
             };
-            match &expected.presence {
-                ObligedPresence::InRecording => {
-                    required_words += expected.words.len();
+            match expected.presence() {
+                RecordingPresence::InRecording => {
+                    required_words += word_count;
                     if !missing.is_empty() {
                         let mut removals = removed.remove(&index).unwrap_or_default();
                         if let Some(kept) =
@@ -962,7 +1014,7 @@ impl RequiredFaTiming {
                         }
                         let utterance_untimed = UntimedUtterance {
                             utterance: index,
-                            words: expected.words.len(),
+                            words: word_count,
                             untimed: missing,
                             cause: match (
                                 (!removals.is_empty()).then_some(removals),
@@ -983,16 +1035,13 @@ impl RequiredFaTiming {
                         untimed.push(utterance_untimed)?;
                     }
                 }
-                ObligedPresence::NotInRecording {
-                    postcode,
-                    permitted_bullet,
-                } => {
+                RecordingPresence::NotInRecording(postcode) => {
                     // Nothing in the recording can time it: a timed word, or
                     // a bullet other than the one the input gave under a
                     // keeping policy, is a placement the pipeline invented.
-                    if missing.len() != expected.words.len()
+                    if missing.len() != word_count
                         || has_existing_fa_word_timing(utterance)
-                        || written.bullet != *permitted_bullet
+                        || written.bullet.as_ref() != self.0.permitted_off_record.get(&index)
                     {
                         return Err(AlignmentCompletionFailure::OffRecordUtteranceTimed {
                             utterance: index,
@@ -1001,15 +1050,15 @@ impl RequiredFaTiming {
                     }
                     excluded.push(ExcludedUtterance {
                         utterance: index,
-                        words: expected.words.len(),
-                        postcode: *postcode,
+                        words: word_count,
+                        postcode,
                     })?;
                 }
             }
         }
         if utterances.next().is_some() {
             return Err(AlignmentCompletionFailure::SourceChanged {
-                utterance: UtteranceIdx::new(self.0.len()),
+                utterance: UtteranceIdx::new(submitted.len()),
             }
             .into());
         }

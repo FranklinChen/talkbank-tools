@@ -7,7 +7,7 @@ use talkbank_model::model::{
 };
 
 use super::{RetokenizeContext, excluded_from_mor, should_retokenize};
-use crate::retokenize::{resolve_token_text, try_parse_token_as_word};
+use crate::retokenize::{WordTokenPlacement, resolve_token_text, try_parse_token_as_word};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExpansionRefusal {
@@ -17,10 +17,6 @@ pub enum ExpansionRefusal {
     WrongSource,
     #[error("a model token crosses a scoped source-word boundary")]
     CrossesScope,
-    #[error("a scoped model token was already emitted")]
-    AlreadyEmitted,
-    #[error("mapped model token {0} is absent")]
-    MissingToken(usize),
     #[error("model token is not a CHAT word")]
     NotAWord,
     #[error("rewriting this decorated word cannot preserve its word-specific evidence")]
@@ -48,54 +44,29 @@ impl ExpandedWords {
         }
         words
     }
-}
 
-/// Owns the complete parsed expansion and borrows the very context that
-/// admitted it. Commitment takes no independently supplied indices or cursor.
-struct AdmittedExpansion<'ctx, 'source> {
-    ctx: &'ctx mut RetokenizeContext<'source>,
-    token_indices: Vec<usize>,
-    words: ExpandedWords,
-}
-
-impl<'ctx, 'source> AdmittedExpansion<'ctx, 'source> {
-    fn admit(
-        word: &Word,
-        ctx: &'ctx mut RetokenizeContext<'source>,
-    ) -> Result<Self, ExpansionRefusal> {
+    fn admit(word: &Word, ctx: &mut RetokenizeContext<'_>) -> Result<Self, ExpansionRefusal> {
         let original_index = ctx.word_counter;
         ctx.word_counter += 1;
-        let indices = ctx
-            .mapping
-            .get_nonempty(original_index)
-            .ok_or(ExpansionRefusal::Unmapped)?
-            .to_vec();
-        let original = ctx
-            .original_words
-            .get(original_index)
-            .ok_or(ExpansionRefusal::WrongSource)?;
+        let placement = ctx
+            .text
+            .mapping()
+            .placement(original_index)
+            .ok_or(ExpansionRefusal::Unmapped)?;
+        let original_words = ctx.text.source_words();
+        let original = &original_words[original_index];
         if original.text.as_str() != word.cleaned_text() {
             return Err(ExpansionRefusal::WrongSource);
         }
-        for index in &indices {
-            if ctx.emitted_tokens.contains(index) {
-                return Err(ExpansionRefusal::AlreadyEmitted);
-            }
-            if (0..ctx.mapping.word_count()).any(|other| {
-                other != original_index && ctx.mapping.tokens_for_word(other).contains(index)
-            }) {
-                return Err(ExpansionRefusal::CrossesScope);
-            }
-        }
+        let WordTokenPlacement::Exclusive(row) = placement else {
+            return Err(ExpansionRefusal::CrossesScope);
+        };
 
-        let mut words = Vec::with_capacity(indices.len());
-        for index in &indices {
-            let token = ctx
-                .stanza_tokens
-                .get(*index)
-                .ok_or(ExpansionRefusal::MissingToken(*index))?;
-            let text = resolve_token_text(token, original_index, ctx.original_words);
-            if indices.len() == 1 && word.cleaned_text() == text {
+        let mut words = Vec::with_capacity(row.indices.len());
+        for index in &row.indices {
+            let text =
+                resolve_token_text(&ctx.text.tokens()[*index], original_index, original_words);
+            if row.indices.len() == 1 && word.cleaned_text() == text {
                 words.push(word.clone());
             } else {
                 // Do not drop suffixes, content markings or timing in order
@@ -122,19 +93,9 @@ impl<'ctx, 'source> AdmittedExpansion<'ctx, 'source> {
         let mut words = words.into_iter();
         let first = words.next().ok_or(ExpansionRefusal::Unmapped)?;
         Ok(Self {
-            ctx,
-            token_indices: indices,
-            words: ExpandedWords {
-                first,
-                rest: words.collect(),
-            },
+            first,
+            rest: words.collect(),
         })
-    }
-
-    fn commit(self) -> ExpandedWords {
-        self.ctx.mor_cursor += self.token_indices.len();
-        self.ctx.emitted_tokens.extend(self.token_indices);
-        self.words
     }
 }
 
@@ -142,8 +103,8 @@ fn expand_word(word: Word, ctx: &mut RetokenizeContext<'_>) -> ExpandedWords {
     if !should_retokenize(&word) {
         return ExpandedWords::retained(word);
     }
-    match AdmittedExpansion::admit(&word, ctx) {
-        Ok(admitted) => admitted.commit(),
+    match ExpandedWords::admit(&word, ctx) {
+        Ok(admitted) => admitted,
         Err(refused) => {
             ctx.diagnostics
                 .push(crate::retokenize::refusal::RebuildRefusal::ScopedExpansion(
@@ -230,8 +191,15 @@ pub(super) fn rebuild_replaced_word(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retokenize::MappedTokenText;
 
-    fn with_context(check: impl FnOnce(Word, RetokenizeContext<'_>)) {
+    /// Guards: An expansion mapped for `can't` is refused for a different word arriving at that slot.
+    /// Kind: boundary
+    /// Not a type: Scoped admission receives the live AST word from the rebuild traversal. Its text can still differ from the text extracted for the mapped position.
+    /// State: One parsed `can't` utterance and its admitted two-token text exercise the source comparison against an unrelated AST word.
+    /// Concurrency: none
+    #[test]
+    fn a_different_source_word_cannot_acquire_the_expansion() {
         let parser = talkbank_parser::TreeSitterParser::new().expect("parser");
         let source = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n\
                       @ID:\teng|test|CHI|||||Target_Child|||\n*CHI:\tcan't [= cannot] .\n@End\n";
@@ -241,110 +209,28 @@ mod tests {
             talkbank_model::ParseValidateOptions::default(),
         )
         .expect("valid source");
-        let word = chat
-            .lines()
-            .iter()
-            .find_map(|line| match line {
-                talkbank_model::model::Line::Utterance(utterance) => {
-                    match &utterance.main.content.content[0] {
-                        UtteranceContent::AnnotatedWord(annotated) => Some(annotated.inner.clone()),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })
-            .expect("scoped source word");
         let extracted = crate::extract::extract_words(
             &chat,
             talkbank_model::alignment::helpers::PositionalDomain::Mor,
         );
         let original = &extracted[0].words;
         let tokens = vec!["ca".to_owned(), "n't".to_owned()];
-        let mapping = crate::retokenize::build_word_token_mapping(original, &tokens)
-            .expect("the tokens spell the scoped word");
-        check(
-            word,
-            RetokenizeContext {
-                parser: &parser,
-                mapping: &mapping,
-                stanza_tokens: &tokens,
-                original_words: original,
-                mors: &[],
-                expected_terminator: ".",
-                word_counter: 0,
-                mor_cursor: 0,
-                diagnostics: Vec::new(),
-                emitted_tokens: std::collections::HashSet::new(),
-            },
+        let text =
+            MappedTokenText::admit(original, tokens).expect("the tokens spell the scoped word");
+        let mut ctx = RetokenizeContext {
+            parser: &parser,
+            text: &text,
+            expected_terminator: ".",
+            word_counter: 0,
+            diagnostics: Vec::new(),
+        };
+        let wrong_word = Word::new(
+            talkbank_model::Location::Unlocated,
+            talkbank_model::model::WordText::from(talkbank_model::word_text!("dog")),
         );
-    }
-
-    #[test]
-    fn an_admitted_expansion_commits_all_tokens_to_its_producing_context() {
-        with_context(|word, mut ctx| {
-            let expansion = AdmittedExpansion::admit(&word, &mut ctx)
-                .unwrap_or_else(|error| panic!("complete expansion: {error}"));
-            let words = expansion.commit().into_replacement_words();
-            assert_eq!(
-                words.iter().map(Word::cleaned_text).collect::<Vec<_>>(),
-                ["ca", "n't"]
-            );
-            assert_eq!(ctx.mor_cursor, 2);
-            assert_eq!(ctx.emitted_tokens, std::collections::HashSet::from([0, 1]));
-        });
-    }
-
-    #[test]
-    fn dropping_a_plan_does_not_commit_any_model_positions() {
-        with_context(|word, mut ctx| {
-            drop(
-                AdmittedExpansion::admit(&word, &mut ctx)
-                    .unwrap_or_else(|error| panic!("admitted: {error}")),
-            );
-            assert_eq!(ctx.mor_cursor, 0);
-            assert!(ctx.emitted_tokens.is_empty());
-        });
-    }
-
-    #[test]
-    fn a_missing_later_token_refuses_before_committing_the_first() {
-        with_context(|word, mut ctx| {
-            ctx.stanza_tokens = &ctx.stanza_tokens[..1];
-            let refusal = AdmittedExpansion::admit(&word, &mut ctx)
-                .err()
-                .expect("refusal");
-            assert!(matches!(refusal, ExpansionRefusal::MissingToken(1)));
-            assert_eq!(ctx.mor_cursor, 0);
-            assert!(ctx.emitted_tokens.is_empty());
-        });
-    }
-
-    /// Guards: an expansion mapped for `can't` is refused for any other word
-    ///   arriving at that slot, and the refusal commits no model token or cursor.
-    /// Kind: boundary
-    /// Not a type: `admit` takes any `&Word` beside a bare `word_counter`, so the
-    ///   pairing of slot and word is checked by text equality at runtime. The
-    ///   owed change hands `admit` a scoped source minted with its original-word
-    ///   index by the same walk, deleting `WrongSource`, that comparison and
-    ///   this test.
-    /// State: one parsed `can't` utterance with its two-token mapping, built by
-    ///   `with_context`.
-    /// Concurrency: none
-    #[test]
-    fn a_different_source_word_cannot_acquire_the_expansion() {
-        with_context(|_word, mut ctx| {
-            let refusal = AdmittedExpansion::admit(
-                &Word::new(
-                    talkbank_model::Location::Unlocated,
-                    talkbank_model::model::WordText::from(talkbank_model::word_text!("dog")),
-                ),
-                &mut ctx,
-            )
+        let refusal = ExpandedWords::admit(&wrong_word, &mut ctx)
             .err()
             .expect("refusal");
-            assert!(matches!(refusal, ExpansionRefusal::WrongSource));
-            assert_eq!(ctx.mor_cursor, 0);
-            assert!(ctx.emitted_tokens.is_empty());
-        });
+        assert!(matches!(refusal, ExpansionRefusal::WrongSource));
     }
 }

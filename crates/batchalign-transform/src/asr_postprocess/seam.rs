@@ -41,7 +41,7 @@ use super::Utterance;
 use super::cleanup::{CommentQuoting, quoted_for_comment};
 
 /// Which decode window of the recording, counting from zero in source order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct WindowOrdinal(usize);
 
@@ -62,6 +62,118 @@ impl WindowOrdinal {
 impl std::fmt::Display for WindowOrdinal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+/// A recognizer observation at its original window and zero-based span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WindowObservationAddress {
+    window: WindowOrdinal,
+    span: usize,
+}
+
+impl WindowObservationAddress {
+    /// Assign the producer's coordinates before interleaving observations.
+    #[must_use]
+    pub const fn new(window: WindowOrdinal, span: usize) -> Self {
+        Self { window, span }
+    }
+}
+
+/// The zero-based token position in the emitted reconciled ASR response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ResponseTokenOrdinal(usize);
+
+impl ResponseTokenOrdinal {
+    /// Assign the token's position as it is emitted.
+    #[must_use]
+    pub const fn new(ordinal: usize) -> Self {
+        Self(ordinal)
+    }
+
+    /// Position in the flat ASR response.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+/// A retained window observation and its emitted response token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedWindowObservation {
+    observation: WindowObservationAddress,
+    response_token: ResponseTokenOrdinal,
+}
+
+impl RetainedWindowObservation {
+    /// Bind the producer address to the token emitted for that observation.
+    #[must_use]
+    pub const fn new(
+        observation: WindowObservationAddress,
+        response_token: ResponseTokenOrdinal,
+    ) -> Self {
+        Self {
+            observation,
+            response_token,
+        }
+    }
+
+    /// Response token emitted for this observation.
+    #[must_use]
+    pub const fn response_token(self) -> ResponseTokenOrdinal {
+        self.response_token
+    }
+}
+
+/// Which observations supported the reconciler's ambiguous seam decision.
+/// The selected anchor supplies the review interval. Other compatible
+/// observations remain plausible matches for the dropped observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSeamSupport {
+    dropped: WindowObservationAddress,
+    selected_anchor: RetainedWindowObservation,
+    other_compatible: Vec<RetainedWindowObservation>,
+}
+
+impl WindowSeamSupport {
+    /// Bind the dropped observation and its retained matches.
+    #[must_use]
+    pub fn new(
+        dropped: WindowObservationAddress,
+        selected_anchor: RetainedWindowObservation,
+        other_compatible: Vec<RetainedWindowObservation>,
+    ) -> Self {
+        Self {
+            dropped,
+            selected_anchor,
+            other_compatible,
+        }
+    }
+
+    /// The raw observation the reconciler dropped.
+    #[must_use]
+    pub const fn dropped(&self) -> WindowObservationAddress {
+        self.dropped
+    }
+
+    /// The retained observation that supplied the review interval.
+    #[must_use]
+    pub const fn selected_anchor(&self) -> RetainedWindowObservation {
+        self.selected_anchor
+    }
+
+    /// The other retained observations compatible with the dropped copy.
+    #[must_use]
+    pub fn other_compatible(&self) -> &[RetainedWindowObservation] {
+        &self.other_compatible
+    }
+
+    /// All retained response tokens that need lexical lineage.
+    pub fn retained_tokens(&self) -> impl Iterator<Item = ResponseTokenOrdinal> + '_ {
+        std::iter::once(self.selected_anchor)
+            .chain(self.other_compatible.iter().copied())
+            .map(RetainedWindowObservation::response_token)
     }
 }
 
@@ -86,6 +198,9 @@ pub struct SeamAmbiguity {
     /// interval, so its end cannot precede its start; the reconciler takes it
     /// from positions it already holds.
     kept: AdmittedInterval,
+    /// Evidence emitted by a reconciler that retained observation addresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observation_support: Option<Box<WindowSeamSupport>>,
 }
 
 impl SeamAmbiguity {
@@ -103,7 +218,31 @@ impl SeamAmbiguity {
             text: text.trim().to_owned(),
             dropped_from,
             kept,
+            observation_support: None,
         }
+    }
+
+    /// Record the seam after the reconciler has emitted its retained tokens.
+    #[must_use]
+    pub fn from_observations(
+        seam_ms: i64,
+        text: &str,
+        kept: AdmittedInterval,
+        support: WindowSeamSupport,
+    ) -> Self {
+        Self {
+            seam_ms,
+            text: text.trim().to_owned(),
+            dropped_from: support.dropped.window,
+            kept,
+            observation_support: Some(Box::new(support)),
+        }
+    }
+
+    /// Support available in a capture that recorded original observations.
+    #[must_use]
+    pub fn observation_support(&self) -> Option<&WindowSeamSupport> {
+        self.observation_support.as_deref()
     }
 
     /// Where the seam is, in milliseconds.

@@ -1,23 +1,24 @@
 //! Producer-owned timing refresh in Chatter's canonical word-slot domain.
 
+use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 use talkbank_model::UtteranceIdx;
-use talkbank_model::alignment::helpers::{
-    TierDomain, WordItem, WordItemMut, walk_words, walk_words_mut,
-};
+use talkbank_model::alignment::helpers::{TierDomain, WordItemMut, walk_words_mut};
 use talkbank_model::alignment::{
-    CompleteWorTimings, WorRecordedInterval, WorSlotMembershipPolicy, WorTimingHull,
-    WorTimingSequence, assess_wor_timing_sequence,
+    CompleteWorTimings, CountMatchedWorTimings, WorMainStretchDisposition, WorRecordedInterval,
+    WorSlotMembershipPolicy, WorTimingCorrespondence, WorTimingHull, WorTimingSequence,
+    assess_wor_timing_sequence, corroborate_wor_timing,
 };
 use talkbank_model::model::dependent_tier::WorTier;
 use talkbank_model::model::{Bullet, ChatFile, DependentTier, Line, MainTier, Utterance};
 
+use super::extraction::try_walk_wor_units;
 use super::grouping::SourceIdentity;
-use super::orchestrate::{corroborated_wor, strip_internal_bullet_tokens};
+use super::orchestrate::strip_internal_bullet_tokens;
 use super::{
     ExistingWorBoundaryPolicy, RecordingPresence, SourceBoundDocument, TimeSpan, WordTiming,
-    count_alignable_main_words, update_utterance_bullet_with_boundary_policy,
+    update_utterance_bullet_with_boundary_policy,
 };
 
 /// Exact source document and the complete refresh selection that admitted it.
@@ -171,30 +172,51 @@ fn assess_reuse_from(
         .enumerate()
         .skip(first_unexamined)
         .map(move |(index, utterance)| {
-            if matches!(
-                RecordingPresence::of(utterance),
-                RecordingPresence::NotInRecording(_)
-            ) || count_alignable_main_words(utterance) == 0
-            {
-                return WorRefreshDecision::OutsideScope;
-            }
-            let Some(slots) = collect_wor_backed_timings(utterance) else {
-                return WorRefreshDecision::Refused;
-            };
-            while starts.peek().is_some_and(|&(other, _)| other <= index) {
-                starts.next();
-            }
-            if starts
-                .peek()
-                .is_some_and(|&(_, start)| slots.hull.end().get() > start)
-            {
-                return WorRefreshDecision::Refused;
-            }
-            WorRefreshDecision::Admitted(LocatedWorRefresh {
-                utterance: UtteranceIdx::new(index),
-                slots,
+            assess_submitted(utterance, UtteranceIdx::new(index), || {
+                while starts.peek().is_some_and(|&(other, _)| other <= index) {
+                    starts.next();
+                }
+                starts.peek().map(|&(_, start)| start)
             })
         })
+}
+
+fn assess_submitted(
+    utterance: &Utterance,
+    ordinal: UtteranceIdx,
+    next_main_start: impl FnOnce() -> Option<u64>,
+) -> WorRefreshDecision {
+    if let RecordingPresence::NotInRecording(_) = RecordingPresence::of(utterance) {
+        return WorRefreshDecision::OutsideScope;
+    }
+    let Some(wor) = utterance.wor_tier() else {
+        return match try_walk_wor_units(&utterance.main.content.content, |_| ControlFlow::Break(()))
+        {
+            ControlFlow::Break(()) => WorRefreshDecision::Refused,
+            ControlFlow::Continue(()) => WorRefreshDecision::OutsideScope,
+        };
+    };
+
+    // The projection both decides scope and owns the exact lexical sequence
+    // that binding must consume. A stretch-only tier owes no lexical timing.
+    let projection = utterance.main.wor_projection();
+    if projection.slot_count().get() == 0 {
+        return WorRefreshDecision::OutsideScope;
+    }
+    let Some(slots) = projection
+        .bind_present_timing(wor)
+        .ok()
+        .and_then(admit_wor_backed_timings)
+    else {
+        return WorRefreshDecision::Refused;
+    };
+    if next_main_start().is_some_and(|start| slots.hull.end().get() > start) {
+        return WorRefreshDecision::Refused;
+    }
+    WorRefreshDecision::Admitted(LocatedWorRefresh {
+        utterance: ordinal,
+        slots,
+    })
 }
 
 fn apply_selection<'a, T>(
@@ -279,7 +301,12 @@ impl<'utterance, 'prior> AdmittedWorRefresh<'utterance, 'prior> {
             WorRefreshSource::Submitted => utterance.wor_tier()?,
             WorRefreshSource::Prior(wor) => *wor,
         };
-        let timings = admit_wor_backed_timings(utterance, wor)?;
+        let matched = utterance
+            .main
+            .wor_projection()
+            .bind_present_timing(wor)
+            .ok()?;
+        let timings = admit_wor_backed_timings(matched)?;
         Some(Self {
             utterance,
             source,
@@ -347,36 +374,21 @@ struct WorRefreshSlots {
 /// `www`), in `%wor` walk order: the time its `%wor` slot recorded, or
 /// `None` when the slot was omitted or written without a bullet.
 ///
-/// Chatter reports only the stretches whose slot the tier writes, so each
-/// is bound to its marker by identity, never by ordinal: an omitted marker
-/// never takes a neighbour's time.
+/// Chatter's completed placement carries every marker, including omissions.
 struct MainStretchTimes(Box<[Option<WorRecordedInterval>]>);
 
 impl MainStretchTimes {
-    /// Place each stretch `complete` bound on the main-tier marker it is.
-    ///
-    /// `complete` was derived from this very `main`, so every bound stretch
-    /// is one of its markers and is met in order. Should one not be, the
-    /// pairing is not trusted: `None` refuses reuse, and the utterance takes
-    /// the recording route like any other refused one.
-    fn bind(main: &MainTier, complete: &CompleteWorTimings<'_>) -> Option<Self> {
-        let membership = complete.membership_policy();
-        let mut bound = complete.untranscribed_stretches().iter().peekable();
-        let mut times = Vec::new();
-        walk_words(&main.content.content, Some(TierDomain::Wor), &mut |item| {
-            let word = match item {
-                WordItem::Word(word) => word,
-                WordItem::ReplacedWord(replaced) => &replaced.word,
-                WordItem::Separator(_) => return,
-            };
-            if membership.is_untranscribed_stretch(word) {
-                // Identity, not spelling: two `xxx` on one tier are
-                // different markers.
-                let placed = bound.next_if(|stretch| std::ptr::eq(stretch.main_word(), word));
-                times.push(placed.and_then(|stretch| stretch.interval()));
-            }
-        });
-        bound.peek().is_none().then(|| Self(times.into()))
+    /// Carry the admitted marker order across the borrow into writeback.
+    fn from_complete(complete: &CompleteWorTimings<'_>) -> Self {
+        Self(
+            complete
+                .main_stretch_dispositions()
+                .map(|disposition| match disposition {
+                    WorMainStretchDisposition::Omitted(_) => None,
+                    WorMainStretchDisposition::Written(stretch) => stretch.interval(),
+                })
+                .collect(),
+        )
     }
 }
 
@@ -437,16 +449,15 @@ fn recorded_bullet(timing: WorRecordedInterval) -> Bullet {
     )
 }
 
-fn collect_wor_backed_timings(utterance: &Utterance) -> Option<WorRefreshSlots> {
-    admit_wor_backed_timings(utterance, utterance.wor_tier()?)
-}
-
-fn admit_wor_backed_timings(utterance: &Utterance, wor: &WorTier) -> Option<WorRefreshSlots> {
+fn admit_wor_backed_timings(matched: CountMatchedWorTimings<'_>) -> Option<WorRefreshSlots> {
     const MAX_REUSABLE_WOR_WORD_DURATION_PROPORTION: f64 = 0.4;
     const MIN_WORDS_FOR_DOMINANCE_CHECK: usize = 3;
     const MIN_REUSABLE_WOR_WORD_DURATION_MS: u64 = 40;
 
-    let corroborated = corroborated_wor(&utterance.main, wor)?;
+    let WorTimingCorrespondence::Corroborated(corroborated) = corroborate_wor_timing(matched)
+    else {
+        return None;
+    };
     let complete = match assess_wor_timing_sequence(corroborated) {
         WorTimingSequence::Complete(complete) => complete,
         WorTimingSequence::Empty(_) | WorTimingSequence::Rejected(_) => return None,
@@ -467,7 +478,7 @@ fn admit_wor_backed_timings(utterance: &Utterance, wor: &WorTier) -> Option<WorR
     Some(WorRefreshSlots {
         membership: complete.membership_policy(),
         intervals: slots.iter().map(|slot| slot.timing()).collect(),
-        stretches: MainStretchTimes::bind(&utterance.main, &complete)?,
+        stretches: MainStretchTimes::from_complete(&complete),
         hull,
     })
 }

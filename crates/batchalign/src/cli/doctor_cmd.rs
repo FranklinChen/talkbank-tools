@@ -450,7 +450,7 @@ pub async fn run(args: &DoctorArgs) -> Result<(), CliError> {
         ),
     };
     let launch = doctor_worker_pool(&config, &python)
-        .and_then(|pool| SmokeProbe::build(&args.lang).map(|probe| (pool, probe)));
+        .and_then(|pool| prepare_smoke_probe(&args.lang).map(|probe| (pool, probe)));
 
     let start = Instant::now();
     let echo_check = match &launch {
@@ -461,9 +461,9 @@ pub async fn run(args: &DoctorArgs) -> Result<(), CliError> {
 
     // Loads the Stanza model, and so waits for host memory as a job would.
     let start = Instant::now();
-    let morpho_check = match &launch {
-        Ok((pool, probe)) => check_morphosyntax(pool, probe).await,
-        Err(reason) => Err(reason.clone()),
+    let morpho_check = match launch {
+        Ok((pool, probe)) => check_morphosyntax(&pool, probe).await,
+        Err(reason) => Err(reason),
     };
     record(&mut results, "morphosyntax_smoke", start, morpho_check);
 
@@ -1156,43 +1156,30 @@ fn check_ffmpeg() -> Result<String, String> {
 // Both worker checks now go through `PoolConfig::spawn_standalone`, which
 // launches the worker a pool would launch for the morphotag request, and
 // `StandaloneWorker::execute`, which loads and executes it as a pool dispatch
-// does. The reply is admitted by `admit_morphosyntax_result`, the function a
-// morphotag job uses. What doctor still owns is only its verdict.
+// does. The prepared request owns admission of its reply on both paths.
+// What doctor still owns is only its verdict.
 
-/// The doctor's morphotag request: the self-test utterances, encoded by the
-/// job's own request builder.
-struct SmokeProbe {
-    /// The items sent, which the reply is admitted against.
-    items: Vec<crate::chat_ops::morphosyntax_ops::MorphosyntaxBatchItem>,
-    /// The `execute_v2` request carrying them, with its attachment.
-    prepared: crate::morphosyntax::PreparedMorphosyntaxRequest,
-    /// The worker language the request is served in.
-    language: crate::api::WorkerLanguage,
-}
+/// The doctor's self-test batch and its encoded request.
+type SmokeProbe = crate::morphosyntax::PreparedMorphosyntaxRequest<'static>;
 
-impl SmokeProbe {
-    /// Build the probe for `lang` (the `--lang` the operator gave).
-    fn build(lang: &str) -> Result<Self, String> {
-        let code = talkbank_model::LanguageCode::new(lang)
-            .map_err(|e| format!("--lang {lang:?} is not a language code: {e}"))?;
-        let items = smoke_batch_items(&code)?;
-        let lang3 = crate::api::LanguageCode3::try_new(lang)
-            .map_err(|e| format!("--lang {lang:?} is not a three-letter code: {e}"))?;
-        // No MWT lexicon and no retokenization: the defaults a morphotag job
-        // runs with when the operator names neither.
-        let prepared = crate::morphosyntax::PreparedMorphosyntaxRequest::prepare(
-            &lang3,
-            &items,
-            &crate::chat_ops::morphosyntax_ops::MwtDict::new(),
-            false,
-        )
-        .map_err(|e| format!("Cannot encode the morphotag request: {e}"))?;
-        Ok(Self {
-            items,
-            prepared,
-            language: crate::api::WorkerLanguage::from(&lang3),
-        })
-    }
+fn prepare_smoke_probe(lang: &str) -> Result<SmokeProbe, String> {
+    let code = talkbank_model::LanguageCode::new(lang)
+        .map_err(|e| format!("--lang {lang:?} is not a language code: {e}"))?;
+    let items = smoke_batch_items(&code)?;
+    let lang3 = crate::api::LanguageCode3::try_new(lang)
+        .map_err(|e| format!("--lang {lang:?} is not a three-letter code: {e}"))?;
+    // No MWT lexicon and no retokenization: the defaults a morphotag job
+    // runs with when the operator names neither.
+    let analysis = crate::worker::text_request_v2::MorphosyntaxRequestMode::for_language(
+        &lang3,
+        crate::chat_ops::morphosyntax_ops::TokenizationMode::Preserve,
+    );
+    SmokeProbe::prepare(
+        analysis,
+        crate::worker::text_request_v2::MorphosyntaxRequestItems::Owned(items),
+        &crate::chat_ops::morphosyntax_ops::MwtDict::new(),
+    )
+    .map_err(|e| format!("Cannot encode the morphotag request: {e}"))
 }
 
 /// An echo worker, launched as the pool would launch the morphotag worker,
@@ -1206,7 +1193,7 @@ async fn check_worker_ready(
         ..pool.clone()
     };
     let worker = echo
-        .spawn_standalone(probe.prepared.request(), probe.language.clone())
+        .spawn_standalone(probe.request(), probe.worker_language())
         .await
         .map_err(|e| format!("Cannot start the worker: {e}"))?;
     let pid = worker.pid();
@@ -1221,24 +1208,19 @@ async fn check_worker_ready(
 /// morphotag job reads it.
 async fn check_morphosyntax(
     pool: &crate::worker::pool::PoolConfig,
-    probe: &SmokeProbe,
+    probe: SmokeProbe,
 ) -> Result<String, String> {
-    let request = probe.prepared.request();
     let mut worker = pool
-        .spawn_standalone(request, probe.language.clone())
+        .spawn_standalone(probe.request(), probe.worker_language())
         .await
         .map_err(|e| format!("Cannot start the worker: {e}"))?;
-    let response = worker.execute(request).await;
+    let admitted = probe.execute_on(&mut worker).await;
     // A failed shutdown changes nothing the check reports: the handle's drop
     // kills the worker, and the reply already in hand is the verdict.
     if let Err(error) = worker.shutdown().await {
         tracing::debug!(%error, "doctor's morphosyntax worker did not shut down cleanly");
     }
-    let response = response.map_err(|e| format!("The morphotag request failed: {e}"))?;
-    let result = crate::worker::text_result_v2::parse_morphosyntax_result_v2(response)
-        .map_err(|refusal| format!("The worker's reply was refused: {refusal}"))?;
-    let admitted = crate::morphosyntax::admit_morphosyntax_result(result, &probe.items)
-        .map_err(|e| format!("The worker's reply was refused: {e}"))?;
+    let admitted = admitted.map_err(|e| e.to_string())?;
     summarize_analyses(admitted.iter().map(|item| item.response().analysis()))
 }
 
@@ -1308,8 +1290,8 @@ fn smoke_batch_items(
 /// Every field a word must carry was already enforced when the reply was
 /// admitted (the production parser refuses a word without them), so what is
 /// left to judge is only the item states, matched exhaustively.
-fn summarize_analyses<'a>(
-    analyses: impl Iterator<Item = &'a batchalign_transform::morphosyntax::UdAnalysis>,
+fn summarize_analyses<'a, E: 'a>(
+    analyses: impl Iterator<Item = &'a batchalign_transform::morphosyntax::UdAnalysis<E>>,
 ) -> Result<String, String> {
     use batchalign_transform::morphosyntax::UdAnalysis;
 
@@ -1319,7 +1301,7 @@ fn summarize_analyses<'a>(
     for (index, analysis) in analyses.enumerate() {
         items = index + 1;
         match analysis {
-            UdAnalysis::Sentence(sentence) => words += sentence.words.len(),
+            UdAnalysis::Sentence { sentence, .. } => words += sentence.words.len(),
             // Every probe sentence has words, so "none" is itself a fault.
             UdAnalysis::Empty => {
                 problems.push(format!(

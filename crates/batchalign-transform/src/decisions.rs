@@ -11,7 +11,7 @@
 //!
 //! # Architecture
 //!
-//! Each pipeline stage (FA, UTR, morphosyntax, utseg, etc.) collects
+//! The FA, UTR, coreference, and utterance segmentation paths collect
 //! `Vec<DecisionRecord>` during processing. The command orchestrator retains
 //! those records in durable evidence and strips legacy `%xalign` / `%xrev`
 //! tiers before serialization. `ReviewLevel` remains on the compatibility
@@ -33,8 +33,6 @@ pub enum DecisionModule {
     Utr,
     /// Monotonicity enforcement (end-time clamping, start-time stripping).
     Monotonicity,
-    /// Morphosyntax (Stanza mapping, retokenization).
-    Morphosyntax,
     /// Coreference resolution (sparse `%xcoref` injection).
     Coref,
     /// Utterance segmentation.
@@ -49,7 +47,6 @@ impl DecisionModule {
             Self::Fa => "fa",
             Self::Utr => "utr",
             Self::Monotonicity => "monotonicity",
-            Self::Morphosyntax => "morphosyntax",
             Self::Coref => "coref",
             Self::Utseg => "utseg",
         }
@@ -553,38 +550,6 @@ impl MonotonicityStrategy {
     }
 }
 
-/// Morphosyntax (Stanza mapping / injection) strategies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MorphosyntaxStrategy {
-    /// Utterance had no Mor-alignable content.
-    NotApplicable,
-    /// 1-to-1 invariant violated post-mapping.
-    MisalignmentBug,
-    /// UD→Mor mapping returned an error (e.g. multi-root UD).
-    MappingFailed,
-    /// Stanza retokenization rewrite failed.
-    RetokenizationFailed,
-    /// `inject_morphosyntax` rejected the utterance (re-raised as a decision).
-    InjectionFailed,
-    /// Stanza returned zero sentences for the dispatched utterance.
-    NlpNoSentences,
-}
-
-impl MorphosyntaxStrategy {
-    /// Stable wire/tracing label for structured evidence.
-    #[must_use]
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::NotApplicable => "not_applicable",
-            Self::MisalignmentBug => "misalignment_bug",
-            Self::MappingFailed => "mapping_failed",
-            Self::RetokenizationFailed => "retokenization_failed",
-            Self::InjectionFailed => "injection_failed",
-            Self::NlpNoSentences => "nlp_no_sentences",
-        }
-    }
-}
-
 /// Utterance-segmentation strategies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UtsegStrategy {
@@ -638,8 +603,6 @@ pub enum DecisionStrategy {
     Utr(UtrStrategy),
     /// Monotonicity enforcement.
     Monotonicity(MonotonicityStrategy),
-    /// Morphosyntax.
-    Morphosyntax(MorphosyntaxStrategy),
     /// Coreference.
     Coref(CorefStrategy),
     /// Utterance segmentation.
@@ -654,7 +617,6 @@ impl DecisionStrategy {
             Self::Fa(_) => DecisionModule::Fa,
             Self::Utr(_) => DecisionModule::Utr,
             Self::Monotonicity(_) => DecisionModule::Monotonicity,
-            Self::Morphosyntax(_) => DecisionModule::Morphosyntax,
             Self::Coref(_) => DecisionModule::Coref,
             Self::Utseg(_) => DecisionModule::Utseg,
         }
@@ -667,7 +629,6 @@ impl DecisionStrategy {
             Self::Fa(s) => s.as_str(),
             Self::Utr(s) => s.as_str(),
             Self::Monotonicity(s) => s.as_str(),
-            Self::Morphosyntax(s) => s.as_str(),
             Self::Coref(s) => s.as_str(),
             Self::Utseg(s) => s.as_str(),
         }

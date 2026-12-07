@@ -211,19 +211,6 @@ pub struct AnchoredPiece {
 }
 
 impl AnchoredPiece {
-    /// A proposal retains the source words and both windows. It is not an
-    /// admitted model request until preparation approves this exact shape.
-    pub(super) fn trailing_proposal(&self, following: FileMs) -> Option<Self> {
-        let extension = Ms((following.since(self.window.end()).0 / 2)
-            .min(super::grouping::TRAILING_GAP_EXTENSION_MS));
-        if extension.0 == 0 {
-            return None;
-        }
-        let mut proposal = self.clone();
-        proposal.window = proposal.window.extend_by(extension);
-        proposal.ownership_window = proposal.ownership_window.extend_by(extension);
-        Some(proposal)
-    }
     /// A source/context admission already bound the words, owned range and
     /// both windows. Consumers cannot independently replace any of them.
     pub(super) fn from_resource_context(
@@ -287,6 +274,99 @@ impl AnchoredPiece {
     #[must_use]
     pub const fn window(&self) -> FaWindow {
         self.window
+    }
+}
+
+/// Optional trailing context for one already admitted piece. Refusal consumes
+/// the candidate and can only issue a smaller extension of this same input.
+pub(super) struct TrailingContext<'source> {
+    source: &'source AnchoredPiece,
+    extra: std::num::NonZeroU64,
+    refinement: TrailingRefinement,
+}
+
+enum TrailingRefinement {
+    Initial,
+    Reduced,
+}
+
+/// The issued context cannot propose itself again. It can only interpret a
+/// refusal and issue a strictly smaller pending context.
+pub(super) struct OfferedTrailingContext<'source>(TrailingContext<'source>);
+
+impl<'source> TrailingContext<'source> {
+    pub(super) fn bind(source: &'source AnchoredPiece, following: FileMs) -> Option<Self> {
+        let following = following.min(FileMs::new(source.window.recording().duration().get()));
+        let room = following.since(source.window.end()).0 / 2;
+        Some(Self {
+            source,
+            extra: std::num::NonZeroU64::new(room.min(super::grouping::TRAILING_GAP_EXTENSION_MS))?,
+            refinement: TrailingRefinement::Initial,
+        })
+    }
+
+    pub(super) fn offer(self) -> (AnchoredPiece, OfferedTrailingContext<'source>) {
+        let mut proposal = self.source.clone();
+        let extension = Ms(self.extra.get());
+        proposal.window = proposal.window.extend_by(extension);
+        proposal.ownership_window = proposal.ownership_window.extend_by(extension);
+        (proposal, OfferedTrailingContext(self))
+    }
+}
+
+impl<'source> OfferedTrailingContext<'source> {
+    /// Only a limit that shortening the audio can address grants another
+    /// preparation. A sample ratio estimates the first smaller request.
+    /// Further refusals halve the extension, so an estimate that rounds to
+    /// almost the same size cannot create a linear chain of decoder work.
+    pub(super) fn refine(
+        self,
+        constraint: crate::types::worker_v2::FaResourceConstraintV2,
+    ) -> Option<TrailingContext<'source>> {
+        use crate::types::worker_v2::{
+            FaConstraintUnitV2 as Unit, FaPreparationRefusalV2 as Refusal,
+            FaResourceConstraintV2 as Constraint,
+        };
+        let Self(context) = self;
+        let current = context.extra.get();
+        let extra = match (context.refinement, constraint) {
+            (
+                TrailingRefinement::Initial,
+                Constraint::Model {
+                    cause:
+                        Refusal::ModelConstraint {
+                            unit: Unit::AudioSamples,
+                            provided,
+                            maximum,
+                            ..
+                        },
+                },
+            ) if maximum < provided => {
+                let base = context.source.window.len().0;
+                let proposed = u128::from(base.saturating_add(current));
+                let estimated = proposed * u128::from(maximum) / u128::from(provided);
+                u64::try_from(estimated).ok()?.saturating_sub(base)
+            }
+            (
+                _,
+                Constraint::Model {
+                    cause:
+                        Refusal::ModelConstraint {
+                            unit: Unit::AudioSamples | Unit::EncodedFrames,
+                            ..
+                        },
+                }
+                | Constraint::HostMemory { .. },
+            ) => current / 2,
+            _ => return None,
+        };
+        // The known prepared piece remains the fallback. This bound proposes
+        // a candidate, and does not stand in for preparation of its audio.
+        Some(TrailingContext {
+            source: context.source,
+            extra: std::num::NonZeroU64::new(extra.min(current - 1))?,
+            refinement: TrailingRefinement::Reduced,
+        })
     }
 }
 

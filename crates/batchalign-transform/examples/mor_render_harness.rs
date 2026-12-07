@@ -15,6 +15,12 @@
 //! diff -r <out-dir of one version> <out-dir of another>
 //! ```
 //!
+//! To measure generated grammar validation on authored graphs:
+//!
+//! ```text
+//! cargo run --locked --release -p batchalign-transform --example mor_render_harness -- bench-gra 1000
+//! ```
+//!
 //! Both halves use BA3's own functions, in the order `morphotag` uses them:
 //! `clear_morphosyntax`, `declared_languages`, `collect_payloads`
 //! (`MultilingualPolicy::ProcessAll`), then, for the analyses,
@@ -32,6 +38,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufWriter, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use batchalign_transform::morphosyntax::{
@@ -42,6 +49,9 @@ use batchalign_transform::morphosyntax::{
 use talkbank_model::ChatFile;
 use talkbank_model::model::LanguageCode;
 use talkbank_parser::TreeSitterParser;
+
+#[path = "mor_render_harness/gra_benchmark.rs"]
+mod gra_benchmark;
 
 type Error = Box<dyn std::error::Error>;
 
@@ -91,7 +101,7 @@ enum FileOutcome {
     Skipped(String),
 }
 
-/// The harness's two commands, parsed from the arguments once.
+/// The harness commands, parsed from the arguments once.
 enum Command {
     Collect {
         root: PathBuf,
@@ -103,6 +113,9 @@ enum Command {
         analyses: PathBuf,
         out_dir: PathBuf,
         files: Vec<String>,
+    },
+    BenchGra {
+        iterations: NonZeroU32,
     },
 }
 
@@ -124,9 +137,16 @@ impl Command {
                     files: files.to_vec(),
                 })
             }
+            [cmd, iterations] if cmd == "bench-gra" => {
+                let iterations = iterations
+                    .parse()
+                    .map_err(|_| "bench-gra needs a positive iteration count that fits in a u32")?;
+                Ok(Self::BenchGra { iterations })
+            }
             _ => Err(
                 "usage: mor_render_harness collect <root> <items.jsonl> <file>...\n       \
-                      mor_render_harness render <root> <analyses.jsonl> <out-dir> <file>..."
+                      mor_render_harness render <root> <analyses.jsonl> <out-dir> <file>...\n       \
+                      mor_render_harness bench-gra <iterations-per-sample>"
                     .into(),
             ),
         }
@@ -302,5 +322,9 @@ fn main() -> Result<(), Error> {
             out_dir,
             files,
         } => render(&root, &analyses, &out_dir, &files),
+        Command::BenchGra { iterations } => {
+            let stdout = std::io::stdout().lock();
+            gra_benchmark::run(iterations, stdout)
+        }
     }
 }

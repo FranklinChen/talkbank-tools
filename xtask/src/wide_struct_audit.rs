@@ -160,15 +160,6 @@ const WIDE_STRUCT_ALLOWANCES: &[WideStructAllowance] = &[
                  private fields, built only by its producer",
     },
     WideStructAllowance {
-        path: "crates/batchalign-transform/src/retokenize/rebuild.rs",
-        struct_name: "RetokenizeContext",
-        max_fields: 10,
-        max_bool_fields: 0,
-        disposition: WideStructDisposition::RefactorTarget,
-        reason: "existing AST-walk context carries mappings, source slices and mutable cursors \
-                 independently; bind the mapping to its input collections before changing this path",
-    },
-    WideStructAllowance {
         path: "crates/batchalign/src/runner/dispatch/kernel_plan.rs",
         struct_name: "CommandKernelPlan",
         max_fields: 12,
@@ -400,12 +391,39 @@ const WIDE_STRUCT_ALLOWANCES: &[WideStructAllowance] = &[
     WideStructAllowance {
         path: "crates/batchalign/src/pipeline/transcribe.rs",
         struct_name: "TranscribePipelineContext",
-        max_fields: 10,
+        max_fields: 11,
         max_bool_fields: 0,
         disposition: WideStructDisposition::RealAggregate,
-        reason: "one transcription execution owns its service handles, diagnostic sinks and \
-                 optional evidence; required stage outputs live in the mandatory generic state, \
-                 replaced by consuming transitions, while the plan type separates live and replay",
+        reason: "one transcription execution owns its service handles, diagnostic sinks, \
+                 provenance clock and optional evidence; the boxed diagnostic capture owns its \
+                 path and observations; mandatory stage outputs move through the generic state",
+    },
+    WideStructAllowance {
+        path: "crates/batchalign/src/cli/args/commands.rs",
+        struct_name: "WhisperReprojectionArgs",
+        max_fields: 13,
+        max_bool_fields: 0,
+        disposition: WideStructDisposition::BoundaryShim,
+        reason: "flat CLI flags for replay input artifacts, speaker policy, correction authority \
+                 and destination; the command admits these into source-bound replay states",
+    },
+    WideStructAllowance {
+        path: "crates/batchalign/src/transcribe/donor.rs",
+        struct_name: "TranscribeDonorEvidence",
+        max_fields: 10,
+        max_bool_fields: 0,
+        disposition: WideStructDisposition::TransportRecord,
+        reason: "private writer projection of producer identities, final word slots, speaker \
+                 mappings and recognition reviews; publication owns binding it to CHAT bytes",
+    },
+    WideStructAllowance {
+        path: "crates/batchalign/src/transcribe/evidence_cache/trace.rs",
+        struct_name: "RetainedSpeakerWitness",
+        max_fields: 15,
+        max_bool_fields: 0,
+        disposition: WideStructDisposition::TransportRecord,
+        reason: "private reader of the flat historical speaker trace; the version, request keys, \
+                 producer and turn digest must corroborate the admitted cache rows before replay",
     },
     WideStructAllowance {
         path: "crates/batchalign/src/types/cancellation.rs",

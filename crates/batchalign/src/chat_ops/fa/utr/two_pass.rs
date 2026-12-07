@@ -18,21 +18,26 @@
 //! remains the tiebreaker when grouping context is unavailable or group counts
 //! are equal.
 
-use talkbank_model::model::{ChatFile, Line};
+use talkbank_model::model::{ChatFile, Line, Utterance};
 
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use crate::chat_ops::fa::coordinates::Recording;
 use crate::chat_ops::fa::grouping::group_utterances;
 use crate::chat_ops::fa::utr::AnchorIndex;
+use batchalign_transform::decisions::LineIdx;
 use batchalign_transform::dp_align::{self, MatchMode};
 use dp_align::control::{Uninterrupted, WorkControl, uninterrupted};
 
 #[cfg(test)]
 use super::AsrTimingToken;
+use super::lexical::ObservedWordTiming;
 use super::{
-    GlobalUtrParticipation, PositiveUtrInterval, UtrResult, UtrStrategy, UtrUtteranceInfo,
-    collect_utr_utterance_info,
+    CompletedGlobalUtr, GlobalUtrInput, GlobalUtrParticipation, GlobalUtrRun, GlobalUtrSource,
+    PositiveUtrInterval, ProjectedGlobalUtr, UtrOverlapRecovery, UtrResult, UtrStrategy,
+    UtrUtteranceInfo, UtrUtteranceOrdinal,
 };
 
 /// Parameters needed to compare FA grouping outcomes between strategies.
@@ -280,8 +285,8 @@ impl Default for TwoPassConfig {
 /// the flattened word sequence (unless overlap density exceeds
 /// [`max_exclusion_density`](TwoPassConfig::max_exclusion_density)).
 ///
-/// **Pass 2:** For each overlap utterance, finds the previous utterance's bullet
-/// and runs a small DP alignment to recover timing. When CA markers are enabled
+/// **Pass 2:** Admits untimed overlaps with a preceding bullet and runs
+/// a small DP alignment to recover timing. When CA markers are enabled
 /// and the predecessor has ⌈ markers, the search window is anchored at the
 /// estimated overlap onset.
 ///
@@ -366,11 +371,22 @@ impl TwoPassOverlapUtr {
         control.check()?;
         // Run two-pass on a clone so we can compare against global.
         let mut two_pass_file = chat_file.clone();
-        let two_pass_result =
-            run_two_pass_inner(&mut two_pass_file, asr_tokens, &self.config, control)?;
-
-        // Run global on a separate clone for comparison.
+        let candidate = run_two_pass_inner(
+            &mut two_pass_file,
+            asr_tokens,
+            &self.config,
+            self.grouping_context.as_ref(),
+            control,
+        )?;
         control.check()?;
+        let (two_pass_result, comparison) = match candidate {
+            TwoPassCandidate::Preferred(result) => {
+                *chat_file = two_pass_file;
+                return Ok(result);
+            }
+            TwoPassCandidate::Compare { result, comparison } => (result, comparison),
+        };
+
         let mut global_file = chat_file.clone();
         let global_result = super::run_global_utr_controlled(
             &mut global_file,
@@ -379,77 +395,129 @@ impl TwoPassOverlapUtr {
             self.config.match_mode.to_dp_match_mode(),
             control,
         )?;
-
-        let two_pass_result = match two_pass_result {
-            Ok(result) => result,
-            Err(error) => {
-                tracing::error!(%error, "Two-pass UTR changed the utterance population; using global UTR");
-                *chat_file = global_file;
-                return Ok(global_result);
-            }
-        };
-
-        // The group-count signal, when a recording to group against was
-        // supplied; without one it falls through to the timed-utterance signal.
-        //
-        // No anchors, deliberately: the comparison is over how each
-        // strategy's BULLETS group, and it ignores anchored splits. With
-        // anchors an over-budget utterance would count as one group instead
-        // of none, so the counts could differ; but splits do not change the
-        // window width this signal is about, and only the chosen strategy's
-        // anchors will ever describe the document.
-        let no_anchors = AnchorIndex::not_observed();
-        let group_counts = self.grouping_context.as_ref().map(|ctx| {
-            (
-                group_utterances(
-                    &two_pass_file,
-                    ctx.aggregation_target,
-                    &ctx.recording,
-                    &no_anchors,
-                )
-                .groups
-                .len(),
-                group_utterances(
-                    &global_file,
-                    ctx.aggregation_target,
-                    &ctx.recording,
-                    &no_anchors,
-                )
-                .groups
-                .len(),
-            )
-        });
-
-        let prefer_two_pass = if let Some((two_pass_groups, global_groups)) = group_counts {
-            // Legacy primary signal: FA group count. It is not a measurement
-            // of word placement or accuracy; refusals also change the count.
-            if two_pass_groups != global_groups {
-                // Preserve the existing policy of preferring more groups.
-                two_pass_groups >= global_groups
-            } else {
-                // Equal groups: fall back to timed utterance count.
-                let two_pass_timed = count_timed_utterances(&two_pass_file);
-                let global_timed = count_timed_utterances(&global_file);
-                // When equal, prefer two-pass (better backchannel placement).
-                two_pass_timed >= global_timed
-            }
-        } else {
-            // No usable grouping context: use timed utterance count only.
-            let two_pass_timed = count_timed_utterances(&two_pass_file);
-            let global_timed = count_timed_utterances(&global_file);
-            two_pass_timed >= global_timed
-        };
-
+        let order = comparison.order(&two_pass_file, &global_file);
         control.check()?;
-        if prefer_two_pass {
-            *chat_file = two_pass_file;
-            Ok(two_pass_result)
-        } else {
-            tracing::info!(
-                "Two-pass UTR created fewer FA groups than global, falling back to global"
-            );
+        if order == Ordering::Less {
+            tracing::info!("Global UTR won the two-pass comparison");
             *chat_file = global_file;
             Ok(global_result)
+        } else {
+            *chat_file = two_pass_file;
+            Ok(two_pass_result)
+        }
+    }
+}
+
+/// Only a candidate whose score could lose comparison can request another
+/// global alignment against the untouched source.
+enum TwoPassCandidate<'a> {
+    Preferred(UtrResult),
+    Compare {
+        result: UtrResult,
+        comparison: Comparison<'a>,
+    },
+}
+
+impl<'a> TwoPassCandidate<'a> {
+    fn finish(
+        result: CompletedGlobalUtr,
+        participation: GlobalUtrParticipation,
+        grouping: Option<&'a GroupingContext>,
+        overlap: LocalOverlapOutcome,
+    ) -> Self {
+        let comparison = match (participation, grouping, overlap.has_writes()) {
+            // The same global pass ties if unmodified, and local writes
+            // cannot lower the timed-utterance count.
+            (GlobalUtrParticipation::AllUtterances, _, false)
+            | (GlobalUtrParticipation::AllUtterances, None, true) => None,
+            (_, Some(context), _) => Some(Comparison::GroupsThenTiming(context)),
+            (GlobalUtrParticipation::ExcludeMarkedOverlap, None, _) => Some(Comparison::Timing),
+        };
+        let result = overlap.finish(result);
+        match comparison {
+            Some(comparison) => Self::Compare { result, comparison },
+            None => Self::Preferred(result),
+        }
+    }
+}
+
+enum Comparison<'a> {
+    GroupsThenTiming(&'a GroupingContext),
+    Timing,
+}
+
+impl Comparison<'_> {
+    fn order(self, two_pass: &ChatFile, global: &ChatFile) -> Ordering {
+        let groups = match self {
+            Self::Timing => Ordering::Equal,
+            Self::GroupsThenTiming(context) => {
+                // Compare how the candidates' bullets group. Anchored splits
+                // cannot vote for a candidate here.
+                let no_anchors = AnchorIndex::not_observed();
+                let group_count = |file| {
+                    group_utterances(
+                        file,
+                        context.aggregation_target,
+                        &context.recording,
+                        &no_anchors,
+                    )
+                    .groups
+                    .len()
+                };
+                group_count(two_pass).cmp(&group_count(global))
+            }
+        };
+        groups.then_with(|| count_timed_utterances(two_pass).cmp(&count_timed_utterances(global)))
+    }
+}
+
+/// A completed local pass changes the global result only with actual written
+/// hints and the final count of its unresolved destinations.
+enum LocalOverlapOutcome {
+    NotSearched,
+    Searched(LocalOverlapBatch),
+}
+
+impl LocalOverlapOutcome {
+    fn has_writes(&self) -> bool {
+        match self {
+            Self::NotSearched => false,
+            Self::Searched(batch) => !batch.writes.is_empty(),
+        }
+    }
+
+    fn finish(self, mut first_pass: CompletedGlobalUtr) -> UtrResult {
+        let Self::Searched(batch) = self else {
+            return first_pass.into_two_pass(Vec::new());
+        };
+        first_pass.summary.injected += batch.writes.len();
+        first_pass.summary.unmatched = batch.unmatched;
+        // A line appears only if its exact destination published a hint.
+        // Filter the original decision stream once, retaining its order.
+        if !batch.writes.is_empty() {
+            first_pass
+                .summary
+                .decisions
+                .retain(|decision| !batch.writes.contains_key(&decision.line_idx));
+        }
+        first_pass.into_two_pass(batch.writes.into_values().collect())
+    }
+}
+
+#[derive(Default)]
+struct LocalOverlapBatch {
+    writes: BTreeMap<LineIdx, UtrOverlapRecovery>,
+    unmatched: usize,
+}
+
+impl LocalOverlapBatch {
+    fn record(&mut self, resolution: LocalResolution) {
+        match resolution {
+            LocalResolution::NoDestination => {}
+            LocalResolution::Unmatched => self.unmatched += 1,
+            LocalResolution::Written(write) => {
+                self.writes.insert(write.line, write.observation);
+            }
         }
     }
 }
@@ -459,286 +527,221 @@ impl TwoPassOverlapUtr {
 ///
 /// When overlap density exceeds `config.max_exclusion_density`, pass 1
 /// includes all utterances in the global DP to prevent context starvation.
-fn run_two_pass_inner<C: WorkControl + ?Sized>(
+fn run_two_pass_inner<'a, C: WorkControl + ?Sized>(
     chat_file: &mut ChatFile,
     asr_tokens: &super::PreparedUtrTokens,
     config: &TwoPassConfig,
+    grouping: Option<&'a GroupingContext>,
     control: &C,
-) -> Result<Result<UtrResult, UtrPopulationChanged>, C::Error> {
+) -> Result<TwoPassCandidate<'a>, C::Error> {
     control.check()?;
     // Check overlap density to decide whether to exclude from pass 1.
-    let pre_infos = collect_utr_utterance_info(chat_file, asr_tokens.units());
-    let before_bullets = UtrBulletPopulation::from_infos(&pre_infos);
-    let total_utts = pre_infos.len();
-    let overlap_utts = pre_infos
+    let input = GlobalUtrInput::observe(chat_file, asr_tokens);
+    let total_utts = input.source.census.len();
+    let (marked, recoverable) = input
+        .source
+        .census
         .iter()
-        .filter(|i| is_recoverable_overlap(i, config))
-        .count();
+        .filter(|info| info.is_marked_overlap())
+        .fold((0, 0), |(marked, recoverable), info| {
+            (
+                marked + 1,
+                recoverable + usize::from(has_recoverable_overlap_marker(info, config)),
+            )
+        });
     let overlap_fraction = if total_utts > 0 {
-        overlap_utts as f64 / total_utts as f64
+        recoverable as f64 / total_utts as f64
     } else {
         0.0
     };
-
-    let skip_in_pass1 = overlap_fraction <= config.max_exclusion_density.value();
-
-    if !skip_in_pass1 {
+    let participation = if overlap_fraction > config.max_exclusion_density.value() {
         tracing::info!(
             overlap_fraction = format!("{:.1}%", overlap_fraction * 100.0),
-            overlap_utts,
+            overlap_utts = recoverable,
             total_utts,
             "Overlap density too high for exclusion, including all in pass 1"
         );
-    }
+        GlobalUtrParticipation::AllUtterances
+    } else if marked > 0 {
+        GlobalUtrParticipation::ExcludeMarkedOverlap
+    } else {
+        GlobalUtrParticipation::AllUtterances
+    };
 
-    // Pass 1: global alignment, optionally excluding overlap utterances.
-    let mut result = super::run_global_utr_controlled(
-        chat_file,
-        asr_tokens,
-        if skip_in_pass1 {
-            GlobalUtrParticipation::ExcludeMarkedOverlap
-        } else {
-            GlobalUtrParticipation::AllUtterances
-        },
-        config.match_mode.to_dp_match_mode(),
-        control,
-    )?;
-
-    if asr_tokens.tokens().is_empty() {
-        return Ok(Ok(result.with_overlap_recoveries(Vec::new())));
+    let ProjectedGlobalUtr { source, result } =
+        match input.run(participation, config.match_mode.to_dp_match_mode(), control)? {
+            // With empty recognition both documents are unchanged. Keep
+            // two-pass evidence on the tie without opening a local search.
+            GlobalUtrRun::Empty(empty) => {
+                return Ok(TwoPassCandidate::Preferred(empty.finish_two_pass()));
+            }
+            GlobalUtrRun::Projected(projected) => projected,
+        };
+    if recoverable == 0 {
+        return Ok(TwoPassCandidate::finish(
+            result,
+            participation,
+            grouping,
+            LocalOverlapOutcome::NotSearched,
+        ));
     }
     // What the first pass gave to utterances is not the overlap pass's to
     // give again.
     // Each overlap recovery adds its own tokens (see `ClaimedTokens::claim`),
     // so two `+<` utterances in one window cannot both take one token.
-    let mut claimed = result.alignment.claimed_tokens();
+    let mut claimed = result.claimed_tokens();
 
-    // Pass 2: recover timing for overlap utterances from predecessor windows.
-    // When skip_in_pass1 is false, pass 2 only runs on utterances that
-    // didn't get timing from the global DP (they participated but weren't
-    // matched). The onset fraction still helps narrow recovery windows.
-    let utt_infos = collect_utr_utterance_info(chat_file, asr_tokens.units());
-    let utt_line_indices = chat_file
-        .lines()
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| matches!(line, Line::Utterance(_)))
-        .map(|(line_index, _)| batchalign_transform::decisions::LineIdx::new(line_index))
-        .collect::<Vec<_>>();
+    // Pass 2 searches predecessor windows of remaining untimed overlaps.
+    // A turn timed in pass 1 never supplies a local write destination.
+    let mut utterances = PassOneUtterance::from_global(source);
+    let mut overlap = LocalOverlapBatch::default();
 
-    // Collect current bullets (after pass 1) for window lookup.
-    let utt_bullets: Vec<Option<(u64, u64)>> = chat_file
-        .lines()
-        .iter()
-        .filter_map(|line| {
-            if let Line::Utterance(utt) = line {
-                Some(
-                    utt.main
-                        .content
-                        .bullet
-                        .as_ref()
-                        .and_then(talkbank_model::BulletState::as_parsed)
-                        .map(|b| (b.timing.start_ms, b.timing.end_ms)),
-                )
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // Track which +< utterances we successfully time in pass 2.
-    let mut pass2_bullets: Vec<RecoveredOverlapBullet> = Vec::new();
-
-    for (utt_idx, info) in utt_infos.iter().enumerate() {
+    for utt_idx in 0..utterances.len() {
         control.check()?;
-        // Recover timing for +< utterances and ⌊-bearing (CA overlap) utterances.
-        if !is_recoverable_overlap(info, config)
-            || info.retained_timing.is_some()
-            || info.units.is_empty()
-        {
-            continue;
-        }
-
-        // Find predecessor's overlap onset fraction (from ⌈ markers) for
-        // marker-aware windowing. Only used when CA markers are enabled.
-        let pred_onset_fraction = if config.ca_markers.is_enabled() {
-            find_predecessor_onset_fraction(utt_idx, &utt_infos)
-        } else {
-            None
-        };
-
-        // Adaptive window: try narrow first, widen on failure.
-        if let Some(recovery) = recover_with_adaptive_window_controlled(
-            &info.units,
-            OverlapTokens {
-                prepared: asr_tokens,
-                claimed: &claimed,
-            },
-            utt_idx,
-            &utt_bullets,
-            pred_onset_fraction,
+        let (preceding, remaining) = utterances.split_at_mut(utt_idx);
+        overlap.record(remaining[0].recover(
+            preceding,
+            asr_tokens,
+            &mut claimed,
             config,
             control,
-        )? {
-            pass2_bullets.push(RecoveredOverlapBullet {
-                utterance_index: super::UtrUtteranceOrdinal(utt_idx),
-                interval: claimed.claim(recovery),
-            });
-            result.discard_recovered_unmatched_decision(utt_line_indices[utt_idx]);
-        }
+        )?);
     }
 
-    // Apply pass 2 bullets to the ChatFile.
-    if !pass2_bullets.is_empty() {
-        let mut utt_idx = 0;
-        let mut bullet_iter = pass2_bullets.iter().peekable();
-        for line in chat_file.lines_mut() {
-            if let Line::Utterance(utt) = line {
-                if let Some(recovered) = bullet_iter.peek()
-                    && utt_idx == recovered.utterance_index.index()
-                {
-                    utt.edit_tiers().main.content.bullet =
-                        Some(recovered.interval.into_hint().into());
-                    bullet_iter.next();
+    Ok(TwoPassCandidate::finish(
+        result,
+        participation,
+        grouping,
+        LocalOverlapOutcome::Searched(overlap),
+    ))
+}
+
+/// A row's frozen first-pass observations and its one pending destination,
+/// when the first pass left spoken content untimed.
+struct PassOneUtterance<'a> {
+    info: UtrUtteranceInfo,
+    predecessor: Option<ObservedWordTiming>,
+    target: Option<UntimedDestination<'a>>,
+}
+
+impl<'a> PassOneUtterance<'a> {
+    fn from_global(source: GlobalUtrSource<'a>) -> Vec<Self> {
+        use crate::chat_ops::fa::RecordingPresence;
+
+        let mut nearest = None;
+        source
+            .census
+            .into_iter()
+            .zip(source.destinations)
+            .enumerate()
+            .map(|(ordinal, (info, destination))| {
+                let predecessor = nearest;
+                nearest = info.retained_timing.or(nearest);
+                let target = match (info.presence, info.retained_timing) {
+                    (RecordingPresence::InRecording, None) => Some(UntimedDestination {
+                        utterance: destination.utterance,
+                        line: destination.line,
+                        ordinal: UtrUtteranceOrdinal(ordinal),
+                    }),
+                    (RecordingPresence::InRecording, Some(_))
+                    | (RecordingPresence::NotInRecording(_), _) => None,
+                };
+                Self {
+                    info,
+                    predecessor,
+                    target,
                 }
-                utt_idx += 1;
-            }
-        }
+            })
+            .collect()
     }
 
-    // Derive the final counts from the before/after bullet states. This avoids
-    // increment/decrement bookkeeping that could underflow or drift when a
-    // future recovery path changes which pass supplied a bullet.
-    let final_counts = match before_bullets.transition_to(UtrBulletsAfter::from_chat(chat_file)) {
-        Ok(counts) => counts,
-        Err(error) => return Ok(Err(error)),
-    };
-    result.skipped = final_counts.skipped;
-    result.injected = final_counts.injected;
-    result.unmatched = final_counts.unmatched;
+    fn recover<C: WorkControl + ?Sized>(
+        &mut self,
+        preceding: &[Self],
+        asr_tokens: &super::PreparedUtrTokens,
+        claimed: &mut super::evidence::ClaimedTokens,
+        config: &TwoPassConfig,
+        control: &C,
+    ) -> Result<LocalResolution, C::Error> {
+        let Some(target) = self.target.take() else {
+            return Ok(LocalResolution::NoDestination);
+        };
+        let Some(predecessor) = self.predecessor else {
+            return Ok(LocalResolution::Unmatched);
+        };
+        if !has_recoverable_overlap_marker(&self.info, config) || self.info.units.is_empty() {
+            return Ok(LocalResolution::Unmatched);
+        }
 
-    let recoveries = pass2_bullets
-        .into_iter()
-        .map(|recovered| super::UtrOverlapRecovery {
-            utterance_index: recovered.utterance_index,
-            start_ms: recovered.interval.start_ms(),
-            end_ms: recovered.interval.end_ms(),
+        let search = OverlapSearch {
+            words: &self.info.units,
+            predecessor,
+            onset_fraction: if config.ca_markers.is_enabled() {
+                find_predecessor_onset_fraction(&self.info, preceding)
+            } else {
+                None
+            },
+        };
+        let recovery = recover_with_adaptive_window_controlled(
+            search,
+            OverlapTokens {
+                prepared: asr_tokens,
+                claimed,
+            },
+            config,
+            control,
+        )?;
+        Ok(match recovery {
+            Some(recovery) => target.write(claimed.claim(recovery)),
+            None => LocalResolution::Unmatched,
         })
-        .collect();
-    Ok(Ok(result.with_overlap_recoveries(recoveries)))
-}
-
-/// Whether pass 2 recovers this utterance on its own: a `+<` utterance, or a
-/// bottom CA overlap when CA markers are enabled. An utterance not in the
-/// recording never is, so it neither counts toward the overlap density nor
-/// is searched for.
-const fn is_recoverable_overlap(info: &UtrUtteranceInfo, config: &TwoPassConfig) -> bool {
-    match info.presence {
-        crate::chat_ops::fa::RecordingPresence::NotInRecording(_) => false,
-        crate::chat_ops::fa::RecordingPresence::InRecording => {
-            info.has_lazy_overlap || (config.ca_markers.is_enabled() && info.has_ca_overlap)
-        }
     }
 }
 
-/// A local recovery ready for projection; its producer admitted its interval.
-struct RecoveredOverlapBullet {
-    utterance_index: super::UtrUtteranceOrdinal,
-    interval: PositiveUtrInterval,
+/// Exclusive access to the exact still-untimed speech row. The result records
+/// the same interval written by this consuming operation.
+struct UntimedDestination<'a> {
+    utterance: &'a mut Utterance,
+    line: LineIdx,
+    ordinal: UtrUtteranceOrdinal,
 }
 
-/// What one utterance was to recovery before it ran.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UtrSlot {
-    /// Timed already: skipped.
-    Timed,
-    /// Untimed speech: recovery's to time.
-    Untimed,
-    /// Not in the recording: not recovery's to time, and never counted.
-    NotInRecording,
-}
-
-/// The complete main-tier population before recovery, by utterance.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UtrBulletPopulation(Vec<UtrSlot>);
-
-/// Bullet presence for the complete main-tier population after recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UtrBulletsAfter(Vec<bool>);
-
-impl UtrBulletPopulation {
-    fn from_infos(infos: &[UtrUtteranceInfo]) -> Self {
-        Self(
-            infos
-                .iter()
-                .map(|info| match (info.presence, &info.retained_timing) {
-                    (crate::chat_ops::fa::RecordingPresence::NotInRecording(_), _) => {
-                        UtrSlot::NotInRecording
-                    }
-                    (crate::chat_ops::fa::RecordingPresence::InRecording, Some(_)) => {
-                        UtrSlot::Timed
-                    }
-                    (crate::chat_ops::fa::RecordingPresence::InRecording, None) => UtrSlot::Untimed,
-                })
-                .collect(),
-        )
-    }
-
-    fn transition_to(self, after: UtrBulletsAfter) -> Result<UtrFinalCounts, UtrPopulationChanged> {
-        if self.0.len() != after.0.len() {
-            return Err(UtrPopulationChanged::Count {
-                before: self.0.len(),
-                after: after.0.len(),
-            });
-        }
-
-        let mut counts = UtrFinalCounts::default();
-        for (utterance, (before, after)) in self.0.into_iter().zip(after.0).enumerate() {
-            match (before, after) {
-                (UtrSlot::NotInRecording, false) => {}
-                (UtrSlot::NotInRecording, true) => {
-                    return Err(UtrPopulationChanged::OffRecordTimed { utterance });
-                }
-                (UtrSlot::Timed, _) => counts.skipped += 1,
-                (UtrSlot::Untimed, true) => counts.injected += 1,
-                (UtrSlot::Untimed, false) => counts.unmatched += 1,
-            }
-        }
-        Ok(counts)
+impl UntimedDestination<'_> {
+    fn write(self, interval: PositiveUtrInterval) -> LocalResolution {
+        self.utterance.edit_tiers().main.content.bullet = Some(interval.into_hint().into());
+        LocalResolution::Written(WrittenOverlap {
+            line: self.line,
+            observation: UtrOverlapRecovery {
+                utterance_index: self.ordinal,
+                start_ms: interval.start_ms(),
+                end_ms: interval.end_ms(),
+            },
+        })
     }
 }
 
-impl UtrBulletsAfter {
-    fn from_chat(chat_file: &ChatFile) -> Self {
-        Self(
-            chat_file
-                .lines()
-                .iter()
-                .filter_map(|line| match line {
-                    Line::Utterance(utterance) => Some(utterance.main.content.bullet.is_some()),
-                    _ => None,
-                })
-                .collect(),
-        )
-    }
+/// Produced only by consuming an exact untimed destination.
+struct WrittenOverlap {
+    line: LineIdx,
+    observation: UtrOverlapRecovery,
 }
 
-/// Final UTR counts derived from a population-preserving bullet transition.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct UtrFinalCounts {
-    skipped: usize,
-    injected: usize,
-    unmatched: usize,
+enum LocalResolution {
+    NoDestination,
+    Unmatched,
+    Written(WrittenOverlap),
 }
 
-/// A UTR pass changed the main-tier population it was given: inserted or
-/// removed utterances, or timed one that is not in the recording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-enum UtrPopulationChanged {
-    #[error("main-tier population changed during UTR: before={before}, after={after}")]
-    Count { before: usize, after: usize },
-    #[error("UTR timed utterance {utterance}, which is not in the recording")]
-    OffRecordTimed { utterance: usize },
+/// A searchable overlap with lexical units and an observed predecessor.
+struct OverlapSearch<'a> {
+    words: &'a super::token_text::UtrChatUnits,
+    predecessor: ObservedWordTiming,
+    onset_fraction: Option<f64>,
+}
+
+/// A lazy overlap linker or an enabled bottom CA marker.
+const fn has_recoverable_overlap_marker(info: &UtrUtteranceInfo, config: &TwoPassConfig) -> bool {
+    info.has_lazy_overlap || (config.ca_markers.is_enabled() && info.has_ca_overlap)
 }
 
 /// Count utterances that have a bullet (timed) in the chat file.
@@ -758,8 +761,9 @@ fn count_timed_utterances(chat_file: &ChatFile) -> usize {
 
 /// Recover backchannel timing with an adaptive window strategy.
 ///
-/// Instead of a fixed buffer, tries increasingly wider windows around the
-/// predecessor utterance until a match is found or all attempts are exhausted.
+/// Search nested lexical populations around the predecessor utterance. A
+/// compatibility radius can release a retry only if it extends the window and
+/// adds an unclaimed lexical unit.
 ///
 /// **Strategy:**
 /// 1. **Narrow (±500ms):** Tight window around predecessor. Works well when
@@ -781,21 +785,21 @@ fn count_timed_utterances(chat_file: &ChatFile) -> usize {
 fn recover_with_adaptive_window(
     words: &super::token_text::UtrChatUnits,
     asr_tokens: &super::PreparedUtrTokens,
-    utt_idx: usize,
-    utt_bullets: &[Option<(u64, u64)>],
+    predecessor: ObservedWordTiming,
     pred_onset_fraction: Option<f64>,
     config: &TwoPassConfig,
 ) -> Option<PositiveUtrInterval> {
     let mut claimed = super::evidence::ClaimedTokens::none();
     uninterrupted(recover_with_adaptive_window_controlled(
-        words,
+        OverlapSearch {
+            words,
+            predecessor,
+            onset_fraction: pred_onset_fraction,
+        },
         OverlapTokens {
             prepared: asr_tokens,
             claimed: &claimed,
         },
-        utt_idx,
-        utt_bullets,
-        pred_onset_fraction,
         config,
         &Uninterrupted,
     ))
@@ -803,25 +807,22 @@ fn recover_with_adaptive_window(
 }
 
 fn recover_with_adaptive_window_controlled<C: WorkControl + ?Sized>(
-    words: &super::token_text::UtrChatUnits,
+    search: OverlapSearch<'_>,
     tokens: OverlapTokens<'_>,
-    utt_idx: usize,
-    utt_bullets: &[Option<(u64, u64)>],
-    pred_onset_fraction: Option<f64>,
     config: &TwoPassConfig,
     control: &C,
 ) -> Result<Option<super::evidence::OverlapRecovery>, C::Error> {
     control.check()?;
-    // Find predecessor bullet
-    let Some((pred_start, pred_end)) = find_predecessor_bullet(utt_idx, utt_bullets) else {
-        return Ok(None);
-    };
+    let ObservedWordTiming {
+        start_ms: pred_start,
+        end_ms: pred_end,
+    } = search.predecessor;
     let pred_duration = pred_end.saturating_sub(pred_start);
 
     // If the predecessor has ⌈ markers, compute the estimated overlap onset
     // time. This anchors the search window at the point where overlap begins
     // rather than the full predecessor start.
-    let anchor_start = match pred_onset_fraction {
+    let anchor_start = match search.onset_fraction {
         Some(fraction) => {
             let onset = pred_start + (fraction * pred_duration as f64) as u64;
             tracing::debug!(
@@ -836,30 +837,27 @@ fn recover_with_adaptive_window_controlled<C: WorkControl + ?Sized>(
         None => pred_start,
     };
 
-    // Try increasingly wider buffers around the anchor point
+    // Keep the qualified localization radii. They are lower priorities
+    // when the caller's requested starting window is already larger.
     let buffers = [
-        config.tight_buffer_ms,        // tight: ±configured buffer
-        pred_duration.max(2000),       // medium: ±predecessor duration (min 2s)
-        (pred_duration * 2).max(5000), // wide: ±2x predecessor duration (min 5s)
+        config.tight_buffer_ms,                    // tight: ±configured buffer
+        pred_duration.max(2000),                   // medium: ±predecessor duration (min 2s)
+        pred_duration.saturating_mul(2).max(5000), // wide: ±2x duration (min 5s)
     ];
-
-    for buffer_ms in buffers {
-        let window_start = anchor_start.saturating_sub(buffer_ms);
-        let window_end = pred_end + buffer_ms;
-
-        if let Some(timing) = recover_overlap_timing_controlled(
-            words,
-            tokens,
-            window_start,
-            window_end,
-            config.match_mode.to_dp_match_mode(),
-            control,
-        )? {
-            return Ok(Some(timing));
-        }
-    }
-
-    Ok(None)
+    let windows = super::lexical::GrowingOverlapWindows::bind(
+        tokens.prepared,
+        tokens.claimed,
+        anchor_start,
+        pred_end,
+        buffers,
+        control,
+    )?;
+    recover_in_growing_windows(
+        search.words,
+        windows,
+        config.match_mode.to_dp_match_mode(),
+        control,
+    )
 }
 
 /// Find the overlap onset fraction from the nearest preceding utterance
@@ -869,15 +867,17 @@ fn recover_with_adaptive_window_controlled<C: WorkControl + ?Sized>(
 /// speaker whose index matches one of the current utterance's bottom
 /// indices. This enables 1:N matching, multiple bottom utterances from
 /// different speakers all get the same onset fraction from the shared top.
-fn find_predecessor_onset_fraction(utt_idx: usize, utt_infos: &[UtrUtteranceInfo]) -> Option<f64> {
-    let current = &utt_infos[utt_idx];
+fn find_predecessor_onset_fraction(
+    current: &UtrUtteranceInfo,
+    preceding: &[PassOneUtterance<'_>],
+) -> Option<f64> {
     let current_speaker = &current.speaker;
 
     // For +< utterances without CA markers, fall back to any predecessor top.
     let bottom_indices = &current.bottom_indices;
 
-    for prev_idx in (0..utt_idx).rev() {
-        let prev = &utt_infos[prev_idx];
+    for utterance in preceding.iter().rev() {
+        let prev = &utterance.info;
 
         // Must be a different speaker.
         if prev.speaker == *current_speaker {
@@ -905,29 +905,17 @@ fn find_predecessor_onset_fraction(utt_idx: usize, utt_infos: &[UtrUtteranceInfo
 
     // Fallback: any predecessor with an onset fraction (for +< without CA).
     if bottom_indices.is_empty() {
-        for prev_idx in (0..utt_idx).rev() {
-            if let Some(fraction) = utt_infos[prev_idx].overlap_onset_fraction {
+        for utterance in preceding.iter().rev() {
+            let prev = &utterance.info;
+            if let Some(fraction) = prev.overlap_onset_fraction {
                 return Some(fraction);
             }
-            if utt_infos[prev_idx].retained_timing.is_some() {
+            if prev.retained_timing.is_some() {
                 break;
             }
         }
     }
 
-    None
-}
-
-/// Find the nearest preceding utterance's bullet range (no buffer applied).
-fn find_predecessor_bullet(
-    utt_idx: usize,
-    utt_bullets: &[Option<(u64, u64)>],
-) -> Option<(u64, u64)> {
-    for prev_idx in (0..utt_idx).rev() {
-        if let Some(bullet) = utt_bullets[prev_idx] {
-            return Some(bullet);
-        }
-    }
     None
 }
 
@@ -972,6 +960,7 @@ struct OverlapTokens<'a> {
     claimed: &'a super::evidence::ClaimedTokens,
 }
 
+#[cfg(test)]
 fn recover_overlap_timing_controlled<C: WorkControl + ?Sized>(
     words: &super::token_text::UtrChatUnits,
     tokens: OverlapTokens<'_>,
@@ -980,43 +969,44 @@ fn recover_overlap_timing_controlled<C: WorkControl + ?Sized>(
     dp_match_mode: MatchMode,
     control: &C,
 ) -> Result<Option<super::evidence::OverlapRecovery>, C::Error> {
-    control.check()?;
-    let windowed = super::lexical::UtrLexicalStream::within_window(
+    let windows = super::lexical::GrowingOverlapWindows::bind(
         tokens.prepared,
+        tokens.claimed,
         window_start_ms,
         window_end_ms,
-        tokens.claimed,
-    );
-
-    if windowed.is_empty() {
-        return Ok(None);
-    }
-
-    let windowed_texts = windowed.texts();
-
-    let admission = dp_align::CorrespondenceAdmission::observe_controlled(
-        words.texts(),
-        &windowed_texts,
-        dp_match_mode,
+        [0; 3],
         control,
     )?;
-    let dp_align::CorrespondenceAdmission::Complete(common) = admission else {
-        return Ok(None);
-    };
+    recover_in_growing_windows(words, windows, dp_match_mode, control)
+}
+
+fn recover_in_growing_windows<C: WorkControl + ?Sized>(
+    words: &super::token_text::UtrChatUnits,
+    mut windows: super::lexical::GrowingOverlapWindows<'_>,
+    dp_match_mode: MatchMode,
+    control: &C,
+) -> Result<Option<super::evidence::OverlapRecovery>, C::Error> {
     let payload =
         super::UtrPayloadWord::of_units(super::UtrUtteranceOrdinal(0), words).collect::<Vec<_>>();
-    let Some(admitted) =
-        super::NonEmptyAdmittedUtrWordMatches::from_vec(windowed.common_matches(&common, &payload))
-    else {
-        return Ok(None);
-    };
-    // This windowed proof observes common correspondences only.
-    let super::lexical::BoundaryAdmission::Bound(admitted) =
-        admitted.admit_endpoints(words, super::lexical::EndpointExtents::UNOBSERVED)
-    else {
-        return Ok(None);
-    };
-    Ok(super::evidence::OverlapRecovery::of(&admitted))
+    while let Some(windowed) = windows.advance(control)? {
+        let admission = dp_align::CorrespondenceAdmission::observe_controlled(
+            words.texts(),
+            &windowed.texts(),
+            dp_match_mode,
+            control,
+        )?;
+        if let dp_align::CorrespondenceAdmission::Complete(common) = admission
+            && let Some(admitted) = super::NonEmptyAdmittedUtrWordMatches::from_vec(
+                windowed.common_matches(&common, &payload),
+            )
+            && let super::lexical::BoundaryAdmission::Bound(admitted) =
+                admitted.admit_endpoints(words, super::lexical::EndpointExtents::UNOBSERVED)
+            && let Some(recovery) = super::evidence::OverlapRecovery::of(&admitted)
+        {
+            return Ok(Some(recovery));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1041,21 +1031,6 @@ mod tests {
     }
 
     #[test]
-    fn overlap_word_inside_a_segment_keeps_the_provider_interval() {
-        let tokens = make_asr_tokens(&[("outside", 0, 50), ("hello world", 100, 900)]);
-        assert_eq!(
-            recover_overlap_timing(
-                &crate::chat_ops::fa::utr::token_text::UtrChatUnits::spaced(&["world".to_owned()]),
-                &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-                400,
-                600,
-                MatchMode::Exact
-            ),
-            Some(expected_interval(100, 900)),
-        );
-    }
-
-    #[test]
     fn deserialization_rejects_an_out_of_domain_fuzzy_threshold() {
         let error = serde_json::from_str::<UtrFuzzyThreshold>("-0.01")
             .expect_err("configuration input must pass through threshold validation");
@@ -1071,41 +1046,6 @@ mod tests {
         assert!(error.to_string().contains("between 0 and 1"));
     }
 
-    #[test]
-    fn rejects_a_changed_utterance_population_instead_of_truncating_counts() {
-        let error = UtrBulletPopulation(vec![UtrSlot::Untimed, UtrSlot::Timed])
-            .transition_to(UtrBulletsAfter(vec![true]))
-            .expect_err("population changes must be explicit");
-
-        assert_eq!(
-            error,
-            UtrPopulationChanged::Count {
-                before: 2,
-                after: 1
-            }
-        );
-    }
-
-    /// An utterance not in the recording is never counted: neither skipped,
-    /// injected nor unmatched (an unmatched count asks for fallback recovery).
-    #[test]
-    fn an_utterance_not_in_the_recording_is_not_counted() {
-        let counts = UtrBulletPopulation(vec![
-            UtrSlot::Timed,
-            UtrSlot::NotInRecording,
-            UtrSlot::Untimed,
-        ])
-        .transition_to(UtrBulletsAfter(vec![true, false, true]))
-        .expect("same population");
-        assert_eq!(
-            counts,
-            UtrFinalCounts {
-                skipped: 1,
-                injected: 1,
-                unmatched: 0,
-            }
-        );
-    }
     use talkbank_parser::TreeSitterParser;
 
     pub(super) fn make_asr_tokens(words_with_times: &[(&str, u64, u64)]) -> Vec<AsrTimingToken> {
@@ -1119,211 +1059,86 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn test_recover_overlap_timing_finds_mhm_in_window() {
-        let words = vec!["mhm".to_string()];
-        let tokens = make_asr_tokens(&[("mhm", 1800, 2200)]);
-        let result = recover_overlap_timing(
-            &crate::chat_ops::fa::utr::token_text::UtrChatUnits::spaced(&words),
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            0,
-            3000,
-            MatchMode::CaseInsensitive,
-        );
-        assert_eq!(result, Some(expected_interval(1800, 2200)));
-    }
-
-    #[test]
-    fn test_recover_overlap_timing_no_match_outside_window() {
-        let words = vec!["mhm".to_string()];
-        let tokens = make_asr_tokens(&[("mhm", 5000, 5500)]);
-        let result = recover_overlap_timing(
-            &crate::chat_ops::fa::utr::token_text::UtrChatUnits::spaced(&words),
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            0,
-            3000,
-            MatchMode::CaseInsensitive,
-        );
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_recover_overlap_timing_multi_word() {
-        let words = vec!["oh".to_string(), "okay".to_string()];
-        let tokens = make_asr_tokens(&[("oh", 1500, 1700), ("okay", 1800, 2200)]);
-        let result = recover_overlap_timing(
-            &crate::chat_ops::fa::utr::token_text::UtrChatUnits::spaced(&words),
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            0,
-            3000,
-            MatchMode::CaseInsensitive,
-        );
-        assert_eq!(result, Some(expected_interval(1500, 2200)));
-    }
-
-    #[test]
-    fn test_recover_overlap_timing_empty_window() {
-        let words = vec!["mhm".to_string()];
-        let tokens = make_asr_tokens(&[("mhm", 1800, 2200)]);
-        // Window that doesn't overlap any tokens
-        let result = recover_overlap_timing(
-            &crate::chat_ops::fa::utr::token_text::UtrChatUnits::spaced(&words),
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            5000,
-            6000,
-            MatchMode::CaseInsensitive,
-        );
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_find_predecessor_bullet_immediate() {
-        let bullets = vec![
-            Some((1000, 3000)),
-            None, // +< utterance at index 1
-        ];
-        let bullet = find_predecessor_bullet(1, &bullets);
-        assert_eq!(bullet, Some((1000, 3000)));
-    }
-
-    #[test]
-    fn test_find_predecessor_bullet_skips_untimed() {
-        let bullets = vec![
-            Some((1000, 3000)),
-            None, // untimed (not +<)
-            None, // +< utterance at index 2
-        ];
-        let bullet = find_predecessor_bullet(2, &bullets);
-        assert_eq!(bullet, Some((1000, 3000)));
-    }
-
-    #[test]
-    fn test_find_predecessor_bullet_none_at_start() {
-        let bullets = vec![
-            None, // +< utterance at index 0, no predecessor
-        ];
-        let bullet = find_predecessor_bullet(0, &bullets);
-        assert_eq!(bullet, None);
-    }
-
-    #[test]
-    fn test_adaptive_window_finds_with_narrow() {
-        let words = vec!["mhm".to_string()];
-        let tokens = make_asr_tokens(&[("mhm", 1800, 2200)]);
-        let bullets = vec![
-            Some((1000, 3000)), // predecessor
-            None,               // +< utterance
-        ];
-        // "mhm" at 1800 is within narrow window (1000-500=500, 3000+500=3500)
-        let result = recover_with_adaptive_window(
-            &crate::chat_ops::fa::utr::token_text::UtrChatUnits::spaced(&words),
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            1,
-            &bullets,
-            None,
-            &TwoPassConfig::default(),
-        );
-        assert_eq!(result, Some(expected_interval(1800, 2200)));
-    }
-
+    /// Guards: A window excludes even an exact word at an unrelated time, and
+    /// adaptive recovery widens when the only admissible timing lies farther out.
+    /// Kind: policy
+    /// Not a type: An externally timed match can lie outside an earlier search yet inside a wider one.
+    /// State: One admitted overlap search with authored token and predecessor timing.
+    /// Concurrency: Each test owns its in-memory observations.
     #[test]
     fn test_adaptive_window_widens_to_find_match() {
-        let words = vec!["mhm".to_string()];
-        // "mhm" is 5 seconds after predecessor ends, too far for narrow (±500ms)
-        // but within medium (predecessor duration = 2000ms, so ±2000ms → window 0..7000)
-        let tokens = make_asr_tokens(&[("mhm", 6500, 6800)]);
-        let bullets = vec![
-            Some((1000, 3000)), // predecessor: 2s duration
-            None,               // +< utterance
-        ];
+        let words = super::super::token_text::UtrChatUnits::spaced(&["mhm".to_owned()]);
+        // The token lies beyond the tight and medium windows, within the widest one.
+        let tokens =
+            super::super::PreparedUtrTokens::spaced(&make_asr_tokens(&[("mhm", 6500, 6800)]));
+        assert_eq!(
+            recover_overlap_timing(&words, &tokens, 500, 3500, MatchMode::Exact),
+            None
+        );
         let result = recover_with_adaptive_window(
-            &crate::chat_ops::fa::utr::token_text::UtrChatUnits::spaced(&words),
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            1,
-            &bullets,
+            &words,
+            &tokens,
+            ObservedWordTiming {
+                start_ms: 1000,
+                end_ms: 3000,
+            },
             None,
             &TwoPassConfig::default(),
         );
         assert_eq!(result, Some(expected_interval(6500, 6800)));
     }
 
+    /// Guards: A CA onset can isolate the later occurrence of a repeated word.
+    /// Kind: policy
+    /// Not a type: Two real token spans may both match the overlap unless the onset excludes one.
+    /// State: Authored timing and token observations within one predecessor.
+    /// Concurrency: All observations are in memory.
     #[test]
-    fn test_adaptive_window_no_predecessor() {
-        let words = vec!["mhm".to_string()];
-        let tokens = make_asr_tokens(&[("mhm", 1800, 2200)]);
-        let bullets = vec![None]; // no predecessor
-        let result = recover_with_adaptive_window(
-            &crate::chat_ops::fa::utr::token_text::UtrChatUnits::spaced(&words),
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            0,
-            &bullets,
-            None,
-            &TwoPassConfig::default(),
+    fn ca_onset_isolates_a_repeated_word() {
+        let words = super::super::token_text::UtrChatUnits::spaced(&["yeah".to_owned()]);
+        let tokens = make_asr_tokens(&[("yeah", 11000, 11200), ("yeah", 13200, 13500)]);
+        let prepared = super::super::PreparedUtrTokens::spaced(&tokens);
+        let predecessor = ObservedWordTiming {
+            start_ms: 10000,
+            end_ms: 15000,
+        };
+        let config = TwoPassConfig::default();
+        assert_eq!(
+            recover_with_adaptive_window(&words, &prepared, predecessor, None, &config),
+            None
         );
-        assert_eq!(result, None);
+        assert_eq!(
+            recover_with_adaptive_window(&words, &prepared, predecessor, Some(0.6), &config),
+            Some(expected_interval(13200, 13500))
+        );
     }
 
-    /// When the predecessor has ⌈ markers (overlap onset fraction), the search
-    /// window anchors at the estimated onset point, enabling a tighter match.
+    /// Guards: When a configured initial window sees two equally supported
+    /// copies, recovery cannot shrink the window and assign one by omission.
+    /// Kind: policy
+    /// Not a type: Provider timing can put a second exact occurrence inside
+    /// the requested window yet outside the old fallback buffers.
+    /// State: Authored provider intervals and a timed predecessor.
+    /// Concurrency: All observations are local to the test.
     #[test]
-    fn test_adaptive_window_with_ca_onset_fraction() {
-        let words = vec!["yeah".to_string()];
-        // Predecessor spans 10000..15000 (5s duration).
-        // ⌈ at fraction 0.6 → onset at 13000ms.
-        // "yeah" at 13200ms should be found with the tight ±500ms window
-        // around the onset (12500..15500).
-        let tokens = make_asr_tokens(&[("yeah", 13200, 13500)]);
-        let bullets = vec![
-            Some((10000, 15000)), // predecessor
-            None,                 // overlap utterance
-        ];
-        let result = recover_with_adaptive_window(
-            &crate::chat_ops::fa::utr::token_text::UtrChatUnits::spaced(&words),
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            1,
-            &bullets,
-            Some(0.6),
-            &TwoPassConfig::default(),
+    fn a_large_initial_overlap_window_does_not_retry_with_less_evidence() {
+        let words = super::super::token_text::UtrChatUnits::spaced(&["yes".to_owned()]);
+        let tokens = super::super::PreparedUtrTokens::spaced(&make_asr_tokens(&[
+            ("yes", 2100, 2300),
+            ("yes", 9000, 9200),
+        ]));
+        let predecessor = ObservedWordTiming {
+            start_ms: 1000,
+            end_ms: 3000,
+        };
+        let config = TwoPassConfig {
+            tight_buffer_ms: 10_000,
+            ..TwoPassConfig::default()
+        };
+        assert_eq!(
+            recover_with_adaptive_window(&words, &tokens, predecessor, None, &config),
+            None
         );
-        assert_eq!(result, Some(expected_interval(13200, 13500)));
-    }
-
-    /// Without onset fraction, a token near the end of a long predecessor
-    /// would still be found (but by the wider window). With onset fraction,
-    /// the tight window finds it immediately.
-    #[test]
-    fn test_adaptive_window_onset_fraction_narrows_window() {
-        let words = vec!["mhm".to_string()];
-        // Predecessor spans 0..20000 (20s duration).
-        // Without onset fraction: tight window ±500ms around 0..20000 would
-        // search 0..20500 and find "mhm" at 16000ms.
-        // With onset fraction 0.8: tight window ±500ms around 16000..20000
-        // would search 15500..20500 and find it.
-        let tokens = make_asr_tokens(&[("mhm", 16000, 16300)]);
-        let bullets = vec![
-            Some((0, 20000)), // predecessor: 20s
-            None,             // overlap utterance
-        ];
-
-        // Both should find the token
-        let without = recover_with_adaptive_window(
-            &crate::chat_ops::fa::utr::token_text::UtrChatUnits::spaced(&words),
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            1,
-            &bullets,
-            None,
-            &TwoPassConfig::default(),
-        );
-        let with = recover_with_adaptive_window(
-            &crate::chat_ops::fa::utr::token_text::UtrChatUnits::spaced(&words),
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
-            1,
-            &bullets,
-            Some(0.8),
-            &TwoPassConfig::default(),
-        );
-        assert!(without.is_some(), "should find without onset fraction too");
-        assert_eq!(with, Some(expected_interval(16000, 16300)));
     }
 
     /// The overlap pass never matches a token the first pass gave another
@@ -1411,11 +1226,12 @@ mod tests {
     /// Two `+<` utterances in one window never share a token: INV's
     /// recovery claims the one recognized `yeah`, so MOT's `yeah` stays
     /// untimed instead of carrying INV's timing (2026-11-12 review 1.2).
-    /// Guards: When two `+<` utterances compete for one recognized token, the first recovery claims it and the second stays untimed instead of carrying the same timing.
-    /// Kind: policy
-    /// Not a type: The ledger grows only through `ClaimedTokens::claim`, yet the order recoveries claim in and the window's exclusion of held tokens are runtime choices over one token stream.
-    /// State: Six parsed utterances with two overlapping backchannels and a single recognized `yeah` among fixed tokens.
-    /// Concurrency: none
+    /// Guards: Pass 2 writes a shared token once, reports both written slots in
+    /// order, drops only their stale decisions, and counts the single unresolved overlap.
+    /// Kind: transcript
+    /// Not a type: Several valid utterances can compete for the same recognized word.
+    /// State: Authored overlap CHAT, an intervening diary note and separate `yeah` and `oh` tokens.
+    /// Concurrency: One test owns the transcript and token stream.
     #[test]
     fn two_overlap_recoveries_never_share_a_token() {
         use talkbank_parser::TreeSitterParser;
@@ -1429,9 +1245,11 @@ mod tests {
 @ID:\teng|test|INV|||||Investigator|||
 @ID:\teng|test|MOT|||||Mother|||
 @Media:\ttest, audio
-*PAR:\tI went to the store .
+*PAR:\tI went to the store . \u{15}100_2000\u{15}
+*PAR:\tfield note . [+ diary]
 *INV:\t+< yeah .
 *MOT:\t+< yeah .
+*INV:\t+< oh .
 *PAR:\tand bought some groceries .
 *PAR:\tthen I went home .
 *PAR:\tit was late .
@@ -1449,6 +1267,7 @@ mod tests {
             ("the", 1200, 1400),
             ("store", 1500, 2000),
             ("yeah", 2100, 2400),
+            ("oh", 2450, 2480),
             ("and", 5000, 5300),
             ("bought", 5400, 5800),
             ("some", 5900, 6200),
@@ -1462,7 +1281,11 @@ mod tests {
             ("late", 10600, 11000),
         ]);
 
-        TwoPassOverlapUtr::new().inject(
+        let strategy = TwoPassOverlapUtr::new().with_config(TwoPassConfig {
+            max_exclusion_density: UtrOverlapDensityThreshold::MAX,
+            ..TwoPassConfig::default()
+        });
+        let result = strategy.inject(
             &mut chat,
             &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
         );
@@ -1483,19 +1306,59 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(bullets[1], Some((2100, 2400)), "INV takes the `yeah`");
-        assert_eq!(bullets[2], None, "MOT is not timed from INV's token");
+        assert_eq!(bullets[0], Some((100, 2000)), "the anchor is retained");
+        assert_eq!(bullets[1], None, "the note stays untimed");
+        assert_eq!(bullets[2], Some((2100, 2400)), "INV takes the `yeah`");
+        assert_eq!(bullets[3], None, "MOT stays untimed");
+        assert_eq!(
+            bullets[4],
+            Some((2450, 2480)),
+            "the distinct overlap is written"
+        );
+        let [remaining] = result.decisions() else {
+            panic!("only the unresolved overlap should retain a decision");
+        };
+        let Line::Utterance(unresolved) = &chat.lines()[remaining.line_idx.raw()] else {
+            panic!("the decision must identify a main tier");
+        };
+        assert_eq!(unresolved.main.speaker.as_str(), "MOT");
+        assert_eq!(
+            (result.injected(), result.skipped(), result.unmatched()),
+            (5, 1, 1)
+        );
+        let super::super::UtrAlignmentEvidence::TwoPass {
+            overlap_recoveries, ..
+        } = result.alignment()
+        else {
+            panic!("the local pass must supply INV's hint");
+        };
+        assert_eq!(
+            overlap_recoveries,
+            &[
+                UtrOverlapRecovery {
+                    utterance_index: UtrUtteranceOrdinal(2),
+                    start_ms: 2100,
+                    end_ms: 2400,
+                },
+                UtrOverlapRecovery {
+                    utterance_index: UtrUtteranceOrdinal(4),
+                    start_ms: 2450,
+                    end_ms: 2480,
+                }
+            ]
+        );
     }
 
     /// One timed turn whose bullet contradicts the others (90000 between
     /// 1000 and 8000) bounds nothing: the untimed turn after it is still
     /// projected where its words were recognized. Its end used to become the
     /// floor of every later hint, leaving nothing to project into.
-    /// Guards: A transcript bullet contradicting its neighbours (90000 between 1000 and 8000) does not become the floor for later hints, so the next untimed turn is still projected where its words were heard.
-    /// Kind: policy
-    /// Not a type: Authored bullets can be out of order in parseable CHAT; deciding which of them bound a hint is a choice over that external data, not a shape a type can refuse.
-    /// State: Four parsed utterances, three carrying authored bullets, and fixed tokens; the strategy runs in memory.
-    /// Concurrency: none
+    /// Guards: A contradictory bullet does not bound the recovered turn, and two-pass
+    /// completes with less work than planning the same global candidate twice.
+    /// Kind: journey
+    /// Not a type: Submitted bullets can contradict and two strategy paths can duplicate real search work.
+    /// State: Four authored utterances, prepared tokens and a checkpoint counter for each path.
+    /// Concurrency: Both paths run serially on separate candidate documents.
     #[test]
     fn an_out_of_order_bullet_does_not_block_later_hints() {
         use talkbank_parser::TreeSitterParser;
@@ -1534,10 +1397,55 @@ mod tests {
             ("home", 8700, 9000),
         ]);
 
-        TwoPassOverlapUtr::new().inject(
-            &mut chat,
-            &crate::chat_ops::fa::utr::PreparedUtrTokens::spaced(&tokens),
+        struct Checkpoints(std::cell::Cell<usize>);
+        impl WorkControl for Checkpoints {
+            type Error = std::convert::Infallible;
+
+            fn check(&self) -> Result<(), Self::Error> {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+
+        let prepared = super::super::PreparedUtrTokens::spaced(&tokens);
+        let strategy = TwoPassOverlapUtr::with_grouping_context(
+            sixty_second_recording(),
+            crate::options::FaEngineName::Wave2Vec.aggregation_target(),
         );
+        let global_work = Checkpoints(std::cell::Cell::new(0));
+        let mut global_chat = chat.clone();
+        let global = uninterrupted(super::super::run_global_utr_controlled(
+            &mut global_chat,
+            &prepared,
+            GlobalUtrParticipation::AllUtterances,
+            strategy.config.match_mode.to_dp_match_mode(),
+            &global_work,
+        ));
+        let two_pass_work = Checkpoints(std::cell::Cell::new(0));
+        let result =
+            uninterrupted(strategy.inject_with_control(&mut chat, &prepared, &two_pass_work));
+        assert!(
+            two_pass_work.0.get() < 2 * global_work.0.get(),
+            "two-pass used {} checkpoints against {} for the global candidate",
+            two_pass_work.0.get(),
+            global_work.0.get(),
+        );
+        assert_eq!(
+            chat.unvalidated_text().into_unvalidated_string(),
+            global_chat.unvalidated_text().into_unvalidated_string()
+        );
+        let super::super::UtrAlignmentEvidence::Global { plan } = global.alignment() else {
+            panic!("the baseline is global");
+        };
+        let super::super::UtrAlignmentEvidence::TwoPass {
+            first_pass,
+            overlap_recoveries,
+        } = result.alignment()
+        else {
+            panic!("an equivalent first pass retains two-pass evidence");
+        };
+        assert_eq!(first_pass, plan);
+        assert!(overlap_recoveries.is_empty());
 
         let third = chat
             .lines()

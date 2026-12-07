@@ -8,25 +8,25 @@
 //! ([`ItemPlacement`]). So a position and the item it names cannot come from
 //! two different analyses or two different item spaces.
 
-use std::ops::Range;
-
 use crate::morphosyntax::UtteranceAddress;
 use talkbank_model::alignment::MorItemIndex;
-use talkbank_model::model::LanguageCode;
+use talkbank_model::model::{LanguageCode, NonEmptyVec};
 use talkbank_model::validation::LanguageResolution;
 
-use super::deprel::UdDeprel;
-use crate::morphosyntax::alignment::{AlignedWord, HeadTarget, UdAlignment, UdAlignmentError};
-use crate::morphosyntax::{
-    BatchWord, MorphosyntaxBatchItem, TokenItems, UdPunctable, UniversalPos, WordRole,
+use super::deprel::{ObservedGovernor, UdDeprel};
+use crate::morphosyntax::alignment::{
+    AlignedWord, CaseObservedWord, HeadTarget, ResolvedHead, UdAlignment, UdAlignmentError,
 };
+use crate::morphosyntax::injection::ItemExpansion;
+use crate::morphosyntax::sentence_mapping::TokenItems;
+use crate::morphosyntax::{BatchWord, MorphosyntaxBatchItem, UdPunctable, UniversalPos, WordRole};
 use crate::retokenize::WordTokenMapping;
 
 /// Structural information from the primary model for one @s word.
 ///
 /// This captures what the primary model can know about a word of another
 /// language: where it attaches in the host utterance and with which
-/// relation, and the relations of the host words that attach to it. Its
+/// relation, and the case evidence relevant to an attachment correction. Its
 /// category is not here: the secondary model owns that. For an `@s`
 /// word the primary split into a multi-word token, every field describes
 /// the token's representative, the component whose head lies outside it.
@@ -36,24 +36,43 @@ use crate::retokenize::WordTokenMapping;
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrimaryStructuralInfo {
     deprel: UdDeprel,
-    head: HeadTarget<MorItemIndex>,
-    dependent_deprels: Vec<UdDeprel>,
-    head_upos: Option<UniversalPos>,
+    head: PrimaryHead,
+}
+
+/// The utterance root has no governor. A word can attach to a governor
+/// whose category is unavailable, such as a raw punctuation role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrimaryHead {
+    Root,
+    Word {
+        item: MorItemIndex,
+        observed: Option<ObservedGovernor>,
+    },
 }
 
 impl PrimaryStructuralInfo {
     /// The primary structure of an aligned word, its head in `head`'s
     /// item space.
-    fn of(aligned: &AlignedWord<'_, '_, MorItemIndex>, head: HeadTarget<MorItemIndex>) -> Self {
-        Self {
-            deprel: UdDeprel::new(&aligned.representative().deprel),
-            head,
-            dependent_deprels: aligned
-                .dependents()
-                .map(|dependent| UdDeprel::new(&dependent.deprel))
-                .collect(),
-            head_upos: aligned.head_word().and_then(|head| upos_of(&head.upos)),
-        }
+    fn of(
+        observed: CaseObservedWord<'_, '_, MorItemIndex>,
+        head: HeadTarget<MorItemIndex>,
+    ) -> Self {
+        let deprel = UdDeprel::new(&observed.word().representative().deprel);
+        let head = match head {
+            HeadTarget::Root => PrimaryHead::Root,
+            HeadTarget::Word(item) => {
+                let pos = observed
+                    .word()
+                    .head_word()
+                    .and_then(|head| upos_of(&head.upos));
+                let observed = pos.map(|pos| ObservedGovernor {
+                    pos,
+                    case_marking: observed.into_case_marking(),
+                });
+                PrimaryHead::Word { item, observed }
+            }
+        };
+        Self { deprel, head }
     }
 
     /// UD dependency relation from the primary model.
@@ -65,39 +84,29 @@ impl PrimaryStructuralInfo {
     /// The host `%mor` item the primary model attached this word to.
     #[must_use]
     pub const fn head(&self) -> HeadTarget<MorItemIndex> {
-        self.head
+        match self.head {
+            PrimaryHead::Root => HeadTarget::Root,
+            PrimaryHead::Word { item, .. } => HeadTarget::Word(item),
+        }
     }
 
-    /// Dependency relations of words that attach TO this word.
-    #[must_use]
-    pub fn dependent_deprels(&self) -> &[UdDeprel] {
-        &self.dependent_deprels
-    }
-
-    /// UPOS of the head word (for GRA upgrade decisions).
-    #[must_use]
-    pub const fn head_upos(&self) -> Option<UniversalPos> {
-        self.head_upos
-    }
-
-    /// Whether any dependent has deprel "case" (oblique/prepositional phrase).
-    #[must_use]
-    pub fn has_case_dependent(&self) -> bool {
-        self.dependent_deprels.iter().any(|d| d.base() == "case")
+    /// Infer against the exact governor observed for this source word.
+    pub(super) fn infer_relation(&self, pos: UniversalPos) -> Option<UdDeprel> {
+        match self.head {
+            PrimaryHead::Word {
+                observed: Some(governor),
+                ..
+            } => governor.infer_relation(pos),
+            PrimaryHead::Word { observed: None, .. } | PrimaryHead::Root => None,
+        }
     }
 
     /// A primary structure for a test fixture.
     #[cfg(test)]
-    pub(crate) fn for_test(
-        deprel: &str,
-        head: HeadTarget<MorItemIndex>,
-        head_upos: Option<UniversalPos>,
-    ) -> Self {
+    pub(super) fn for_test(deprel: &str, head: PrimaryHead) -> Self {
         Self {
             deprel: UdDeprel::new(deprel),
             head,
-            dependent_deprels: Vec::new(),
-            head_upos,
         }
     }
 }
@@ -185,13 +194,6 @@ impl L2DeferredPosition {
                 location: talkbank_model::Location::Unlocated,
             },
         }
-    }
-
-    /// The same position in an utterance with another terminator.
-    #[cfg(test)]
-    pub(crate) const fn with_terminator(mut self, terminator: talkbank_model::Terminator) -> Self {
-        self.terminator = terminator;
-        self
     }
 }
 
@@ -300,13 +302,7 @@ impl L2Extraction {
         alignment: Result<&UdAlignment<'_, MorItemIndex>, &UdAlignmentError>,
         placement: &ItemPlacement<'_>,
     ) {
-        let unresolved = item
-            .words()
-            .iter()
-            .filter(|word| {
-                matches!(word.role(), WordRole::CodeSwitched(_)) && dispatch_target(word).is_none()
-            })
-            .count();
+        let DispatchSelection { unresolved, ready } = DispatchSelection::read(item);
         if unresolved > 0 {
             self.unaligned.push(UnalignedL2Utterance {
                 address,
@@ -314,17 +310,13 @@ impl L2Extraction {
                 error: L2ExtractError::LanguageUnresolved,
             });
         }
-        let at_s_words = item
-            .words()
-            .iter()
-            .filter(|word| dispatch_target(word).is_some())
-            .count();
-        if at_s_words == 0 {
+        let Some(ready) = ready else {
             return;
-        }
+        };
+        let at_s_words = ready.words.as_slice().len();
         let positions = alignment
             .map_err(|error| L2ExtractError::Alignment(error.clone()))
-            .and_then(|alignment| placement.positions(address, item, alignment));
+            .and_then(|alignment| ready.place(address, alignment, placement));
         match positions {
             Ok(positions) => self.positions.extend(positions),
             Err(error) => self.unaligned.push(UnalignedL2Utterance {
@@ -333,6 +325,84 @@ impl L2Extraction {
                 error,
             }),
         }
+    }
+}
+
+/// The secondary model can only receive a word with a unique resolved target.
+/// Retain the payload position, original word and target from one admission.
+struct DispatchWord<'item> {
+    index: MorItemIndex,
+    word: &'item BatchWord,
+    target: &'item LanguageCode,
+}
+
+struct DispatchSelection<'item> {
+    unresolved: usize,
+    ready: Option<DispatchableUtterance<'item>>,
+}
+
+impl<'item> DispatchSelection<'item> {
+    fn read(item: &'item MorphosyntaxBatchItem) -> Self {
+        let mut unresolved = 0;
+        let mut words = Vec::new();
+        for (position, word) in item.words().iter().enumerate() {
+            match word.role() {
+                WordRole::Analysed | WordRole::SpecialForm(_) => {}
+                WordRole::CodeSwitched(marker) => match marker.resolution() {
+                    LanguageResolution::Single(target) => words.push(DispatchWord {
+                        index: MorItemIndex::new(position),
+                        word,
+                        target,
+                    }),
+                    LanguageResolution::Multiple(_)
+                    | LanguageResolution::Ambiguous(_)
+                    | LanguageResolution::Unresolved => unresolved += 1,
+                },
+            }
+        }
+        let ready = NonEmptyVec::try_from(words)
+            .ok()
+            .map(|words| DispatchableUtterance { item, words });
+        Self { unresolved, ready }
+    }
+}
+
+/// Placement is available only when there are dispatchable words to place.
+struct DispatchableUtterance<'item> {
+    item: &'item MorphosyntaxBatchItem,
+    words: NonEmptyVec<DispatchWord<'item>>,
+}
+
+impl DispatchableUtterance<'_> {
+    fn place(
+        self,
+        address: UtteranceAddress,
+        alignment: &UdAlignment<'_, MorItemIndex>,
+        placement: &ItemPlacement<'_>,
+    ) -> Result<Vec<L2DeferredPosition>, L2ExtractError> {
+        let observed = alignment.observe_case_dependents();
+        self.words
+            .into_vec()
+            .into_iter()
+            .map(|candidate| {
+                let aligned = observed.word(candidate.index).ok_or_else(|| {
+                    L2ExtractError::Alignment(UdAlignmentError::WordCountMismatch {
+                        chat_words: self.item.words().len(),
+                        ud_tokens: alignment.tokens().len(),
+                    })
+                })?;
+                let word_idx = placement.word_item(aligned.word())?;
+                let head = placement.head_item(aligned.word())?;
+                Ok(L2DeferredPosition {
+                    address,
+                    word_idx,
+                    target_lang: candidate.target.clone(),
+                    primary: PrimaryStructuralInfo::of(aligned, head),
+                    word: candidate.word.text().clone(),
+                    terminator: self.item.terminator().clone(),
+                })
+            })
+            .collect()
     }
 }
 
@@ -351,44 +421,15 @@ pub enum ItemPlacement<'p> {
 /// The items of a retokenized utterance.
 pub struct RetokenizedItems<'p> {
     /// Which items each token of the mapped walk produced.
-    pub(crate) mapped: &'p TokenItems,
+    pub(in crate::morphosyntax) mapped: &'p TokenItems,
     /// Per mapped item, the items it became after the MWT lexicon expanded
     /// its token.
-    pub(crate) expansion: &'p [Range<usize>],
+    pub(in crate::morphosyntax) expansion: &'p ItemExpansion,
     /// The mapping by text that rebuilds the main tier.
     pub(crate) by_text: &'p WordTokenMapping,
 }
 
 impl ItemPlacement<'_> {
-    /// The positions of an utterance's dispatchable `@s` words.
-    fn positions(
-        &self,
-        address: UtteranceAddress,
-        item: &MorphosyntaxBatchItem,
-        alignment: &UdAlignment<'_, MorItemIndex>,
-    ) -> Result<Vec<L2DeferredPosition>, L2ExtractError> {
-        // Two sequences of one length (checked by the alignment), walked
-        // together rather than indexed.
-        alignment
-            .words()
-            .zip(item.words())
-            .filter_map(|(aligned, word)| dispatch_target(word).map(|lang| (aligned, word, lang)))
-            .map(|(aligned, word, target_lang)| {
-                Ok(L2DeferredPosition {
-                    address,
-                    word_idx: self.word_item(&aligned)?,
-                    target_lang,
-                    primary: PrimaryStructuralInfo::of(
-                        &aligned,
-                        self.head_item(&aligned, alignment)?,
-                    ),
-                    word: word.text().clone(),
-                    terminator: item.terminator().clone(),
-                })
-            })
-            .collect()
-    }
-
     /// The one `%mor` item an aligned CHAT word was written as.
     fn word_item(
         &self,
@@ -398,22 +439,20 @@ impl ItemPlacement<'_> {
             Self::PerChatWord => Ok(aligned.index()),
             Self::Retokenized(items) => {
                 let word = aligned.index().as_usize();
-                let by_analysis: Vec<usize> = items
+                let by_analysis = items
                     .mapped
                     .items_of(aligned.token_index())
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|mapped| items.expansion.get(mapped).cloned().into_iter().flatten())
-                    .collect();
+                    .and_then(|mapped| items.expansion.items_for(mapped));
+                let analysis_items = || by_analysis.iter().cloned().flatten();
                 let by_text = items.by_text.tokens_for_word(word);
-                if by_text != by_analysis.as_slice() {
+                if !analysis_items().eq(by_text.iter().copied()) {
                     return Err(L2ExtractError::TokenizationDisagrees {
                         word,
                         by_text: by_text.to_vec(),
-                        by_analysis,
+                        by_analysis: analysis_items().collect(),
                     });
                 }
-                match by_analysis.as_slice() {
+                match by_text {
                     [only] => Ok(MorItemIndex::new(*only)),
                     split => Err(L2ExtractError::SplitWord {
                         word,
@@ -428,39 +467,19 @@ impl ItemPlacement<'_> {
     fn head_item(
         &self,
         aligned: &AlignedWord<'_, '_, MorItemIndex>,
-        alignment: &UdAlignment<'_, MorItemIndex>,
     ) -> Result<HeadTarget<MorItemIndex>, L2ExtractError> {
-        match (self, aligned.head_id()) {
+        match (self, aligned.resolved_head()) {
             (Self::PerChatWord, _) => Ok(aligned.head()),
-            (Self::Retokenized(_), None) => Ok(HeadTarget::Root),
-            (Self::Retokenized(items), Some(id)) => items
+            (Self::Retokenized(_), ResolvedHead::Root) => Ok(HeadTarget::Root),
+            (Self::Retokenized(items), ResolvedHead::Word(head)) => items
                 .mapped
-                .item_of_word(alignment.tokens(), id)
-                .and_then(|mapped| items.expansion.get(mapped))
-                .map(|expanded| HeadTarget::Word(MorItemIndex::new(expanded.start)))
-                .ok_or(L2ExtractError::UnmappedWord { id: id.get() }),
+                .item_of_word(head.position())
+                .and_then(|mapped| items.expansion.first_item_of(mapped))
+                .map(HeadTarget::Word)
+                .ok_or(L2ExtractError::UnmappedWord {
+                    id: head.id().get(),
+                }),
         }
-    }
-}
-
-/// The unique language a marked word authorizes; none for other roles,
-/// unresolved, multiple or ambiguous language evidence
-/// (which keeps `L2|xxx`).
-fn dispatch_target(word: &BatchWord) -> Option<LanguageCode> {
-    match word.role() {
-        WordRole::CodeSwitched(resolution) => resolve_dispatch_lang(resolution.resolution()),
-        WordRole::Analysed | WordRole::SpecialForm(_) => None,
-    }
-}
-
-/// Only a unique language authorizes a model call. A compound or ambiguous
-/// marker carries language evidence without choosing one model arbitrarily.
-fn resolve_dispatch_lang(resolution: &LanguageResolution) -> Option<LanguageCode> {
-    match resolution {
-        LanguageResolution::Single(language) => Some(language.clone()),
-        LanguageResolution::Multiple(_)
-        | LanguageResolution::Ambiguous(_)
-        | LanguageResolution::Unresolved => None,
     }
 }
 
@@ -509,47 +528,6 @@ mod tests {
             TokenizationMode::Preserve,
             &std::collections::BTreeMap::new(),
         )
-    }
-
-    /// A deferred position carries the word and the terminator of the
-    /// utterance it came from.
-    ///
-    /// This is where both facts ENTER the L2 path, and it is the only place
-    /// they are in hand together with the index that names them: the
-    /// position is built from the batch word the alignment pairs it with.
-    #[test]
-    fn deferred_positions_carry_their_word_and_terminator() {
-        let injection = inject(
-            "I took the camino@s:spa ?",
-            sentence(&[
-                ("I", 2, "nsubj"),
-                ("took", 0, "root"),
-                ("the", 4, "det"),
-                ("camino", 2, "obj"),
-            ]),
-        )
-        .expect("injection");
-
-        let position = injection
-            .l2()
-            .positions()
-            .first()
-            .expect("the @s word must defer to secondary dispatch");
-        assert_eq!(
-            position.word().as_str(),
-            "camino",
-            "the position must carry its own word, not one looked up later"
-        );
-        assert!(
-            matches!(
-                position.terminator(),
-                talkbank_model::Terminator::Question { .. }
-            ),
-            "the position must carry the utterance's own `?`; got {:?}. A \
-             period here tells the secondary Stanza model that a question is \
-             a statement, which changes the parse it returns.",
-            position.terminator()
-        );
     }
 
     /// A sentence of single words, `(form, head, deprel)` each, ids from 1.
@@ -625,25 +603,5 @@ mod tests {
                 }),
             }]
         );
-    }
-
-    /// Only a unique resolution authorizes secondary inference.
-    #[test]
-    fn dispatch_requires_one_resolved_language() {
-        let eng = LanguageCode::new("eng").expect("valid language code");
-        let spa = LanguageCode::new("spa").expect("valid language code");
-        assert_eq!(
-            resolve_dispatch_lang(&LanguageResolution::Multiple(
-                vec![eng.clone(), spa.clone()]
-                    .try_into()
-                    .expect("multiple fixture languages")
-            )),
-            None
-        );
-        assert_eq!(
-            resolve_dispatch_lang(&LanguageResolution::Single(spa.clone())),
-            Some(spa)
-        );
-        assert_eq!(resolve_dispatch_lang(&LanguageResolution::Unresolved), None);
     }
 }

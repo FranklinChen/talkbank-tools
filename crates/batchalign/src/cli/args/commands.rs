@@ -655,12 +655,12 @@ pub struct MorphotagArgs {
     #[command(flatten)]
     pub incremental: IncrementalOpts,
 
-    /// Retokenize the main line to fit UD tokenizations.
+    /// Let Stanza change word boundaries on the main tier.
     ///
-    /// WARNING: This modifies the main tier text to match Stanza's UD
-    /// tokenization (splitting/merging words). Existing word-level timing
-    /// bullets and %wor tiers may become stale. Use --before for incremental
-    /// processing to preserve unaffected utterances.
+    /// Japanese can split beside admitted particles and keeps existing
+    /// boundaries. Use --retokenize without --before for Japanese division.
+    /// When a rewrite removes %wor,
+    /// run align to regenerate word timing.
     #[arg(long, conflicts_with = "keeptokens")]
     pub retokenize: bool,
 
@@ -1918,6 +1918,50 @@ pub enum TranscribeReplayAction {
     Manifest(TranscribeReplayManifestArgs),
     /// Replay one or more admitted manifests with one warm worker pool.
     Run(TranscribeReplayRunArgs),
+    /// Reproject verified English Whisper words using retained Precision-2 turns.
+    ReprojectWhisper(WhisperReprojectionArgs),
+}
+
+/// Inputs for prepared-word replay of an earlier writer's Whisper output.
+#[derive(Args, Debug, Clone)]
+pub struct WhisperReprojectionArgs {
+    /// The exact original submitted recording.
+    #[arg(long)]
+    pub media: std::path::PathBuf,
+    /// Original retained intermediate WAV for a source that BA3 converted.
+    #[arg(long)]
+    pub retained_wav: Option<std::path::PathBuf>,
+    /// Exact CHAT from the original Whisper writer invocation.
+    #[arg(long)]
+    pub source_chat: std::path::PathBuf,
+    /// The original schema-3 donor receipt.
+    #[arg(long)]
+    pub source_receipt: std::path::PathBuf,
+    /// The saved Whisper ASR response whose prepared words will be checked.
+    #[arg(long)]
+    pub asr_response: std::path::PathBuf,
+    /// Existing SQLite cache.db carrying retained Precision-2 evidence.
+    #[arg(long)]
+    pub speaker_cache: std::path::PathBuf,
+    /// Earlier schema-3 Precision-2 donor receipt or its exact speaker_producer object.
+    #[arg(long)]
+    pub speaker_witness: std::path::PathBuf,
+    /// Choose whether to require the historical producer or compare verified legacy turns.
+    #[arg(long, value_enum, default_value = "producer-witnessed")]
+    pub(crate) speaker_evidence: crate::transcribe::whisper_reprojection::SpeakerReplayPolicy,
+    /// Zero-based ordinal of the last archived turn to clip in legacy comparison.
+    #[arg(long)]
+    pub(crate) clip_terminal_speaker_turn:
+        Option<crate::transcribe::whisper_reprojection::TerminalTurnOrdinal>,
+    /// Approved capture hashes for a derived lexical comparison.
+    #[arg(long)]
+    pub correction_authority: Option<std::path::PathBuf>,
+    /// Explicit speaker count used by the retained request. Omit for automatic.
+    #[arg(long)]
+    pub num_speakers: Option<u32>,
+    /// New directory for the reprojected CHAT and its writer receipt.
+    #[arg(short, long)]
+    pub output: std::path::PathBuf,
 }
 
 /// Arguments for `eval transcribe-replay manifest`.

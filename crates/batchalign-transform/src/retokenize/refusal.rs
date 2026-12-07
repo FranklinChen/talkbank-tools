@@ -21,6 +21,8 @@ pub enum RebuildRefusal {
     MergeCrossesContent { token: usize, first_word: usize },
     /// A word owns no token in the mapping.
     WordUnmapped { word: usize },
+    /// An exclusive split could not preserve the word's typed content.
+    UnsafeSplit(super::WordKeptWhole),
     /// A scoped word (annotated or replacement) could not be expanded.
     ScopedExpansion(ExpansionRefusal),
     /// Every word in a group or quotation merged into a token an earlier
@@ -39,6 +41,7 @@ impl RebuildRefusal {
         match self {
             Self::MergeCrossesContent { .. } => MisalignmentClass::MergeCrossesContent,
             Self::WordUnmapped { .. }
+            | Self::UnsafeSplit(_)
             | Self::ScopedExpansion(_)
             | Self::EmptiedContainer
             | Self::NotAWord { .. }
@@ -60,6 +63,7 @@ impl fmt::Display for RebuildRefusal {
                 f,
                 "word {word} has no character-level match in Stanza tokens; keeping original"
             ),
+            Self::UnsafeSplit(refused) => write!(f, "could not preserve word content: {refused}"),
             Self::ScopedExpansion(refused) => {
                 write!(f, "retokenize scoped word: {refused}; keeping original")
             }

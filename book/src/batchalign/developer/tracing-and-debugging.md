@@ -435,6 +435,10 @@ Each names a single path, so a multi-file job overwrites it once per file
 and only the last file's dump survives. Prefer `--debug-dir`, which names
 artifacts per input.
 
+The ASR pipeline uses a boxed capture that owns the selected path and its
+observations. Post-processing consumes the capture for serialization before
+it passes the transcript to CHAT assembly.
+
 ### Always-on error logging (no `--debug-dir` needed)
 
 Even without `--debug-dir`, certain failure modes automatically log diagnostic

@@ -508,7 +508,7 @@ All paths below are under `crates/batchalign-transform/src/morphosyntax/`.
 | Component | File | Description |
 |-----------|------|-------------|
 | MWT grouping (merge mode) | `sentence_mapping.rs::map_ud_sentence` | `UdId::Range` groups MWT components under one CHAT word index |
-| MWT grouping (expand mode) | `sentence_mapping.rs::map_ud_sentence_expanded` | Per-component MOR for `--retokenize` |
+| MWT grouping (expand mode) | `sentence_mapping.rs::map_retokenized` | Per-component MOR for `--retokenize` |
 | Clitic assembly | `mapping_helpers.rs:60::assemble_mors` | Joins MWT components with `~` (post-clitic) or `$` (pre-clitic) |
 | POS mapping | `mor_word.rs:13::map_ud_word` | UD UPOS → CHAT category; `clean_lemma` at `mor_word.rs:81` with empty-string fallback |
 | English rules | `lang_en.rs` | Irregular verbs (200+), suffix patterns per POS |

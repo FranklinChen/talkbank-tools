@@ -662,6 +662,15 @@ pub enum OutputShortfallRecord {
         /// [`FileOutputDiagnostics::FIRST_FINDINGS`], with why.
         first_utterances: Vec<PrimaryMorphologyDeclinedUtterance>,
     },
+    /// Particle division kept some words whole or withheld an utterance's
+    /// entire division. The preserved text still goes to morphology analysis.
+    ParticleDivisionIncomplete {
+        /// Number of reasons, counting individual words and utterance refusals.
+        findings: u64,
+        /// The first reasons, in transcript order, at most
+        /// [`FileOutputDiagnostics::FIRST_FINDINGS`].
+        first_findings: Vec<ParticleDivisionFinding>,
+    },
     /// `--retokenize` rewrote the words of some utterances that had a `%wor`
     /// tier, and the `%wor` of each was removed: its timings belonged to the
     /// old words, and timings for the new ones are unknown until align
@@ -775,6 +784,10 @@ impl OutputShortfallRecord {
                 utterances,
                 first_utterances,
             } => listed(first_utterances, *utterances, "declined utterance(s)"),
+            Self::ParticleDivisionIncomplete {
+                findings,
+                first_findings,
+            } => listed(first_findings, *findings, "particle division finding(s)"),
             Self::WordTimingRemoved {
                 utterances,
                 first_utterances,
@@ -873,6 +886,40 @@ impl std::fmt::Display for PrimaryMorphologyDeclinedUtterance {
             self.cause.describe(),
             self.detail
         )
+    }
+}
+
+/// A localized particle-division decision in the written transcript.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct ParticleDivisionFinding {
+    /// Where the affected utterance is.
+    #[serde(flatten)]
+    pub location: StoredUtteranceLocation,
+    /// Whether the refusal concerns one word or the entire utterance.
+    pub scope: ParticleDivisionScope,
+    /// Bounded producer explanation, including the original word when known.
+    pub detail: String,
+}
+
+/// How much text a particle-division decision kept as written.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub enum ParticleDivisionScope {
+    /// One word stayed whole.
+    Word,
+    /// Division of the whole utterance was withheld.
+    Utterance,
+}
+
+impl std::fmt::Display for ParticleDivisionFinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let decision = match self.scope {
+            ParticleDivisionScope::Word => "word kept whole",
+            ParticleDivisionScope::Utterance => "utterance division withheld",
+        };
+        write!(f, "{}   ({decision}: {})", self.location, self.detail)
     }
 }
 
@@ -1676,6 +1723,10 @@ impl std::fmt::Display for OutputShortfallRecord {
                 "morphology incomplete: {utterances} utterance(s) were left without %mor and \
                  %gra; every other utterance is analysed"
             ),
+            Self::ParticleDivisionIncomplete { findings, .. } => write!(
+                f,
+                "particle division incomplete: {findings} word or utterance finding(s)"
+            ),
             Self::WordTimingRemoved {
                 utterances,
                 first_utterances: _,
@@ -1996,6 +2047,7 @@ impl FileOutputDiagnostics {
             match shortfall {
                 OutputShortfallRecord::SecondaryMorphologyIncomplete { .. }
                 | OutputShortfallRecord::PrimaryMorphologyIncomplete { .. }
+                | OutputShortfallRecord::ParticleDivisionIncomplete { .. }
                 | OutputShortfallRecord::WordTimingRemoved { .. }
                 | OutputShortfallRecord::UtrUnavailable { .. }
                 | OutputShortfallRecord::MorphologyProvenanceIncomplete { .. }

@@ -10,7 +10,6 @@ use crate::types::worker_v2::{
     AsrBackendV2, AsrElementKindV2, AsrElementTimingV2, AsrIdentityMismatchV2, ExecuteResponseV2,
     SpeakerAttributionV2, TaskResultV2, WhisperChunkResultV2,
 };
-use crate::worker::chunk_spans::MonotoneChunkSpans;
 use crate::worker::execute_result_v2::{ExecuteFailureRead, require_success_result};
 use batchalign_transform::asr_postprocess::{
     AsrElement, AsrElementKind, AsrMonologue, AsrOutput, AsrRawText, SpeakerIndex,
@@ -169,6 +168,7 @@ pub(crate) fn parse_asr_response_v2(
                         })
                     })
                     .collect(),
+                whisper_onsets: Vec::new(),
                 source_monologues: Some(
                     AsrOutput {
                         monologues: result
@@ -225,6 +225,9 @@ pub(crate) fn parse_asr_response_v2(
         }
         TaskResultV2::WordSegmentationResult(_) => Err(AsrResponseAdmissionError::WrongResult(
             "word-segmentation data",
+        )),
+        TaskResultV2::UdPiecesResult(_) => Err(AsrResponseAdmissionError::WrongResult(
+            "Universal Dependencies pieces data",
         )),
         TaskResultV2::SpeakerResult(_) => Err(AsrResponseAdmissionError::WrongResult(
             "speaker diarization data",
@@ -324,16 +327,18 @@ pub(crate) fn whisper_chunk_result_to_asr_response(
     // Both producers' seams are settled here, once, whatever they sent. A
     // repetition the reconciler could not attribute is kept once and carried
     // on the response as a record, never a refusal of the whole recording.
-    let super::whisper_windows::Reconciled {
-        spans: observations,
+    let super::whisper_windows::LoweredWhisperWords {
+        tokens,
         seams,
-    } = super::whisper_windows::reconcile(&result.chunks).map_err(|refused| refused.to_string())?;
-    let spans = MonotoneChunkSpans::project(&observations).map_err(|refused| {
-        format!("Whisper chunk boundaries could not be fitted as audio positions: {refused}")
-    })?;
-    if spans.adjusted_boundaries() > 0 {
+        adjusted_boundaries,
+        onsets,
+    } = super::whisper_windows::reconcile(&result.chunks)
+        .map_err(|refused| refused.to_string())?
+        .lower()
+        .map_err(|refused| refused.to_string())?;
+    if adjusted_boundaries > 0 {
         warn!(
-            moved = spans.adjusted_boundaries(),
+            moved = adjusted_boundaries,
             "Whisper chunk boundaries projected onto a non-decreasing sequence \
              (overlap or inversion at chunk seams)"
         );
@@ -343,24 +348,9 @@ pub(crate) fn whisper_chunk_result_to_asr_response(
         // Shared by the Python worker path and the in-process whisper.cpp path,
         // so both engines report their weights the same way.
         model: Some(result.model.clone()),
-        tokens: spans
-            .iter()
-            .filter_map(|chunk| {
-                let text = chunk.text.trim();
-                if text.is_empty() {
-                    return None;
-                }
-
-                Some(AsrToken {
-                    text: text.to_string(),
-                    start_s: chunk.start_s,
-                    end_s: chunk.end_s,
-                    speaker: None,
-                    confidence: None,
-                })
-            })
-            .collect(),
+        tokens,
         seam_ambiguities: seams,
+        whisper_onsets: onsets,
         source_monologues: None,
     })
 }
@@ -442,13 +432,27 @@ pub(crate) mod test_fixtures {
 
     /// Independent decodes of overlapping sample windows.
     pub fn window_response(left: serde_json::Value, right: serde_json::Value) -> ExecuteResponseV2 {
+        window_response_with_onsets(
+            left,
+            right,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        )
+    }
+
+    pub fn window_response_with_onsets(
+        left: serde_json::Value,
+        right: serde_json::Value,
+        left_onsets: serde_json::Value,
+        right_onsets: serde_json::Value,
+    ) -> ExecuteResponseV2 {
         let chunks = serde_json::from_value(serde_json::json!({
             "sample_rate_hz": 16000,
             "windows": [
                 {"start_sample": 0, "sample_count": 400000, "left_context": 0,
-                 "right_context": 48000, "spans": left},
+                 "right_context": 48000, "spans": left, "word_onsets": left_onsets},
                 {"start_sample": 304000, "sample_count": 400000, "left_context": 48000,
-                 "right_context": 0, "spans": right}
+                 "right_context": 0, "spans": right, "word_onsets": right_onsets}
             ]
         }))
         .expect("valid window ownership");
@@ -484,15 +488,31 @@ mod tests {
         Some(AudioPositionSeconds::try_from(seconds).expect("fixture position"))
     }
 
+    /// Guards: Seam lowering retains the exact onset for each surviving
+    /// occurrence. UTR rebases it and carries a decode limit as separate evidence.
+    /// Kind: journey
+    /// Not a type: The timed inputs decide which copies intersect and which
+    /// independently measured frames belong to the resulting token ordinals.
+    /// State: Two authored window payloads in an authored UTR excerpt; no worker.
+    /// Concurrency: The fixture owns all wire, response and projection values.
     #[test]
     fn window_boundary_keeps_disjoint_repetitions_and_collapses_shared_observations() {
-        let response = window_response(
+        use crate::chat_ops::fa::coordinates::{FaWindow, FileMs, Recording};
+        use crate::chat_ops::fa::origin::EngineId;
+
+        let response = test_fixtures::window_response_with_onsets(
             serde_json::json!([
                 {"text":"again", "start_s":1.0, "end_s":1.5},
                 {"text":"shared", "start_s":21.0, "end_s":21.5}]),
             serde_json::json!([
                 {"text":"again", "start_s":1.0, "end_s":1.5},
                 {"text":"shared", "start_s":2.0, "end_s":2.5}]),
+            serde_json::json!([
+                {"first_token":3,"last_token":4,"at_s":1.1},
+                {"first_token":5,"last_token":5,"at_s":21.2}]),
+            serde_json::json!([
+                {"first_token":1,"last_token":1,"at_s":1.4},
+                {"first_token":2,"last_token":3,"at_s":2.2}]),
         );
         let parsed = parse_asr_response_v2(
             &response,
@@ -513,6 +533,31 @@ mod tests {
         assert!(
             parsed.seam_ambiguities.is_empty(),
             "an unambiguous overlap leaves no seam record"
+        );
+        let wire = serde_json::to_vec(&parsed).expect("cache wire");
+        let replayed = serde_json::from_slice(&wire).expect("cache replay");
+        let recording = Recording::of_duration(crate::chat_ops::fa::coordinates::Ms(100_000))
+            .expect("recording");
+        let window =
+            FaWindow::within(&recording, FileMs::new(5_000), FileMs::new(49_000)).expect("excerpt");
+        let projected = crate::provenance::UtrRecognitionWindow::retaining(
+            window,
+            replayed,
+            Vec::new(),
+            &EngineId::new("whisper_utr"),
+        );
+        let projected = serde_json::to_value(projected).expect("UTR wire");
+        assert_eq!(
+            projected["observed_word_onsets"],
+            serde_json::json!([
+                {"response_token":0,"onset_ms":6100,"decode_limit_ms":30000},
+                {"response_token":1,"onset_ms":25400,"decode_limit_ms":49000},
+                {"response_token":2,"onset_ms":26200,"decode_limit_ms":30000},
+            ])
+        );
+        assert_eq!(
+            projected["response"]["whisper_onsets"][1]["entry"]["first_token"],
+            1
         );
     }
 
@@ -541,13 +586,27 @@ mod tests {
     /// naming the seam (the first instant window 1 owns: sample 352000 at
     /// 16 kHz, 22000 ms), the text and the window whose copy was dropped.
     /// Until 2026-11-03 this refused the whole recording.
+    /// Guards: an ambiguous repeated word records the dropped observation,
+    ///   each compatible retained observation, and their actual response-token
+    ///   positions after interleaving and filtering. A legacy capture retains
+    ///   its recorded fields without gaining observation support.
+    /// Kind: wire
+    /// Not a type: the exact earlier observations that match, and where they
+    ///   land in the response, depend on the input windows and their timing.
+    /// State: two authored overlapping Whisper windows with a leading blank
+    ///   and an incoming word that interleaves before the retained copies.
+    /// Concurrency: parsing and lowering are synchronous and fixture-owned.
     #[test]
     fn window_boundary_keeps_one_copy_of_an_ambiguous_repetition_and_marks_the_seam() {
         let response = window_response(
             serde_json::json!([
+                {"text":" ", "start_s":null, "end_s":null},
+                {"text":"we", "start_s":19.0, "end_s":19.3},
                 {"text":"go", "start_s":20.0, "end_s":22.0},
                 {"text":"go", "start_s":20.5, "end_s":22.5}]),
-            serde_json::json!([{"text":"go", "start_s":1.0, "end_s":3.0}]),
+            serde_json::json!([
+                {"text":"then", "start_s":0.6, "end_s":0.9},
+                {"text":"go", "start_s":1.0, "end_s":3.0}]),
         );
         let parsed = parse_asr_response_v2(
             &response,
@@ -562,7 +621,7 @@ mod tests {
                 .iter()
                 .map(|t| t.text.as_str())
                 .collect::<Vec<_>>(),
-            ["go", "go"],
+            ["we", "then", "go", "go"],
             "the later window's copy is dropped, the earlier window's copies stay"
         );
         let [seam] = parsed.seam_ambiguities.as_slice() else {
@@ -573,6 +632,32 @@ mod tests {
         assert_eq!(seam.dropped_from().as_usize(), 1);
         assert_eq!(seam.kept().start_ms(), 20_000);
         assert_eq!(seam.kept().end_ms(), 22_000);
+        let serialized = serde_json::to_value(seam).expect("saved seam diagnostic");
+        assert_eq!(
+            serialized["observation_support"],
+            serde_json::json!({
+                "dropped": {"window": 1, "span": 1},
+                "selected_anchor": {
+                    "observation": {"window": 0, "span": 2},
+                    "response_token": 2
+                },
+                "other_compatible": [{
+                    "observation": {"window": 0, "span": 3},
+                    "response_token": 3
+                }]
+            }),
+        );
+        let mut legacy = serialized;
+        legacy
+            .as_object_mut()
+            .expect("seam record object")
+            .remove("observation_support");
+        let restored: batchalign_transform::asr_postprocess::SeamAmbiguity =
+            serde_json::from_value(legacy.clone()).expect("older seam capture still readable");
+        assert_eq!(
+            serde_json::to_value(restored).expect("older seam capture still writable"),
+            legacy,
+        );
     }
 
     /// Two incoming observations claim the same earlier one: the second claim

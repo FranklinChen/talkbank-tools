@@ -276,6 +276,9 @@ pub enum InferenceTaskV2 {
     Speaker,
     /// Speaker embedding over named spans of one prepared recording.
     SpeakerEmbedding,
+    /// Universal Dependencies pieces of transcriber words, hosted by the
+    /// morphosyntax worker.
+    UdPieces,
     /// `OpenSMILE` feature extraction.
     Opensmile,
     /// AVQI feature extraction.
@@ -1135,6 +1138,94 @@ pub struct WordSegmentationRequestV2 {
     pub item_count: u32,
 }
 
+/// The model that divides transcriber words into Universal Dependencies
+/// pieces, decided by the Rust control plane.
+///
+/// A closed set: each variant is one tokenizer, one tagger and one package,
+/// so a request cannot reach a worker that would divide words some other way.
+/// Only Japanese is divided today; a language absent here is never sent.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UdPiecesModelV2 {
+    /// Japanese: Stanza `tokenize,pos` with the `combined` package (GSD and
+    /// BCCWJ-derived treebanks), the same package Japanese morphosyntax uses.
+    StanzaJapaneseCombined,
+}
+
+impl UdPiecesModelV2 {
+    /// Every model, the one owner of which exist; the wire-spelling test
+    /// below iterates it.
+    pub const ALL: [Self; 1] = [Self::StanzaJapaneseCombined];
+
+    /// The model a transcript in the ISO 639-3 language `code` is divided
+    /// with, if any. Takes the code's spelling so the transcript's language
+    /// (Chatter's code) and the wire's (`LanguageCode3`) ask the one table.
+    #[must_use]
+    pub fn for_language(code: &str) -> Option<Self> {
+        match code {
+            "jpn" => Some(Self::StanzaJapaneseCombined),
+            _ => None,
+        }
+    }
+
+    /// The wire spelling of this model, which the `PyO3` executor hands to
+    /// the Python runner. Pinned against serde by the test below.
+    #[must_use]
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::StanzaJapaneseCombined => "stanza_japanese_combined",
+        }
+    }
+}
+
+#[cfg(test)]
+mod ud_pieces_model_tests {
+    use super::{LanguageCode3, UdPiecesModelV2};
+
+    /// Guards: only Japanese selects a dividing model, and each model's wire
+    /// spelling is the one serde writes.
+    /// Kind: wire
+    /// Not a type: `LanguageCode3` is an open ISO code read from the file, so
+    /// which codes map to a model is a table lookup, and the Python runner
+    /// matches the spelling as a string across the process boundary.
+    /// State: none; compares pure enum values and serde strings.
+    /// Concurrency: none.
+    #[test]
+    fn only_japanese_is_divided_and_spellings_match_serde() -> Result<(), Box<dyn std::error::Error>>
+    {
+        assert_eq!(
+            UdPiecesModelV2::for_language(LanguageCode3::try_new("jpn")?.as_ref()),
+            Some(UdPiecesModelV2::StanzaJapaneseCombined)
+        );
+        for other in ["eng", "zho", "yue", "kor"] {
+            assert_eq!(UdPiecesModelV2::for_language(other), None);
+        }
+        for model in UdPiecesModelV2::ALL {
+            assert_eq!(
+                serde_json::to_string(&model)?,
+                format!("\"{}\"", model.as_wire_str())
+            );
+        }
+        Ok(())
+    }
+}
+
+/// V2 request for the Universal Dependencies pieces of transcriber words.
+///
+/// Each prepared item is one utterance's ordered transcriber words. The
+/// worker runs the model with those words as forced token boundaries, so no
+/// returned piece can span two transcriber words, and returns each item's
+/// pieces in order. The Rust side regroups them under the words.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct UdPiecesRequestV2 {
+    /// The dividing model the transcript's language selects.
+    pub model: UdPiecesModelV2,
+    /// Reference to the prepared batch payload: one word list per item.
+    pub payload_ref_id: WorkerArtifactIdV2,
+    /// Number of items frozen into the prepared batch payload.
+    pub item_count: u32,
+}
+
 /// V2 coreference request payload.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct CorefRequestV2 {
@@ -1249,6 +1340,8 @@ pub enum TaskRequestV2 {
     Coref(CorefRequestV2),
     /// Word-segmentation request.
     WordSegmentation(WordSegmentationRequestV2),
+    /// Universal Dependencies pieces request.
+    UdPieces(UdPiecesRequestV2),
     /// Speaker diarization request.
     Speaker(SpeakerRequestV2),
     /// Speaker-embedding request.
@@ -1347,6 +1440,7 @@ impl TaskRequestV2 {
             Self::Translate(_) => InferenceTaskV2::Translate,
             Self::Coref(_) => InferenceTaskV2::Coref,
             Self::WordSegmentation(_) => InferenceTaskV2::WordSegmentation,
+            Self::UdPieces(_) => InferenceTaskV2::UdPieces,
             Self::Speaker(_) => InferenceTaskV2::Speaker,
             Self::SpeakerEmbedding(_) => InferenceTaskV2::SpeakerEmbedding,
             Self::Opensmile(_) => InferenceTaskV2::Opensmile,
@@ -1369,6 +1463,7 @@ impl TaskRequestV2 {
             Self::Translate(request) => batched_items_timeout(u64::from(request.item_count)),
             Self::Coref(request) => batched_items_timeout(u64::from(request.item_count)),
             Self::WordSegmentation(request) => batched_items_timeout(u64::from(request.item_count)),
+            Self::UdPieces(request) => batched_items_timeout(u64::from(request.item_count)),
             // The ASR request carries its own decode budget, derived from
             // the audio's actual duration (see `DecodeBudgetSeconds`), so
             // its transport ceiling scales with the file rather than using

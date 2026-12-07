@@ -25,8 +25,8 @@ use talkbank_model::model::{LanguageCode, Line};
 
 use super::{merge_planned_secondary_span, plan_dispatch_spans, splice_l2_into_chat};
 use crate::morphosyntax::{
-    MultilingualPolicy, TokenizationMode, UdId, UdPunctable, UdResponse, UdSentence, UdWord,
-    UdWordAnalysis, UniversalPos, collect_payloads, inject_results,
+    MultilingualPolicy, MwtDict, TokenizationMode, UdId, UdPunctable, UdResponse, UdSentence,
+    UdWord, UdWordAnalysis, UniversalPos, collect_payloads, inject_results,
 };
 
 /// Parse fixture rows (`ID FORM LEMMA UPOS FEATS HEAD DEPREL`) into a
@@ -98,6 +98,7 @@ fn run_l2(languages: &str, main_tier: &str, primary: &str, secondaries: &[&str])
         main_tier,
         primary,
         secondaries,
+        &MwtDict::new(),
     )
 }
 
@@ -108,6 +109,7 @@ fn run_l2_in(
     main_tier: &str,
     primary: &str,
     secondaries: &[&str],
+    mwt: &MwtDict,
 ) -> L2Lines {
     let codes: Vec<LanguageCode> = languages
         .split(',')
@@ -145,7 +147,7 @@ fn run_l2_in(
         responses,
         &primary_lang,
         mode,
-        &std::collections::BTreeMap::new(),
+        mwt,
     )
     .expect("primary injection");
     assert!(
@@ -459,34 +461,48 @@ fn span_label_comes_from_its_attachment_source() {
     );
 }
 
-/// D4 with D2's fixture: the span root `bon` carries the relation of the
-/// attachment source `cole` (`obl:arg`), corrected to `obl` because the
-/// secondary tagged `bon` PROPN, which `obl:arg` does not admit. The
-/// per-word correction of `bon`'s own `amod` gave `NMOD`.
+/// Guards: The secondary root's correction uses the case dependent of its
+/// actual primary attachment source. A case dependent elsewhere gives OBJ.
+/// Kind: journey
+/// Not a type: The primary UD rows determine whether a case subtype attaches
+/// to the source or another word, and the secondary reply determines its root.
+/// State: Two authored primary graphs and the same secondary reply pass through
+/// injection, alignment, merge and splice into written GRA.
+/// Concurrency: Each run owns its transcript and in-memory worker replies.
 #[test]
-fn span_label_is_corrected_against_the_span_root() {
-    let lines = run_l2(
-        "cat, spa",
-        "avui anem al bon@s cole@s per jugar .",
-        "1 avui avui ADV _ 2 advmod
+fn span_relation_correction_uses_only_its_source_case_dependent() {
+    let primary = "1 avui avui ADV _ 2 advmod
          2 anem anar VERB Mood=Ind|Number=Plur|Person=1|Tense=Pres|VerbForm=Fin 0 root
          3-4 al _ X _ 0 dep
-         3 a a ADP _ 6 case
+         3 a a ADP _ 6 case:loc
          4 el el DET Definite=Def|Gender=Masc|Number=Sing|PronType=Art 6 det
          5 bon bo ADJ Gender=Masc|Number=Sing 6 amod
          6 cole cole NOUN Gender=Masc|Number=Sing 2 obl:arg
          7 per per ADP _ 8 mark
-         8 jugar jugar VERB VerbForm=Inf 2 advcl",
-        &["1 bon bon PROPN _ 0 root
+         8 jugar jugar VERB VerbForm=Inf 2 advcl";
+    let secondary = ["1 bon bon PROPN _ 0 root
            2 cole cole NOUN Gender=Masc|Number=Sing 1 compound
-           3 . . PUNCT PunctType=Peri 1 punct"],
+           3 . . PUNCT PunctType=Peri 1 punct"];
+    let lines = run_l2(
+        "cat, spa",
+        "avui anem al bon@s cole@s per jugar .",
+        primary,
+        &secondary,
     );
     assert_eq!(
         lines.gra,
-        "%gra:\t1|2|ADVMOD 2|0|ROOT 3|5|CASE 4|5|DET 5|2|OBL 6|5|COMPOUND 7|8|MARK 8|2|ADVCL 9|2|PUNCT",
+        "%gra:\t1|2|ADVMOD 2|0|ROOT 3|5|CASE-LOC 4|5|DET 5|2|OBL 6|5|COMPOUND 7|8|MARK 8|2|ADVCL 9|2|PUNCT",
         "%mor is {}",
         lines.mor
     );
+    let unrelated_case = primary.replace("6 case:loc", "8 case:loc");
+    let lines = run_l2(
+        "cat, spa",
+        "avui anem al bon@s cole@s per jugar .",
+        &unrelated_case,
+        &secondary,
+    );
+    assert_eq!(relation(&lines.gra, 5), "5|2|OBJ");
 }
 
 /// A `compound:prt` attached to a noun is no phrasal verb: `time out` is a
@@ -524,39 +540,61 @@ fn a_noun_with_a_particle_relation_is_not_a_phrasal_verb() {
     );
 }
 
-/// With `--retokenize`, an `@s` word after a contraction is placed by the
-/// item it was written as, not by its CHAT word index.
-///
-/// The main tier is rebuilt from the model's tokens, one `%mor` item per
-/// model word, so `gonna` becomes two items (`gon`, `na`) and `camino` is
-/// item 3 while it is CHAT word 2. Placing by CHAT word gave item 2, `see`:
-/// the special-form relabel wrote `see` as `L2|xxx`, `camino` kept the
-/// primary's analysis, and the L2 splice replaced `see`.
+/// Guards: Retokenization finds the marked word after a provider expansion
+/// and an optional lexicon split. The installed secondary keeps the original
+/// attachment to the first piece of the governor.
+/// Kind: journey
+/// Not a type: The provider's contraction, lexicon and CHAT marker determine
+/// the actual written item positions and dependencies.
+/// State: An authored multilingual transcript, primary and secondary replies,
+/// and both empty and splitting dictionaries traverse the production splice.
+/// Concurrency: Inputs and outputs are local to this fixture.
 #[test]
 fn retokenized_at_s_word_after_a_contraction_is_placed_by_its_own_item() {
-    let lines = run_l2_in(
-        TokenizationMode::StanzaRetokenize,
-        "eng, spa",
-        "gonna see camino@s:spa .",
-        "1-2 gonna _ X _ 0 dep
-         1 gon go VERB VerbForm=Part 3 aux
-         2 na to PART _ 3 mark
-         3 see see VERB VerbForm=Inf 0 root
-         4 camino camino NOUN Number=Sing 3 obj
-         5 . . PUNCT _ 3 punct",
-        &["1 camino camino NOUN Gender=Masc|Number=Sing 0 root
-           2 . . PUNCT PunctType=Peri 1 punct"],
-    );
-    assert_eq!(
-        mor_items(&lines.mor),
-        [
-            "verb|go-Part",
-            "part|to",
-            "verb|see-Inf",
-            "noun|camino-Masc",
-            "."
-        ]
-    );
-    // `camino` keeps the primary's attachment to `see` (chunk 3).
-    assert_eq!(relation(&lines.gra, 4), "4|3|OBJ");
+    let cases = [
+        (
+            MwtDict::new(),
+            &[
+                "verb|go-Part",
+                "part|to",
+                "verb|see-Inf",
+                "noun|camino-Masc",
+                ".",
+            ][..],
+            4,
+        ),
+        (
+            MwtDict::from([("see".into(), vec!["look".into(), "up".into()])]),
+            &[
+                "verb|go-Part",
+                "part|to",
+                "verb|see-Inf",
+                "verb|see-Inf",
+                "noun|camino-Masc",
+                ".",
+            ][..],
+            5,
+        ),
+    ];
+    for (lexicon, expected_mor, dependent) in cases {
+        let lines = run_l2_in(
+            TokenizationMode::StanzaRetokenize,
+            "eng, spa",
+            "gonna see camino@s:spa .",
+            "1-2 gonna _ X _ 0 dep
+             1 gon go VERB VerbForm=Part 3 aux
+             2 na to PART _ 3 mark
+             3 see see VERB VerbForm=Inf 0 root
+             4 camino camino NOUN Number=Sing 3 obj
+             5 . . PUNCT _ 3 punct",
+            &["1 camino camino NOUN Gender=Masc|Number=Sing 0 root
+               2 . . PUNCT PunctType=Peri 1 punct"],
+            &lexicon,
+        );
+        assert_eq!(mor_items(&lines.mor), expected_mor);
+        assert_eq!(
+            relation(&lines.gra, dependent),
+            format!("{dependent}|3|OBJ")
+        );
+    }
 }

@@ -81,6 +81,22 @@ pub struct UtrRegionSpan {
 }
 
 impl UtrRegionSpan {
+    /// A window bounded on both sides by submitted timing in this census.
+    pub(crate) fn bounded_audio(
+        &self,
+        recording: &crate::chat_ops::fa::coordinates::Recording,
+    ) -> Option<crate::chat_ops::fa::coordinates::FaWindow> {
+        use crate::chat_ops::fa::coordinates::{FaWindow, FileMs};
+
+        let UtrRegionEdge::Anchor { ms: start, .. } = self.onset_floor else {
+            return None;
+        };
+        let UtrRegionEdge::Anchor { ms: end, .. } = self.onset_ceiling else {
+            return None;
+        };
+        FaWindow::within(recording, FileMs::new(start), FileMs::new(end)).ok()
+    }
+
     /// First utterance the region owns.
     #[must_use]
     pub const fn first_utterance(&self) -> UtrUtteranceOrdinal {

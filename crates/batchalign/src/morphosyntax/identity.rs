@@ -18,37 +18,49 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
-use crate::api::{StampJoiner, StampSafeText};
+use super::report::{SecondaryReport, SpanAddress};
+use crate::api::{SecondaryMorphologyFailureKind, StampJoiner, StampSafeText};
+#[cfg(test)]
 use crate::chat_ops::nlp::UdResponse;
 use crate::provenance::EngineNames;
 use crate::types::worker_v2::{MorphosyntaxModelIdentityV2, UdRepairV2};
-use batchalign_transform::morphosyntax::{AdmittedUdResponse, UnexpectedSentenceCount};
+use batchalign_transform::morphosyntax::{
+    AdmittedUdResponse, InjectionParts, InjectionResult, PrimaryResponse, RetokenizationInfo,
+    UdAnalysis, WorkerUdSentence, l2,
+};
+use talkbank_model::model::NonEmptyVec;
 
-/// Where one admitted response came from.
-///
-/// Deliberately visible no wider than this module tree, which is the one that
-/// receives worker results. An enum's variant fields are public to whoever can
-/// name the enum, so a wider visibility would let any module in the crate mint
-/// a `Worker` source carrying a model that never ran and repairs nobody made,
-/// and hand it to [`AppliedAnalyses::record`]. Narrowing it is what makes
-/// "these repairs came from a worker" a property of the graph rather than of
-/// the care taken by callers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum MorphosyntaxResponseSource {
-    /// A worker analyzed the item with this model, making these repairs on
-    /// the way. The two travel together because a repair is something a
-    /// model's output needed: there is no repair without a model that ran.
-    Worker {
-        /// The model that analyzed the item.
+/// The reported model, admitted against the effective language of its
+/// exact request item.
+pub(super) struct LanguageBoundModel(MorphosyntaxModelIdentityV2);
+
+#[derive(Debug, thiserror::Error)]
+#[error("morphosyntax worker reported model language {reported} for a request in {requested}")]
+pub(super) struct ModelLanguageMismatch {
+    requested: talkbank_model::model::LanguageCode,
+    reported: crate::api::LanguageCode3,
+}
+
+impl LanguageBoundModel {
+    pub(super) fn admit(
         model: MorphosyntaxModelIdentityV2,
-        /// Everything the worker repaired in this item's analysis.
-        repairs: MorphosyntaxRepairs,
-    },
-    /// The worker had no words to analyze for this item, so no model ran.
-    NoWordsToAnalyze,
-    /// The worker reported a failure for this item alone; its reason travels
-    /// in the response, and no model's output was applied.
-    WorkerFailed,
+        requested: &talkbank_model::model::LanguageCode,
+    ) -> Result<Self, ModelLanguageMismatch> {
+        if !model.lang.as_ref().eq_ignore_ascii_case(requested.as_str()) {
+            return Err(ModelLanguageMismatch {
+                requested: requested.clone(),
+                reported: model.lang,
+            });
+        }
+        Ok(Self(model))
+    }
+}
+
+/// Model and repairs reported for an admitted sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SentenceProducer {
+    model: MorphosyntaxModelIdentityV2,
+    repairs: MorphosyntaxRepairs,
 }
 
 /// One morphosyntax response admitted at the worker boundary, paired with
@@ -56,8 +68,46 @@ pub(super) enum MorphosyntaxResponseSource {
 /// worker result. Unsupported primary work cannot mint a response.
 #[derive(Debug, Clone)]
 pub struct AdmittedMorphosyntaxResponse {
-    response: AdmittedUdResponse,
-    source: MorphosyntaxResponseSource,
+    response: AdmittedUdResponse<SentenceProducer>,
+}
+
+/// The original producer of a primary reply. Only admitted worker results
+/// can carry this evidence into the transform's installation transition.
+pub(crate) struct PrimaryModelEvidence(SentenceProducer);
+
+/// A secondary producer's evidence while its own response is being spliced.
+#[derive(Debug)]
+pub(super) struct SecondaryModelEvidence(SentenceProducer);
+
+/// A secondary reply that could not produce a mapped span.
+pub(super) struct SecondaryMergeRefusal {
+    address: SpanAddress,
+    cause: SecondaryMergeCause,
+}
+
+enum SecondaryMergeCause {
+    Empty,
+    Worker(String),
+    Mapping(l2::L2MergeError),
+}
+
+impl SecondaryMergeRefusal {
+    pub(super) fn report(self, report: &mut SecondaryReport) {
+        let Self { address, cause } = self;
+        match cause {
+            SecondaryMergeCause::Empty => report.failed(
+                address,
+                SecondaryMorphologyFailureKind::EmptyAnalysis,
+                "worker returned no sentence",
+            ),
+            SecondaryMergeCause::Worker(reason) => {
+                report.failed(address, SecondaryMorphologyFailureKind::Worker, reason);
+            }
+            SecondaryMergeCause::Mapping(error) => {
+                report.failed(address, SecondaryMorphologyFailureKind::Merge, error);
+            }
+        }
+    }
 }
 
 impl AdmittedMorphosyntaxResponse {
@@ -65,17 +115,19 @@ impl AdmittedMorphosyntaxResponse {
     /// repair it made. All are taken by value: they move out of the wire
     /// result, uncloned.
     pub(super) fn from_worker(
-        response: UdResponse,
-        model: MorphosyntaxModelIdentityV2,
+        sentence: WorkerUdSentence,
+        model: LanguageBoundModel,
         repairs: Vec<UdRepairV2>,
-    ) -> Result<Self, UnexpectedSentenceCount> {
-        Ok(Self {
-            response: AdmittedUdResponse::try_from(response)?,
-            source: MorphosyntaxResponseSource::Worker {
-                model,
-                repairs: MorphosyntaxRepairs(repairs),
-            },
-        })
+    ) -> Self {
+        Self {
+            response: AdmittedUdResponse::from_worker_sentence(
+                sentence,
+                SentenceProducer {
+                    model: model.0,
+                    repairs: MorphosyntaxRepairs(repairs),
+                },
+            ),
+        }
     }
 
     /// A failure the worker reported for this one item, or an analysis that
@@ -83,7 +135,6 @@ impl AdmittedMorphosyntaxResponse {
     pub(crate) const fn worker_failed(reason: String) -> Self {
         Self {
             response: AdmittedUdResponse::worker_failed(reason),
-            source: MorphosyntaxResponseSource::WorkerFailed,
         }
     }
 
@@ -91,19 +142,46 @@ impl AdmittedMorphosyntaxResponse {
     pub(super) const fn no_words() -> Self {
         Self {
             response: AdmittedUdResponse::empty(),
-            source: MorphosyntaxResponseSource::NoWordsToAnalyze,
         }
     }
 
     /// The UD analysis.
-    pub(crate) const fn response(&self) -> &AdmittedUdResponse {
+    pub(crate) const fn response(&self) -> &AdmittedUdResponse<SentenceProducer> {
         &self.response
     }
 
-    /// Where the analysis came from. Scoped to this module tree with the type
-    /// it returns.
-    pub(super) const fn source(&self) -> &MorphosyntaxResponseSource {
-        &self.source
+    /// Consume this reply to merge its own sentence and producer together.
+    pub(super) fn merge_secondary(
+        self,
+        plan: l2::L2SpanPlan,
+    ) -> Result<l2::MergedL2Span<SecondaryModelEvidence>, SecondaryMergeRefusal> {
+        let (plan, cause) = match self.response.into_analysis() {
+            UdAnalysis::Sentence { sentence, evidence } => {
+                let result = l2::merge_planned_secondary_span_with_evidence(
+                    plan,
+                    &sentence,
+                    SecondaryModelEvidence(evidence),
+                );
+                match result {
+                    Ok(merged) => return Ok(merged),
+                    Err(refused) => {
+                        let (plan, error) = *refused;
+                        (plan, SecondaryMergeCause::Mapping(error))
+                    }
+                }
+            }
+            UdAnalysis::Empty => (plan, SecondaryMergeCause::Empty),
+            UdAnalysis::WorkerFailed(reason) => (plan, SecondaryMergeCause::Worker(reason)),
+        };
+        Err(SecondaryMergeRefusal {
+            address: SpanAddress::of(&plan),
+            cause,
+        })
+    }
+
+    /// Transfer this answer and its producer into primary installation.
+    pub(crate) fn into_primary(self) -> PrimaryResponse<PrimaryModelEvidence> {
+        self.response.map_evidence(PrimaryModelEvidence)
     }
 
     /// A worker-produced response from the standard pipeline that repaired
@@ -122,17 +200,27 @@ impl AdmittedMorphosyntaxResponse {
         lang: &str,
         repairs: Vec<UdRepairV2>,
     ) -> Self {
-        Self::from_worker(
-            response,
-            MorphosyntaxModelIdentityV2 {
-                stanza_version: crate::api::ReportedEngineName::try_from(stanza_version)
-                    .expect("test Stanza version is a valid engine name"),
-                lang: crate::api::LanguageCode3::try_new(lang).expect("test language is ISO 639-3"),
-                pipeline: crate::types::worker_v2::MorphosyntaxPipelineV2::Standard,
-            },
-            repairs,
-        )
-        .expect("worker test double must obey per-payload sentence cardinality")
+        let requested = talkbank_model::model::LanguageCode::new(lang).expect("fixture language");
+        let model = LanguageBoundModel::admit(fixture_model(stanza_version, lang), &requested)
+            .expect("the fixture model reports the requested language");
+        Self {
+            response: AdmittedUdResponse::try_from(response)
+                .expect("worker test double must obey per-payload sentence cardinality")
+                .with_evidence(SentenceProducer {
+                    model: model.0,
+                    repairs: MorphosyntaxRepairs(repairs),
+                }),
+        }
+    }
+}
+
+#[cfg(test)]
+fn fixture_model(stanza_version: &str, lang: &str) -> MorphosyntaxModelIdentityV2 {
+    MorphosyntaxModelIdentityV2 {
+        stanza_version: crate::api::ReportedEngineName::try_from(stanza_version)
+            .expect("test Stanza version is a valid engine name"),
+        lang: crate::api::LanguageCode3::try_new(lang).expect("test language is ISO 639-3"),
+        pipeline: crate::types::worker_v2::MorphosyntaxPipelineV2::Standard,
     }
 }
 
@@ -239,48 +327,49 @@ impl AppliedAnalyses {
         Self::default()
     }
 
-    /// Split a batch that is applied as a whole into its UD responses and what
-    /// the workers reported about them. By value: each model and each repair
-    /// moves into this value (a repeated model is simply dropped), so the
-    /// common path clones nothing.
-    pub(crate) fn take_applied(
-        responses: Vec<AdmittedMorphosyntaxResponse>,
-    ) -> (Vec<AdmittedUdResponse>, Self) {
-        let mut applied = Self::none();
-        let responses = responses
-            .into_iter()
-            .map(|admitted| {
-                match admitted.source {
-                    MorphosyntaxResponseSource::Worker { model, repairs } => {
-                        applied.engines.0.insert(model);
-                        applied.repairs.extend(repairs);
-                    }
-                    MorphosyntaxResponseSource::NoWordsToAnalyze
-                    | MorphosyntaxResponseSource::WorkerFailed => {}
-                }
-                admitted.response
-            })
-            .collect();
-        (responses, applied)
+    /// Settle primary diagnostics and move producer evidence out of the
+    /// analyses actually installed by the transform.
+    pub(crate) fn record_primary(
+        &mut self,
+        result: InjectionResult<PrimaryModelEvidence>,
+    ) -> (Vec<RetokenizationInfo>, l2::L2Extraction) {
+        let InjectionParts {
+            written,
+            retokenization_traces,
+            l2,
+            declined,
+            align_owed,
+        } = result.into_parts();
+        for analysis in written {
+            self.record_source(analysis.into_evidence().0);
+        }
+        self.primary_outcome(declined, align_owed);
+        (retokenization_traces, l2)
     }
 
-    /// Record what one applied response reported, while it is still borrowed.
-    /// The model is cloned only when the set does not already hold it.
-    ///
-    /// Scoped with the source it takes: outside this module tree the only way
-    /// to add to an `AppliedAnalyses` is [`Self::take_applied`] or
-    /// [`Self::extend`], both of which consume values a worker produced.
-    pub(super) fn record(&mut self, source: &MorphosyntaxResponseSource) {
-        match source {
-            MorphosyntaxResponseSource::Worker { model, repairs } => {
-                if !self.engines.0.contains(model) {
-                    self.engines.0.insert(model.clone());
-                }
-                self.repairs.extend(repairs.clone());
-            }
-            MorphosyntaxResponseSource::NoWordsToAnalyze
-            | MorphosyntaxResponseSource::WorkerFailed => {}
-        }
+    /// Record evidence for a response whose secondary splice was installed.
+    pub(super) fn record_secondary(&mut self, written: l2::WrittenSplice<SecondaryModelEvidence>) {
+        self.record_source(written.into_evidence().0);
+    }
+
+    fn record_source(&mut self, SentenceProducer { model, repairs }: SentenceProducer) {
+        self.engines.0.insert(model);
+        self.repairs.extend(repairs);
+    }
+
+    /// Supply explicit written-model evidence for a stamp/aggregation fixture.
+    #[cfg(test)]
+    pub(crate) fn for_test_model(
+        stanza_version: &str,
+        lang: &str,
+        repairs: Vec<UdRepairV2>,
+    ) -> Self {
+        let mut result = Self::none();
+        result.record_source(SentenceProducer {
+            model: fixture_model(stanza_version, lang),
+            repairs: MorphosyntaxRepairs(repairs),
+        });
+        result
     }
 
     /// Merge in what another applied batch reported.
@@ -300,6 +389,11 @@ impl AppliedAnalyses {
         align_owed: Vec<batchalign_transform::morphosyntax::UtteranceAddress>,
     ) {
         self.primary.record(declined, align_owed);
+    }
+
+    /// Retain the division report alongside this batch's analysis report.
+    pub(crate) fn extend_primary(&mut self, division: super::report::PrimaryReport) {
+        self.primary.extend(division);
     }
 
     /// Mark this run's localized shortfalls in `chat`: a `%xbatchalign`
@@ -326,19 +420,14 @@ impl AppliedAnalyses {
         }
     }
 
-    /// Preserve pre-dispatch extraction failures before consuming positions.
+    /// Preserve extraction failures and admit secondary work only when
+    /// there are positions to dispatch.
     pub(crate) fn secondary_positions(
         &mut self,
-        extraction: batchalign_transform::morphosyntax::l2::L2Extraction,
-    ) -> Vec<batchalign_transform::morphosyntax::l2::L2DeferredPosition> {
+        extraction: l2::L2Extraction,
+    ) -> Option<NonEmptyVec<l2::L2DeferredPosition>> {
         self.secondary.capture_extraction(&extraction);
-        extraction.into_reported_positions()
-    }
-
-    /// Whether no model analyzed anything, in which case nothing was repaired
-    /// either: a repair is something a model's output needed.
-    pub(crate) fn ran_no_model(&self) -> bool {
-        self.engines.0.is_empty()
+        NonEmptyVec::try_from(extraction.into_reported_positions()).ok()
     }
 
     /// The `engine=` names of the distinct models behind the applied
@@ -364,13 +453,6 @@ mod tests {
     use crate::types::worker_v2::{
         MorphosyntaxPipelineV2, UdRelationRepairKindV2, UdRelationRepairV2, UdRepairKindV2,
     };
-    use batchalign_transform::morphosyntax::UdAnalysis;
-
-    fn empty() -> UdResponse {
-        UdResponse {
-            sentences: Vec::new(),
-        }
-    }
 
     fn repair(kind: UdRelationRepairKindV2, from: &str, to: &str) -> UdRepairV2 {
         UdRepairV2::Relation(UdRelationRepairV2 {
@@ -389,73 +471,6 @@ mod tests {
             .map(|joined| joined.as_str().to_owned())
     }
 
-    /// Guards: Only empty or single-sentence worker replies admit a morphology item and its producer identity.
-    /// Kind: wire
-    /// Not a type: The worker can return more sentence entries than one item can bind to.
-    /// State: Synthetic UD replies with zero through three sentences use the actual response constructor.
-    /// Concurrency: Pure admission of independent result populations.
-    #[test]
-    fn worker_response_admission_refuses_multiple_sentences_before_identity_can_be_applied() {
-        let model = MorphosyntaxModelIdentityV2 {
-            stanza_version: crate::api::ReportedEngineName::try_from("test").expect("version"),
-            lang: crate::api::LanguageCode3::try_new("eng").expect("language"),
-            pipeline: MorphosyntaxPipelineV2::Standard,
-        };
-        let one: UdResponse =
-            serde_json::from_str(r#"{"sentences":[{"words":[]}]}"#).expect("wire double");
-        for count in [0, 1, 2, 3] {
-            let raw = UdResponse {
-                sentences: (0..count).map(|_| one.sentences[0].clone()).collect(),
-            };
-            let result = AdmittedMorphosyntaxResponse::from_worker(raw, model.clone(), Vec::new());
-            if count > 1 {
-                assert_eq!(
-                    result
-                        .expect_err("no admitted primary or secondary response")
-                        .actual,
-                    count
-                );
-            } else {
-                let admitted = result.expect("empty or single analysis");
-                assert_eq!(
-                    matches!(admitted.response().analysis(), UdAnalysis::Sentence(_)),
-                    count == 1
-                );
-                let (responses, applied) = AppliedAnalyses::take_applied(vec![admitted]);
-                assert_eq!(responses.len(), 1);
-                assert_eq!(
-                    matches!(responses[0].analysis(), UdAnalysis::Sentence(_)),
-                    count == 1
-                );
-                assert_eq!(
-                    joined(&applied).as_deref(),
-                    Some("stanza-test:eng:standard")
-                );
-            }
-        }
-    }
-
-    /// Guards: Applied model names are ordered and deduplicated and no-model responses add no identity.
-    /// Kind: transcript
-    /// Not a type: Several valid responses can name different languages or repeat a producer in arbitrary order.
-    /// State: A synthetic applied batch mixes multiple named producers and a no-work result.
-    /// Concurrency: Pure accumulation in one response population.
-    #[test]
-    fn engines_name_distinct_worker_models_and_skip_items_no_model_ran_for() {
-        let applied = vec![
-            AdmittedMorphosyntaxResponse::for_test(empty(), "1.11.1", "eng"),
-            AdmittedMorphosyntaxResponse::no_words(),
-            AdmittedMorphosyntaxResponse::for_test(empty(), "1.11.1", "eng"),
-            AdmittedMorphosyntaxResponse::for_test(empty(), "1.11.1", "deu"),
-        ];
-        let (responses, applied) = AppliedAnalyses::take_applied(applied);
-        assert_eq!(responses.len(), 4);
-        assert_eq!(
-            joined(&applied).as_deref(),
-            Some("stanza-1.11.1:deu:standard+stanza-1.11.1:eng:standard")
-        );
-    }
-
     /// The pipeline variant is part of the identity: the same Stanza version
     /// and language through a different pipeline is a different model. Names
     /// are joined in text order, like every engine list.
@@ -472,7 +487,7 @@ mod tests {
             MorphosyntaxPipelineV2::Standard,
             MorphosyntaxPipelineV2::MandarinRetokenize,
         ] {
-            applied.record(&MorphosyntaxResponseSource::Worker {
+            applied.record_source(SentenceProducer {
                 model: MorphosyntaxModelIdentityV2 {
                     stanza_version: crate::api::ReportedEngineName::try_from("1.11.1")
                         .expect("valid"),
@@ -488,21 +503,6 @@ mod tests {
         );
     }
 
-    /// Guards: No worker analysis contributes neither a repair count nor an engine name.
-    /// Kind: policy
-    /// Not a type: A successful no-work result can accidentally be counted at aggregation despite its closed variant.
-    /// State: Synthetic no-work analysis and empty accumulators require no worker.
-    /// Concurrency: Pure comparison over admitted observations.
-    #[test]
-    fn no_analysis_names_no_engine_and_repairs_nothing() {
-        let (_, applied) =
-            AppliedAnalyses::take_applied(vec![AdmittedMorphosyntaxResponse::no_words()]);
-        assert!(applied.ran_no_model());
-        assert_eq!(applied.repair_count(), None);
-        assert!(AppliedAnalyses::none().ran_no_model());
-        assert_eq!(AppliedAnalyses::none().repair_count(), None);
-    }
-
     /// Repairs accumulate across the items of a batch and across batches, and
     /// they are counted, not deduplicated: the same rewrite on two words is
     /// two repairs.
@@ -513,30 +513,23 @@ mod tests {
     /// Concurrency: One owned accumulator consumes the secondary batch.
     #[test]
     fn repairs_are_counted_across_items_and_batches() {
-        let (_, mut applied) = AppliedAnalyses::take_applied(vec![
-            AdmittedMorphosyntaxResponse::for_test_with_repairs(
-                empty(),
-                "1.11.1",
-                "ita",
-                vec![
-                    repair(UdRelationRepairKindV2::RelationAlias, "iob", "iobj"),
-                    repair(UdRelationRepairKindV2::RelationAlias, "iob", "iobj"),
-                ],
-            ),
-            AdmittedMorphosyntaxResponse::no_words(),
-        ]);
-        let (_, secondary) = AppliedAnalyses::take_applied(vec![
-            AdmittedMorphosyntaxResponse::for_test_with_repairs(
-                empty(),
-                "1.11.1",
-                "ita",
-                vec![repair(
-                    UdRelationRepairKindV2::UnknownRelation,
-                    "wat",
-                    "dep",
-                )],
-            ),
-        ]);
+        let mut applied = AppliedAnalyses::for_test_model(
+            "1.11.1",
+            "ita",
+            vec![
+                repair(UdRelationRepairKindV2::RelationAlias, "iob", "iobj"),
+                repair(UdRelationRepairKindV2::RelationAlias, "iob", "iobj"),
+            ],
+        );
+        let secondary = AppliedAnalyses::for_test_model(
+            "1.11.1",
+            "ita",
+            vec![repair(
+                UdRelationRepairKindV2::UnknownRelation,
+                "wat",
+                "dep",
+            )],
+        );
         applied.extend(secondary);
         assert_eq!(applied.repair_count().map(NonZeroUsize::get), Some(3));
         assert_eq!(
@@ -557,18 +550,15 @@ mod tests {
     /// Concurrency: Pure tally computation and rendering.
     #[test]
     fn one_repair_of_every_kind_is_counted_and_tallied() {
-        let (_, applied) = AppliedAnalyses::take_applied(vec![
-            AdmittedMorphosyntaxResponse::for_test_with_repairs(
-                empty(),
-                "1.15.0",
-                "kaz",
-                UdRepairKindV2::ALL
-                    .iter()
-                    .copied()
-                    .map(UdRepairV2::example)
-                    .collect(),
-            ),
-        ]);
+        let applied = AppliedAnalyses::for_test_model(
+            "1.15.0",
+            "kaz",
+            UdRepairKindV2::ALL
+                .iter()
+                .copied()
+                .map(UdRepairV2::example)
+                .collect(),
+        );
         assert_eq!(
             applied.repair_count().map(NonZeroUsize::get),
             Some(UdRepairKindV2::ALL.len())
@@ -576,21 +566,6 @@ mod tests {
         assert_eq!(
             applied.repair_tally(),
             "feature_name_alias=1 pad_feature_value=1 punctuation_lemma=1 relation_alias=1"
-        );
-    }
-
-    /// A response no model produced cannot carry repairs: the source that
-    /// holds them is the one that names a model.
-    /// Guards: A no-model response contributes zero to its own repair metadata.
-    /// Kind: policy
-    /// Not a type: A valid no-model item still has an observable repair projection that could regress.
-    /// State: A pure admitted no-work result goes through the response accessor.
-    /// Concurrency: No shared cache or floating state.
-    #[test]
-    fn a_response_no_model_produced_carries_no_repairs() {
-        assert_eq!(
-            AdmittedMorphosyntaxResponse::no_words().source(),
-            &MorphosyntaxResponseSource::NoWordsToAnalyze
         );
     }
 }

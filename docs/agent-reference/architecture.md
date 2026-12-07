@@ -27,9 +27,10 @@ chatter on 2026-06-18.
 
 `[workspace.dependencies]` in `Cargo.toml` pins `talkbank-model`,
 `talkbank-parser`, `talkbank-parser-tests` and `talkbank-transform` to one
-published Chatter release tag, resolved to an exact commit in `Cargo.lock`.
-The current selection is v0.33.0. The manifest and lockfile own the identity;
-application version strings do not identify the compiled dependency.
+published Chatter release commit. The current selection is
+[Chatter v0.38.0](https://github.com/TalkBank/chatter/releases/tag/v0.38.0),
+at `3cd1b77e8bce527533ab95f98361837316aae3bf`. The manifest and lockfile own the identity.
+The BA3 version string identifies the application build.
 Adopt a newer reviewed Chatter commit by updating all pins and the lockfile
 together, then verify the consuming targets. **Do NOT re-introduce copies of those
 crates here**; chatter owns them. New CHAT-format / grammar / spec / parser /

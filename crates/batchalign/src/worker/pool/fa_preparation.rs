@@ -196,6 +196,7 @@ impl DispatchPreparation {
             | TaskRequestV2::Translate(_)
             | TaskRequestV2::Coref(_)
             | TaskRequestV2::WordSegmentation(_)
+            | TaskRequestV2::UdPieces(_)
             | TaskRequestV2::Asr(_)
             | TaskRequestV2::Speaker(_)
             | TaskRequestV2::SpeakerEmbedding(_)

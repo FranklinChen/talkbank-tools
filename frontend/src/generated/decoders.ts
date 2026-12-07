@@ -265,6 +265,34 @@ export const PrimaryMorphologyDeclinedUtterance = Schema.StructWithRest(Schema.S
 }))]).annotate({
   "identifier": "PrimaryMorphologyDeclinedUtterance"
 });
+export type ParticleDivisionScope = "word" | "utterance";
+export const ParticleDivisionScope = Schema.Literals(["word", "utterance"]).annotate({
+  "identifier": "ParticleDivisionScope"
+});
+export type ParticleDivisionFinding = {
+  readonly "main_tier"?: string | null;
+  readonly "utterance": number;
+  readonly "detail": string;
+  readonly "scope": ParticleDivisionScope;
+} & {
+  readonly [x: string]: Schema.Json;
+};
+export const ParticleDivisionFinding = Schema.StructWithRest(Schema.Struct({
+  "main_tier": Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])),
+  "utterance": Schema.Number.annotate({
+    "format": "int64"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "detail": Schema.String,
+  "scope": ParticleDivisionScope
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]).annotate({
+  "identifier": "ParticleDivisionFinding"
+});
 export type StoredUtteranceLocation = {
   readonly "main_tier"?: string | null;
   readonly "utterance": number;
@@ -1362,6 +1390,12 @@ export type OutputShortfallRecord = {
 } & {
   readonly [x: string]: Schema.Json;
 } | {
+  readonly "findings": number;
+  readonly "first_findings": globalThis.ReadonlyArray<ParticleDivisionFinding>;
+  readonly "kind": "particle_division_incomplete";
+} & {
+  readonly [x: string]: Schema.Json;
+} | {
   readonly "first_utterances": globalThis.ReadonlyArray<StoredUtteranceLocation>;
   readonly "kind": "word_timing_removed";
   readonly "utterances": number;
@@ -1449,6 +1483,18 @@ export const OutputShortfallRecord = Schema.Union([Schema.StructWithRest(Schema.
   })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
     "expected": "a value greater than or equal to 0"
   }))
+}), [Schema.Record(Schema.String, Schema.Json.annotate({
+  "expected": "JSON value"
+}))]), Schema.StructWithRest(Schema.Struct({
+  "findings": Schema.Number.annotate({
+    "format": "int64"
+  }).check(Schema.isInt().annotate({
+    "expected": "an integer"
+  })).check(Schema.isGreaterThanOrEqualTo(0).annotate({
+    "expected": "a value greater than or equal to 0"
+  })),
+  "first_findings": Schema.Array(ParticleDivisionFinding),
+  "kind": Schema.Literal("particle_division_incomplete")
 }), [Schema.Record(Schema.String, Schema.Json.annotate({
   "expected": "JSON value"
 }))]), Schema.StructWithRest(Schema.Struct({
@@ -2683,6 +2729,8 @@ SecondaryExtractionFailure satisfies Schema.Codec<SecondaryExtractionFailure>;
 SecondaryMorphologyUnplacedUtterance satisfies Schema.Codec<SecondaryMorphologyUnplacedUtterance>;
 PrimaryMorphologyDeclineCause satisfies Schema.Codec<PrimaryMorphologyDeclineCause>;
 PrimaryMorphologyDeclinedUtterance satisfies Schema.Codec<PrimaryMorphologyDeclinedUtterance>;
+ParticleDivisionScope satisfies Schema.Codec<ParticleDivisionScope>;
+ParticleDivisionFinding satisfies Schema.Codec<ParticleDivisionFinding>;
 StoredUtteranceLocation satisfies Schema.Codec<StoredUtteranceLocation>;
 SecondaryMorphologyFailureKind satisfies Schema.Codec<SecondaryMorphologyFailureKind>;
 RetiredSecondaryMorphologyFailureKind satisfies Schema.Codec<RetiredSecondaryMorphologyFailureKind>;

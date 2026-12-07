@@ -335,75 +335,10 @@ enum FaWorkingDisposition {
 
 /// Constructible only from Chatter's source-bound admission. Outside callers
 /// cannot pair an unchecked model with a free-standing admission token.
-struct ActiveFaDocument {
-    file: crate::chat_ops::fa::SourceBoundDocument,
+struct ActiveFaDocument<File = crate::chat_ops::fa::SourceBoundDocument> {
+    file: File,
     admission: FaAdmission,
     anchors: crate::chat_ops::fa::AnchorIndex,
-    recovery: Vec<std::sync::Arc<RetainedUtrPass>>,
-}
-
-/// The recovery account and its exact retained recognizer observations.
-/// Publication only accepts an account carried by its own alignment attempt.
-pub(crate) struct FaUtrEvidence {
-    contribution: crate::provenance::UtrContribution,
-    passes: Vec<std::sync::Arc<RetainedUtrPass>>,
-}
-
-impl FaUtrEvidence {
-    #[cfg(test)]
-    pub(crate) const fn not_run() -> Self {
-        Self {
-            contribution: crate::provenance::UtrContribution::NotRun,
-            passes: Vec::new(),
-        }
-    }
-
-    pub(crate) const fn contribution(&self) -> &crate::provenance::UtrContribution {
-        &self.contribution
-    }
-
-    pub(crate) fn take_passes(&mut self) -> Vec<std::sync::Arc<RetainedUtrPass>> {
-        std::mem::take(&mut self.passes)
-    }
-}
-
-pub(super) struct AttemptUtrEvidence<'a> {
-    contribution: &'a crate::provenance::UtrContribution,
-    passes: &'a [std::sync::Arc<RetainedUtrPass>],
-}
-
-impl AttemptUtrEvidence<'_> {
-    pub(super) fn retain(self) -> FaUtrEvidence {
-        FaUtrEvidence {
-            contribution: self.contribution.clone(),
-            passes: self.passes.to_vec(),
-        }
-    }
-}
-
-/// One recognizer pass retained with the source that it observed.
-#[derive(Debug)]
-pub struct RetainedUtrPass {
-    pub(super) pass: crate::api::UtrPass,
-    pub(super) observation: crate::chat_ops::fa::utr::UtrObservation,
-    pub(super) producer: crate::provenance::UtrProducer,
-    pub(super) inputs: crate::provenance::UtrRecognitionEvidence,
-}
-
-impl serde::Serialize for RetainedUtrPass {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use crate::options::EngineBackend;
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("RetainedUtrPass", 7)?;
-        state.serialize_field("pass", &self.pass)?;
-        state.serialize_field("engine", self.producer.engine().wire_name())?;
-        state.serialize_field("models", self.producer.models())?;
-        state.serialize_field("lexical_units", &self.observation.tokens().units())?;
-        state.serialize_field("tokens", self.observation.tokens().tokens())?;
-        state.serialize_field("result", self.observation.result())?;
-        state.serialize_field("inputs", &self.inputs)?;
-        state.end()
-    }
 }
 
 impl FaWorkingDocument {
@@ -436,56 +371,30 @@ impl FaWorkingDocument {
                 main_bullets: self.main_bullets.clone(),
                 submitted_wor: AttemptSubmittedWor::UnselectedFixture,
                 anchors: &active.anchors,
-                recovery: AttemptUtrEvidence {
-                    contribution: &crate::provenance::UtrContribution::NotRun,
-                    passes: &[],
-                },
+                recovery: &crate::provenance::UtrContribution::NotRun,
             }),
         }
     }
 }
 
-impl ActiveFaDocument {
+impl ActiveFaDocument<crate::chat_ops::fa::RecoverySource> {
     /// UTR observes this admitted model and supplies its own anchors without
     /// changing the source. This transition is unavailable on the preserved
     /// payload.
     async fn recover_timing(
         &mut self,
-        pass: crate::api::UtrPass,
         run: impl AsyncFnOnce(
             &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
-        ) -> Result<crate::provenance::UtrPassOutcome, ServerError>,
+        ) -> Result<crate::runner::CompletedRecognition, ServerError>,
     ) -> Result<crate::provenance::UtrPassReport, ServerError> {
-        use crate::provenance::{UtrPassOutcome, UtrPassReport};
-        let source = self.file.utr_input();
-        match run(&source).await? {
-            UtrPassOutcome::NothingUntimed(mut result) => {
-                self.anchors.superseded_by(result.take_anchors());
-                Ok(UtrPassReport::NothingUntimed)
-            }
-            UtrPassOutcome::Recovered(completed) => {
-                let (observation, producer, inputs) = completed.into_parts();
-                if !observation.belongs_to(source.identity()) {
-                    return Err(
-                        crate::error::AlignmentSourceBindingFailure::UtrEvidenceFromDifferentSource
-                            .into(),
-                    );
-                }
-                self.anchors.superseded_by(observation.anchors());
-                let unmatched = observation.result().unmatched();
-                let report = UtrPassReport::Recovered {
-                    unmatched,
-                    producer: producer.clone(),
-                };
-                self.recovery.push(std::sync::Arc::new(RetainedUtrPass {
-                    pass,
-                    observation,
-                    producer,
-                    inputs,
-                }));
-                Ok(report)
-            }
-        }
+        use crate::provenance::UtrPassReport;
+        let Some(source) = self.file.input() else {
+            return Ok(UtrPassReport::NothingUntimed);
+        };
+        let pass =
+            crate::provenance::RetainedUtrPass::admit(run(&source).await?, source.identity())?;
+        self.anchors.superseded_by(pass.anchors());
+        Ok(UtrPassReport::retaining(pass))
     }
 }
 
@@ -571,7 +480,6 @@ impl AlignRoute {
             file,
             admission,
             anchors,
-            recovery,
         } = active;
         let (file, submitted_wor) = match realign {
             RealignmentRequest::Requested => (file, AudioSubmittedWor::Realign),
@@ -590,10 +498,9 @@ impl AlignRoute {
         };
         Self::NeedsAudio(ActiveAlignment {
             document: ActiveFaDocument {
-                file,
+                file: crate::chat_ops::fa::RecoverySource::freeze(file),
                 admission,
                 anchors,
-                recovery,
             },
             main_bullets,
             before: None,
@@ -672,7 +579,7 @@ impl AttemptSubmittedWor<'_> {
 /// aligned against when one was declared. Issued only by
 /// [`AlignRoute::decide`]; the file task holds one across retries.
 pub struct ActiveAlignment {
-    document: ActiveFaDocument,
+    document: ActiveFaDocument<crate::chat_ops::fa::RecoverySource>,
     main_bullets: crate::chat_ops::fa::MainBulletAuthority,
     before: Option<super::RetainedFaPrior>,
     submitted_wor: AudioSubmittedWor,
@@ -687,7 +594,16 @@ impl ActiveAlignment {
 
     /// The admitted model, for a stage that reads it before an attempt.
     pub(crate) fn document(&self) -> &ChatFile {
-        &self.document.file
+        self.document.file.document()
+    }
+
+    pub(crate) fn timing_counts(&self) -> (usize, usize) {
+        self.document.file.timing_counts()
+    }
+
+    /// Borrow the source eligible for utterance timing recovery, if any.
+    pub(crate) fn recovery_input(&self) -> Option<crate::chat_ops::fa::SourceBoundUtrInput<'_>> {
+        self.document.file.input()
     }
 
     /// Open the FA attempt phase after deciding that initial UTR will not run.
@@ -705,12 +621,9 @@ impl ActiveAlignment {
         engine: &crate::options::UtrEngine,
         run: impl AsyncFnOnce(
             &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
-        ) -> Result<crate::provenance::UtrPassOutcome, ServerError>,
+        ) -> Result<crate::runner::CompletedRecognition, ServerError>,
     ) -> Result<ReadyAlignment, crate::provenance::UtrRecoveryStop> {
-        let report = self
-            .document
-            .recover_timing(crate::api::UtrPass::Initial, run)
-            .await;
+        let report = self.document.recover_timing(run).await;
         let recovery = crate::provenance::UtrRecovery::from_initial(engine, report)?;
         Ok(ReadyAlignment {
             alignment: self,
@@ -744,15 +657,12 @@ impl ReadyAlignment {
     pub(crate) fn attempt(&self) -> super::ActiveFaInput<'_> {
         let document = &self.alignment.document;
         super::ActiveFaInput {
-            chat_file: document.file.clone(),
+            chat_file: document.file.fork_attempt(),
             admission: document.admission.clone(),
             main_bullets: self.alignment.main_bullets.clone(),
             submitted_wor: AttemptSubmittedWor::FromRoute(&self.alignment.submitted_wor),
             anchors: &document.anchors,
-            recovery: AttemptUtrEvidence {
-                contribution: self.recovery.contribution(),
-                passes: &document.recovery,
-            },
+            recovery: self.recovery.contribution(),
         }
     }
 
@@ -768,7 +678,7 @@ impl ReadyAlignment {
 
 /// The fallback permit carries the same model observed by initial UTR.
 pub(crate) struct PendingAlignmentRecovery<'a> {
-    document: &'a mut ActiveFaDocument,
+    document: &'a mut ActiveFaDocument<crate::chat_ops::fa::RecoverySource>,
     permit: crate::provenance::PendingUtrFallback<'a>,
 }
 
@@ -778,14 +688,14 @@ impl PendingAlignmentRecovery<'_> {
         run: impl AsyncFnOnce(
             &crate::options::UtrEngine,
             &crate::chat_ops::fa::SourceBoundUtrInput<'_>,
-        ) -> Result<crate::provenance::UtrPassOutcome, ServerError>,
+            Option<&crate::provenance::RetainedUtrPass>,
+        ) -> Result<crate::runner::CompletedRecognition, ServerError>,
     ) -> Result<(), crate::provenance::UtrRecoveryStop> {
         let engine = self.permit.engine();
+        let prior = self.permit.prior();
         let report = self
             .document
-            .recover_timing(crate::api::UtrPass::Fallback, async |source| {
-                run(engine, source).await
-            })
+            .recover_timing(async |source| run(engine, source, prior).await)
             .await;
         self.permit.record(report)
     }
@@ -893,9 +803,9 @@ pub fn read_fa_source_named(
     // obligations, which permit exactly those.
     let main_bullets = crate::chat_ops::fa::MainBulletAuthority::bind(policy, &file)
         .map_err(super::given_bullets_failed)?;
+    let mut file = crate::chat_ops::fa::SourceBoundDocument::capture(file);
     let required_timing = super::completion::RequiredFaTiming::bind(&file, &main_bullets)
         .map_err(super::kept_bullets_failed)?;
-    let mut file = crate::chat_ops::fa::SourceBoundDocument::capture(file);
     // Then the working model forgets every timing an utterance not in the
     // recording carried, so no stage reads it as an anchor, a window or
     // reusable word timing. `keep` and `exact` restore its given bullet from
@@ -942,7 +852,6 @@ pub fn read_fa_source_named(
             file,
             admission,
             anchors: crate::chat_ops::fa::AnchorIndex::not_observed(),
-            recovery: Vec::new(),
         })),
         main_bullets,
     })
@@ -1078,288 +987,33 @@ mod tests {
         alignment
     }
 
-    /// Guards: Completed recovery passes retain distinct producer, tokens and correspondence in emitted evidence.
-    /// Kind: journey
-    /// Not a type: Serializable real evidence can lose or conflate observations across two completed passes.
-    /// State: Two timed recognition results, source CHAT and private debug sidecars.
-    /// Concurrency: Each write completes before subsequent inspection.
+    /// Guards: Forced alignment may reread audio for a fully timed
+    /// transcript, but utterance recovery does not call recognition.
+    /// Kind: transcript
+    /// Not a type: Whether the authored turns owe recovery depends on
+    /// their actual bullets and the off-record postcode.
+    /// State: Admitted CHAT with a timed spoken turn and an untimed diary
+    /// note. The recognition closure makes any invocation observable.
+    /// Concurrency: Local authored source and no provider or worker.
     #[tokio::test]
-    async fn recovery_passes_keep_their_own_tokens_correspondence_and_producer() {
-        use crate::api::AudioPositionSeconds;
-        use crate::chat_ops::fa::coordinates::{FaWindow, FileMs, Ms, Recording};
-        use crate::chat_ops::fa::utr::AsrTimingToken;
-        use crate::options::UtrEngine;
-        use crate::provenance::UtrPassOutcome;
-
-        let alignment =
-            audio_source(read_named(&never_aligned("@Media:\tsample, audio\n")).unwrap());
-        let initial = vec![
-            AsrTimingToken {
-                text: "hello".into(),
-                start_ms: 100,
-                end_ms: 200,
-            },
-            AsrTimingToken {
-                text: "world".into(),
-                start_ms: 200,
-                end_ms: 300,
-            },
-            AsrTimingToken {
-                text: "tail".into(),
-                start_ms: 1100,
-                end_ms: 1200,
-            },
-        ];
-        let fallback = vec![
-            AsrTimingToken {
-                text: "more".into(),
-                start_ms: 600,
-                end_ms: 700,
-            },
-            AsrTimingToken {
-                text: "words".into(),
-                start_ms: 700,
-                end_ms: 800,
-            },
-            AsrTimingToken {
-                text: "tail".into(),
-                start_ms: 1100,
-                end_ms: 1200,
-            },
-        ];
-        let engine = UtrEngine::Whisper;
-        let [first, fallback_pass] = [&initial, &fallback].map(|tokens| {
-            let model = crate::worker::asr_result_v2::test_fixtures::test_identity();
-            let response = crate::transcribe::AsrResponse {
-                tokens: tokens
-                    .iter()
-                    .take(2)
-                    .map(|token| crate::transcribe::AsrToken {
-                        text: token.text.clone(),
-                        start_s: Some(
-                            AudioPositionSeconds::try_from(token.start_ms as f64 / 1000.0).unwrap(),
-                        ),
-                        end_s: Some(
-                            AudioPositionSeconds::try_from(token.end_ms as f64 / 1000.0).unwrap(),
-                        ),
-                        speaker: None,
-                        confidence: None,
-                    })
-                    .chain(std::iter::once(crate::transcribe::AsrToken {
-                        text: "unplaced".into(),
-                        start_s: None,
-                        end_s: None,
-                        speaker: None,
-                        confidence: None,
-                    }))
-                    .collect(),
-                lang: crate::api::LanguageCode3::eng(),
-                seam_ambiguities: Vec::new(),
-                source_monologues: None,
-                model: Some(model),
-            };
-            let recording = Recording::of_duration(Ms(2000)).unwrap();
-            let first_window =
-                FaWindow::within(&recording, FileMs::new(0), FileMs::new(1000)).unwrap();
-            let first = crate::runner::convert_utr_for_test(response, first_window);
-            let second_window =
-                FaWindow::within(&recording, FileMs::new(1000), FileMs::new(2000)).unwrap();
-            let second = crate::runner::convert_utr_for_test(
-                crate::transcribe::AsrResponse {
-                    tokens: vec![crate::transcribe::AsrToken {
-                        text: "tail".into(),
-                        start_s: Some(AudioPositionSeconds::try_from(0.1).unwrap()),
-                        end_s: Some(AudioPositionSeconds::try_from(0.2).unwrap()),
-                        speaker: None,
-                        confidence: None,
-                    }],
-                    lang: crate::api::LanguageCode3::eng(),
-                    seam_ambiguities: Vec::new(),
-                    source_monologues: None,
-                    model: None,
-                },
-                second_window,
-            );
-            crate::runner::PreparedRecognition::partial_for_test(
-                first,
-                vec![second],
-                &engine,
-                &crate::api::LanguageCode3::eng(),
-            )
-            .unwrap()
-        });
-        let mut ready = alignment
-            .recover_initial(&engine, async |chat| {
-                Ok(UtrPassOutcome::Recovered(
-                    first
-                        .run(chat, Box::new(crate::chat_ops::fa::GlobalUtr), None)
-                        .await?,
-                ))
-            })
-            .await
-            .unwrap();
-        ready
-            .fallback()
-            .expect("an unmatched utterance permits a fallback")
-            .run(async |_, chat| {
-                Ok(UtrPassOutcome::Recovered(
-                    fallback_pass
-                        .run(chat, Box::new(crate::chat_ops::fa::GlobalUtr), None)
-                        .await?,
-                ))
-            })
-            .await
-            .unwrap();
-        let passes = &ready.alignment.document.recovery;
-        assert_eq!(passes.len(), 2);
-        for (pass, engine, tokens, retained) in [
-            ("initial", "whisper_utr", &initial, &passes[0]),
-            ("fallback", "whisper_utr", &fallback, &passes[1]),
-        ] {
-            let evidence = serde_json::to_value(retained.as_ref()).unwrap();
-            assert_eq!(evidence["pass"], pass);
-            assert_eq!(evidence["engine"], engine);
-            assert_eq!(evidence["models"]["status"], "unreported");
-            assert_eq!(evidence["tokens"], serde_json::to_value(tokens).unwrap());
-            assert_eq!(evidence["result"]["alignment"]["strategy"], "global");
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let dumper = crate::runner::debug_dumper::DebugDumper::new(Some(directory.path()));
-        dumper.dump_utr_evidence("sample.cha", passes).unwrap();
-        let artifact: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(directory.path().join("sample_utr_evidence.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(artifact["schema_version"], 3);
-        assert_eq!(artifact["completed_passes"].as_array().unwrap().len(), 2);
-        assert_eq!(artifact["completed_passes"][0]["pass"], "initial");
-        assert_eq!(artifact["completed_passes"][1]["pass"], "fallback");
-        let windows = &artifact["completed_passes"][0]["inputs"];
-        assert_eq!(windows["kind"], "observed");
-        assert_eq!(
-            windows["first"]["response"]["tokens"][2]["text"],
-            "unplaced"
-        );
-        assert_eq!(windows["first"]["rejections"][0]["index"], 2);
-        assert_eq!(
-            windows["first"]["rejections"][0]["reason"]["kind"],
-            "untimed"
-        );
-        assert!(windows["first"]["response"]["model"].is_object());
-        assert_eq!(windows["remaining"][0]["start_ms"], 1000);
-        assert_eq!(
-            windows["remaining"][0]["response"]["tokens"][0]["text"],
-            "tail"
-        );
-        assert!(windows["remaining"][0]["response"].get("model").is_none());
-        assert_eq!(
-            artifact["completed_passes"][1]["tokens"],
-            serde_json::to_value(&fallback).unwrap()
-        );
-        let not_directory = directory.path().join("file");
-        std::fs::write(&not_directory, b"not a directory").unwrap();
-        let refused = crate::runner::debug_dumper::DebugDumper::new(Some(&not_directory));
-        assert!(refused.dump_utr_evidence("sample.cha", passes).is_err());
-    }
-
-    /// Guards: Full recovery after abandoned partial recognition keeps both original per-window and final evidence.
-    /// Kind: journey
-    /// Not a type: A second valid recognition can incorrectly displace partial bytes that remain reportable.
-    /// State: One actual source, retained partial/full observations and a sidecar writer.
-    /// Concurrency: One owner carries the outcomes to a private file.
-    #[tokio::test]
-    async fn abandoned_partial_recognition_survives_full_recovery_and_sidecar() {
-        use crate::api::AudioPositionSeconds;
-        use crate::chat_ops::fa::coordinates::{FaWindow, FileMs, Ms, Recording};
-        use crate::transcribe::{AsrResponse, AsrToken};
-
-        let token = |text: &str, start: Option<f64>, end: Option<f64>| AsrToken {
-            text: text.into(),
-            start_s: start.map(|value| AudioPositionSeconds::try_from(value).unwrap()),
-            end_s: end.map(|value| AudioPositionSeconds::try_from(value).unwrap()),
-            speaker: None,
-            confidence: None,
+    async fn fully_timed_realign_with_diary_never_invokes_utr_recognition() {
+        let text = SOURCE.replace("@End", "*CHI:\tdiary note . [+ diary]\n@End");
+        let model = read_named(&text).expect("authored source");
+        let AlignRoute::NeedsAudio(active) =
+            AlignRoute::decide(model, RealignmentRequest::Requested)
+        else {
+            panic!("forced realignment needs the recording");
         };
-        let response = |tokens| AsrResponse {
-            tokens,
-            lang: crate::api::LanguageCode3::eng(),
-            seam_ambiguities: Vec::new(),
-            source_monologues: None,
-            model: None,
-        };
-        let recording = Recording::of_duration(Ms(2000)).unwrap();
-        let first = FaWindow::within(&recording, FileMs::new(0), FileMs::new(1000)).unwrap();
-        let failed = FaWindow::within(&recording, FileMs::new(1000), FileMs::new(2000)).unwrap();
-        let whole = FaWindow::within(&recording, FileMs::new(0), FileMs::new(2000)).unwrap();
-        let partial = crate::runner::convert_utr_for_test(
-            response(vec![
-                token("partial", Some(0.1), Some(0.2)),
-                token("untimed", None, None),
-            ]),
-            first,
-        );
-        let full = crate::runner::convert_utr_for_test(
-            response(vec![
-                token("hello", Some(0.3), Some(0.4)),
-                token("world", Some(0.5), Some(0.6)),
-            ]),
-            whole,
-        );
-        let prepared = crate::runner::prepare_after_partial_failure_for_test(
-            &[first, failed],
-            partial,
-            failed,
-            full,
-        )
-        .unwrap();
-        let alignment =
-            audio_source(read_named(&never_aligned("@Media:\tsample, audio\n")).unwrap());
-        let ready = alignment
-            .recover_initial(&crate::options::UtrEngine::Whisper, async |chat| {
-                Ok(crate::provenance::UtrPassOutcome::Recovered(
-                    prepared
-                        .run(chat, Box::new(crate::chat_ops::fa::GlobalUtr), None)
-                        .await?,
-                ))
+        let ready = active
+            .recover_initial(&crate::options::UtrEngine::Whisper, async |_| {
+                panic!("a fully timed source cannot invoke recognition for recovery");
             })
             .await
-            .unwrap();
-        let passes = &ready.alignment.document.recovery;
-        let directory = tempfile::tempdir().unwrap();
-        crate::runner::debug_dumper::DebugDumper::new(Some(directory.path()))
-            .dump_utr_evidence("sample.cha", passes)
-            .unwrap();
-        let artifact: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(directory.path().join("sample_utr_evidence.json")).unwrap(),
-        )
-        .unwrap();
-        let pass = &artifact["completed_passes"][0];
-        let route = &pass["inputs"]["route"];
-        assert_eq!(artifact["schema_version"], 3);
-        assert_eq!(route["kind"], "full_after_partial");
-        assert_eq!(route["abandoned"]["state"], "execution_stopped");
-        assert_eq!(
-            route["abandoned"]["planned_windows"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(route["abandoned"]["reason"]["kind"], "recognition");
-        assert_eq!(route["abandoned"]["reason"]["window"]["start_ms"], 1000);
-        assert_eq!(route["abandoned"]["reason"]["error"], "recognition failed");
-        let retained = &route["abandoned"]["completed_windows"][0];
-        assert_eq!(retained["accepted_tokens"][0]["text"], "partial");
-        assert_eq!(
-            retained["evidence"]["response"]["tokens"][1]["text"],
-            "untimed"
-        );
-        assert_eq!(
-            retained["evidence"]["rejections"][0]["reason"]["kind"],
-            "untimed"
-        );
-        assert_eq!(pass["tokens"][0]["text"], "hello");
-        assert_eq!(pass["tokens"].as_array().unwrap().len(), 2);
+            .expect("the source is ready for forced alignment");
+        assert!(matches!(
+            ready.recovery_report(),
+            crate::provenance::UtrContribution::NotRun
+        ));
     }
 
     /// Guards: UTR evidence from another source identity cannot be applied.
@@ -1376,13 +1030,11 @@ mod tests {
         let result = alignment
             .recover_initial(&crate::options::UtrEngine::Whisper, async |source| {
                 let foreign = crate::chat_ops::fa::SourceBoundUtrInput::for_test(source.document());
-                Ok(crate::provenance::UtrPassOutcome::Recovered(
-                    crate::runner::CompletedRecognition::synthetic(
-                        crate::chat_ops::fa::utr::observe_spaced(&foreign, &[]),
-                        crate::provenance::UtrProducer::new(
-                            &crate::options::UtrEngine::Whisper,
-                            crate::provenance::UtrModels::Unreported,
-                        ),
+                Ok(crate::runner::CompletedRecognition::synthetic(
+                    crate::chat_ops::fa::utr::observe_spaced(&foreign, &[]),
+                    crate::provenance::UtrProducer::new(
+                        &crate::options::UtrEngine::Whisper,
+                        crate::provenance::UtrModels::Unreported,
                     ),
                 ))
             })
@@ -1425,13 +1077,11 @@ mod tests {
             .collect();
         let ready = audio_source(working)
             .recover_initial(&crate::options::UtrEngine::Whisper, async |chat| {
-                Ok(crate::provenance::UtrPassOutcome::Recovered(
-                    crate::runner::CompletedRecognition::synthetic(
-                        crate::chat_ops::fa::utr::observe_spaced(chat, &tokens),
-                        crate::provenance::UtrProducer::new(
-                            &crate::options::UtrEngine::Whisper,
-                            crate::provenance::UtrModels::Unreported,
-                        ),
+                Ok(crate::runner::CompletedRecognition::synthetic(
+                    crate::chat_ops::fa::utr::observe_spaced(chat, &tokens),
+                    crate::provenance::UtrProducer::new(
+                        &crate::options::UtrEngine::Whisper,
+                        crate::provenance::UtrModels::Unreported,
                     ),
                 ))
             })
@@ -1579,6 +1229,126 @@ mod tests {
         }
     }
 
+    /// Guards: The submitted compound filler yields both FA labels, but an
+    /// attempt that splits it into two CHAT words loses its source authority.
+    /// Kind: transcript
+    /// Not a type: Parsed CHAT can supply the same flat labels from different
+    /// word boundaries, which would change the destinations of model timings.
+    /// State: Two authored CHAT bodies drive the real source-bound grouping path.
+    /// Concurrency: The test owns both sources and makes no worker request.
+    #[test]
+    fn grouping_refuses_regrouped_chat_words_with_the_same_model_labels() {
+        use crate::chat_ops::fa::coordinates::{Ms, Recording};
+        use crate::error::AlignmentSourceBindingFailure;
+        use talkbank_model::{Line, UtteranceIdx};
+
+        let text = SOURCE.replace("hello world", "&-uh_huh").replace(
+            "%wor:\thello \u{15}0_200\u{15} world \u{15}200_500\u{15} .\n",
+            "",
+        );
+        let submitted = read_named(&text).expect("scope the compound source");
+        let FaInputDocument::Active(active) = submitted.attempt() else {
+            panic!("the source needs alignment");
+        };
+        let recording = Recording::of_duration(Ms(2_000)).expect("fixture clock");
+        let target = crate::types::engines::FaEngineName::Wave2Vec.aggregation_target();
+        let group = active
+            .chat_file
+            .group(target, &recording, active.anchors)
+            .expect("unchanged attempt admits");
+        let labels: Vec<_> = group.groups[0]
+            .words()
+            .map(|word| word.text.as_str())
+            .collect();
+        assert_eq!(labels, ["uh", "huh"]);
+
+        let alternative =
+            read_named(&text.replace("&-uh_huh", "&-uh &-huh")).expect("scope the split source");
+        let body = alternative
+            .document()
+            .utterances()
+            .next()
+            .expect("split utterance")
+            .main
+            .content
+            .content
+            .clone();
+        let mut changed = active.chat_file.clone();
+        let row = changed
+            .lines_mut()
+            .as_mut_slice()
+            .iter_mut()
+            .find_map(|line| match line {
+                Line::Utterance(utterance) => Some(utterance),
+                _ => None,
+            })
+            .expect("working utterance");
+        row.edit_tiers().main.content.content = body;
+        let refusal = changed.group(target, &recording, active.anchors);
+        assert!(
+            matches!(
+                refusal,
+                Err(AlignmentSourceBindingFailure::WordsChanged { utterance })
+                    if utterance == UtteranceIdx::new(0)
+            ),
+            "a changed CHAT slot layout must be refused"
+        );
+    }
+
+    /// Guards: An edit that adds or removes an off-record designation
+    /// cannot produce grouping evidence for the submitted transcript.
+    /// Kind: transcript
+    /// Not a type: Each authored postcode is legal independent of the
+    /// source. The working edit must be compared to the submitted census.
+    /// State: Two authored CHAT models with matching words drive grouping
+    /// on a fixed recording clock. Only the first turn's postcodes change.
+    /// Concurrency: All inputs are local, with no recording decode or worker.
+    #[test]
+    fn grouping_refuses_changed_recording_designations() {
+        use crate::chat_ops::fa::coordinates::{Ms, Recording};
+        use crate::error::AlignmentSourceBindingFailure;
+        use talkbank_model::{Line, UtteranceIdx};
+
+        let speech = SOURCE.replace("@End", "*CHI:\tmore words . \u{15}700_1000\u{15}\n@End");
+        let diary = speech.replace("hello world . ", "hello world . [+ diary] ");
+        let recording = Recording::of_duration(Ms(2_000)).expect("fixture clock");
+        let target = crate::types::engines::FaEngineName::Wave2Vec.aggregation_target();
+
+        for (submitted, edited) in [(&speech, &diary), (&diary, &speech)] {
+            let submitted = read_named(submitted).expect("valid source");
+            let edited = read_named(edited).expect("valid changed postcode");
+            let FaInputDocument::Active(mut attempt) = submitted.attempt() else {
+                panic!("the second utterance admits alignment");
+            };
+            let working = attempt
+                .chat_file
+                .lines_mut()
+                .as_mut_slice()
+                .iter_mut()
+                .find_map(Line::as_utterance_mut)
+                .expect("working utterance");
+            working.edit_tiers().main.content.postcodes = edited
+                .document()
+                .utterances()
+                .next()
+                .expect("edited utterance")
+                .main
+                .content
+                .postcodes
+                .clone();
+
+            let outcome = attempt.chat_file.group(target, &recording, attempt.anchors);
+            assert!(
+                matches!(
+                    outcome,
+                    Err(AlignmentSourceBindingFailure::RecordingDesignationChanged { utterance })
+                        if utterance == UtteranceIdx::new(0)
+                ),
+                "a working edit must not decide which turns belong to the recording"
+            );
+        }
+    }
+
     /// Guards: Pending timing reports missing localization and preserves the admitted partial-output policy.
     /// Kind: transcript
     /// Not a type: Actual corrupt words and lexical material can leave a timing obligation unresolved.
@@ -1677,7 +1447,7 @@ mod tests {
             "test",
             crate::types::results::FaExecutionEvidence::recording_without_groups(
                 &crate::engine_reports::FaCacheNamespace::for_test("test"),
-                crate::fa::FaUtrEvidence::not_run(),
+                crate::provenance::UtrContribution::NotRun,
             ),
         );
         let admitted = admission
@@ -1720,7 +1490,7 @@ mod tests {
                 "test",
                 crate::types::results::FaExecutionEvidence::recording_without_groups(
                     &crate::engine_reports::FaCacheNamespace::for_test("test"),
-                    crate::fa::FaUtrEvidence::not_run(),
+                    crate::provenance::UtrContribution::NotRun,
                 ),
             );
             assert!(
@@ -1747,7 +1517,7 @@ mod tests {
             "test",
             crate::types::results::FaExecutionEvidence::recording_without_groups(
                 &crate::engine_reports::FaCacheNamespace::for_test("test"),
-                crate::fa::FaUtrEvidence::not_run(),
+                crate::provenance::UtrContribution::NotRun,
             ),
         );
         pending_attempt
@@ -2122,7 +1892,7 @@ mod tests {
             "test",
             crate::types::results::FaExecutionEvidence::recording_without_groups(
                 &crate::engine_reports::FaCacheNamespace::for_test("test"),
-                crate::fa::FaUtrEvidence::not_run(),
+                crate::provenance::UtrContribution::NotRun,
             ),
         );
         let Err(refused) = active.admission.finish(output) else {

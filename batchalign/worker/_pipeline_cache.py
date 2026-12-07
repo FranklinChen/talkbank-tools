@@ -92,6 +92,11 @@ def mwt_probe_key(lang: LanguageCode) -> str:
     return f"{lang}:mwtprobe"
 
 
+def ud_pieces_key(lang: LanguageCode) -> str:
+    """Key of the forced-cut tokenize+pos pipeline for ``lang`` (UD pieces)."""
+    return f"{lang}:udpieces"
+
+
 def utseg_key(lang: LanguageCode) -> str:
     """Key of utseg's Stanza constituency pipeline for ``lang``."""
     return f"{lang}:utseg"

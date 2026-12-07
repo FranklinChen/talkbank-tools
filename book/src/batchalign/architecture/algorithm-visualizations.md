@@ -95,10 +95,10 @@ pub struct MorphosyntaxResult {
 }
 ```
 
-`RetokenizationInfo` is emitted by `inject_results()` in
-`batchalign` whenever Stanza retokenization occurs, it captures the
-original words, Stanza tokens, and the word-to-token mapping for each affected
-utterance.
+Only an installed Stanza rewrite produces `RetokenizationInfo`. It carries
+the original words, the expanded Stanza tokens and the same mapping used by
+the writer. The debug exporter consumes that mapping into its existing
+array representation. See [retokenization writeback](morphotag-invariants.md#retokenization-evidence-after-writeback).
 
 ### Design principle
 

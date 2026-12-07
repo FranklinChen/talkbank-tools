@@ -14,6 +14,11 @@ use crate::worker::InferTask;
 pub(super) const fn infer_task_for_execute_v2(task: InferenceTaskV2) -> InferTask {
     match task {
         InferenceTaskV2::Morphosyntax => InferTask::Morphosyntax,
+        // The SAME pool task as morphosyntax: the morphosyntax host already
+        // holds Stanza, and the pieces pipeline is one more lazily built
+        // Stanza model keyed beside it, so dividing words never spawns a
+        // second process holding a second copy of the Japanese models.
+        InferenceTaskV2::UdPieces => InferTask::Morphosyntax,
         InferenceTaskV2::Utseg => InferTask::Utseg,
         InferenceTaskV2::Translate => InferTask::Translate,
         InferenceTaskV2::Coref => InferTask::Coref,
@@ -62,7 +67,10 @@ pub(super) fn execute_request_overrides(request: &ExecuteRequestV2) -> EngineOve
         // Word segmentation names its segmenter per request, and the worker
         // applies the named one to that request alone: no model is bound at
         // spawn, so the segmenter is not worker identity.
+        // The pieces model is named per request and built lazily by the
+        // worker, like the word segmenter, so it is not worker identity.
         TaskRequestV2::Morphosyntax(_)
+        | TaskRequestV2::UdPieces(_)
         | TaskRequestV2::Utseg(_)
         | TaskRequestV2::Coref(_)
         | TaskRequestV2::WordSegmentation(_)

@@ -87,7 +87,8 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
             let source = format!(
                 "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tSPK Speaker\n\
                  @ID:\teng|test|SPK|||||Speaker|||\n@Media:\tsample, audio\n\
-                 *SPK:\tone two three four five . \u{15}0_{}\u{15}\n@End\n",
+                 *SPK:\tone two three four five . \u{15}0_{}\u{15}\n\
+                 *SPK:\tsettled .\n%wor:\tsettled \u{15}250000_250600\u{15} .\n@End\n",
                 ends[4]
             );
             let working = read_fa_source_named(
@@ -96,7 +97,7 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                 MainBulletPolicy::DeriveFromWords,
             )
             .expect("admitted fixture");
-            let tokens: Vec<_> = words
+            let mut tokens: Vec<_> = words
                 .iter()
                 .zip(ends)
                 .enumerate()
@@ -112,6 +113,13 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                     end_ms: end,
                 })
                 .collect();
+            // This turn owes utterance timing before FA refreshes its
+            // submitted word timing. It uses no new FA cache entry.
+            tokens.push(AsrTimingToken {
+                text: "settled".to_owned(),
+                start_ms: 250_000,
+                end_ms: 250_600,
+            });
             let super::AlignRoute::NeedsAudio(alignment) = super::AlignRoute::decide(
                 working,
                 super::RealignmentRequest::from(CachePolicy::UseCache),
@@ -120,29 +128,49 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
             };
             let ready = alignment
                 .recover_initial(&crate::options::UtrEngine::Whisper, async |chat| {
-                    Ok(crate::provenance::UtrPassOutcome::Recovered(
-                        crate::runner::CompletedRecognition::synthetic(
-                            crate::chat_ops::fa::utr::observe_spaced(chat, &tokens),
-                            crate::provenance::UtrProducer::new(
-                                &crate::options::UtrEngine::Whisper,
-                                crate::provenance::UtrModels::Unreported,
-                            ),
+                    Ok(crate::runner::CompletedRecognition::synthetic(
+                        crate::chat_ops::fa::utr::observe_spaced(chat, &tokens),
+                        crate::provenance::UtrProducer::new(
+                            &crate::options::UtrEngine::Whisper,
+                            crate::provenance::UtrModels::Unreported,
                         ),
                     ))
                 })
                 .await
                 .expect("synthetic UTR anchors");
-            let active = ready.attempt();
             let recording = Recording::of_duration(Ms(300_000)).expect("recording");
+            let mut params = FaParams {
+                boundaries: crate::options::AlignBoundaryOptions {
+                    word_gaps: WordGapHealing::PreserveMeasured,
+                    existing_wor_boundaries: ExistingWorBoundaryPolicy::Preserve,
+                    end_overlap_policy: EndOverlapPolicy::PreserveCrossSpeaker,
+                    main_bullets: MainBulletPolicy::DeriveFromWords,
+                },
+                whisper_text: crate::chat_ops::fa::WhisperTextMode::SpaceJoined,
+                engine: FaEngineName::Wave2Vec,
+                cache_policy: CachePolicy::RequireCache,
+                wor_tier: WorTierPolicy::Include,
+                bullet_repair: false,
+                review_level: ReviewLevel::None,
+            };
+            let grouped = control
+                .group(
+                    prepare_fa_grouping(ready.attempt(), &params).expect("source preparation"),
+                    &recording,
+                )
+                .await
+                .expect("declared partition");
+            // The declared-duration oracle reads the same prepared
+            // source that the execution control owns. Refreshing the
+            // companion's %wor establishes the following window bound.
             let grouping = group_with_declared_window_limit(
-                &active.chat_file,
+                &grouped.input.chat_file,
                 15_000,
                 &recording,
-                active.anchors,
+                grouped.input.anchors,
             );
-            assert_eq!(grouping.groups.len(), 1, "{label}");
-            let crate::chat_ops::fa::GroupSpan::Anchored(partition) = grouping.groups[0].span()
-            else {
+            let candidate = grouping.groups.first().expect("partitioned source group");
+            let crate::chat_ops::fa::GroupSpan::Anchored(partition) = candidate.span() else {
                 panic!("partition")
             };
             let missing: Vec<_> = partition
@@ -156,7 +184,7 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                 .collect();
             assert_eq!(missing, expected_missing, "{label}");
             assert_eq!(
-                grouping.groups[0]
+                candidate
                     .words()
                     .map(|word| word.utterance_word_index.raw())
                     .collect::<Vec<_>>(),
@@ -175,7 +203,7 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                 .expect("cache");
             let namespace = FaCacheNamespace::for_test("test-fa-wave-v1");
             let plan = units::DispatchPlan::build(
-                &grouping.groups,
+                std::slice::from_ref(candidate),
                 crate::fa::units::RequestKeying::new(
                     &identity,
                     crate::chat_ops::fa::WhisperTextMode::SpaceJoined,
@@ -282,27 +310,6 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                     .await
                     .expect("store fixture evidence");
             }
-            let mut params = FaParams {
-                boundaries: crate::options::AlignBoundaryOptions {
-                    word_gaps: WordGapHealing::PreserveMeasured,
-                    existing_wor_boundaries: ExistingWorBoundaryPolicy::Preserve,
-                    end_overlap_policy: EndOverlapPolicy::PreserveCrossSpeaker,
-                    main_bullets: MainBulletPolicy::DeriveFromWords,
-                },
-                whisper_text: crate::chat_ops::fa::WhisperTextMode::SpaceJoined,
-                engine: FaEngineName::Wave2Vec,
-                cache_policy: CachePolicy::RequireCache,
-                wor_tier: WorTierPolicy::Include,
-                bullet_repair: false,
-                review_level: ReviewLevel::None,
-            };
-            let grouped = control
-                .group(
-                    prepare_fa_grouping(ready.attempt(), &params).expect("source preparation"),
-                    &recording,
-                )
-                .await
-                .expect("declared partition");
             let result = run_grouped_fa_candidates(
                 grouped,
                 &audio,
@@ -318,14 +325,7 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
             .unwrap_or_else(|error| {
                 panic!("{label}: real FA pipeline without worker inference: {error}")
             });
-            let (output, trace, recovery) = result.into_document_timeline_and_recovery();
-            assert_eq!(recovery.len(), 1);
-            let recovered = serde_json::to_value(recovery[0].as_ref()).unwrap();
-            assert_eq!(recovered["pass"], "initial");
-            assert_eq!(recovered["engine"], "whisper_utr");
-            assert_eq!(recovered["models"]["status"], "unreported");
-            assert_eq!(recovered["tokens"], serde_json::to_value(&tokens).unwrap());
-            assert_eq!(recovered["result"]["alignment"]["strategy"], "global");
+            let (output, trace) = result.into_document_and_timeline();
             let crate::types::traces::FaGroupSpanTrace::Anchored {
                 pieces,
                 unrequested,
@@ -395,34 +395,27 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                 &mut retained_words,
             );
             assert_eq!(retained_words, words, "all original words retained");
-            // Parsed main-tier words do not inherit dependent-tier bullets. Check
-            // the serialized %wor boundary itself rather than treating those empty
-            // main-tier slots as lost timing.
-            let expected_wor = format!(
-                "%wor:\t{} .",
-                words
-                    .iter()
-                    .zip(&expected_timings)
-                    .map(|(word, timing)| match timing {
-                        Some(timing) =>
-                            format!("{word} \u{15}{}_{}\u{15}", timing.start_ms, timing.end_ms),
-                        None => (*word).to_owned(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-            let written_wor = output
-                .document
-                .as_str()
-                .lines()
-                .find(|line| line.starts_with("%wor:"));
+            // Read the written word tier of this exact utterance.
+            // In the all-unavailable case only the companion has a tier.
+            let written_wor = utterance.wor_tier();
             if expected_timings.iter().any(Option::is_some) || written_wor.is_some() {
-                assert_eq!(
-                    written_wor,
-                    Some(expected_wor.as_str()),
-                    "{label}: no missing-range shift\n{}",
-                    output.document.as_str()
-                );
+                let actual: Vec<_> = written_wor
+                    .expect("the aligned utterance's written tier")
+                    .words()
+                    .map(|word| {
+                        let interval = word
+                            .inline_bullet
+                            .as_ref()
+                            .map(|bullet| (bullet.timing.start_ms, bullet.timing.end_ms));
+                        (word.cleaned_text(), interval)
+                    })
+                    .collect();
+                let expected: Vec<_> = words
+                    .into_iter()
+                    .zip(&expected_timings)
+                    .map(|(word, timing)| (word, timing.as_ref().map(|t| (t.start_ms, t.end_ms))))
+                    .collect();
+                assert_eq!(actual, expected, "{label}: no missing-range shift");
             }
             if expected_missing.is_empty() {
                 assert!(
@@ -432,7 +425,7 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                 );
             } else {
                 assert!(
-                    matches!(output.shortfalls.as_slice(), [OutputShortfallRecord::TimingIncomplete { required_words: 5, untimed_words, .. }] if *untimed_words == expected_missing.len() as u64),
+                    matches!(output.shortfalls.as_slice(), [OutputShortfallRecord::TimingIncomplete { required_words: 6, untimed_words, .. }] if *untimed_words == expected_missing.len() as u64),
                     "{label}: {:?}",
                     output.shortfalls
                 );
@@ -477,21 +470,37 @@ fn partition_output_control(control: PartitionControl) -> futures::future::BoxFu
                         crate::chat_parser().parse_chat_file(omitted.document.as_str()),
                     )
                     .into_document();
+                let mut utterances = parsed.utterances();
                 assert!(
-                    parsed
-                        .utterances()
-                        .all(|utterance| utterance.wor_tier().is_none())
+                    utterances
+                        .next()
+                        .expect("aligned turn")
+                        .wor_tier()
+                        .is_none()
+                );
+                let retained = utterances
+                    .next()
+                    .and_then(|utterance| utterance.wor_tier())
+                    .expect("the submitted companion tier survives --nowor");
+                let interval = retained
+                    .words()
+                    .next()
+                    .and_then(|word| word.inline_bullet.as_ref())
+                    .expect("submitted companion timing");
+                assert_eq!(
+                    (interval.timing.start_ms, interval.timing.end_ms),
+                    (250_000, 250_600)
                 );
                 assert!(
                     matches!(
                         omitted.shortfalls.as_slice(),
                         [OutputShortfallRecord::TimingIncomplete {
-                            required_words: 5,
+                            required_words: 6,
                             untimed_words: 5,
                             ..
                         }]
                     ),
-                    "no durable word timing: {:?}",
+                    "only the newly aligned turn lacks durable word timing: {:?}",
                     omitted.shortfalls
                 );
             }

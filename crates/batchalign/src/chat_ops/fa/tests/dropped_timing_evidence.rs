@@ -88,7 +88,7 @@ fn timeline_trace_for(input: &str) -> FaTimelineTrace {
         "test_engine",
         crate::types::results::FaExecutionEvidence::recording_without_groups(
             &crate::engine_reports::FaCacheNamespace::for_test("test-build"),
-            crate::fa::FaUtrEvidence::not_run(),
+            crate::provenance::UtrContribution::NotRun,
         ),
     )
     .with_written_decisions(written)

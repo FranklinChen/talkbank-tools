@@ -5,6 +5,8 @@ Generation, batching and timestamp extraction are unchanged. Rust owns the
 reconciliation of these independently decoded observations.
 """
 
+from collections.abc import Sequence
+from math import isfinite
 from typing import Any, Literal
 
 from transformers import AutomaticSpeechRecognitionPipeline
@@ -13,7 +15,64 @@ from batchalign.worker._types_v2 import (
     WhisperChunkSpanV2,
     WhisperWindowsV2,
     WhisperWindowV2,
+    WhisperWordOnsetV2,
 )
+
+
+def bind_word_onsets(
+    tokenizer: Any,
+    ids: list[int],
+    entry_seconds: list[float],
+    words: Sequence[str],
+    window_seconds: float,
+) -> list[WhisperWordOnsetV2 | None] | None:
+    """Join the tokenizer's words to disjoint, consecutive source pieces.
+
+    The cursor can only advance from the previous exact match. Searching for
+    the next spelling would let a repeated word borrow a later occurrence's
+    entry frame. If the tokenizer's word projection cannot be covered in
+    order, the whole join is unavailable.
+    """
+    if len(ids) != len(entry_seconds):
+        return None
+    generated = tokenizer._strip_prompt(
+        ids,
+        tokenizer.convert_tokens_to_ids("<|startofprev|>"),
+        tokenizer.convert_tokens_to_ids("<|startoftranscript|>"),
+    )
+    start = len(ids) - len(generated)
+    special = set(tokenizer.all_special_ids)
+    timestamp_begin = tokenizer.convert_tokens_to_ids("<|notimestamps|>") + 1
+    pieces = iter(
+        (ordinal, token)
+        for ordinal, token in enumerate(generated, start)
+        if token not in special and token < timestamp_begin
+    )
+    bound = []
+    for word in words:
+        first = None
+        group: list[int] = []
+        for ordinal, token in pieces:
+            if first is None:
+                first = ordinal
+            if ordinal != first + len(group):
+                return None
+            group.append(token)
+            surface = tokenizer.decode(group, decode_with_timestamps=True)
+            if surface == word:
+                at_s = entry_seconds[first]
+                bound.append(
+                    WhisperWordOnsetV2(first_token=first, last_token=ordinal, at_s=at_s)
+                    if isfinite(at_s) and 0 <= at_s < window_seconds
+                    else None
+                )
+                break
+            # An unfinished UTF-8 character may take several more pieces.
+            if not word.startswith(surface.rstrip("\ufffd")):
+                return None
+        else:
+            return None
+    return bound if next(pieces, None) is None else None
 
 
 class WindowOwnedWhisperPipeline(AutomaticSpeechRecognitionPipeline):
@@ -53,6 +112,9 @@ class WindowOwnedWhisperPipeline(AutomaticSpeechRecognitionPipeline):
             )
         windows = []
         owned_end = 0
+        if self.feature_extractor is None:
+            raise ValueError("windowed Whisper has no audio feature extractor")
+        rate = self.feature_extractor.sampling_rate
         for output in model_outputs:
             if "stride" not in output:
                 raise ValueError(
@@ -82,6 +144,15 @@ class WindowOwnedWhisperPipeline(AutomaticSpeechRecognitionPipeline):
                 spans.append(
                     WhisperChunkSpanV2(text=chunk["text"], start_s=begin, end_s=end)
                 )
+            onsets = None
+            if return_timestamps == "word" and "token_timestamps" in output:
+                onsets = bind_word_onsets(
+                    self.tokenizer,
+                    output["tokens"][0].tolist(),
+                    output["token_timestamps"][0].tolist(),
+                    [span.text for span in spans],
+                    count / rate,
+                )
             windows.append(
                 WhisperWindowV2(
                     start_sample=start,
@@ -89,14 +160,13 @@ class WindowOwnedWhisperPipeline(AutomaticSpeechRecognitionPipeline):
                     left_context=left,
                     right_context=right,
                     spans=spans,
+                    word_onsets=onsets,
                 )
             )
             owned_end = start + count - right
-        if self.feature_extractor is None:
-            raise ValueError("windowed Whisper has no audio feature extractor")
         return {
             "window_observations": WhisperWindowsV2(
-                sample_rate_hz=self.feature_extractor.sampling_rate,
+                sample_rate_hz=rate,
                 windows=windows,
             )
         }

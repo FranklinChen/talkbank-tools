@@ -8,18 +8,67 @@
 //! word (`TryFrom<UdWordAnalysis> for UdWord`) refuses a value the worker
 //! should have repaired rather than repairing it a second time.
 //!
-//! One carve-out, deliberately kept and named: `normalize_word_dict` still
-//! FILLS fields that are absent, `null` or (for the lemma) empty on a word
-//! dict, with the surface form, `X`, `dep` and empty FEATS. For a multi-word
-//! token's range row that is the row's shape (it carries no analysis of its
-//! own). For a syntactic word it is a silent default of the class this module
-//! otherwise refuses; it is unreachable from the worker, whose `UdWord` model
-//! always sends every field, and it is kept for the example harness and for
-//! raw `to_dict()` output fed to this parser directly. Whether such a word
-//! should instead fail the item or be reported as a repair is an open
-//! decision, recorded with the change that deleted the second repair.
+//! Managed replies admit one populated sentence and decode the rows the
+//! worker emitted. The offline raw parser also reads native `to_dict()` dumps,
+//! where Stanza can omit fields that Python normally supplies before emitting
+//! the worker's reply.
+
+use std::borrow::Cow;
+
+use serde::Deserialize;
+use serde_json::Value;
 
 use super::{UdResponse, UdSentence, UdWord};
+
+/// One populated UD sentence decoded from a managed worker's analyzed item.
+#[derive(Debug)]
+pub struct WorkerUdSentence(UdSentence);
+
+/// The worker's analyzed item could not supply one decoded UD sentence.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerSentenceRefusal {
+    /// The analyzed item's sentence array did not have the promised shape.
+    #[error("morphotag: analyzed worker item received {actual} sentences; expected exactly one")]
+    SentenceCount {
+        /// Number of sentences returned by the worker.
+        actual: usize,
+    },
+    /// The worker reported analysis but supplied no UD rows.
+    #[error("morphotag: analyzed worker item supplied an empty sentence")]
+    Empty,
+    /// A sentence or row failed decoding.
+    #[error(transparent)]
+    Parse(#[from] StanzaParseError),
+}
+
+impl WorkerUdSentence {
+    /// Admit the worker's one analyzed sentence without applying the offline
+    /// raw Stanza defaults.
+    ///
+    /// # Errors
+    /// Returns a refusal for incorrect cardinality, an empty sentence, or a
+    /// row that fails decoding.
+    pub fn parse(raw: &[Value]) -> Result<Self, WorkerSentenceRefusal> {
+        let [sentence] = raw else {
+            return Err(WorkerSentenceRefusal::SentenceCount { actual: raw.len() });
+        };
+        let rows = sentence
+            .as_array()
+            .ok_or(StanzaParseError::NotAnArray { sentence_idx: 0 })?;
+        if rows.is_empty() {
+            return Err(WorkerSentenceRefusal::Empty);
+        }
+        parse_rows(rows, 0, |word| {
+            UdWord::deserialize(normalize_id(word).as_ref())
+        })
+        .map(Self)
+        .map_err(Into::into)
+    }
+
+    pub(super) fn into_sentence(self) -> UdSentence {
+        self.0
+    }
+}
 
 /// Parse raw Stanza `doc.to_dict()` output into a [`UdResponse`].
 ///
@@ -34,28 +83,38 @@ use super::{UdResponse, UdSentence, UdWord};
 pub fn parse_raw_stanza_output(
     raw_sentences: &[serde_json::Value],
 ) -> Result<UdResponse, StanzaParseError> {
-    let mut sentences = Vec::with_capacity(raw_sentences.len());
-
-    for (sent_idx, sent_value) in raw_sentences.iter().enumerate() {
-        let word_dicts = sent_value.as_array().ok_or(StanzaParseError::NotAnArray {
-            sentence_idx: sent_idx,
-        })?;
-
-        let mut words = Vec::with_capacity(word_dicts.len());
-        for (word_idx, raw_word) in word_dicts.iter().enumerate() {
-            let word: UdWord = serde_json::from_value(normalize_word_dict(raw_word.clone()))
-                .map_err(|e| StanzaParseError::WordParse {
-                    sentence_idx: sent_idx,
-                    word_idx,
-                    source: e,
-                })?;
-            words.push(word);
-        }
-
-        sentences.push(UdSentence { words });
-    }
-
+    let sentences = raw_sentences
+        .iter()
+        .enumerate()
+        .map(|(sentence_idx, sentence)| {
+            let rows = sentence
+                .as_array()
+                .ok_or(StanzaParseError::NotAnArray { sentence_idx })?;
+            parse_rows(rows, sentence_idx, |word| {
+                serde_json::from_value(normalize_word_dict(normalize_id(word).into_owned()))
+            })
+        })
+        .collect::<Result<_, _>>()?;
     Ok(UdResponse { sentences })
+}
+
+fn parse_rows(
+    rows: &[Value],
+    sentence_idx: usize,
+    decode: impl Fn(&Value) -> Result<UdWord, serde_json::Error>,
+) -> Result<UdSentence, StanzaParseError> {
+    let words = rows
+        .iter()
+        .enumerate()
+        .map(|(word_idx, row)| {
+            decode(row).map_err(|source| StanzaParseError::WordParse {
+                sentence_idx,
+                word_idx,
+                source,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(UdSentence { words })
 }
 
 /// Diagnostic for a single problematic word in raw Stanza output.
@@ -227,17 +286,26 @@ pub enum StanzaParseError {
     },
 }
 
-/// Normalize a raw Stanza word dict before deserialization.
-fn normalize_word_dict(mut value: serde_json::Value) -> serde_json::Value {
-    if let Some(obj) = value.as_object_mut() {
-        if let Some(id_val) = obj.get("id")
-            && let Some(arr) = id_val.as_array()
-            && arr.len() == 1
-            && let Some(n) = arr[0].as_u64()
-        {
-            obj.insert("id".to_string(), serde_json::json!(n));
-        }
+/// A singleton array is the same word ID as its integer. Only this spelling
+/// clones the JSON row on the worker path.
+fn normalize_id(value: &Value) -> Cow<'_, Value> {
+    if let Some(object) = value.as_object()
+        && let Some([id]) = object
+            .get("id")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+        && id.is_u64()
+    {
+        let mut normalized = object.clone();
+        normalized.insert("id".to_owned(), id.clone());
+        return Cow::Owned(Value::Object(normalized));
+    }
+    Cow::Borrowed(value)
+}
 
+/// Fill fields permitted to be absent in an offline Stanza dump.
+fn normalize_word_dict(mut value: Value) -> Value {
+    if let Some(obj) = value.as_object_mut() {
         let is_range = obj
             .get("id")
             .is_some_and(|v| v.as_array().is_some_and(|a| a.len() > 1));
@@ -397,37 +465,27 @@ mod tests {
         }
     }
 
+    /// Guards: The offline decoder uses the surface form when Stanza omits its lemma or supplies null.
+    /// Kind: wire
+    /// Not a type: Missing and null fields are separate JSON inputs whose compatibility behavior is observed after decoding.
+    /// State: Two raw dump rows with the same surface text and different lemma encodings.
+    /// Concurrency: Independent local values with no external resources.
     #[test]
-    fn parse_raw_stanza_default_lemma() {
-        let raw = vec![json!([
-            {
+    fn parse_raw_stanza_missing_and_null_lemmas_default_to_text() {
+        for lemma in [None, Some(Value::Null)] {
+            let mut row = json!({
                 "id": 1,
                 "text": "hello",
                 "upos": "INTJ",
                 "head": 0,
                 "deprel": "root"
+            });
+            if let Some(lemma) = lemma {
+                row["lemma"] = lemma;
             }
-        ])];
-
-        let resp = parse_raw_stanza_output(&raw).unwrap();
-        assert_eq!(resp.sentences[0].words[0].lemma, "hello");
-    }
-
-    #[test]
-    fn parse_raw_stanza_null_lemma_defaults_to_text() {
-        let raw = vec![json!([
-            {
-                "id": 1,
-                "text": "au",
-                "lemma": null,
-                "upos": "ADP",
-                "head": 0,
-                "deprel": "root"
-            }
-        ])];
-
-        let resp = parse_raw_stanza_output(&raw).unwrap();
-        assert_eq!(resp.sentences[0].words[0].lemma, "au");
+            let resp = parse_raw_stanza_output(&[json!([row])]).unwrap();
+            assert_eq!(resp.sentences[0].words[0].lemma, "hello");
+        }
     }
 
     #[test]

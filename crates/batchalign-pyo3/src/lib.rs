@@ -268,6 +268,10 @@ fn batchalign_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         worker_text_exec::execute_word_segmentation_request_v2,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(
+        worker_text_exec::execute_ud_pieces_request_v2,
+        m
+    )?)?;
 
     // Worker artifact loaders
 

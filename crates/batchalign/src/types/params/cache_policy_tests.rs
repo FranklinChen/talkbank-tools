@@ -51,6 +51,13 @@ fn cache_policy_conflicts_never_construct_selected_policies() {
     }
 }
 
+/// Guards: Legacy empty options admit normal caching, and a scoped derived
+/// refresh preserves the independent requirement for retained provider evidence.
+/// Kind: wire
+/// Not a type: The serialized options and task policy determine which cache
+/// overrides are admitted for the two UTR stages.
+/// State: A literal legacy JSON request and authored override options use real admission.
+/// Concurrency: Admission uses local values and opens neither cache stage.
 #[test]
 fn raw_require_survives_derived_refresh_and_legacy_defaults_stay_closed() {
     let common = CommonOptions {

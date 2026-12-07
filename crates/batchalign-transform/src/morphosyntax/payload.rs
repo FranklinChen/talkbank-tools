@@ -1,9 +1,8 @@
 //! Payload collection and `%mor`/`%gra` mutation passes.
 //!
 //! [`collect_payloads`] walks a `ChatFile`, builds the per-utterance
-//! [`MorphosyntaxBatchItem`] list that gets sent to the Stanza worker,
-//! and classifies every utterance with zero alignable content into a
-//! [`MorOutcome`]. The mutation helpers ([`clear_morphosyntax`],
+//! [`MorphosyntaxBatchItem`] list that gets sent to the Stanza worker.
+//! The mutation helpers ([`clear_morphosyntax`],
 //! [`remove_empty_morphosyntax_placeholders`],
 //! [`clear_morphosyntax_selective`], [`validate_mor_alignment`]) and
 //! the small [`prepare_text`] adapter live here too because they share
@@ -12,15 +11,15 @@
 use talkbank_model::Location;
 use talkbank_model::WriteChat;
 use talkbank_model::alignment::helpers::PositionalDomain;
+use talkbank_model::model::Line;
 use talkbank_model::model::SemanticEq;
-use talkbank_model::model::{Line, SpeakerCode};
 
 use crate::decisions::LineIdx;
 use crate::extract::{self, ExtractedWord};
 use talkbank_model::GoverningMarkKind;
 
 use super::DeclinedUtterance;
-use super::outcome::{MorOutcome, MorOutcomeKind, classify_not_applicable};
+use super::evidence::UtteranceEvidence;
 use super::types::MultilingualPolicy;
 use crate::inject::MainTierTerminator;
 
@@ -171,14 +170,14 @@ impl MorphosyntaxBatchItem {
     /// made by `word` from its extracted form, with its terminator and
     /// language. The words are the runs' own, so the runs partition them.
     fn from_mor_runs(
-        runs: &talkbank_transform::extract::MorRuns,
+        runs: &NonEmptyMorRuns,
         word: impl FnMut(&ExtractedWord) -> BatchWord,
         terminator: talkbank_model::Terminator,
         lang: talkbank_model::model::LanguageCode,
     ) -> Self {
         Self {
-            words: runs.words().map(word).collect(),
-            runs: crate::retokenize::WordRuns::from(runs),
+            words: runs.0.words().map(word).collect(),
+            runs: crate::retokenize::WordRuns::from(&runs.0),
             terminator,
             lang,
         }
@@ -375,6 +374,7 @@ pub struct CollectedUtterance {
     item: MorphosyntaxBatchItem,
     words: Vec<ExtractedWord>,
     terminator: MainTierTerminator,
+    isolation: Option<UtteranceEvidence>,
 }
 
 impl CollectedUtterance {
@@ -408,6 +408,25 @@ impl CollectedUtterance {
         self.item
     }
 
+    /// Replace a stale payload after an in-place rewrite of its main tier.
+    ///
+    /// The old payload is consumed. The new one can only come from the
+    /// same document coordinate, through the ordinary preparation edge.
+    #[must_use]
+    pub fn recollect_after_rewrite(
+        self,
+        chat: &talkbank_model::model::ChatFile,
+        languages: talkbank_model::DeclaredLanguagesRef<'_>,
+    ) -> Option<Self> {
+        let Line::Utterance(utterance) = chat.lines().get(self.line().raw())? else {
+            return None;
+        };
+        match MorphologyInput::from_utterance(utterance, languages) {
+            MorphologyPreparation::Ready(input) => Some(input.into_collected(self.address)),
+            MorphologyPreparation::NoWords | MorphologyPreparation::Unterminated => None,
+        }
+    }
+
     /// The utterance's words, as extracted from its main tier.
     #[must_use]
     pub fn words(&self) -> &[ExtractedWord] {
@@ -418,6 +437,11 @@ impl CollectedUtterance {
     /// are written with.
     pub(crate) const fn terminator(&self) -> &MainTierTerminator {
         &self.terminator
+    }
+
+    /// Isolation already read from this input during a reuse comparison.
+    pub(super) const fn isolation(&self) -> Option<&UtteranceEvidence> {
+        self.isolation.as_ref()
     }
 }
 
@@ -452,8 +476,6 @@ impl std::fmt::Display for AlignmentWarning {
 pub struct PayloadCollection {
     /// Utterances that will be sent to the NLP worker.
     pub batch_items: Vec<CollectedUtterance>,
-    /// Utterances that had zero Mor-alignable content.
-    pub not_applicable: Vec<MorOutcome>,
     /// Utterances with words but no main-tier terminator: declined here,
     /// before any model sees them, since no `%mor` can be written for them
     /// ([`super::DeclineCause::NoMainTierTerminator`]). Reported through the same
@@ -472,6 +494,7 @@ pub struct MorphologyInput<'source> {
     words: Vec<ExtractedWord>,
     item: MorphosyntaxBatchItem,
     terminator: MainTierTerminator,
+    isolation: Option<UtteranceEvidence>,
 }
 
 /// What one utterance offers morphology, decided once from its main tier.
@@ -487,6 +510,20 @@ pub enum MorphologyPreparation<'source> {
     Unterminated,
 }
 
+/// Chatter's MOR partition with at least one run. Chatter guarantees every
+/// run contains a word, so neither admission nor payload creation flattens
+/// the runs to determine whether any words exist.
+struct NonEmptyMorRuns(talkbank_transform::extract::MorRuns);
+
+impl NonEmptyMorRuns {
+    fn admit(runs: talkbank_transform::extract::MorRuns) -> Option<Self> {
+        if runs.runs().is_empty() {
+            return None;
+        }
+        Some(Self(runs))
+    }
+}
+
 impl<'source> MorphologyInput<'source> {
     /// Prepare one utterance, irrespective of its existing tiers.
     ///
@@ -498,21 +535,21 @@ impl<'source> MorphologyInput<'source> {
         utterance: &'source talkbank_model::model::Utterance,
         declared_languages: talkbank_model::DeclaredLanguagesRef<'_>,
     ) -> MorphologyPreparation<'source> {
-        let lang = match &utterance.main.content.language_code {
-            Some(precode) => precode.code.clone(),
-            None => declared_languages.primary().clone(),
-        };
         // The words and their runs come from one Chatter walk, so the runs
         // partition exactly these words.
-        let mor_runs = extract::collect_mor_runs(&utterance.main.content.content);
-        let words: Vec<ExtractedWord> = mor_runs.words().cloned().collect();
-        if words.is_empty() {
+        let Some(mor_runs) =
+            NonEmptyMorRuns::admit(extract::collect_mor_runs(&utterance.main.content.content))
+        else {
             return MorphologyPreparation::NoWords;
-        }
+        };
         // The one place an utterance's terminator is admitted for morphology:
         // the model is given it, and the writer later takes this proof.
         let Some(terminator) = MainTierTerminator::of(utterance) else {
             return MorphologyPreparation::Unterminated;
+        };
+        let lang = match &utterance.main.content.language_code {
+            Some(precode) => precode.code.clone(),
+            None => declared_languages.primary().clone(),
         };
         let batch_word = |word: &ExtractedWord| {
             // Dispatch and governing-mark resolution share exactly one language.
@@ -541,9 +578,10 @@ impl<'source> MorphologyInput<'source> {
         );
         MorphologyPreparation::Ready(Self {
             utterance,
-            words,
+            words: mor_runs.0.words().cloned().collect(),
             item,
             terminator,
+            isolation: None,
         })
     }
 
@@ -553,42 +591,44 @@ impl<'source> MorphologyInput<'source> {
             item: self.item,
             words: self.words,
             terminator: self.terminator,
+            isolation: self.isolation,
         }
     }
 
-    /// Compare semantic inputs, not source offsets, speaker identity or timing.
-    /// A matching word list alone is insufficient to transfer prior analysis.
-    #[must_use]
-    pub fn equivalent_to(&self, other: &Self) -> bool {
-        self.item.lang == other.item.lang
+    /// Compare semantic inputs and retain any isolation read from the current
+    /// utterance. This can still serve fresh writeback if reuse is refused.
+    fn matches_prior(&mut self, prior: &MorphologyInput<'_>) -> bool {
+        let same_input = self.item.lang == prior.item.lang
             && self
                 .terminator
                 .as_terminator()
-                .semantic_eq(other.terminator.as_terminator())
-            && self.item.words.len() == other.item.words.len()
+                .semantic_eq(prior.terminator.as_terminator())
+            && self.item.words.len() == prior.item.words.len()
             && self
                 .item
                 .words
                 .iter()
-                .zip(&other.item.words)
+                .zip(&prior.item.words)
                 .all(|(left, right)| left.text() == right.text() && left.role() == right.role())
             // The runs decide what retokenization may merge, so a changed
             // pause or retrace makes a prior analysis not reusable.
-            && self.item.runs == other.item.runs
+            && self.item.runs == prior.item.runs
             && super::pos_hints::utterance_pos_hints(self.utterance)
-                == super::pos_hints::utterance_pos_hints(other.utterance)
-            && super::evidence::UtteranceEvidence::from_utterance(
-                &self.utterance.main.content.content,
-                &self.words,
-            ) == super::evidence::UtteranceEvidence::from_utterance(
-                &other.utterance.main.content.content,
-                &other.words,
-            )
+                == super::pos_hints::utterance_pos_hints(prior.utterance);
+        if !same_input {
+            return false;
+        }
+        let current = self.isolation.get_or_insert_with(|| {
+            UtteranceEvidence::from_utterance(&self.utterance.main.content.content, &self.words)
+        });
+        current.corroborates(&UtteranceEvidence::from_utterance(
+            &prior.utterance.main.content.content,
+            &prior.words,
+        ))
     }
 }
 
-/// Walk utterances, build typed payloads, and classify every utterance that had
-/// zero Mor-alignable content into a `MorOutcome`.
+/// Walk utterances and collect payloads and pre-worker declines.
 #[must_use]
 pub fn collect_payloads(
     chat_file: &talkbank_model::model::ChatFile,
@@ -597,7 +637,6 @@ pub fn collect_payloads(
     multilingual_policy: MultilingualPolicy,
 ) -> PayloadCollection {
     let mut batch_items: Vec<CollectedUtterance> = Vec::new();
-    let mut not_applicable: Vec<MorOutcome> = Vec::new();
     let mut declined: Vec<DeclinedUtterance> = Vec::new();
     let mut utt_idx = 0usize;
 
@@ -613,13 +652,7 @@ pub fn collect_payloads(
                 MorphologyPreparation::Ready(input) => {
                     batch_items.push(input.into_collected(address));
                 }
-                MorphologyPreparation::NoWords => not_applicable.push(MorOutcome {
-                    line_idx,
-                    speaker: SpeakerCode::new(utt.main.speaker.as_str()),
-                    kind: MorOutcomeKind::NotApplicable {
-                        reason: classify_not_applicable(utt),
-                    },
-                }),
+                MorphologyPreparation::NoWords => {}
                 MorphologyPreparation::Unterminated => {
                     declined.push(DeclinedUtterance::unterminated(address));
                 }
@@ -631,7 +664,6 @@ pub fn collect_payloads(
 
     PayloadCollection {
         batch_items,
-        not_applicable,
         declined,
         total_utterances: utt_idx,
     }

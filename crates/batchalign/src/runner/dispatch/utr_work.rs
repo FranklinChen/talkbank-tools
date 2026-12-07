@@ -33,82 +33,44 @@ pub struct CompletedRecognition {
 impl PreparedRecognition {
     /// The whole recording's recognition, in the order the provider gave it.
     pub(super) fn full(
-        conversion: super::UtrTokenConversion,
-        engine: &crate::options::UtrEngine,
-        language: &crate::api::LanguageCode3,
+        conversion: super::ProjectedRecognitionWindow,
+        recognition: super::UtrRecognition<'_>,
         route: super::UtrFullRoute,
     ) -> Result<Self, ServerError> {
-        Self::prepare(
-            conversion,
-            Vec::new(),
-            engine,
-            language,
-            RecognitionOrder::Provider,
-            route.into(),
-        )
+        let (bound_tokens, response) = conversion.into_addressed(0);
+        let models = UtrModels::of(response.response());
+        let abandoned = match route {
+            super::UtrFullRoute::Direct => None,
+            super::UtrFullRoute::AfterPartial(abandoned) => Some(abandoned),
+        };
+        let (tokens, token_sources) = prepare_projection(bound_tokens, recognition.lang)?;
+        Ok(Self {
+            tokens,
+            producer: UtrProducer::new(recognition.recognizer.engine(), models),
+            inputs: UtrRecognitionEvidence::whole(response, abandoned, token_sources),
+        })
     }
 
     pub(super) fn partial(
         completed: super::partial::CompletedPartialRecognition<'_>,
     ) -> Result<Self, ServerError> {
-        let (first, remaining, context) = completed.into_parts();
-        Self::prepare(
-            first,
-            remaining,
-            context.recognition.recognizer.engine(),
-            context.recognition.lang,
-            RecognitionOrder::Timeline,
-            super::UtrRecognitionRoute::Partial,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn partial_for_test(
-        first: super::UtrTokenConversion,
-        remaining: Vec<super::UtrTokenConversion>,
-        engine: &crate::options::UtrEngine,
-        language: &crate::api::LanguageCode3,
-    ) -> Result<Self, ServerError> {
-        Self::prepare(
-            first,
-            remaining,
-            engine,
-            language,
-            RecognitionOrder::Timeline,
-            super::UtrRecognitionRoute::Partial,
-        )
-    }
-
-    fn prepare(
-        first: super::UtrTokenConversion,
-        remaining: Vec<super::UtrTokenConversion>,
-        engine: &crate::options::UtrEngine,
-        language: &crate::api::LanguageCode3,
-        order: RecognitionOrder,
-        route: super::UtrRecognitionRoute,
-    ) -> Result<Self, ServerError> {
-        let (mut tokens, first) = first.into_evidence();
-        let (models, remaining) = remaining.into_iter().fold(
-            (UtrModels::of(first.response()), Vec::new()),
-            |(models, mut windows), conversion| {
-                let (window_tokens, window) = conversion.into_evidence();
-                tokens.extend(window_tokens);
-                let models = models.and(window.response());
-                windows.push(window);
-                (models, windows)
-            },
-        );
-        if matches!(order, RecognitionOrder::Timeline) {
-            tokens.sort_by_key(|token| token.start_ms);
+        let (first, remaining, language, engine, region_retry) = completed.into_parts();
+        let (first_tokens, first) = first.into_addressed(0);
+        let mut bound_tokens: Vec<_> = first_tokens.collect();
+        let mut models = UtrModels::of(first.response());
+        let mut windows = Vec::with_capacity(remaining.len());
+        for conversion in remaining {
+            let (tokens, response) = conversion.into_addressed(1 + windows.len());
+            bound_tokens.extend(tokens);
+            models = models.and(response.response());
+            windows.push(response);
         }
+        bound_tokens.sort_by_key(|token| token.timing.start_ms);
+        let (tokens, token_sources) = prepare_projection(bound_tokens, language)?;
         Ok(Self {
-            tokens: super::normalize_utr_tokens(tokens, language)?,
+            tokens,
             producer: UtrProducer::new(engine, models),
-            inputs: UtrRecognitionEvidence::Observed {
-                first: Box::new(first),
-                remaining,
-                route,
-            },
+            inputs: UtrRecognitionEvidence::partial(first, windows, token_sources, region_retry),
         })
     }
 
@@ -133,9 +95,23 @@ impl PreparedRecognition {
     }
 }
 
-enum RecognitionOrder {
-    Provider,
-    Timeline,
+/// Unzip only after response order and timing order have been fixed. Script
+/// preparation then changes token text in place and preserves this order.
+fn prepare_projection(
+    tokens: impl IntoIterator<Item = super::BoundTimingToken>,
+    language: &crate::api::LanguageCode3,
+) -> Result<
+    (
+        PreparedUtrTokens,
+        Vec<crate::provenance::UtrTimingTokenSource>,
+    ),
+    ServerError,
+> {
+    let (timing, sources) = tokens
+        .into_iter()
+        .map(|token| (token.timing, token.source))
+        .unzip();
+    Ok((super::normalize_utr_tokens(timing, language)?, sources))
 }
 
 impl CompletedRecognition {

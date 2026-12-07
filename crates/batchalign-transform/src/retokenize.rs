@@ -5,13 +5,17 @@
 //! morphosyntax injection. Batchalign keeps only the Stanza-facing orchestration
 //! that decides when and with what payloads to invoke this transform.
 
+use std::ops::Range;
+
 use smallvec::SmallVec;
-use talkbank_model::model::{GrammaticalRelation, Mor, Utterance};
+use talkbank_model::model::{GrammaticalRelation, Mor, NonEmptyVec, Utterance};
 
 use crate::extract::ExtractedWord;
 use crate::inject::{MisalignmentDiagnostic, RewriteRefused, RewrittenWordTiming};
+use crate::morphosyntax::UtteranceAddress;
 
 mod parse_helpers;
+mod particles;
 mod rebuild;
 mod refusal;
 mod runs;
@@ -20,27 +24,41 @@ pub(crate) use parse_helpers::{
     try_parse_token_as_bracketed_item, try_parse_token_as_utterance_content,
     try_parse_token_as_word,
 };
+pub use particles::{
+    Division, DivisionCandidates, DivisionWithheld, SplitWords, UdPiece, UnknownUpos,
+    WordKeptWhole, WordMarker, divide_utterance,
+};
 use rebuild::{RetokenizeContext, rebuild_content};
 pub use runs::WordRuns;
 
 /// Maps each CHAT word (by index) to one or more NLP token indices.
 ///
-/// Invariant: `word_count() == original_word_count` passed at construction,
-/// and the words and the tokens spell the same text: a mapping exists only by
-/// [`build_word_token_mapping`], which refuses tokens that diverge
-/// ([`TextDiverged`]). The main tier is rebuilt from these tokens, so a
-/// mapping that paired words with tokens by position alone would write one
-/// word's text over another's.
+/// `word_count()` remains the original word count. [`build_word_token_mapping`]
+/// establishes ownership from matching text. A producer expansion can carry
+/// that ownership to differently spelled pieces, and the mapping records that
+/// authority alongside their indices. No token takes ownership by position alone.
 ///
 /// # Arena-style optimizations
 ///
-/// Uses a dense `Vec<SmallVec<[usize; 4]>>` indexed by word index instead of
-/// `HashMap<usize, Vec<usize>>`, eliminating hashing overhead and providing
-/// O(1) lookup. Most words map to 1-2 tokens, so `SmallVec<[usize; 4]>`
-/// keeps them inline without heap allocation.
+/// Uses a dense vector indexed by word position. Most words map to one or
+/// two tokens, which fit inline in the row's `SmallVec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordTokenMapping {
-    inner: Vec<SmallVec<[usize; 4]>>,
+    inner: Vec<OwnedTokens>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedTokens {
+    indices: SmallVec<[usize; 4]>,
+    origin: TokenOwnership,
+}
+
+/// A spelling-changing expansion requires a source token that already owns
+/// the word. Text alignment alone gives permission to cut the original text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenOwnership {
+    Text,
+    ExplicitExpansion,
 }
 
 /// The model's tokens do not spell the transcript's words, so no word can be
@@ -70,7 +88,9 @@ impl WordTokenMapping {
     /// Returns an empty slice if the word has no mapping.
     #[must_use]
     pub fn tokens_for_word(&self, word_idx: usize) -> &[usize] {
-        self.inner.get(word_idx).map_or(&[], |s| s.as_slice())
+        self.inner
+            .get(word_idx)
+            .map_or(&[], |row| row.indices.as_slice())
     }
 
     /// Get a non-empty mapping for the given word, or `None`.
@@ -78,34 +98,52 @@ impl WordTokenMapping {
     pub fn get_nonempty(&self, word_idx: usize) -> Option<&[usize]> {
         self.inner
             .get(word_idx)
-            .filter(|v| !v.is_empty())
-            .map(|s| s.as_slice())
+            .map(|row| row.indices.as_slice())
+            .filter(|indices| !indices.is_empty())
     }
 
-    /// Carry existing ownership through a complete ordered token expansion.
-    /// Refuse empty pieces, gaps, overlaps, or absent producer positions;
-    /// callers cannot establish new source ownership by supplying ranges.
-    pub(crate) fn expanded(self, ranges: &[std::ops::Range<usize>]) -> Option<Self> {
-        let mut next = 0;
-        for range in ranges {
-            if range.start != next || range.end <= range.start {
-                return None;
-            }
-            next = range.end;
-        }
-        let inner = self
-            .inner
-            .into_iter()
-            .map(|indices| {
-                let mut expanded = SmallVec::new();
-                for index in indices {
-                    expanded.extend(ranges.get(index)?.clone());
-                }
-                Some(expanded)
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(Self { inner })
+    /// The inclusive overlap between two adjacent rows. An expansion of
+    /// a shared token can make this more than one token wide.
+    fn shared_at_boundary(&self, next: usize) -> Option<SharedTokens> {
+        let previous = self.inner.get(next.checked_sub(1)?)?;
+        let next = self.inner.get(next)?;
+        let first = *next.indices.first()?;
+        let last = *previous.indices.last()?;
+        (first <= last).then_some(SharedTokens { first, last })
     }
+
+    /// Use the ordered ownership already established by the text join and
+    /// preserved by expansion. Every shared token is written by its first
+    /// source word, so previously owned positions form a prefix of this row.
+    fn placement(&self, word: usize) -> Option<WordTokenPlacement<'_>> {
+        let row = self.inner.get(word)?;
+        let before = self.shared_at_boundary(word);
+        if before.is_none() && self.shared_at_boundary(word + 1).is_none() {
+            return Some(WordTokenPlacement::Exclusive(row));
+        }
+        let first_owned = before.map_or(0, |shared| {
+            row.indices.partition_point(|&index| index <= shared.last)
+        });
+        Some(WordTokenPlacement::Shared {
+            mapped: &row.indices,
+            first_owned: &row.indices[first_owned..],
+        })
+    }
+}
+
+struct SharedTokens {
+    first: usize,
+    last: usize,
+}
+
+/// Scoped content and source-word splits require the exclusive case. The
+/// merge path can emit only the suffix this word is first to own.
+enum WordTokenPlacement<'a> {
+    Exclusive(&'a OwnedTokens),
+    Shared {
+        mapped: &'a [usize],
+        first_owned: &'a [usize],
+    },
 }
 
 /// Normalize a text unit for alignment comparison.
@@ -141,7 +179,7 @@ pub fn build_word_token_mapping(
 fn span_join(
     original_words: &[ExtractedWord],
     stanza_tokens: &[String],
-) -> Option<Vec<SmallVec<[usize; 4]>>> {
+) -> Option<Vec<OwnedTokens>> {
     let mut original_ranges: Vec<(usize, usize)> = Vec::with_capacity(original_words.len());
     let mut token_ranges: Vec<(usize, usize)> = Vec::with_capacity(stanza_tokens.len());
     let mut original_concat = String::new();
@@ -175,10 +213,11 @@ fn span_join(
         return None;
     }
 
-    let mut mapping: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); original_words.len()];
+    let mut mapping = Vec::with_capacity(original_words.len());
     let mut token_idx = 0usize;
 
-    for (word_idx, &(word_start, word_end)) in original_ranges.iter().enumerate() {
+    for (word_start, word_end) in original_ranges {
+        let mut indices = SmallVec::new();
         while token_idx < token_ranges.len() && token_ranges[token_idx].1 <= word_start {
             token_idx += 1;
         }
@@ -190,109 +229,326 @@ fn span_join(
                 break;
             }
             if token_end > word_start {
-                mapping[word_idx].push(cursor_idx);
+                indices.push(cursor_idx);
             }
             cursor_idx += 1;
         }
 
-        if mapping[word_idx].is_empty() {
+        if indices.is_empty() {
             return None;
         }
+        mapping.push(OwnedTokens {
+            indices,
+            origin: TokenOwnership::Text,
+        });
     }
 
     Some(mapping)
 }
 
-/// Retokenize an utterance to match NLP tokenization, then inject morphosyntax.
-///
-/// `mapping` is the caller's mapping of `original_words` to `stanza_tokens`
-/// ([`build_word_token_mapping`]), the one it also placed items by, so the
-/// rebuild and the placement read the same mapping.
-///
-/// Returns what the rewrite did to the utterance's `%wor`
-/// ([`crate::inject::AdmittedRewrite`] decides it), which the caller reports.
-///
-/// # Errors
-///
-/// [`RewriteRefused::Misaligned`] when the rebuild or the morphology cannot
-/// be placed on the words, and [`RewriteRefused::AuthoredTiers`] when the
-/// rewrite would change words an authored tier annotates. The utterance is
-/// unchanged either way.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the rebuild consumes the utterance, its words, the tokens, their mapping and the three injected parts"
-)]
-pub fn retokenize_utterance(
-    parser: &talkbank_parser::TreeSitterParser,
-    utterance: &mut Utterance,
-    original_words: &[ExtractedWord],
-    stanza_tokens: &[String],
-    mapping: &WordTokenMapping,
-    mors: Vec<Mor>,
-    terminator: crate::inject::MainTierTerminator,
-    gra_relations: Vec<GrammaticalRelation>,
-) -> Result<RewrittenWordTiming, RewriteRefused> {
-    // The utterance's own terminator in its CHAT surface form: a model token
-    // of ending punctuation is compared with it (and dropped, since the
-    // terminator is not a word), never written as one.
-    let terminator_surface = terminator.as_terminator().to_string();
-    let expected_terminator = terminator_surface.as_str();
+/// Token text and its ownership in the exact source word sequence it matched.
+/// A caller can change spellings in place. Changing the item layout consumes
+/// this value and requires admitting the new text and layout together.
+pub(crate) struct MappedTokenText<'source> {
+    source: &'source [ExtractedWord],
+    tokens: Vec<String>,
+    mapping: WordTokenMapping,
+}
 
-    let mut ctx = RetokenizeContext {
-        parser,
-        mapping,
-        stanza_tokens,
-        original_words,
-        mors: &mors,
-        expected_terminator,
-        word_counter: 0,
-        mor_cursor: 0,
-        diagnostics: Vec::new(),
-        emitted_tokens: std::collections::HashSet::new(),
-    };
-
-    // The rebuild reads a copy and the utterance is written once, after
-    // expansion and tier admission have both succeeded: a refused rewrite
-    // leaves the source utterance exactly as it was, with nothing to restore.
-    let old_content: Vec<_> = utterance.main.content.content.iter().cloned().collect();
-    let mut new_content = Vec::with_capacity(old_content.len());
-    rebuild_content(old_content, &mut ctx, &mut new_content);
-
-    if let Some(first) = ctx.diagnostics.first() {
-        // The utterance reports as the first refusal's kind; every refusal
-        // is logged.
-        let suspected_class = first.class();
-        for warning in &ctx.diagnostics {
-            tracing::warn!("retokenize: {warning}");
+impl<'source> MappedTokenText<'source> {
+    /// Return the supplied token text on refusal for the caller's diagnostic.
+    pub(crate) fn admit(
+        source: &'source [ExtractedWord],
+        tokens: Vec<String>,
+    ) -> Result<Self, Vec<String>> {
+        match build_word_token_mapping(source, &tokens) {
+            Ok(mapping) => Ok(Self {
+                source,
+                tokens,
+                mapping,
+            }),
+            Err(TextDiverged) => Err(tokens),
         }
-        return Err(RewriteRefused::Misaligned(MisalignmentDiagnostic {
-            chat_words: original_words
+    }
+
+    pub(crate) fn source_words(&self) -> &'source [ExtractedWord] {
+        self.source
+    }
+
+    pub(crate) fn mapping(&self) -> &WordTokenMapping {
+        &self.mapping
+    }
+
+    pub(crate) fn tokens(&self) -> &[String] {
+        &self.tokens
+    }
+
+    /// Rewrite one spelling at a time, stopping at the first token that
+    /// requires a new layout. The visited prefix keeps its item positions.
+    pub(crate) fn rewrite_until_split<T>(
+        &mut self,
+        mut rewrite: impl FnMut(&mut String) -> Option<T>,
+    ) -> Option<(usize, T)> {
+        self.tokens
+            .iter_mut()
+            .enumerate()
+            .find_map(|(index, token)| rewrite(token).map(|split| (index, split)))
+    }
+
+    pub(crate) fn into_tokens(self) -> Vec<String> {
+        self.tokens
+    }
+
+    /// Release the current tokens for rewriting. The pending proof can
+    /// only go back to the writer after binding the full replacement layout.
+    pub(crate) fn begin_expansion(self) -> (Vec<String>, PendingTokenExpansion<'source>) {
+        let pending = PendingTokenExpansion {
+            source: self.source,
+            input_count: self.tokens.len(),
+            mapping: self.mapping,
+        };
+        (self.tokens, pending)
+    }
+}
+
+pub(crate) struct PendingTokenExpansion<'source> {
+    source: &'source [ExtractedWord],
+    input_count: usize,
+    mapping: WordTokenMapping,
+}
+
+/// The producer emits each nonempty group with its spelling data. Its
+/// contiguous span is computed at the same time, so it cannot skip, overlap,
+/// or extend past the output.
+pub(crate) struct TokenExpansion {
+    tokens: Vec<String>,
+    boundaries: Vec<usize>,
+}
+
+/// The ordered boundaries of the admitted partition, including its final end.
+pub(crate) struct ExpandedTokenPositions(Vec<usize>);
+
+impl ExpandedTokenPositions {
+    /// A contiguous run of input items expands to one contiguous output span.
+    pub(crate) fn items_for(&self, input: Range<usize>) -> Option<Range<usize>> {
+        if input.is_empty() {
+            return None;
+        }
+        Some(*self.0.get(input.start)?..*self.0.get(input.end)?)
+    }
+}
+
+impl TokenExpansion {
+    pub(crate) fn with_capacity(input_count: usize, output_count: usize) -> Self {
+        let mut boundaries = Vec::with_capacity(input_count.saturating_add(1));
+        boundaries.push(0);
+        Self {
+            tokens: Vec::with_capacity(output_count),
+            boundaries,
+        }
+    }
+
+    pub(crate) fn push(&mut self, first: String, rest: impl IntoIterator<Item = String>) {
+        self.tokens.push(first);
+        self.tokens.extend(rest);
+        self.boundaries.push(self.tokens.len());
+    }
+
+    pub(crate) fn push_group(&mut self, pieces: NonEmptyVec<String>) {
+        self.tokens.extend(pieces.into_vec());
+        self.boundaries.push(self.tokens.len());
+    }
+
+    pub(crate) fn into_tokens(self) -> Vec<String> {
+        self.tokens
+    }
+}
+
+impl<'source> PendingTokenExpansion<'source> {
+    /// Require one emitted group per input token, then transfer ownership and
+    /// return the same positions for later item placement.
+    pub(crate) fn finish(
+        self,
+        expansion: TokenExpansion,
+    ) -> Result<(MappedTokenText<'source>, ExpandedTokenPositions), Vec<String>> {
+        let TokenExpansion { tokens, boundaries } = expansion;
+        if boundaries.len() - 1 != self.input_count {
+            return Err(tokens);
+        }
+
+        let inner = self
+            .mapping
+            .inner
+            .into_iter()
+            .map(|row| {
+                let mut indices = SmallVec::new();
+                let mut origin = row.origin;
+                for index in row.indices {
+                    let range = boundaries[index]..boundaries[index + 1];
+                    if range.len() > 1 {
+                        origin = TokenOwnership::ExplicitExpansion;
+                    }
+                    indices.extend(range);
+                }
+                OwnedTokens { indices, origin }
+            })
+            .collect();
+        Ok((
+            MappedTokenText {
+                source: self.source,
+                tokens,
+                mapping: WordTokenMapping { inner },
+            },
+            ExpandedTokenPositions(boundaries),
+        ))
+    }
+}
+
+/// A write request carries the exact admitted token text into the rebuild.
+pub(crate) struct Retokenization<'source> {
+    pub(crate) address: UtteranceAddress,
+    pub(crate) text: MappedTokenText<'source>,
+}
+
+/// Evidence of a written retokenization. POS hints and secondary morphology
+/// read the same mapping that rebuilt the utterance. Only debug serialization
+/// expands its inline index rows into separate vectors.
+#[derive(Debug)]
+pub struct RetokenizationInfo {
+    address: UtteranceAddress,
+    original_words: Vec<String>,
+    stanza_tokens: Vec<String>,
+    mapping: WordTokenMapping,
+}
+
+impl RetokenizationInfo {
+    /// Ordinal among the original document's main tiers.
+    #[must_use]
+    pub const fn utterance_ordinal(&self) -> usize {
+        self.utterance_index().raw()
+    }
+
+    pub(crate) const fn utterance_index(&self) -> talkbank_model::UtteranceIdx {
+        self.address.utterance()
+    }
+
+    /// The installed mapping, also used for post-writeback placement.
+    #[must_use]
+    pub const fn mapping(&self) -> &WordTokenMapping {
+        &self.mapping
+    }
+
+    /// Release owned debug evidence in the dashboard's representation.
+    #[must_use]
+    pub fn into_debug_parts(self) -> (usize, Vec<String>, Vec<String>, Vec<Vec<usize>>) {
+        let ordinal = self.utterance_ordinal();
+        let rows = self
+            .mapping
+            .inner
+            .into_iter()
+            .map(|row| row.indices.into_vec())
+            .collect();
+        (ordinal, self.original_words, self.stanza_tokens, rows)
+    }
+}
+
+impl Retokenization<'_> {
+    /// Rebuild and install the main tier and its morphology as one operation.
+    /// A refused rewrite leaves the utterance unchanged and owns no trace.
+    pub(crate) fn write(
+        self,
+        parser: &talkbank_parser::TreeSitterParser,
+        utterance: &mut Utterance,
+        mors: Vec<Mor>,
+        terminator: crate::inject::MainTierTerminator,
+        gra_relations: Vec<GrammaticalRelation>,
+    ) -> Result<(RewrittenWordTiming, RetokenizationInfo), RewriteRefused> {
+        let Self { address, text } = self;
+        let original_words = text.source_words();
+        // The utterance's own terminator in its CHAT surface form: a model token
+        // of ending punctuation is compared with it (and dropped, since the
+        // terminator is not a word), never written as one.
+        let terminator_surface = terminator.as_terminator().to_string();
+        let expected_terminator = terminator_surface.as_str();
+
+        let mut ctx = RetokenizeContext {
+            parser,
+            text: &text,
+            expected_terminator,
+            word_counter: 0,
+            diagnostics: Vec::new(),
+        };
+
+        // The rebuild reads a copy and the utterance is written once, after
+        // expansion and tier admission have both succeeded: a refused rewrite
+        // leaves the source utterance exactly as it was, with nothing to restore.
+        let old_content: Vec<_> = utterance.main.content.content.iter().cloned().collect();
+        let mut new_content = Vec::with_capacity(old_content.len());
+        rebuild_content(old_content, &mut ctx, &mut new_content);
+
+        if let Some(first) = ctx.diagnostics.first() {
+            // The utterance reports as the first refusal's kind; every refusal
+            // is logged.
+            for warning in &ctx.diagnostics {
+                tracing::warn!("retokenize: {warning}");
+            }
+            if let refusal::RebuildRefusal::UnsafeSplit(reason) = first {
+                return Err(RewriteRefused::UnsafeSplit(reason.clone()));
+            }
+            let suspected_class = first.class();
+            return Err(RewriteRefused::Misaligned(MisalignmentDiagnostic {
+                chat_words: original_words
+                    .iter()
+                    .map(|word| word.text.as_str().to_owned())
+                    .collect(),
+                expected: talkbank_model::alignment::helpers::MorAlignableWordCount::new(
+                    original_words.len(),
+                ),
+                actual: talkbank_model::alignment::helpers::MorItemCount::new(mors.len()),
+                stanza_tokens_after_mapping: text.into_tokens(),
+                suspected_class,
+            }));
+        }
+
+        tracing::debug!(
+            mor_count = mors.len(),
+            gra_count = gra_relations.len(),
+            word_counter = ctx.word_counter,
+            "retokenize_utterance: about to inject"
+        );
+        // Admitted against the rebuilt content, and written with it: the
+        // content, its tiers and the decision about the utterance's other
+        // word-aligned tiers are installed together or not at all.
+        let admitted = match crate::inject::admit_rewrite(
+            utterance,
+            new_content,
+            mors,
+            terminator,
+            gra_relations,
+        ) {
+            Ok(admitted) => admitted,
+            Err(RewriteRefused::Misaligned(mut diagnostic)) => {
+                if diagnostic.stanza_tokens_after_mapping.is_empty() {
+                    diagnostic.stanza_tokens_after_mapping = text.into_tokens();
+                }
+                return Err(RewriteRefused::Misaligned(diagnostic));
+            }
+            Err(refusal @ (RewriteRefused::AuthoredTiers(_) | RewriteRefused::UnsafeSplit(_))) => {
+                return Err(refusal);
+            }
+        };
+        let timing = admitted.write();
+        let trace = RetokenizationInfo {
+            address,
+            original_words: original_words
                 .iter()
                 .map(|word| word.text.as_str().to_owned())
                 .collect(),
-            expected: talkbank_model::alignment::helpers::MorAlignableWordCount::new(
-                original_words.len(),
-            ),
-            actual: talkbank_model::alignment::helpers::MorItemCount::new(mors.len()),
-            stanza_tokens_after_mapping: stanza_tokens.to_vec(),
-            suspected_class,
-        }));
+            stanza_tokens: text.tokens,
+            mapping: text.mapping,
+        };
+        Ok((timing, trace))
     }
-
-    tracing::debug!(
-        mor_count = mors.len(),
-        gra_count = gra_relations.len(),
-        word_counter = ctx.word_counter,
-        mor_cursor = ctx.mor_cursor,
-        "retokenize_utterance: about to inject"
-    );
-    // Admitted against the rebuilt content, and written with it: the
-    // content, its tiers and the decision about the utterance's other
-    // word-aligned tiers are installed together or not at all.
-    Ok(
-        crate::inject::admit_rewrite(utterance, new_content, mors, terminator, gra_relations)?
-            .write(),
-    )
 }
 
 #[cfg(test)]
@@ -357,19 +613,12 @@ mod tests {
         extracted
     }
 
-    #[test]
-    fn deterministic_mapping_succeeds_for_exact_match() {
-        let original_words = extracted_words(&["i", "eat"]);
-        let stanza_tokens = vec!["i".to_string(), "eat".to_string()];
-
-        let mapping = build_word_token_mapping(&original_words, &stanza_tokens)
-            .expect("deterministic mapping should succeed");
-
-        assert_eq!(mapping.word_count(), 2);
-        assert_eq!(mapping.tokens_for_word(0), &[0]);
-        assert_eq!(mapping.tokens_for_word(1), &[1]);
-    }
-
+    /// Guards: Two CHAT words share the merged model token while the next
+    /// word keeps its own token.
+    /// Kind: boundary
+    /// Not a type: These raw spellings and token boundaries determine overlap.
+    /// State: Authored extracted words and model tokens.
+    /// Concurrency: none
     #[test]
     fn deterministic_mapping_succeeds_for_split_and_merge() {
         let original_words = extracted_words(&["gon", "na", "eat"]);
@@ -382,17 +631,6 @@ mod tests {
         assert_eq!(mapping.tokens_for_word(0), &[0]);
         assert_eq!(mapping.tokens_for_word(1), &[0]);
         assert_eq!(mapping.tokens_for_word(2), &[1]);
-    }
-
-    #[test]
-    fn deterministic_mapping_rejects_diverged_text() {
-        let original_words = extracted_words(&["i", "eat"]);
-        let stanza_tokens = vec!["you".to_string(), "eat".to_string()];
-
-        assert_eq!(
-            build_word_token_mapping(&original_words, &stanza_tokens),
-            Err(TextDiverged)
-        );
     }
 
     /// Every word must own a token: words against no tokens, or tokens
@@ -409,35 +647,45 @@ mod tests {
         assert_eq!(empty.word_count(), 0);
     }
 
+    /// Guards: The source owns all parts of an accent-changing expansion.
+    /// Admission refuses a producer that omits an input group.
+    /// Kind: boundary
+    /// Not a type: The number of groups emitted by the producer and the text
+    /// match between the original token and the CHAT word are runtime facts.
+    /// State: Authored extracted words, model spellings and replacement pieces.
+    /// Concurrency: none
     #[test]
     fn admitted_expansions_carry_ownership_without_normalizing_away_accents() {
         let words = extracted_words(&["decírmelo", "hoy"]);
-        let surface = vec!["decírmelo".into(), "hoy".into()];
-        let mapping = build_word_token_mapping(&words, &surface)
-            .expect("surface spells the words")
-            .expanded(&[0..3, 3..4])
+        let prepare = || {
+            MappedTokenText::admit(&words, vec!["decírmelo".into(), "hoy".into()])
+                .expect("surface spells the words")
+                .begin_expansion()
+                .1
+        };
+        let mut expansion = TokenExpansion::with_capacity(2, 4);
+        expansion.push("decir".into(), ["me".into(), "lo".into()]);
+        expansion.push("hoy".into(), std::iter::empty());
+        let (expanded, positions) = prepare()
+            .finish(expansion)
             .expect("complete producer expansion");
-        assert_eq!(mapping.tokens_for_word(0), &[0, 1, 2]);
-        assert_eq!(mapping.tokens_for_word(1), &[3]);
+        assert_eq!(expanded.mapping().tokens_for_word(0), &[0, 1, 2]);
+        assert_eq!(expanded.mapping().tokens_for_word(1), &[3]);
+        assert_eq!(positions.items_for(0..1), Some(0..3));
+        assert_eq!(positions.items_for(1..2), Some(3..4));
+        assert_eq!(positions.items_for(0..2), Some(0..4));
         // The components alone do not spell the source, so they own nothing.
-        let components = vec!["decir".into(), "me".into(), "lo".into(), "hoy".into()];
         assert_eq!(
-            build_word_token_mapping(&words, &components).err(),
+            build_word_token_mapping(&words, expanded.tokens()).err(),
             Some(TextDiverged)
         );
-        for ranges in [
-            vec![0..0, 0..1],
-            vec![0..1, 2..3],
-            vec![0..2, 1..3],
-            std::iter::once(0..1).collect(),
-        ] {
-            assert!(
-                build_word_token_mapping(&words, &surface)
-                    .expect("surface spells the words")
-                    .expanded(&ranges)
-                    .is_none()
-            );
-        }
+
+        let mut incomplete = TokenExpansion::with_capacity(1, 3);
+        incomplete.push("decir".into(), ["me".into(), "lo".into()]);
+        assert_eq!(
+            prepare().finish(incomplete).err(),
+            Some(vec!["decir".into(), "me".into(), "lo".into()])
+        );
     }
 
     /// Diverged tokens are refused, never spread over the words by position.

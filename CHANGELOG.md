@@ -5,6 +5,73 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- BA3 uses Chatter 0.39.0. Newly generated `%wor` tiers leave an
+  utterance's language precode on its main tier. Alignment refresh carries
+  the admitted order of timed, untimed and omitted stretch markers directly
+  to the writer.
+
+- `align --utr-engine whisper` can recognize shorter windows when the
+  existing utterance timing bounds every missing run. Eligible cached
+  whole-recording recognition takes precedence. A forced-alignment fallback
+  can replay one wider cached response for an unresolved region and recomputes
+  correspondence with that response in its original request slot.
+
+- Fresh Whisper transcription receipts can locate a reconciled window seam
+  in the written CHAT, including the corresponding `%wor` slots when
+  available. The receipt preserves competing word occurrences and reports
+  observations with no surviving word.
+
+- Transcribe preserves a standalone ASR hyphen as a review observation
+  with its original interval. Neighboring words retain their timings.
+  Multiple generated review messages for one utterance share a single
+  `%com` tier.
+
+- Japanese morphotag preserves the model's distinction between lexical
+  verbs, auxiliaries, and the copula. Whole-token `くれる` and copular `だ`
+  keep their lemmas and categories.
+
+- Transcribe preserves the observed sentence ending when an ASR element
+  ends in a closing apostrophe. The apostrophe takes none of the lexical
+  timing.
+
+- Post-CHAT utterance segmentation keeps a source utterance whole when a
+  predicted cut would strand a separator. It records the cut in CHAT and
+  continues applying eligible neighboring splits.
+
+- English transcribe preserves unresolved numeric marks, component times,
+  and adjoining number evidence in CHAT review comments and donor receipts.
+  It retains ambiguous fragments for review.
+
+- `eval transcribe-replay reproject-whisper --correction-authority FILE`
+  can write a separate comparison with the ellipsis and leading-hyphen
+  repairs. It verifies the exact approved capture and records the history
+  and new timing of each affected word.
+
+- Transcribe keeps recognizer fragments on their side of a sentence boundary.
+  A leading hyphen can join the preceding lexical piece at a shared timing
+  boundary. Replay retains the preparation recorded by its source receipt.
+- Transcribe treats ASCII and Unicode ellipses alike, preserving lexical
+  timings and explicit CHAT trailing-off marks.
+
+- `eval transcribe-replay reproject-whisper` can reuse verified prepared
+  English Whisper words with cached Precision-2 turns. It writes a new CHAT
+  and donor receipt that records the qualification and observed producers.
+  It verifies original encoded media and supports an explicit comparison-only
+  mode for historically unrecorded speaker producers. For converted media,
+  `--retained-wav` verifies the original intermediate file before reuse.
+  A comparison can explicitly clip a named final speaker turn to the
+  verified clock, with its original interval and both digests in the receipt.
+- `morphotag` credits the models and repairs behind the analyses it installs
+  in CHAT. Declined responses still appear in the file's diagnostics.
+- Japanese `morphotag --retokenize` adds boundaries beside admitted particles
+  and reanalyzes the resulting words pretokenized. `ボールを` becomes
+  `ボール を`. `お母さん`, `食べたい`, and `経済的` keep their internal
+  structure. Stanza's finer POS evidence keeps observed affixes attached.
+  Ambiguous `PART` pieces or cuts that would lose authored content keep
+  the word whole and report why. Morphology still runs. An authored
+  `%pho`, `%mod`, or `%sin` can withhold the utterance's rewrite. When
+  a rewrite removes stale `%wor`, run `align` to regenerate word timing.
+  Use `--retokenize` without `--before` for Japanese division.
 - Before a job sends work to a paid hosted service, the progress display now
   prints one note per paid service: what it is, how many recordings and
   hours of audio (characters for `translate`) will be sent, and how many are

@@ -14,14 +14,16 @@
 //! `batchalign/worker/_text_v2.py`.
 //!
 //! Word segmentation joined later, on the same control plane, with a runner
-//! that holds no model: see `run_word_segmentation`.
+//! that holds no model: see `run_word_segmentation`. Universal Dependencies
+//! pieces joined after it, with a runner over the morphosyntax host's Stanza:
+//! see `run_ud_pieces`.
 //!
 //! **See also:** [`INTERFACE_MAP.md`](../../../INTERFACE_MAP.md) section
 //! "7. Text Task Result Normalization" for the shared result contracts.
 
 use batchalign_types::worker::BatchInferResponse;
 use batchalign_types::worker_v2::{
-    ExecuteRequestV2, TaskRequestV2, TaskResultV2, WordSegmentationResultV2,
+    ExecuteRequestV2, TaskRequestV2, TaskResultV2, UdPiecesResultV2, WordSegmentationResultV2,
 };
 use pyo3::prelude::*;
 
@@ -261,6 +263,60 @@ fn run_word_segmentation(
     )?;
     let result: WordSegmentationResultV2 = parse_host_output(&response, "word segmentation")?;
     Ok(TaskResultV2::WordSegmentationResult(result))
+}
+
+/// Universal Dependencies pieces: the runner divides each prepared item's
+/// words with the model the request names, forcing a token boundary at every
+/// word boundary. The result is admitted here for its shape against the
+/// request (one piece list per item). That each list re-spells its item's
+/// words is checked once, where the words are held, when the pieces are
+/// regrouped under them (`UdPieces` in `batchalign-transform`).
+fn run_ud_pieces(
+    py: Python<'_>,
+    request: ValidatedRequestV2<'_>,
+    runner: LoadedRunner,
+) -> Result<TaskResultV2, ExecuteFailure> {
+    let task_request = extract_task_payload(
+        &request,
+        |payload| match payload {
+            TaskRequestV2::UdPieces(value) => Some(value),
+            _ => None,
+        },
+        "UD pieces",
+    )?;
+    let batch = CountedBatch::load(
+        &request,
+        task_request.payload_ref_id.as_ref(),
+        task_request.item_count,
+        "UD pieces",
+    )?;
+    let response = runner.call1(
+        py,
+        (
+            request.request_id.as_ref(),
+            task_request.model.as_wire_str(),
+            batch.json.as_str(),
+        ),
+    )?;
+    let result: UdPiecesResultV2 = parse_host_output(&response, "UD pieces")?;
+    if result.items.len() != task_request.item_count as usize {
+        return Err(ExecuteFailure::Runtime(format!(
+            "invalid UD pieces host output: {} items for {} sent",
+            result.items.len(),
+            task_request.item_count
+        )));
+    }
+    Ok(TaskResultV2::UdPiecesResult(result))
+}
+
+#[pyfunction]
+pub fn execute_ud_pieces_request_v2(
+    py: Python<'_>,
+    request: &Bound<'_, PyAny>,
+    runner: Py<PyAny>,
+) -> PyResult<String> {
+    let runner = LoadedRunner::of_host(runner);
+    execute_request_v2(request, |request| run_ud_pieces(py, request, runner))
 }
 
 // Each text executor takes the runner of the host its load built, never an

@@ -47,7 +47,7 @@ fn time_words(file: &mut talkbank_model::ChatFile, timing: FixtureTiming) {
         let Line::Utterance(utterance) = line else {
             continue;
         };
-        let words = lexical_shape(utterance).len();
+        let words = crate::chat_ops::fa::count_alignable_main_words(utterance);
         let mut ordinal = 0;
         walk_words_mut(
             utterance.edit_tiers().main.content.content.as_mut_slice(),
@@ -89,7 +89,7 @@ fn result(file: talkbank_model::ChatFileEdit) -> FaResult<talkbank_model::ChatFi
         "test_engine",
         crate::types::results::FaExecutionEvidence::recording_without_groups(
             &FaCacheNamespace::for_test("test-build"),
-            crate::fa::FaUtrEvidence::not_run(),
+            crate::provenance::UtrContribution::NotRun,
         ),
     )
 }
@@ -186,7 +186,7 @@ fn requested_untimed_words_count_what_their_requests_yielded() {
             group_evidence,
             ..FaRecordingEvidence::without_groups(
                 &FaCacheNamespace::for_test("test-build"),
-                crate::fa::FaUtrEvidence::not_run(),
+                crate::provenance::UtrContribution::NotRun,
             )
         }),
     );
@@ -289,7 +289,9 @@ fn written_words(file: &talkbank_model::ChatFile) -> Vec<WrittenWord> {
 
 /// Guards: Main-tier trims and drops link to the written `%wor` slots. Completion attributes an untimed written slot to the drop only when it can corroborate the link.
 /// Kind: wire
-/// Not a type: The output must serialize the canonical word projection, whose coordinates skip the authored `xxx` leaf.
+/// Not a type: The authored stretches between lexical words add main-tier
+/// leaves. Serialized intervals and diagnostics must link the resulting
+/// distinct main-tier and word-tier coordinates after the actual clamp.
 /// State: The authored CHAT and a fixed FA span exercise the production finalization and exact-output receipt.
 /// Concurrency: Each fixture owns its CHAT and touches no worker or shared state.
 #[test]
@@ -301,7 +303,7 @@ fn kept_fit_edits_use_the_written_word_tier_coordinates() {
         retain_decision_evidence,
     };
 
-    let source = source_text("xxx yes no", "")
+    let source = source_text("xxx yes xxx no", "")
         .replace(", unlinked", "")
         .replace(" .\n", " . \u{15}1000_1300\u{15}\n");
     for policy in [
@@ -369,6 +371,7 @@ fn kept_fit_edits_use_the_written_word_tier_coordinates() {
             .unwrap();
         let retained = stamped.retain_evidence();
         let evidence = serde_json::to_value(retained.written_evidence()).unwrap();
+        let rendered = retained.chat_text().to_owned();
         assert_eq!(
             evidence["written_timing"]["chat_blake3"],
             blake3::hash(retained.chat_text().as_bytes())
@@ -378,19 +381,19 @@ fn kept_fit_edits_use_the_written_word_tier_coordinates() {
         let trim = &evidence["kept_word_edits"]["utterances"][0]["trimmed"][0];
         assert_eq!(trim["word_index"], 1, "main-tier leaf index includes xxx");
         let written = &evidence["written_timing"]["utterances"][0]["wor"];
-        let (published, _, _) = retained.into_parts();
+        let (published, _) = retained.into_parts();
         let shortfalls = serde_json::to_value(published.shortfalls).unwrap();
         let cause = &shortfalls[0]["first_untimed"][0]["cause"];
         match policy {
             crate::params::WorTierPolicy::Include => {
                 assert_eq!(written[0]["text"], "yes");
-                assert_eq!(trim["review"]["written_wor_word_index"], 0);
+                assert_eq!(trim["review"]["written_wor_word_index"], 0, "{rendered}");
                 assert_eq!(written[1]["text"], "no");
                 assert!(written[1]["interval"].is_null());
                 assert_eq!(cause["kind"], "removed", "{cause}");
                 let measured = &cause["removals"][0]["measured"];
                 assert_eq!(measured.as_array().unwrap().len(), 1);
-                assert_eq!(measured[0]["word_index"], 2, "{measured}");
+                assert_eq!(measured[0]["word_index"], 3, "{measured}");
             }
             crate::params::WorTierPolicy::Omit => {
                 assert!(written.is_null());
@@ -566,7 +569,7 @@ fn written_slots_carry_boundary_origins_through_retry_and_repair() {
         let dropped = &evidence["kept_word_edits"]["utterances"][0]["dropped"][0];
         assert_eq!(dropped["word_index"], 1);
         assert_eq!(dropped["start_ms"], 320);
-        let (published, _, _) = retained.into_parts();
+        let (published, _) = retained.into_parts();
         let shortfalls = serde_json::to_value(published.shortfalls).unwrap();
         let untimed = shortfalls[0]["first_untimed"].as_array().unwrap();
         assert_eq!(
@@ -665,7 +668,7 @@ fn real_injection_retains_exact_word_intervals_through_written_chat() {
         .unwrap();
     let sidecar: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&evidence_path).unwrap()).unwrap();
-    let (output, _, _) = retained.into_parts();
+    let (output, _) = retained.into_parts();
     assert!(output.shortfalls.is_empty());
     let document = output.document;
     assert!(document.as_str().contains("[fc-ba3 align"));
@@ -770,7 +773,7 @@ fn durable_partial_tier_is_authoritative_over_working_word_timings() {
         .unwrap()
         .retain_evidence();
     let evidence = serde_json::to_value(retained.written_evidence()).unwrap();
-    let (output, _, _) = retained.into_parts();
+    let (output, _) = retained.into_parts();
     let reread = talkbank_parser_tests::test_error::ParseProductTestExt::expect_error_free(
         crate::chat_parser().parse_chat_file(output.document.as_str()),
     )
@@ -800,24 +803,45 @@ fn durable_partial_tier_is_authoritative_over_working_word_timings() {
     ));
 }
 
-/// Guards: A valid output with replaced, missing or extra words cannot discharge the input's timing obligations.
+/// Guards: Valid replacement CHAT cannot discharge the input's timing
+/// obligations after a word, speaker or recording designation changes.
 /// Kind: transcript
-/// Not a type: Construction proves valid CHAT, while mutable alignment stages can still alter its lexical content.
-/// State: Each altered CHAT fixture reaches strict construction and source correspondence checking.
+/// Not a type: Construction proves each CHAT file valid. Maintaining timing
+/// authority after edits also needs a correspondence check against the source.
+/// State: Each authored output reaches construction and source correspondence checking.
 /// Concurrency: The admitted source and altered controls are local to this test.
 #[test]
-fn a_different_valid_lexical_output_cannot_discharge_source_obligations() {
-    let (_, admission) = attempt("hello world");
-    for words in ["hello", "hello there", "hello world now"] {
-        let (mut file, _) = attempt(words);
+fn a_different_valid_output_cannot_discharge_source_obligations() {
+    let source = source_text("hello world", "");
+    let (_, admission) = attempt_text(&source);
+    for (change, edited) in [
+        ("fewer words", source_text("hello", "")),
+        ("different words", source_text("hello there", "")),
+        ("more words", source_text("hello world now", "")),
+        (
+            "different speaker",
+            source
+                .replace("PAR Participant", "CHI Target_Child")
+                .replace("|PAR|||||Participant|", "|CHI|||||Target_Child|")
+                .replace("*PAR:", "*CHI:"),
+        ),
+        (
+            "different recording status",
+            source.replace("world .\n", "world . [+ diary]\n"),
+        ),
+    ] {
+        let (mut file, _) = attempt_text(&edited);
         time_words(&mut file, FixtureTiming::EachWord);
         let Err(error) = admission.clone().finish(result(file)) else {
-            panic!("source drift: {words}");
+            panic!("source drift: {change}");
         };
-        assert!(matches!(
-            error,
-            ServerError::AlignmentCompletion(AlignmentCompletionFailure::SourceChanged { .. })
-        ));
+        assert!(
+            matches!(
+                error,
+                ServerError::AlignmentCompletion(AlignmentCompletionFailure::SourceChanged { .. })
+            ),
+            "{change}: {error}"
+        );
         assert_eq!(
             crate::runner::util::classify_server_error(&error),
             crate::scheduling::FailureCategory::System

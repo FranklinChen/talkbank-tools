@@ -1,6 +1,9 @@
 //! Utterance grouping for forced alignment time windows.
 
-use talkbank_model::model::{ChatFile, Line, Utterance};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use talkbank_model::model::{BulletState, ChatFile, Line, Utterance};
 use talkbank_model::{UtteranceIdx, WordIdx};
 
 use batchalign_transform::decisions::{
@@ -8,7 +11,7 @@ use batchalign_transform::decisions::{
 };
 
 use super::coordinates::{FaWindow, FileMs, Ms, Recording, WindowFault};
-use super::extraction::collect_fa_words;
+use super::extraction::{LexicalSlots, collect_fa_words};
 use super::presence::RecordingPresence;
 use super::resource_partition::{ResourceParts, ResourceSplit};
 #[cfg(test)]
@@ -49,9 +52,55 @@ impl SourceIdentity {
     }
 }
 
+/// An audio route owns this unedited source. Recovery borrows it and FA
+/// can mutate only a fork; the retained timing population remains valid.
+pub(crate) struct RecoverySource {
+    file: SourceBoundDocument,
+    timed: usize,
+    untimed: Option<NonZeroUsize>,
+}
+
+impl RecoverySource {
+    pub(crate) fn freeze(file: SourceBoundDocument) -> Self {
+        let (timed, untimed) = file.source.timing_counts();
+        Self {
+            file,
+            timed,
+            untimed: NonZeroUsize::new(untimed),
+        }
+    }
+
+    pub(crate) fn document(&self) -> &ChatFile {
+        &self.file
+    }
+
+    pub(crate) fn fork_attempt(&self) -> SourceBoundDocument {
+        self.file.clone()
+    }
+
+    pub(crate) fn timing_counts(&self) -> (usize, usize) {
+        (self.timed, self.untimed.map_or(0, NonZeroUsize::get))
+    }
+
+    pub(crate) fn input(&self) -> Option<SourceBoundUtrInput<'_>> {
+        let untimed = self.untimed?;
+        Some(SourceBoundUtrInput {
+            file: &self.file,
+            identity: self.file.identity.clone(),
+            census: self.file.source.clone(),
+            timed: self.timed,
+            untimed,
+        })
+    }
+}
+
+/// A source with at least one utterance needing timing recovery.
 pub struct SourceBoundUtrInput<'source> {
     file: &'source ChatFile,
     identity: SourceIdentity,
+    census: SourceCensus,
+    timed: usize,
+    untimed: NonZeroUsize,
 }
 
 impl SourceBoundUtrInput<'_> {
@@ -63,11 +112,76 @@ impl SourceBoundUtrInput<'_> {
         &self.identity
     }
 
+    pub(crate) const fn timing_counts(&self) -> (usize, NonZeroUsize) {
+        (self.timed, self.untimed)
+    }
+
+    pub(crate) fn needs_recovery_at(&self, index: UtteranceIdx) -> bool {
+        self.census
+            .utterances()
+            .get(index.raw())
+            .is_some_and(SourceRecord::needs_utr_window)
+    }
+
+    pub(crate) fn plan_windows(
+        &self,
+        recording: &Recording,
+        padding_ms: u64,
+    ) -> Result<super::utr::UtrWindowPlan, WindowFault> {
+        super::utr::plan_untimed_windows(
+            self.census.recorded_bullets().map(SubmittedBullet::edges),
+            recording,
+            padding_ms,
+        )
+    }
+
+    pub(crate) fn plan_local_windows(
+        &self,
+        recording: &Recording,
+        padding_ms: u64,
+    ) -> Result<super::utr::LocalUtrWindows, super::utr::LocalWindowRefusal> {
+        use super::utr::{LocalWindowRefusal, UtrWindowPlan, overlap_markers};
+
+        let utterances = self.file.lines().iter().filter_map(|line| match line {
+            Line::Utterance(utterance) => Some(utterance),
+            _ => None,
+        });
+        let mut previous: Option<&SourceRecord> = None;
+        for (utterance, submitted) in utterances.zip(self.census.utterances()) {
+            let prior = previous.replace(submitted);
+            if submitted.presence == RecordingPresence::InRecording
+                && super::overlaps_previous_utterance(utterance)
+                && (submitted.needs_utr_window()
+                    || prior.is_some_and(SourceRecord::needs_utr_window))
+            {
+                return Err(LocalWindowRefusal::UntimedOverlap);
+            }
+            if submitted.needs_utr_window()
+                && overlap_markers::extract_overlap_info(&utterance.main.content.content)
+                    .has_any_markers()
+            {
+                return Err(LocalWindowRefusal::UntimedOverlap);
+            }
+        }
+        match self
+            .plan_windows(recording, padding_ms)
+            .map_err(LocalWindowRefusal::InvalidWindow)?
+        {
+            UtrWindowPlan::Windows(windows) => windows.admit_local(),
+            UtrWindowPlan::NoUsableWindows => Err(LocalWindowRefusal::NoUsableWindows),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(file: &ChatFile) -> SourceBoundUtrInput<'_> {
+        let census = SourceCensus::capture(file);
+        let (timed, untimed) = census.timing_counts();
         SourceBoundUtrInput {
             file,
             identity: SourceIdentity::new(),
+            census,
+            timed,
+            untimed: NonZeroUsize::new(untimed).expect("fixture needs recovery"),
         }
     }
 }
@@ -86,11 +200,8 @@ impl SourceBoundDocument {
         &self.identity
     }
 
-    pub(crate) fn utr_input(&self) -> SourceBoundUtrInput<'_> {
-        SourceBoundUtrInput {
-            file: &self.file,
-            identity: self.identity.clone(),
-        }
+    pub(crate) const fn submitted_census(&self) -> &SourceCensus {
+        &self.source
     }
 
     pub(crate) fn group(
@@ -101,11 +212,10 @@ impl SourceBoundDocument {
     ) -> Result<Grouping, AlignmentSourceBindingFailure> {
         let bound = self.source.bind(&self.file)?;
         Ok(group_with_policy(
-            &self.file,
+            GroupingSource::Submitted(bound),
             WindowPolicy::Aggregation(target),
             recording,
             anchors,
-            Some(bound),
         ))
     }
 
@@ -129,21 +239,114 @@ impl std::ops::DerefMut for SourceBoundDocument {
 }
 
 /// Original input identities and main bullets, captured before recovery.
+/// Every working attempt borrows the same immutable word census.
 #[derive(Clone)]
-struct SourceCensus {
-    utterances: Vec<SourceRecord>,
+pub(crate) struct SourceCensus {
+    utterances: Arc<[SourceRecord]>,
 }
 
-#[derive(Clone)]
-struct SourceRecord {
+pub(crate) struct SourceRecord {
     speaker: talkbank_model::SpeakerCode,
     location: talkbank_model::Location,
-    words: Vec<String>,
-    bullet: FaOriginalBulletTrace,
+    words: LexicalSlots,
+    presence: RecordingPresence,
+    bullet: SubmittedBullet,
+}
+
+/// Actual submitted bullet observations. The public trace also has a
+/// NotRecorded variant for callers without a source census.
+enum SubmittedBullet {
+    Absent,
+    Parsed { start_ms: u64, end_ms: u64 },
+    Unparsed { source: String },
+}
+
+impl SubmittedBullet {
+    fn capture(state: Option<&BulletState>) -> Self {
+        match state {
+            None => Self::Absent,
+            Some(BulletState::Parsed(bullet)) => Self::Parsed {
+                start_ms: bullet.timing.start_ms,
+                end_ms: bullet.timing.end_ms,
+            },
+            Some(BulletState::Unparsed { unparsed }) => Self::Unparsed {
+                source: unparsed.source().to_owned(),
+            },
+        }
+    }
+
+    fn edges(&self) -> Option<super::utr::TimedUtrNeighbours> {
+        match self {
+            Self::Absent | Self::Unparsed { .. } => None,
+            Self::Parsed { start_ms, end_ms } => Some(super::utr::TimedUtrNeighbours {
+                start_ms: *start_ms,
+                end_ms: *end_ms,
+            }),
+        }
+    }
+
+    fn trace(&self) -> FaOriginalBulletTrace {
+        match self {
+            Self::Absent => FaOriginalBulletTrace::Absent,
+            Self::Parsed { start_ms, end_ms } => FaOriginalBulletTrace::Parsed {
+                start_ms: *start_ms,
+                end_ms: *end_ms,
+            },
+            Self::Unparsed { source } => FaOriginalBulletTrace::Unparsed {
+                source: source.clone(),
+            },
+        }
+    }
+}
+
+impl SourceRecord {
+    fn needs_utr_window(&self) -> bool {
+        self.presence == RecordingPresence::InRecording && self.bullet.edges().is_none()
+    }
+
+    pub(crate) const fn presence(&self) -> RecordingPresence {
+        self.presence
+    }
+
+    pub(crate) fn word_count(&self) -> usize {
+        self.words.len()
+    }
+
+    pub(crate) fn matches_output(
+        &self,
+        speaker: &talkbank_model::SpeakerCode,
+        presence: RecordingPresence,
+        words: &LexicalSlots,
+    ) -> bool {
+        self.speaker == *speaker && self.presence == presence && self.words == *words
+    }
 }
 
 impl SourceCensus {
-    pub(crate) fn capture(chat: &ChatFile) -> Self {
+    pub(crate) fn utterances(&self) -> &[SourceRecord] {
+        &self.utterances
+    }
+
+    fn recorded_bullets(&self) -> impl Iterator<Item = &SubmittedBullet> {
+        self.utterances
+            .iter()
+            .filter_map(|record| match record.presence {
+                RecordingPresence::InRecording => Some(&record.bullet),
+                RecordingPresence::NotInRecording(_) => None,
+            })
+    }
+
+    fn timing_counts(&self) -> (usize, usize) {
+        self.recorded_bullets()
+            .fold((0, 0), |(timed, untimed), bullet| match bullet {
+                SubmittedBullet::Absent => (timed, untimed + 1),
+                SubmittedBullet::Parsed { .. } | SubmittedBullet::Unparsed { .. } => {
+                    (timed + 1, untimed)
+                }
+            })
+    }
+
+    fn capture(chat: &ChatFile) -> Self {
         let utterances = chat
             .lines()
             .iter()
@@ -151,29 +354,12 @@ impl SourceCensus {
                 Line::Utterance(utterance) => Some(utterance),
                 _ => None,
             })
-            .map(|utterance| {
-                let mut words = Vec::new();
-                collect_fa_words(&utterance.main.content.content, &mut words);
-                let bullet = match utterance.main.content.bullet.as_ref() {
-                    None => FaOriginalBulletTrace::Absent,
-                    Some(talkbank_model::BulletState::Parsed(bullet)) => {
-                        FaOriginalBulletTrace::Parsed {
-                            start_ms: bullet.timing.start_ms,
-                            end_ms: bullet.timing.end_ms,
-                        }
-                    }
-                    Some(talkbank_model::BulletState::Unparsed { unparsed }) => {
-                        FaOriginalBulletTrace::Unparsed {
-                            source: unparsed.source().to_owned(),
-                        }
-                    }
-                };
-                SourceRecord {
-                    speaker: utterance.main.speaker.clone(),
-                    location: utterance.main.location,
-                    words,
-                    bullet,
-                }
+            .map(|utterance| SourceRecord {
+                speaker: utterance.main.speaker.clone(),
+                location: utterance.main.location,
+                words: LexicalSlots::capture(utterance),
+                presence: RecordingPresence::of(utterance),
+                bullet: SubmittedBullet::capture(utterance.main.content.bullet.as_ref()),
             })
             .collect();
         Self { utterances }
@@ -181,7 +367,7 @@ impl SourceCensus {
 
     fn bind<'a>(
         &'a self,
-        chat: &ChatFile,
+        chat: &'a ChatFile,
     ) -> Result<BoundSources<'a>, AlignmentSourceBindingFailure> {
         let mut current = chat.lines().iter().filter_map(|line| match line {
             Line::Utterance(utterance) => Some(utterance),
@@ -195,8 +381,6 @@ impl SourceCensus {
                     .ok_or(AlignmentSourceBindingFailure::MissingWorkingUtterance {
                         utterance: utterance_index,
                     })?;
-            let mut words = Vec::new();
-            collect_fa_words(&utterance.main.content.content, &mut words);
             if source.speaker != utterance.main.speaker {
                 return Err(AlignmentSourceBindingFailure::SpeakerChanged {
                     utterance: utterance_index,
@@ -207,7 +391,12 @@ impl SourceCensus {
                     utterance: utterance_index,
                 });
             }
-            if source.words != words {
+            if source.presence != RecordingPresence::of(utterance) {
+                return Err(AlignmentSourceBindingFailure::RecordingDesignationChanged {
+                    utterance: utterance_index,
+                });
+            }
+            if !source.words.matches(utterance) {
                 return Err(AlignmentSourceBindingFailure::WordsChanged {
                     utterance: utterance_index,
                 });
@@ -218,15 +407,36 @@ impl SourceCensus {
                 utterance: UtteranceIdx::new(self.utterances.len()),
             });
         }
-        Ok(BoundSources(&self.utterances))
+        Ok(BoundSources {
+            working: chat,
+            submitted: &self.utterances,
+        })
     }
 }
 
-struct BoundSources<'a>(&'a [SourceRecord]);
+/// The exact working document admitted against these submitted utterances.
+struct BoundSources<'a> {
+    working: &'a ChatFile,
+    submitted: &'a [SourceRecord],
+}
+
+enum GroupingSource<'a> {
+    Submitted(BoundSources<'a>),
+    Unrecorded(&'a ChatFile),
+}
 
 enum SourceObservation<'a> {
     Recorded(&'a SourceRecord),
     NotRecorded,
+}
+
+impl SourceObservation<'_> {
+    fn presence(&self, working: &Utterance) -> RecordingPresence {
+        match self {
+            Self::Recorded(source) => source.presence,
+            Self::NotRecorded => RecordingPresence::of(working),
+        }
+    }
 }
 
 /// A group of utterances clustered for FA, and the audio it is aligned against.
@@ -651,11 +861,10 @@ pub fn group_utterances(
     anchors: &AnchorIndex,
 ) -> Grouping {
     group_with_policy(
-        chat_file,
+        GroupingSource::Unrecorded(chat_file),
         WindowPolicy::Aggregation(target),
         recording,
         anchors,
-        None,
     )
 }
 
@@ -669,11 +878,10 @@ pub fn group_with_declared_window_limit(
     anchors: &AnchorIndex,
 ) -> Grouping {
     group_with_policy(
-        chat_file,
+        GroupingSource::Unrecorded(chat_file),
         WindowPolicy::DeclaredCapacity(Ms(capacity_ms)),
         recording,
         anchors,
-        None,
     )
 }
 
@@ -695,12 +903,22 @@ impl WindowPolicy {
 }
 
 fn group_with_policy(
-    chat_file: &ChatFile,
+    source: GroupingSource<'_>,
     policy: WindowPolicy,
     recording: &Recording,
     anchors: &AnchorIndex,
-    source: Option<BoundSources<'_>>,
 ) -> Grouping {
+    let (chat_file, originals): (_, Box<dyn Iterator<Item = SourceObservation<'_>> + '_>) =
+        match source {
+            GroupingSource::Submitted(bound) => (
+                bound.working,
+                Box::new(bound.submitted.iter().map(SourceObservation::Recorded)),
+            ),
+            GroupingSource::Unrecorded(chat_file) => (
+                chat_file,
+                Box::new(std::iter::repeat_with(|| SourceObservation::NotRecorded)),
+            ),
+        };
     let total_audio_ms = recording.duration().get();
 
     let mut groups = Vec::new();
@@ -716,12 +934,8 @@ fn group_with_policy(
                 Line::Utterance(utterance) => Some((line_idx, utterance)),
                 _ => None,
             });
-    let originals: Box<dyn Iterator<Item = SourceObservation<'_>> + '_> = match source {
-        Some(bound) => Box::new(bound.0.iter().map(SourceObservation::Recorded)),
-        None => Box::new(std::iter::repeat_with(|| SourceObservation::NotRecorded)),
-    };
     for ((utt_idx, (line_idx, utt)), original) in utterances.enumerate().zip(originals) {
-        match RecordingPresence::of(utt) {
+        match original.presence(utt) {
             RecordingPresence::InRecording => {}
             // Not speech in this recording: no window and no request.
             // Completion records the exclusion separately from refusals.
@@ -729,8 +943,8 @@ fn group_with_policy(
         }
         let original_bullet = match original {
             SourceObservation::Recorded(source) => {
-                extracted.extend(source.words.iter().cloned());
-                source.bullet.clone()
+                extracted.extend(source.words.labels().map(str::to_owned));
+                source.bullet.trace()
             }
             SourceObservation::NotRecorded => {
                 collect_fa_words(&utt.main.content.content, &mut extracted);

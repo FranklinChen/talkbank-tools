@@ -404,6 +404,7 @@ pub struct SpeakerProjectionEvidence {
     #[serde(skip)]
     space: ProjectionSpace,
     input_chunks_blake3: String,
+    preparation_revision: batchalign_transform::asr_postprocess::AsrPreparationRevision,
     segments_blake3: String,
     assignments: Vec<WordAssignmentEvidence>,
     speaker_boundaries: usize,
@@ -494,16 +495,32 @@ pub struct AdmittedSpeakerProjectionEvidence {
     evidence: SpeakerProjectionEvidence,
 }
 
-impl SpeakerProjectionEvidence {
-    pub(super) fn source_bound(
-        chunks: &[PreparedMonologueChunk],
-        segments: &[SpeakerSegment],
-        space: ProjectionSpace,
+/// A prepared recognition and the fingerprint of its ordered input to
+/// speaker projection. Neither can be detached before assignment.
+pub(crate) struct PreparedSpeakerInput {
+    chunks: Vec<PreparedMonologueChunk>,
+    digest: blake3::Hash,
+    revision: batchalign_transform::asr_postprocess::AsrPreparationRevision,
+}
+
+impl PreparedSpeakerInput {
+    pub(crate) fn new(chunks: Vec<PreparedMonologueChunk>) -> Self {
+        Self::with_revision(
+            chunks,
+            batchalign_transform::asr_postprocess::AsrPreparationRevision::CURRENT,
+            &batchalign_transform::asr_postprocess::RecognitionReviews::empty(),
+        )
+    }
+
+    pub(crate) fn with_revision(
+        chunks: Vec<PreparedMonologueChunk>,
+        revision: batchalign_transform::asr_postprocess::AsrPreparationRevision,
+        reviews: &batchalign_transform::asr_postprocess::RecognitionReviews,
     ) -> Self {
         let mut input = blake3::Hasher::new();
         input.update(b"speaker-word-input-v1\0");
         input.update(&(chunks.len() as u64).to_le_bytes());
-        for chunk in chunks {
+        for chunk in &chunks {
             input.update(&(chunk.speaker.0 as u64).to_le_bytes());
             input.update(&(chunk.words.len() as u64).to_le_bytes());
             for word in &chunk.words {
@@ -524,9 +541,62 @@ impl SpeakerProjectionEvidence {
                 input.update(&[match word.kind {
                     WordKind::Regular => 0,
                     WordKind::Retrace => 1,
+                    WordKind::UnresolvedNumeric => 2,
                 }]);
             }
         }
+        reviews.extend_fingerprint(&mut input);
+        Self {
+            chunks,
+            digest: input.finalize(),
+            revision,
+        }
+    }
+
+    pub(crate) fn chunks(&self) -> &[PreparedMonologueChunk] {
+        &self.chunks
+    }
+
+    pub(crate) fn assign_written_ancestry(&mut self) {
+        use batchalign_transform::asr_postprocess::{PreparedTokenAddress, PreparedTokenAncestry};
+        for (chunk, prepared) in self.chunks.iter_mut().enumerate() {
+            for (word, token) in prepared.words.iter_mut().enumerate() {
+                token.ancestry =
+                    PreparedTokenAncestry::original(PreparedTokenAddress::new(chunk, word));
+            }
+        }
+    }
+
+    pub(crate) fn digest(&self) -> &blake3::Hash {
+        &self.digest
+    }
+
+    pub(crate) fn revision(&self) -> batchalign_transform::asr_postprocess::AsrPreparationRevision {
+        self.revision
+    }
+
+    pub(super) fn into_parts(self) -> (Vec<PreparedMonologueChunk>, PreparedSpeakerFingerprint) {
+        (
+            self.chunks,
+            PreparedSpeakerFingerprint {
+                digest: self.digest,
+                revision: self.revision,
+            },
+        )
+    }
+}
+
+pub(super) struct PreparedSpeakerFingerprint {
+    digest: blake3::Hash,
+    revision: batchalign_transform::asr_postprocess::AsrPreparationRevision,
+}
+
+impl SpeakerProjectionEvidence {
+    pub(super) fn source_bound(
+        input: PreparedSpeakerFingerprint,
+        segments: &[SpeakerSegment],
+        space: ProjectionSpace,
+    ) -> Self {
         let mut acoustic = blake3::Hasher::new();
         acoustic.update(b"speaker-word-segments-v1\0");
         acoustic.update(&(segments.len() as u64).to_le_bytes());
@@ -538,7 +608,8 @@ impl SpeakerProjectionEvidence {
         }
         Self {
             space,
-            input_chunks_blake3: input.finalize().to_hex().to_string(),
+            input_chunks_blake3: input.digest.to_hex().to_string(),
+            preparation_revision: input.revision,
             segments_blake3: acoustic.finalize().to_hex().to_string(),
             assignments: Vec::new(),
             speaker_boundaries: 0,

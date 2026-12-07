@@ -556,20 +556,31 @@ line) and it was retired on 2026-07-30 because it could not be made honest.
 | Declared work + completions per file | `BatchProgressLedger`, projected as `SourceProgress` |
 | Publishing cadence and shutdown | `BatchProgressReporter` (`execution/morphotag/progress.rs`) |
 | Per-file handle threaded to the dispatch site | `BackendProgressPort` |
+| Progress authority after the whole declaration is queued | `DeclaredBatchProgress`, `DeclaredGroupProgress` and `DeclaredChunkProgress` |
 
 **Two scope rules, both learned by getting them wrong.**
 
-1. **A group DECLARES its work before dispatch; the denominator is never
-   inferred from what has reported.** `infer_batch_homogeneous` calls
-   `declare_group_total(lang, items.len())` before chunking. Without it, a file
-   whose first chunk finished (375/375) looked complete while three chunks had
-   not started, so the publisher skipped it as done and no per-file update was
-   ever sent. Every unit test passed; a live run caught it.
+1. **Each batch declares all of its language groups before dispatch.**
+   The reporter receives the declaration as one message, including the totals
+   for groups that will start later. Only an accepted declaration can issue
+   group progress authority. If the report queue is full or closed, the batch
+   still runs and sends no chunk counts. A finished first group cannot make
+   a multilingual batch appear complete while other groups are waiting.
 2. **Completions are keyed (source, group, chunk) and summed.** A language group
    is split into up to `max_workers_per_key` chunks, each its own request with
    its own counts, so aggregating them by language alone displayed `453/274`
    (165%) before this feature was removed in May. The chunk index is the key,
    not the request id, because a retry reissues the same chunk under a fresh id.
+
+```mermaid
+flowchart LR
+    plan["Admitted batch and all language groups"] --> announce{"Queue the full declaration"}
+    announce -->|Accepted| batch["Declared batch progress"]
+    batch -->|Select declared language| group["Group progress authority"]
+    group -->|Bind submitted item count| chunk["Chunk progress authority"]
+    chunk -->|Admit matching counts| ledger["Per-file progress ledger"]
+    announce -->|Full or closed| silent["Run without chunk progress"]
+```
 
 **Why the job-level aggregate went.** Its denominator only covered files that
 had already been dispatched, and files are dispatched `num_workers` at a time.
@@ -588,23 +599,25 @@ Provenance comes from the dispatch site, which knows the file, the language and
 the chunk for certain. The wire event's `stage` field is ignored:
 `batchalign/worker/_text_v2.py` writes `stage="stanza_processing"` on every
 event, so it identifies nothing. Only a `request`-scoped event's counts are
-read (`BackendProgressPort::report` matches on the scope); a model load's
-progress that arrives during the request is logged and never counted as
-utterances.
+reach the chunk's count admission. The event must agree with the submitted
+chunk size. A load event or a count with a different total leaves the last
+admitted utterance count in place.
 
 ```mermaid
 sequenceDiagram
     participant Py as "Python backend\n(worker/_text_v2.py, 1 event/s/request)"
     participant Port as "BackendProgressPort\n(one per input file)"
+    participant Group as "DeclaredChunkProgress"
     participant Drain as "Reporter drain task"
     participant Ledger as "BatchProgressLedger"
     participant Store as "Job store"
 
-    Port->>Drain: GroupTotal {source_id, group, total}
+    Port->>Drain: BatchTotals {source_id, all groups and totals}
+    Port->>Group: bind declared group and actual chunk size
     Drain->>Ledger: record()
     Drain->>Store: set_file_progress(0 / total)
-    Py->>Port: progress_v2 {scope: request, progress: {completed, total}}
-    Port->>Drain: Chunk {source_id, group, chunk, completed}
+    Py->>Group: progress_v2 {scope: request, progress: {completed, total}}
+    Group->>Drain: Chunk {source_id, group, chunk, completed}
     Drain->>Ledger: record()
     Note over Drain,Ledger: publishes on a 2s cadence when changed,\nand republishes after 120s of silence
     Drain->>Store: set_file_progress(completed / total)

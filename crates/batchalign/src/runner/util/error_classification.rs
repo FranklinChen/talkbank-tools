@@ -161,6 +161,7 @@ pub fn classify_server_error(error: &ServerError) -> FailureCategory {
         // orchestrator must not retry them as if transient.
         ServerError::WhisperEngine(_) => FailureCategory::System,
         ServerError::Validation(_)
+        | ServerError::IncrementalParticleDivision { .. }
         | ServerError::PathRefused(_)
         | ServerError::InputsOverlap(_)
         | ServerError::ForeignSameUserKey(_) => FailureCategory::Validation,

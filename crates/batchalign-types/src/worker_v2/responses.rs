@@ -1241,6 +1241,33 @@ pub struct WordSegmentationResultV2 {
     pub items: Vec<Vec<String>>,
 }
 
+/// One Universal Dependencies word as the dividing model reported it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct UdPieceV2 {
+    /// The piece's surface text, a contiguous run of one transcriber word.
+    pub text: String,
+    /// The piece's Universal POS tag as Stanza spells it (`ADP`, `NOUN`, ...).
+    /// The control plane admits it into its closed UPOS set and refuses any
+    /// other spelling.
+    pub upos: String,
+    /// The treebank-specific POS tag reported by Stanza, when available.
+    /// Missing fine-grained evidence can leave a PART piece ambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xpos: Option<String>,
+}
+
+/// Batched Universal Dependencies pieces response payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
+pub struct UdPiecesResultV2 {
+    /// The tokenizer and tagger that ran, with its version, for provenance.
+    pub tokenizer: ReportedEngineName,
+    /// One flat piece list per prepared item, in payload order. The pieces
+    /// of one item, concatenated, re-spell that item's words in order; the
+    /// control plane regroups them under the words and refuses any item
+    /// whose pieces do not.
+    pub items: Vec<Vec<UdPieceV2>>,
+}
+
 /// Typed execute result payload.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1265,6 +1292,8 @@ pub enum TaskResultV2 {
     CorefResult(CorefResultV2),
     /// Batched word-segmentation result.
     WordSegmentationResult(WordSegmentationResultV2),
+    /// Batched Universal Dependencies pieces result.
+    UdPiecesResult(UdPiecesResultV2),
     /// Raw speaker diarization result.
     SpeakerResult(SpeakerResultV2),
     /// Speaker embeddings for named spans of one prepared recording.

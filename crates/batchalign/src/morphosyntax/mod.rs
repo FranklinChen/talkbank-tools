@@ -37,11 +37,12 @@
 mod batch;
 mod capability;
 pub(crate) mod identity;
+use self::identity::AdmittedMorphosyntaxResponse;
 pub(crate) mod report;
 mod worker;
 
 use crate::chat_ops::morphosyntax_ops::{
-    TokenizationMode, apply_pos_hint_evidence, collect_pos_hints, validate_mor_alignment,
+    TokenizationMode, collect_pos_hints, validate_mor_alignment,
 };
 use crate::error::ServerError;
 use crate::params::MorphosyntaxParams;
@@ -51,7 +52,7 @@ use crate::pipeline::morphosyntax::{
 };
 use crate::pipeline::post_validate::PostValidated;
 use batchalign_transform::morphosyntax::{
-    IncrementalMorphology, IncrementalSelection, PriorMorphologyUse, select_incremental_morphology,
+    IncrementalMorphology, IncrementalSelection, PriorMorphologyUse,
 };
 #[cfg(test)]
 use batchalign_transform::parse::is_dummy;
@@ -60,7 +61,7 @@ use tracing::{info, warn};
 
 pub(crate) use batch::dispatch_secondary_l2;
 pub use capability::{AnalysisLanguageRequirement, AnalysisUnavailable, AnalysisUnavailableReason};
-pub(crate) use worker::{PreparedMorphosyntaxRequest, admit_morphosyntax_result, infer_batch};
+pub(crate) use worker::{ChunkProgressBridge, PreparedMorphosyntaxRequest, infer_batch};
 
 // ---------------------------------------------------------------------------
 // Per-file morphosyntax processing
@@ -124,8 +125,6 @@ pub(crate) async fn process_morphosyntax_incremental(
     services: PipelineServices<'_>,
     params: &MorphosyntaxParams<'_>,
 ) -> Result<MorphosyntaxOutput, ServerError> {
-    use batchalign_transform::diff::{DiffSummary, diff_chat};
-
     let parser = crate::chat_parser();
     let parsed = ParsedFile::parse(
         after_text,
@@ -136,7 +135,9 @@ pub(crate) async fn process_morphosyntax_incremental(
         ParsedFile::PassThrough(_) => {
             return run_admitted_morphosyntax(parsed, services, params).await;
         }
-        ParsedFile::Analyze(after) => after,
+        ParsedFile::Analyze(after) => {
+            after.admit_incremental(params.tokenization_mode, params.multilingual_policy)?
+        }
     };
     // Every reused tier originates in this fully admitted document. The
     // after-file's MOR/GRA were physically discarded by source-bound admission;
@@ -151,25 +152,25 @@ pub(crate) async fn process_morphosyntax_incremental(
             if error.fault() == crate::error::RefusalFault::InvalidInput =>
         {
             warn!(%error, "Invalid prior CHAT disables morphology reuse; analyzing current input");
-            return run_admitted_morphosyntax(ParsedFile::Analyze(after), services, params).await;
+            return run_admitted_morphosyntax(
+                ParsedFile::Analyze(after.into_full()),
+                services,
+                params,
+            )
+            .await;
         }
         Err(error) => return Err(error),
     };
-    let before_file = before.document();
-    let deltas = diff_chat(before_file, after.document());
-    let summary = DiffSummary::from_deltas(&deltas);
+    let compared = after.compare(&before);
+    let summary = compared.summary();
     if summary.unchanged == 0 && summary.speaker_changed == 0 && summary.timing_only == 0 {
-        return run_admitted_morphosyntax(ParsedFile::Analyze(after), services, params).await;
+        return run_admitted_morphosyntax(
+            ParsedFile::Analyze(compared.into_full()),
+            services,
+            params,
+        )
+        .await;
     }
-    let input = after.into_incremental();
-    let mut after_file = input.chat;
-    let primary_lang = input.language;
-    let primary_admitted = input.admitted;
-    let primary_api_language = primary_admitted.language().clone();
-    // The retained input already passed complete admission. Decision tiers
-    // produced by an earlier run are stripped only once analysis is selected.
-    batchalign_transform::decisions::strip_decision_tiers(&mut after_file);
-
     info!(
         unchanged = summary.unchanged,
         words_changed = summary.words_changed,
@@ -179,50 +180,37 @@ pub(crate) async fn process_morphosyntax_incremental(
         speaker_changed = summary.speaker_changed,
         "Incremental morphosyntax diff"
     );
-
-    let IncrementalSelection {
-        reused,
-        plan,
-        declined,
-    } = select_incremental_morphology(
-        &before,
-        after_file,
-        &deltas,
-        &primary_lang,
-        params.multilingual_policy,
-    )
-    .map_err(|error| {
-        ServerError::Validation(format!("unusable @Languages declaration: {error}"))
-    })?;
-    info!(
-        preserved_count = reused.as_ref().map_or(0, PriorMorphologyUse::count),
-        "Preserved %mor/%gra from before file"
-    );
-
-    let retokenize = params.tokenization_mode == TokenizationMode::StanzaRetokenize;
-    let (after_file, analysis) = match plan {
-        IncrementalMorphology::Ready(document) if declined.is_empty() => {
-            (document, IncrementalAnalysis::ReusedOnly)
-        }
-        // No model ran, but utterances were declined for want of a main-tier
-        // terminator: this run reports them and owns their notes.
-        IncrementalMorphology::Ready(document) => {
-            let mut applied = identity::AppliedAnalyses::none();
-            applied.primary_outcome(declined, Vec::new());
-            (document, IncrementalAnalysis::Ran(applied))
+    let total_utterances = summary.total();
+    let (IncrementalSelection { plan, declined }, primary_admitted, tokenization) =
+        compared.select()?.into_parts();
+    let primary_api_language = primary_admitted.language().clone();
+    let (after_file, reused, analysis) = match plan {
+        IncrementalMorphology::Ready(selected) => {
+            let (document, reused) = selected.into_parts();
+            let analysis = if declined.is_empty() {
+                IncrementalAnalysis::ReusedOnly
+            } else {
+                // Collection declined utterances without a terminator, so
+                // this run owns their findings even though no model ran.
+                let mut applied = identity::AppliedAnalyses::none();
+                applied.primary_outcome(declined, Vec::new());
+                IncrementalAnalysis::OwnsNotes(applied)
+            };
+            (document, reused, analysis)
         }
         IncrementalMorphology::Inference(pending) => {
             let mut applied = identity::AppliedAnalyses::none();
             applied.primary_outcome(declined, Vec::new());
             let work = pending.work();
             info!(
-                total_utterances = summary.total(),
+                total_utterances,
                 reprocessing = work.len(),
                 "Incremental morphosyntax: sending utterances requiring analysis to worker"
             );
 
             // Warn when Cantonese input appears to be per-character without --retokenize.
-            if !retokenize && primary_api_language.as_ref() == "yue" {
+            if tokenization == TokenizationMode::Preserve && primary_api_language.as_ref() == "yue"
+            {
                 let mut total_words = 0;
                 let mut per_char_count = 0;
                 for word in work.iter().flat_map(|collected| collected.item().words()) {
@@ -246,36 +234,33 @@ pub(crate) async fn process_morphosyntax_incremental(
                 .policy
                 .pos_hints
                 .should_apply()
-                .then(|| collect_pos_hints(pending.document()));
+                .then(|| collect_pos_hints(pending.inspect().0));
             let admitted = infer_batch(
                 services.pool,
                 work,
                 &primary_admitted,
                 params.mwt,
-                retokenize,
+                tokenization,
                 params.progress,
                 params.cancellation,
             )
             .await?;
             // Only model responses admitted against this plan can edit its document.
-            let (responses, reanalyzed) = identity::AppliedAnalyses::take_applied(admitted);
-            applied.extend(reanalyzed);
-            let (mut document, injection_result) = pending
-                .inject(&parser, responses, params.tokenization_mode, params.mwt)
+            let responses = admitted
+                .into_iter()
+                .map(AdmittedMorphosyntaxResponse::into_primary)
+                .collect();
+            let (selected, injection_result) = pending
+                .inject(&parser, responses, tokenization, params.mwt)
                 .map_err(ServerError::MorphosyntaxInjection)?;
-            let batchalign_transform::morphosyntax::InjectionParts {
-                retokenization_traces,
-                l2,
-                declined,
-                align_owed,
-            } = injection_result.into_parts();
-            applied.primary_outcome(declined, align_owed);
-            let l2_deferred = if params.policy.l2.should_analyze() {
-                applied.secondary_positions(l2)
-            } else {
-                Vec::new()
-            };
-            if !l2_deferred.is_empty() {
+            let (mut document, reused) = selected.into_parts();
+            let (retokenization_traces, l2) = applied.record_primary(injection_result);
+            let placed_hints =
+                pos_hint_evidence.map(|evidence| evidence.place(&retokenization_traces));
+            drop(retokenization_traces);
+            if params.policy.l2.should_analyze()
+                && let Some(l2_deferred) = applied.secondary_positions(l2)
+            {
                 applied.extend(
                     dispatch_secondary_l2(
                         &mut document,
@@ -288,9 +273,8 @@ pub(crate) async fn process_morphosyntax_incremental(
                     .await?,
                 );
             }
-            if let Some(evidence) = pos_hint_evidence {
-                let outcome =
-                    apply_pos_hint_evidence(&mut document, evidence, &retokenization_traces);
+            if let Some(hints) = placed_hints {
+                let outcome = hints.apply(&mut document);
                 tracing::debug!(?outcome, "Applied transcriber POS hints");
             }
 
@@ -298,16 +282,20 @@ pub(crate) async fn process_morphosyntax_incremental(
             for warning in &alignment_warnings {
                 warn!(%warning, "Morphosyntax alignment mismatch");
             }
-            (document, IncrementalAnalysis::Ran(applied))
+            (document, reused, IncrementalAnalysis::OwnsNotes(applied))
         }
     };
+    info!(
+        preserved_count = reused.as_ref().map_or(0, PriorMorphologyUse::count),
+        "Preserved %mor/%gra from before file"
+    );
 
     finalize_incremental_morphology(
         after_file,
         reused,
         &primary_api_language,
         analysis,
-        retokenize,
+        tokenization,
     )
 }
 
@@ -323,7 +311,7 @@ enum IncrementalAnalysis {
     ReusedOnly,
     /// At least one utterance went to a model or was declined; these are the
     /// results.
-    Ran(identity::AppliedAnalyses),
+    OwnsNotes(identity::AppliedAnalyses),
 }
 
 /// Stamp provenance, settle the file's morphotag notes and gate the output.
@@ -335,31 +323,32 @@ fn finalize_incremental_morphology(
     reused: Option<PriorMorphologyUse<'_>>,
     language: &crate::api::LanguageCode3,
     analysis: IncrementalAnalysis,
-    retokenize: bool,
+    tokenization: TokenizationMode,
 ) -> Result<MorphosyntaxOutput, ServerError> {
-    let ran = match analysis {
-        IncrementalAnalysis::ReusedOnly => None,
-        IncrementalAnalysis::Ran(applied) => Some(applied),
+    use crate::provenance::MorphotagEvidence;
+
+    let evidence = match &analysis {
+        IncrementalAnalysis::ReusedOnly => MorphotagEvidence::NO_MODEL,
+        IncrementalAnalysis::OwnsNotes(applied) => MorphotagEvidence::from_applied(applied),
     };
-    let nothing_ran = identity::AppliedAnalyses::none();
-    let applied = ran.as_ref().unwrap_or(&nothing_ran);
     // Header edits follow the last consumer of captured line positions.
     // Diagnostic notes added below are addressed by utterance ordinal.
     let provenance = crate::provenance::finish_incremental_morphotag_provenance(
         &mut document,
         reused,
         language,
-        applied,
-        retokenize,
+        evidence,
+        tokenization,
     )?;
-    // Only a run that analysed something owns the notes; see
-    // `IncrementalAnalysis`.
-    if let Some(applied) = &ran {
-        applied.annotate(&mut document)?;
-    }
+    let reports = match analysis {
+        IncrementalAnalysis::ReusedOnly => report::AnalysisReports::default(),
+        IncrementalAnalysis::OwnsNotes(applied) => {
+            applied.annotate(&mut document)?;
+            applied.into_reports()
+        }
+    };
     let document = PostValidated::gate_owned(document, crate::api::ReleasedCommand::Morphotag)
         .map_err(|failure| failure.into_server_error())?;
-    let reports = ran.unwrap_or(nothing_ran).into_reports();
     Ok(MorphosyntaxOutput::new(document, reports).with_provenance(provenance))
 }
 
@@ -391,7 +380,7 @@ mod tests {
     fn plan_revisions<'a>(
         before: &'a batchalign_transform::AdmittedSourceChat<'_>,
         after_text: &str,
-    ) -> (Option<PriorMorphologyUse<'a>>, IncrementalMorphology) {
+    ) -> IncrementalMorphology<'a> {
         let ParsedFile::Analyze(after) = ParsedFile::parse(
             after_text,
             crate::options::CaMorphotagPolicy::Honor,
@@ -400,27 +389,25 @@ mod tests {
         .expect("working fixture must pass command admission") else {
             panic!("test requires actual analysis");
         };
-        let deltas = batchalign_transform::diff::diff_chat(before.document(), after.document());
-        let input = after.into_incremental();
-        let selection = select_incremental_morphology(
-            before,
-            input.chat,
-            &deltas,
-            &input.language,
-            MultilingualPolicy::ProcessAll,
-        )
-        .expect("fixture language declarations admitted");
-        (selection.reused, selection.plan)
+        let after = after
+            .admit_incremental(TokenizationMode::Preserve, MultilingualPolicy::ProcessAll)
+            .expect("preserve mode is admitted for incremental morphology");
+        let (selected, _, _) = after
+            .compare(before)
+            .select()
+            .expect("fixture language declarations admitted")
+            .into_parts();
+        selected.plan
     }
 
     fn incremental_selection(before_text: &str, after_text: &str) -> (usize, Vec<usize>, String) {
         let prior = admit_prior(before_text);
-        let (reused, plan) = plan_revisions(&prior, after_text);
-        let preserved = reused.as_ref().map_or(0, PriorMorphologyUse::count);
-        let (chat, outstanding) = match &plan {
-            IncrementalMorphology::Ready(chat) => (chat, &[][..]),
-            IncrementalMorphology::Inference(plan) => (plan.document(), plan.work()),
+        let plan = plan_revisions(&prior, after_text);
+        let ((chat, reused), outstanding) = match &plan {
+            IncrementalMorphology::Ready(selected) => (selected.inspect(), &[][..]),
+            IncrementalMorphology::Inference(plan) => (plan.inspect(), plan.work()),
         };
+        let preserved = reused.map_or(0, PriorMorphologyUse::count);
         let outstanding = outstanding.iter().map(|item| item.utt_ordinal()).collect();
         (
             preserved,
@@ -463,10 +450,7 @@ mod tests {
             "%com:\tContributor content.\n*CHI:\tYou eat cookies .\n@End",
         );
         let prior = admit_prior(&before);
-        let (reused, plan) = plan_revisions(&prior, &after);
-        let reused = reused.expect("the first utterance reuses a prior pair");
-        assert_eq!(reused.count(), 1);
-        let IncrementalMorphology::Inference(plan) = plan else {
+        let IncrementalMorphology::Inference(plan) = plan_revisions(&prior, &after) else {
             panic!("the utterance missing morphology still needs analysis");
         };
         let [work] = plan.work() else {
@@ -482,10 +466,9 @@ mod tests {
         ]}]}"#,
         )
         .expect("authored response");
-        let (responses, applied) = identity::AppliedAnalyses::take_applied(vec![
-            identity::AdmittedMorphosyntaxResponse::for_test(response, "9.9.9", "eng"),
-        ]);
-        let (document, injection) = plan
+        let responses =
+            vec![AdmittedMorphosyntaxResponse::for_test(response, "9.9.9", "eng").into_primary()];
+        let (selected, injection) = plan
             .inject(
                 &crate::chat_parser(),
                 responses,
@@ -493,13 +476,15 @@ mod tests {
                 &Default::default(),
             )
             .expect("inject into the collected layout");
-        assert!(injection.into_parts().declined.is_empty());
+        let mut applied = identity::AppliedAnalyses::none();
+        applied.record_primary(injection);
+        let (document, reused) = selected.into_parts();
         let checked = finalize_incremental_morphology(
             document,
-            Some(reused),
+            reused,
             &crate::api::LanguageCode3::eng(),
-            IncrementalAnalysis::Ran(applied),
-            false,
+            IncrementalAnalysis::OwnsNotes(applied),
+            TokenizationMode::Preserve,
         )
         .expect("repeat analysis writes valid CHAT and provenance")
         .into_text();
@@ -508,41 +493,6 @@ mod tests {
         assert!(checked.contains("*CHI:\tYou eat cookies .\n%mor:"));
         assert!(checked.contains("stanza-1.10.0"));
         assert!(checked.contains("stanza-9.9.9"));
-    }
-
-    /// Guards: A run that reuses every prior tier and analyses nothing keeps the submitted file's morphology availability comment.
-    /// Kind: journey
-    /// Not a type: Whether a comment survives is a property of the written CHAT after the real provenance and gate steps.
-    /// State: One authored prior with a complete pair, and the same revision carrying an availability comment.
-    /// Concurrency: In-memory parse, plan and finish on one thread; nothing is shared or written to disk.
-    #[test]
-    fn incremental_reuse_only_keeps_the_availability_comment() {
-        const AVAILABILITY: &str = "@Comment:\t[batchalign morphology availability] L2 morphology unsupported for spa: 1 word(s) in 1 span(s)\n";
-        let with_comment = INCREMENTAL_MAIN.replace("*CHI:\tI", &format!("{AVAILABILITY}*CHI:\tI"));
-        // The prior carries its own stamp, so its morphology is attributable.
-        let before = with_comment
-            .replace("@End", &format!("{INCREMENTAL_MOR}{INCREMENTAL_GRA}@End"))
-            .replace(
-                "*CHI:\tI",
-                "@Comment:\t[ba3 morphotag | engine=stanza-1.10.0 | 2026-03-28T10:00:00-04:00]\n*CHI:\tI",
-            );
-        let prior = admit_prior(&before);
-        let (reused, plan) = plan_revisions(&prior, &with_comment);
-        let reused = reused.expect("the only utterance reuses its prior pair");
-        let IncrementalMorphology::Ready(document) = plan else {
-            panic!("nothing is left to analyse");
-        };
-        let written = finalize_incremental_morphology(
-            document,
-            Some(reused),
-            &crate::api::LanguageCode3::eng(),
-            IncrementalAnalysis::ReusedOnly,
-            false,
-        )
-        .expect("a reuse-only run writes valid CHAT")
-        .into_text();
-        assert!(written.contains(AVAILABILITY.trim_end()));
-        assert!(written.contains(INCREMENTAL_MOR));
     }
 
     /// Guards: Changed words make even a fully analyzed prior utterance ineligible for reuse.

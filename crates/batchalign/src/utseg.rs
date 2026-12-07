@@ -292,6 +292,9 @@ fn post_chat_evidence_observer<'a>(
 ) -> impl FnOnce(&[(usize, UtsegBatchItem)], &[AdmittedUtsegPrediction]) -> Result<(), ServerError> + 'a
 {
     move |requests, predictions| {
+        let crate::utseg_evidence::UtsegEvidenceSink::Enabled(sink) = evidence_sink else {
+            return Ok(());
+        };
         let trace = crate::utseg_evidence::UtsegEvidenceTrace::from_predictions(
             crate::utseg_evidence::UtsegEvidencePhase::PostChat,
             lang.as_ref(),
@@ -299,7 +302,7 @@ fn post_chat_evidence_observer<'a>(
             predictions,
         )
         .map_err(|error| ServerError::Validation(error.to_string()))?;
-        evidence_sink
+        sink
             .write(evidence_filename, &trace)
             .map_err(|error| {
                 ServerError::Persistence(format!(
@@ -315,19 +318,13 @@ fn post_chat_evidence_observer<'a>(
 pub(crate) async fn infer_utseg_predictions_with_policy(
     pool: &WorkerPool,
     route: &ServableUtsegRoute,
-    items: &[UtsegBatchItem],
+    indexed_items: &[(usize, UtsegBatchItem)],
     decision_policy: UtsegDecisionPolicy,
     cancellation: Cancellation<'_>,
 ) -> Result<Vec<AdmittedUtsegPrediction>, ServerError> {
-    let indexed_items: Vec<(usize, UtsegBatchItem)> = items.iter().cloned().enumerate().collect();
-    let item_results = infer_admitted_batch_with_policy(
-        pool,
-        &indexed_items,
-        route,
-        decision_policy,
-        cancellation,
-    )
-    .await?;
+    let item_results =
+        infer_admitted_batch_with_policy(pool, indexed_items, route, decision_policy, cancellation)
+            .await?;
     crate::text_batch::unwrap_per_item_results("utseg", item_results)
         .map_err(|err| ServerError::Validation(err.to_string()))
 }
@@ -422,12 +419,9 @@ async fn run_utseg_batch_impl(
 
 /// Apply one file's admitted predictions.
 ///
-/// There is no length check here, and no "keeping original" branch: admission
-/// (`admit_worker_item`) refuses any prediction whose assignments are not
-/// parallel to the request words, so a mismatched vector has no route to this
-/// point. The branch that used to warn and drop the utterance was unreachable,
-/// which meant a defect it claimed to handle would have shown up as silently
-/// unsegmented output rather than as the failure admission already produces.
+/// `admit_worker_item` has already proved that each prediction is parallel
+/// to its request words. The source partition is judged separately during
+/// application, which can retain an utterance with a refused separator cut.
 fn apply_utseg_predictions(
     admitted: talkbank_model::validation::ValidChatFile,
     items: &[(usize, UtsegBatchItem)],
@@ -457,13 +451,13 @@ impl From<UtsegDocumentRefusal> for ServerError {
 }
 
 /// Split an admitted document as `segmentations` say, consuming it, and
-/// record the dependent tiers the splits could not carry.
+/// record retained cuts and dependent tiers the applied splits could not carry.
 pub(crate) fn apply_utseg_document(
     admitted: talkbank_model::validation::ValidChatFile,
     segmentations: &HashMap<usize, UtteranceSegmentation>,
 ) -> Result<ChatFile, UtsegDocumentRefusal> {
     let (mut chat_file, applied) = apply_utseg_results(admitted, segmentations)?;
-    record_losses(&mut chat_file, applied)?;
+    record_partition_review(&mut chat_file, applied)?;
     Ok(chat_file)
 }
 
@@ -483,17 +477,31 @@ pub(crate) fn split_localized(
     segmentations: &HashMap<usize, UtteranceSegmentation>,
 ) -> Result<(ChatFile, crate::pipeline::post_validate::HeldOutInOutput), ServerError> {
     let (mut file, applied, held_out) = localized.split(segmentations)?;
-    record_losses(&mut file, applied).map_err(ServerError::GeneratedHeader)?;
+    record_partition_review(&mut file, applied).map_err(ServerError::GeneratedHeader)?;
     Ok((file, held_out))
 }
 
-/// Record, in the preamble, the dependent tiers a segmentation's splits
-/// invalidated, so a reader knows which analysis to regenerate.
-fn record_losses(
+/// Write the review evidence from the same plan that rebuilt the document.
+fn record_partition_review(
     chat_file: &mut ChatFile,
     applied: batchalign_transform::utseg::UtsegApplied,
 ) -> Result<(), talkbank_model::model::CommentTextError> {
-    let losses = applied.invalidated;
+    let batchalign_transform::utseg::UtsegApplied {
+        invalidated: losses,
+        retained_separator_cuts,
+    } = applied;
+    if !retained_separator_cuts.is_empty() {
+        let descriptions = retained_separator_cuts
+            .iter()
+            .map(|cut| format!(
+                "Utterance segmentation retained input utterance {}. The proposed split strands a separator at content item {} (zero-based).",
+                cut.utterance_ordinal() + 1,
+                cut.content_index(),
+            ))
+            .collect::<Vec<_>>();
+        let content = talkbank_model::model::CommentContent::try_from_text(descriptions.join(" "))?;
+        crate::provenance::CommentSlot::in_preamble(chat_file).insert(content);
+    }
     if !losses.is_empty() {
         let descriptions: Vec<_> = losses
             .iter()
@@ -1137,37 +1145,115 @@ mod tests {
         );
     }
 
-    /// Guards: Segmentation reports invalidated morphology and syntax while preserving free-text tiers.
+    /// Guards: A refused comma-only child leaves the exact source utterance
+    /// in place with its timing and annotations. Its valid neighbor splits
+    /// and the written CHAT records both the refusal and the neighbor's tier losses.
     /// Kind: transcript
-    /// Not a type: An admitted source may carry both structure-dependent analysis and annotations still valid after splitting.
-    /// State: One embedded source with morphology, syntax and free-text annotations.
-    /// Concurrency: One local model owns transformation and output.
+    /// Not a type: The worker's slot-level cut may be legal for another source.
+    /// Only partition admission against this CHAT can judge the separator.
+    /// State: An authored retained row beside the analyzed source fixture
+    /// and an unrelated diagnosed utterance travel through localized output
+    /// admission. The admitted neighbor's split moves the held-out finding.
+    /// Concurrency: The test owns its source utterances and output.
     #[test]
-    fn invalidated_analysis_is_recorded_in_typed_output_without_losing_free_text() {
-        let source = include_str!("../../../test-fixtures/eng_hello_world_with_mor_gra_act.cha");
-        let admitted =
-            batchalign_transform::parse_source_with_parser(&crate::chat_parser(), source)
-                .admit(
-                    talkbank_model::model::TranscriptName::Anonymous,
-                    &talkbank_model::NullErrorSink,
-                )
-                .expect("valid existing analyzed CHAT")
-                .into_valid_file();
-        let chat = apply_utseg_document(
-            admitted,
-            &HashMap::from([(0, UtteranceSegmentation::unstated(vec![0, 1]))]),
+    fn a_separator_refusal_keeps_its_source_and_allows_the_next_partition() {
+        use crate::pipeline::post_validate::{PostValidated, ProducedOutput};
+        use talkbank_model::SemanticEq;
+        use talkbank_model::model::{Line, TierContentItems, UtteranceContent, Word, WordText};
+        use talkbank_parser_tests::test_error::ParseProductTestExt;
+
+        let source = include_str!("../../../test-fixtures/eng_hello_world_with_mor_gra_act.cha")
+            .replacen(
+                "*CHI:",
+                "@Media:\tsample, audio\n*CHI:\tWe agreed , ? \u{15}100_300\u{15}\n%com:\tKeep this observation.\n*CHI:",
+                1,
+            )
+            .replace("hello world .", "hello world . \u{15}310_490\u{15}")
+            .replace("@End", "*CHI:\tWe heard a word . \u{15}500_700\u{15}\n@End");
+        let mut input = crate::chat_parser()
+            .parse_chat_file(&source)
+            .expect_error_free()
+            .into_document();
+        input.edit_lines(|mut lines| {
+            let held_out = lines
+                .iter_mut()
+                .rev()
+                .find_map(|line| match line {
+                    Line::Utterance(utterance) => Some(utterance),
+                    _ => None,
+                })
+                .expect("last source utterance");
+            held_out.edit_tiers().main.content.content = TierContentItems::new(
+                ["we", "heard", "b2"]
+                    .into_iter()
+                    .map(|text| {
+                        UtteranceContent::Word(Box::new(Word::new(
+                            talkbank_model::Location::Unlocated,
+                            WordText::new(text).expect("authored word"),
+                        )))
+                    })
+                    .collect(),
+            );
+            lines
+        });
+        let held_out = input.utterances().last().expect("held-out source").clone();
+        let parent = input.utterances().next().expect("retained source").clone();
+        let ProducedOutput::Diagnosed(input) =
+            PostValidated::produced(input, crate::api::ReleasedCommand::Transcribe)
+        else {
+            panic!("the unrelated word must be diagnosed");
+        };
+        let findings = format!("{:?}", input.findings());
+        let localized = input.localize().expect("diagnosis is confined to one row");
+        assert_eq!(
+            localized.held_out().ordinals().collect::<Vec<_>>(),
+            [2],
+            "{findings}"
+        );
+        let (chat, placement) = split_localized(
+            localized,
+            &HashMap::from([
+                (
+                    0,
+                    UtteranceSegmentation::from_boundaries([
+                        None,
+                        Some(batchalign_types::segmentation::BoundaryTerminator::Period),
+                        None,
+                    ]),
+                ),
+                (1, UtteranceSegmentation::unstated(vec![0, 1])),
+            ]),
         )
-        .expect("supported partition");
+        .expect("keep the refused source and apply the admissible split");
+        assert_eq!(chat.utterances().count(), 4);
+        let retained = chat.utterances().next().expect("retained source");
+        assert!(retained.semantic_eq(&parent));
+        assert_eq!(retained.main.content.bullet, parent.main.content.bullet);
+        assert!(
+            chat.utterances()
+                .last()
+                .expect("held-out row")
+                .semantic_eq(&held_out)
+        );
         let text = chat.unvalidated_text().into_unvalidated_string();
-        assert!(text.contains("input utterance 1 %mor"));
-        assert!(text.contains("input utterance 1 %gra"));
-        assert!(text.contains("%act:\tsmiles"));
-        assert!(!text.contains("%mor:"));
-        assert!(!text.contains("%gra:"));
-        crate::pipeline::post_validate::PostValidated::gate_owned(
-            chat,
-            crate::api::ReleasedCommand::Utseg,
-        )
-        .expect("checked construction of recorded partition");
+        assert!(text.contains("segmentation retained input utterance 1"));
+        assert!(text.contains("strands a separator at content item 2"));
+        assert!(text.contains("input utterance 2 %mor"));
+        assert!(text.contains("input utterance 2 %gra"));
+        assert!(text.contains("smiles"));
+        assert!(
+            chat.utterances()
+                .all(
+                    |utterance| !utterance.dependent_tiers.iter().any(|tier| matches!(
+                        tier.tier,
+                        talkbank_model::model::DependentTier::Mor(_)
+                            | talkbank_model::model::DependentTier::Gra(_)
+                    ))
+                )
+        );
+        let output =
+            PostValidated::produced_outside(chat, &placement, crate::api::ReleasedCommand::Utseg)
+                .expect("the retained and split rows must pass localized output admission");
+        assert!(matches!(output, ProducedOutput::Diagnosed(_)));
     }
 }

@@ -39,7 +39,7 @@ use self::coordinates::FaWindow;
 use self::origin::Origin;
 use crate::types::engines::FaTimingResolution;
 use serde::{Deserialize, Serialize};
-use talkbank_model::model::{ChatFile, DependentTier, Line, Utterance, Word, WordCategory};
+use talkbank_model::model::{ChatFile, DependentTier, Line, Utterance, Word};
 use talkbank_model::{UtteranceIdx, WordIdx};
 
 // Re-export public API so that `crate::chat_ops::fa::Foo` paths remain unchanged.
@@ -52,8 +52,8 @@ pub use self::bullet_extent::{
     update_utterance_bullet, update_utterance_bullet_with_boundary_policy,
 };
 pub use self::expand_for_fillers::expand_bullets_for_edge_fillers;
+pub(crate) use self::extraction::LexicalSlots;
 pub use self::extraction::collect_fa_words;
-pub(crate) use self::extraction::walk_wor_units;
 #[cfg(test)]
 pub(crate) use self::grouping::group_with_declared_window_limit;
 pub use self::grouping::{
@@ -61,7 +61,8 @@ pub use self::grouping::{
     count_utterance_timing, group_utterances,
 };
 pub(crate) use self::grouping::{
-    GroupUnit, GroupUnits, SourceBoundDocument, SourceBoundUtrInput, SourceIdentity,
+    GroupUnit, GroupUnits, RecoverySource, SourceBoundDocument, SourceBoundUtrInput, SourceCensus,
+    SourceIdentity,
 };
 pub use self::main_bullets::{
     FaProjection, GivenBulletError, KeptBulletError, KeptBulletsHeld, MainBulletAuthority,
@@ -585,11 +586,7 @@ pub struct DegenerateWordTiming {
 /// sends N parts to FA, injection consumes N timings from the cursor. This
 /// shared helper is the single source of truth for the splitting rule.
 pub(crate) fn model_word_parts(word: &Word) -> impl Iterator<Item = &str> {
-    let text = word.cleaned_text();
-    let compound = word.category() == Some(&WordCategory::Filler) && text.contains('_');
-    let unsplit = (!compound).then_some(text);
-    let split = compound.then(|| text.split('_').filter(|part| !part.is_empty()));
-    unsplit.into_iter().chain(split.into_iter().flatten())
+    extraction::ModelWord::of(word).parts()
 }
 
 /// A word extracted for forced alignment, with its position in the AST.
@@ -1110,12 +1107,16 @@ pub(crate) fn count_alignable_main_words(utterance: &Utterance) -> usize {
 
 /// Detect positive working main-tier timing without materializing slots.
 pub(crate) fn has_existing_fa_word_timing(utterance: &Utterance) -> bool {
-    let mut has_timing = false;
-    extraction::walk_wor_units(&utterance.main.content.content, &mut |word| {
-        has_timing =
-            has_timing || get_word_timing(word).is_some_and(|span| span.start_ms < span.end_ms);
-    });
-    has_timing
+    use std::ops::ControlFlow;
+
+    extraction::try_walk_wor_units(&utterance.main.content.content, |word| {
+        if get_word_timing(word).is_some_and(|span| span.start_ms < span.end_ms) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
 
 // ---------------------------------------------------------------------------

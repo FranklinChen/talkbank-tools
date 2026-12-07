@@ -10,9 +10,8 @@
 //!   file's task calls itself on a free job (`prepare_align_file`,
 //!   `prepare_pairing_file`). Every pending file is prepared (admitted, its
 //!   recording found, converted, identified and measured, its timing need
-//!   decided), the request the pass would make is planned by the pass's own
-//!   rules ([`UtrRecognizer::reach`], [`plan_untimed_windows`]), and each
-//!   planned key is looked up read only ([`crate::revai::peek_utr_response`],
+//!   decided). For align, the count reads the same admitted window plan
+//!   the initial pass consumes. Each planned key is looked up read only ([`crate::revai::peek_utr_response`],
 //!   shared with `cache inspect-utr`). The preparations are handed to the
 //!   tasks as [`FileStart::Prepared`], so a task never prepares a paid file
 //!   again and cannot send work the count did not see.
@@ -48,15 +47,10 @@ use crate::runner::util::RunnerEventSink;
 use crate::spend::{HostedAsr, HostedSpeaker, HostedUtr, Placement};
 use crate::store::{PendingJobFile, RunnerJobSnapshot};
 
-use super::fa_pipeline::{
-    AlignPrepared, AlignRecording, AlignRecordingRefusal, AlignTiming, ResolvedMedia,
-};
+use super::fa_pipeline::{AlignPrepared, AlignRecording, AlignRecordingRefusal, ResolvedMedia};
 use super::pairing_check::{PairingFile, PairingRefusal};
 use super::transcript_input::PrepareWatcher;
-use super::utr::{
-    UntimedWindowPlan, UtrReach, UtrRecognizer, UtrSpendRule, plan_untimed_windows,
-    utr_cache_eligibility_for,
-};
+use super::utr::{UtrRequestGeometry, UtrSpendRule, utr_cache_eligibility_for};
 
 // ---------------------------------------------------------------------------
 // Services: which hosted service a stage names
@@ -292,65 +286,51 @@ pub(super) enum UtrExamination {
     },
 }
 
-/// Plan the requests for one resolved recording, given how much of it the
-/// pass reaches. Unmeasurable length is unavailable: the pass refuses it
-/// before any lookup or request.
-fn plan_utr_requests(
+/// The paid view of the prepared geometry, keyed against its recording.
+fn examine_utr_requests(
     media: &ResolvedMedia,
     engine: &UtrEngine,
     lang: &LanguageCode3,
-    scope: UtrScope<'_>,
+    geometry: UtrRequestGeometry<'_>,
 ) -> UtrExamination {
-    let Ok(recording) = media.context().recording() else {
-        return UtrExamination::Unavailable;
-    };
-    let whole = DurationMs(recording.duration().get());
-    // Windows only where the pass would cut them: the pass's own plan, so a
-    // plan with no window is the whole recording here exactly as there.
-    // Empty means the whole recording below.
-    let windows = match scope {
-        UtrScope::WholeRecording => Vec::new(),
-        UtrScope::AsTheAlignPassDecides {
-            document,
-            timed,
-            untimed,
-        } => match UtrRecognizer::new(engine, media.original_recording())
-            .reach(timed, untimed, &recording)
-        {
-            UtrReach::WholeRecording => Vec::new(),
-            UtrReach::UntimedStretches(_) => match plan_untimed_windows(document, &recording) {
-                UntimedWindowPlan::Windows { first, rest } => {
-                    std::iter::once(first).chain(rest).collect()
-                }
-                UntimedWindowPlan::WholeRecording(_) => Vec::new(),
-            },
-        },
-    };
+    let identity = media.identity();
     let window_length =
         |window: &crate::chat_ops::fa::coordinates::FaWindow| DurationMs(window.len().0);
-    let identity = media.identity();
-    let requests = match (identity.view(), windows.is_empty()) {
-        (RecordingIdentityView::Unidentified(_), true) => UtrRequests::Unkeyed {
-            length: whole,
-            in_part: InPart::Whole,
-        },
-        (RecordingIdentityView::Unidentified(_), false) => UtrRequests::Unkeyed {
-            length: DurationMs(windows.iter().map(|window| window_length(window).0).sum()),
-            in_part: InPart::UntimedStretches,
-        },
-        (RecordingIdentityView::Stable(_), true) => UtrRequests::Whole {
-            key: identity.utr_whole_key(engine, lang),
-            length: whole,
-        },
-        (RecordingIdentityView::Stable(_), false) => UtrRequests::Windows(
-            windows
-                .iter()
-                .map(|window| PlannedWindow {
-                    key: identity.utr_window_key(engine, window, lang),
-                    length: window_length(window),
-                })
-                .collect(),
-        ),
+    let requests = match (identity.view(), geometry) {
+        (RecordingIdentityView::Unidentified(_), UtrRequestGeometry::Whole(recording)) => {
+            UtrRequests::Unkeyed {
+                length: DurationMs(recording.duration().get()),
+                in_part: InPart::Whole,
+            }
+        }
+        (RecordingIdentityView::Stable(_), UtrRequestGeometry::Whole(recording)) => {
+            UtrRequests::Whole {
+                key: identity.utr_whole_key(engine, lang),
+                length: DurationMs(recording.duration().get()),
+            }
+        }
+        (RecordingIdentityView::Unidentified(_), UtrRequestGeometry::Windows { first, rest }) => {
+            UtrRequests::Unkeyed {
+                length: DurationMs(
+                    std::iter::once(&first)
+                        .chain(rest)
+                        .map(|window| window_length(window).0)
+                        .sum(),
+                ),
+                in_part: InPart::UntimedStretches,
+            }
+        }
+        (RecordingIdentityView::Stable(_), UtrRequestGeometry::Windows { first, rest }) => {
+            UtrRequests::Windows(
+                std::iter::once(&first)
+                    .chain(rest)
+                    .map(|window| PlannedWindow {
+                        key: identity.utr_window_key(engine, window, lang),
+                        length: window_length(window),
+                    })
+                    .collect(),
+            )
+        }
     };
     UtrExamination::Reaches {
         lang: lang.clone(),
@@ -358,17 +338,15 @@ fn plan_utr_requests(
     }
 }
 
-/// How much of a recording the counted pass reaches.
-enum UtrScope<'a> {
-    /// The pairing check: always the whole recording.
-    WholeRecording,
-    /// Align: whole or windowed, as [`UtrRecognizer::reach`] decides for
-    /// this transcript.
-    AsTheAlignPassDecides {
-        document: &'a crate::chat_ops::ChatFile,
-        timed: usize,
-        untimed: usize,
-    },
+fn examine_whole_recording(
+    media: &ResolvedMedia,
+    engine: &UtrEngine,
+    lang: &LanguageCode3,
+) -> UtrExamination {
+    let Ok(recording) = media.context().recording() else {
+        return UtrExamination::Unavailable;
+    };
+    examine_utr_requests(media, engine, lang, UtrRequestGeometry::Whole(recording))
 }
 
 // ---------------------------------------------------------------------------
@@ -425,42 +403,19 @@ impl UtrFilePrepass for AlignPrepass<'_> {
                 UtrExamination::Unavailable
             }
             Err(AlignRecordingRefusal::UtrLanguage(_)) => UtrExamination::NotReached,
-            Ok(recording) => examine_align_recording(
-                recording,
-                start.alignment.document(),
-                start.admitted.primary_language(),
-            ),
+            Ok(recording) => examine_align_recording(recording),
         }
     }
 }
 
-/// What align's timing recovery requests for one recording, as its timing
-/// need ([`super::fa_pipeline::align_timing`]) decided it.
-fn examine_align_recording(
-    recording: &AlignRecording,
-    document: &crate::chat_ops::ChatFile,
-    lang: &LanguageCode3,
-) -> UtrExamination {
-    let AlignRecording { media, timing } = recording;
-    match timing {
-        AlignTiming::AllTimed { .. } | AlignTiming::WithoutEngine { .. } => {
-            UtrExamination::NotReached
-        }
-        AlignTiming::Recover {
-            engine,
-            timed,
-            untimed,
-        } => plan_utr_requests(
-            media,
-            engine,
-            lang,
-            UtrScope::AsTheAlignPassDecides {
-                document,
-                timed: *timed,
-                untimed: *untimed,
-            },
-        ),
-    }
+fn examine_align_recording(recording: &AlignRecording) -> UtrExamination {
+    let Some((media, recovery)) = recording.recovery() else {
+        return UtrExamination::NotReached;
+    };
+    let Some(plan) = recovery.plan() else {
+        return UtrExamination::Unavailable;
+    };
+    examine_utr_requests(media, recovery.engine(), plan.language(), plan.geometry())
 }
 
 /// `check-pairing`'s preparation, as its task runs it.
@@ -488,12 +443,7 @@ impl UtrFilePrepass for PairingPrepass<'_> {
 
     fn examine(&self, prepared: &Self::Prepared) -> UtrExamination {
         match prepared {
-            Ok(ready) => plan_utr_requests(
-                &ready.media,
-                self.engine,
-                &ready.language,
-                UtrScope::WholeRecording,
-            ),
+            Ok(ready) => examine_whole_recording(&ready.media, self.engine, &ready.language),
             Err(PairingRefusal::Transcript(_)) => UtrExamination::NotReached,
             Err(PairingRefusal::Media(_)) => UtrExamination::Unavailable,
         }
@@ -1292,24 +1242,25 @@ mod tests {
         ResolvedMedia::for_tests(path).await
     }
 
-    /// What align's timing-recovery pass would request on this transcript
-    /// and recording: the task's own timing decision, then the pre-pass's
-    /// plan.
-    fn examine(text: &str, media: ResolvedMedia, engine: &UtrEngine) -> UtrExamination {
-        let lang = english();
+    /// The alignment task's preparation on authored CHAT and measured audio.
+    fn prepare_align(
+        text: &str,
+        media: ResolvedMedia,
+        lang: &LanguageCode3,
+        engine: Option<&UtrEngine>,
+    ) -> Result<AlignRecording, crate::types::request::ValidationError> {
         let crate::fa::AlignRoute::NeedsAudio(alignment) = crate::fa::AlignRoute::decide(
             read(text),
             crate::fa::RealignmentRequest::from(CachePolicy::UseCache),
         ) else {
-            panic!("an authored transcript with untimed speech needs its recording");
+            panic!("the authored transcript needs its recording");
         };
-        let timing =
-            super::super::fa_pipeline::align_timing(alignment.document(), &lang, Some(engine))
-                .expect("English is recognized");
+        AlignRecording::prepare(media, &alignment, lang, engine)
+    }
+
+    fn examine(text: &str, media: ResolvedMedia, engine: &UtrEngine) -> UtrExamination {
         examine_align_recording(
-            &AlignRecording { media, timing },
-            alignment.document(),
-            &lang,
+            &prepare_align(text, media, &english(), Some(engine)).expect("English is recognized"),
         )
     }
 
@@ -1321,9 +1272,7 @@ mod tests {
     /// Kind: policy
     /// Not a type: which utterances carry bullets, and how long the
     /// recording is, are facts of the input bytes. The window cut depends on
-    /// both and on the run's own shared rule (`UtrRecognizer::reach`,
-    /// `plan_untimed_windows`); no type can say which shape a given file
-    /// takes.
+    /// both. Paid counting observes the exact plan the task can consume.
     /// State: one temporary directory holding a two-minute WAV written by
     /// the test; reads no cache and no network.
     /// Concurrency: the temporary directory is owned by this test alone.
@@ -1360,6 +1309,45 @@ mod tests {
             panic!("Rev.AI recognizes the whole recording");
         };
         assert_eq!(length, DurationMs(120_000));
+
+        let cantonese = LanguageCode3::yue();
+        let timed_cantonese = ALL_TIMED.replace("eng", "yue");
+        let untimed_cantonese = MOSTLY_TIMED.replace("eng", "yue");
+        let already_timed = prepare_align(
+            &timed_cantonese,
+            two_minutes().await,
+            &cantonese,
+            Some(&UtrEngine::RevAi),
+        )
+        .expect("the unused engine is irrelevant");
+        assert!(already_timed.recovery().is_none());
+
+        let without_engine = prepare_align(MOSTLY_TIMED, two_minutes().await, &english(), None)
+            .expect("untimed speech can continue to interpolation");
+        assert!(without_engine.recovery().is_none());
+
+        let Err(rejected) = prepare_align(
+            &untimed_cantonese,
+            two_minutes().await,
+            &cantonese,
+            Some(&UtrEngine::RevAi),
+        ) else {
+            panic!("Rev.AI cannot recover Cantonese");
+        };
+        assert!(
+            rejected
+                .to_string()
+                .contains("requires utterance timing recovery")
+        );
+
+        let local = prepare_align(
+            &untimed_cantonese,
+            two_minutes().await,
+            &cantonese,
+            Some(&UtrEngine::Whisper),
+        )
+        .expect("Whisper admits Cantonese recovery");
+        assert!(local.recovery().is_some());
     }
 
     /// Guards: the read-only peek counts a recording whose timing result is
@@ -1387,9 +1375,7 @@ mod tests {
 
         let saved = recording(dir.path(), 2, 300).await;
         let unsaved = recording(dir.path(), 3, 450).await;
-        let plan = |media: &ResolvedMedia| {
-            plan_utr_requests(media, &engine, &lang, UtrScope::WholeRecording)
-        };
+        let plan = |media: &ResolvedMedia| examine_whole_recording(media, &engine, &lang);
         let saved_plan = plan(&saved);
         let UtrExamination::Reaches {
             requests: UtrRequests::Whole { key, .. },

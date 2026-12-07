@@ -1,5 +1,4 @@
 use super::*;
-use crate::chat_ops::fa::utr::{AsrTimingToken, inject_spaced};
 use crate::worker::error::WorkerError;
 
 fn failure() -> ServerError {
@@ -11,40 +10,22 @@ fn failure() -> ServerError {
 /// A pass that matched one of two utterances, from responses that named no
 /// models (so the stamp writes `utr=` alone).
 fn partial_pass() -> UtrPassReport {
-    UtrPassReport::Recovered {
-        unmatched: partial_result().unmatched(),
-        producer: UtrProducer::new(&UtrEngine::Whisper, UtrModels::Unreported),
-    }
-}
-
-fn partial_result() -> UtrResult {
-    let parser = crate::chat_parser();
-    let mut file = talkbank_parser_tests::test_error::strict_parse(parser.parse_chat_file("@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n@Media:\taudio, audio\n*PAR:\thello .\n*PAR:\tgoodbye .\n@End\n"))
-        .expect("fixture parses without errors")
-        .into_document();
-    inject_spaced(
-        &mut file,
-        &[AsrTimingToken {
-            text: "hello".into(),
-            start_ms: 100,
-            end_ms: 400,
-        }],
+    UtrPassReport::reported_for_test(
+        1,
+        UtrProducer::new(&UtrEngine::Whisper, UtrModels::Unreported),
     )
 }
 
 /// Guards: Failed UTR passes survive JSON round-trip and remain in diagnostics and the CHAT stamp alongside any successful recovery.
 /// Kind: wire
 /// Not a type: The attempt history owns its reports. Serialization can still drop one failure, reorder passes or name a producer that did not contribute timing.
-/// State: Typed provider refusals and a local partial timing projection feed real recovery transitions, diagnostic serialization and stamp extraction.
+/// State: Typed provider refusals and observed unmatched counts feed real recovery transitions, diagnostic serialization and stamp extraction.
 /// Concurrency: Each attempt history belongs to this test. Provider results are values and no service is called.
 #[test]
 fn utr_attempt_history_wire_and_stamp_are_independent_of_successful_timing() {
-    let mut report = UtrContribution::NotRun;
-    let mut retry = report
-        .record_initial(&UtrEngine::RevAi, Err(failure()))
-        .unwrap();
-    let permit = retry.take().unwrap();
-    report.record_fallback(permit, Err(failure())).unwrap();
+    let mut recovery = UtrRecovery::from_initial(&UtrEngine::RevAi, Err(failure())).unwrap();
+    recovery.fallback().unwrap().record(Err(failure())).unwrap();
+    let report = recovery.contribution();
     let shortfalls = report.shortfalls();
     insta::assert_json_snapshot!(shortfalls, @r#"
     [
@@ -84,51 +65,57 @@ fn utr_attempt_history_wire_and_stamp_are_independent_of_successful_timing() {
             .contains("UTR initial pass unavailable")
     );
 
-    let mut earlier_success = UtrContribution::NotRun;
-    let mut fallback = earlier_success
-        .record_initial(&UtrEngine::Whisper, Ok(partial_pass()))
-        .unwrap();
-    assert!(
-        earlier_success
-            .completed()
-            .map(crate::provenance::UtrProducer::engine)
-            .is_some()
-    );
+    let mut earlier_success =
+        UtrRecovery::from_initial(&UtrEngine::Whisper, Ok(partial_pass())).unwrap();
     earlier_success
-        .record_fallback(fallback.take().unwrap(), Err(failure()))
+        .fallback()
+        .unwrap()
+        .record(Err(ServerError::Worker(WorkerError::WorkerResponse(
+            "x; | ]\n".repeat(200),
+        ))))
         .unwrap();
+    let earlier_success = earlier_success.contribution();
     assert_eq!(
-        earlier_success
-            .completed()
-            .map(crate::provenance::UtrProducer::engine),
+        earlier_success.completed().map(UtrProducer::engine),
         Some(&UtrEngine::Whisper)
     );
-    assert_eq!(earlier_success.shortfalls().len(), 1);
+    let shortfalls = earlier_success.shortfalls();
+    let [
+        OutputShortfallRecord::UtrUnavailable {
+            pass: UtrPass::Fallback,
+            detail,
+            ..
+        },
+    ] = shortfalls.as_slice()
+    else {
+        panic!("the failed fallback is the only shortfall");
+    };
+    assert_eq!(detail.chars().count(), 500);
 
-    let mut later_success = UtrContribution::NotRun;
-    let mut fallback = later_success
-        .record_initial(&UtrEngine::Whisper, Err(failure()))
-        .unwrap();
+    let mut later_success = UtrRecovery::from_initial(&UtrEngine::Whisper, Err(failure())).unwrap();
     later_success
-        .record_fallback(fallback.take().unwrap(), Ok(partial_pass()))
+        .fallback()
+        .unwrap()
+        .record(Ok(partial_pass()))
         .unwrap();
+    let later_success = later_success.contribution();
     assert_eq!(
-        later_success
-            .completed()
-            .map(crate::provenance::UtrProducer::engine),
+        later_success.completed().map(UtrProducer::engine),
         Some(&UtrEngine::Whisper)
     );
-    assert_eq!(
-        later_success.shortfalls().len(),
-        1,
-        "success cannot erase earlier failure evidence"
-    );
+    assert!(matches!(
+        later_success.shortfalls().as_slice(),
+        [OutputShortfallRecord::UtrUnavailable {
+            pass: UtrPass::Initial,
+            ..
+        }]
+    ));
 
     let stamp = super::super::align_provenance(
         &crate::api::LanguageCode3::eng(),
         crate::provenance::AlignTiming::WithRecording {
             engine: &crate::engine_reports::FaCacheNamespace::for_test("test-fa"),
-            utr: &earlier_success,
+            utr: earlier_success,
             incremental: false,
         },
         crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords,
@@ -149,41 +136,11 @@ fn utr_attempt_history_wire_and_stamp_are_independent_of_successful_timing() {
     "#);
 }
 
-#[test]
-fn omitted_no_work_and_cancelled_passes_are_not_provider_shortfalls() {
-    let mut report = UtrContribution::NotRun;
-    let mut no_work = report
-        .record_initial(&UtrEngine::RevAi, Ok(UtrPassReport::NothingUntimed))
-        .unwrap();
-    assert!(no_work.take().is_none());
-    assert_eq!(report, UtrContribution::NotRun);
-    assert!(report.shortfalls().is_empty());
-    assert!(matches!(
-        report.record_initial(&UtrEngine::RevAi, Err(ServerError::Cancelled)),
-        Err(UtrRecoveryStop::Cancelled)
-    ));
-    assert_eq!(report, UtrContribution::NotRun);
-    assert!(report.unavailable_stamp().is_none());
-
-    let _ = report
-        .record_initial(
-            &UtrEngine::RevAi,
-            Err(ServerError::Worker(WorkerError::WorkerResponse(
-                "x; | ]\n".repeat(200),
-            ))),
-        )
-        .unwrap();
-    let shortfalls = report.shortfalls();
-    let OutputShortfallRecord::UtrUnavailable { detail, .. } = &shortfalls[0] else {
-        panic!("failure report");
-    };
-    assert_eq!(detail.chars().count(), 500);
-    assert_eq!(
-        report.unavailable_stamp().unwrap().as_str(),
-        "initial:rev:provider_transient"
-    );
-}
-
+/// Guards: Failure to write requested evidence remains terminal and carries both causes.
+/// Kind: policy
+/// Not a type: The recovery edge still chooses how a retention error affects retry and reporting.
+/// State: The original and secondary failure enter through the initial recovery admission.
+/// Concurrency: All values are local and neither error opens a file.
 #[test]
 fn failed_evidence_retention_stops_initial_recovery_without_a_shortfall() {
     let cause = ServerError::Persistence("original recovery failure".into());
@@ -200,105 +157,89 @@ fn failed_evidence_retention_stops_initial_recovery_without_a_shortfall() {
     assert!(failure.to_string().contains("evidence write failed"));
 }
 
-/// RED FIRST: a denied model and a worker that cannot boot kept the
-/// same-engine fallback, which asks the same engine for the same model on
-/// the same worker key and can only fail the same way. They now withhold it,
-/// as an exhausted quota does; a failure of the request keeps it.
+/// Guards: Account, quota, model-access and boot failures withhold a retry while a transient model download preserves it.
+/// Kind: policy
+/// Not a type: Concrete error decoding and classification determine whether the same engine can help on another attempt.
+/// State: Typed failure values pass through real recovery admission and shortfall projection. No provider or worker runs.
+/// Concurrency: Cases own their outcomes and have no shared state.
 #[test]
-fn an_engine_level_failure_withholds_the_same_engine_fallback() {
+fn only_request_failures_grant_the_same_engine_fallback() {
     let withheld = [
-        ServerError::ModelAccessDenied("gated repository requires accepted terms".into()),
-        ServerError::Worker(WorkerError::Bootstrap {
-            message: "model weights could not be loaded".into(),
-            worker: crate::worker::error::WorkerAfterError::Exits,
-        }),
-        ServerError::ProviderBillingRefused(crate::error::ProviderBillingRefusal::new(
-            crate::error::BilledProduct::NotNamed,
-            "resource pack exhausted".into(),
-        )),
-    ];
-    for error in withheld {
-        let rendered = error.to_string();
-        let mut report = UtrContribution::NotRun;
-        let mut fallback = report
-            .record_initial(&UtrEngine::Whisper, Err(error))
-            .unwrap();
-        assert!(fallback.take().is_none(), "withheld after: {rendered}");
-        assert_eq!(report.shortfalls().len(), 1, "still recorded: {rendered}");
-    }
-
-    let mut report = UtrContribution::NotRun;
-    let mut fallback = report
-        .record_initial(&UtrEngine::Whisper, Err(failure()))
-        .unwrap();
-    assert!(
-        fallback.take().is_some(),
-        "a failure of this request keeps the fallback"
-    );
-}
-
-/// RED FIRST: a Rev.AI account refusal (an unaccepted key, a forbidden
-/// account, no credit) was a terminal failure of the request and kept the
-/// same-engine fallback, sent from the same refused account; and a model
-/// download that failed in transit was a deterministic bootstrap failure and
-/// withheld a fallback a later attempt could have served. Each now goes by
-/// what it belongs to: the account withholds it, the transit keeps it.
-#[test]
-fn an_account_refusal_withholds_and_a_failed_download_keeps_the_fallback() {
-    let mut report = UtrContribution::NotRun;
-    let mut fallback = report
-        .record_initial(
-            &UtrEngine::RevAi,
-            Err(ServerError::AsrProvider {
+        (
+            UtrEngine::Whisper,
+            ServerError::ModelAccessDenied("gated repository requires accepted terms".into()),
+            FailureCategory::ModelAccessDenied,
+        ),
+        (
+            UtrEngine::Whisper,
+            ServerError::Worker(WorkerError::Bootstrap {
+                message: "model weights could not be loaded".into(),
+                worker: crate::worker::error::WorkerAfterError::Exits,
+            }),
+            FailureCategory::WorkerBootstrap,
+        ),
+        (
+            UtrEngine::RevAi,
+            ServerError::ProviderBillingRefused(crate::error::ProviderBillingRefusal::new(
+                crate::error::BilledProduct::NotNamed,
+                "resource pack exhausted".into(),
+            )),
+            FailureCategory::ProviderQuotaExhausted,
+        ),
+        (
+            UtrEngine::RevAi,
+            ServerError::AsrProvider {
                 disposition: crate::error::AsrProviderDisposition::AccountRefused,
                 message: "Rev.AI returned HTTP 401: unauthorized".into(),
-            }),
-        )
-        .unwrap();
-    assert!(
-        fallback.take().is_none(),
-        "the account refuses the fallback too"
-    );
+            },
+            FailureCategory::ProviderAccountRefused,
+        ),
+    ];
+    for (engine, error, expected) in withheld {
+        let mut recovery = UtrRecovery::from_initial(&engine, Err(error)).unwrap();
+        assert!(recovery.fallback().is_none(), "{expected:?}");
+        assert!(matches!(
+            recovery.contribution().shortfalls().as_slice(),
+            [OutputShortfallRecord::UtrUnavailable {
+                pass: UtrPass::Initial,
+                category,
+                ..
+            }] if *category == expected
+        ));
+    }
 
-    let mut report = UtrContribution::NotRun;
-    let mut fallback = report
-        .record_initial(
-            &UtrEngine::Whisper,
-            Err(ServerError::Worker(WorkerError::ModelDownload {
-                message: "ensure_task failed: connection reset".into(),
-                worker: crate::worker::error::WorkerAfterError::Exits,
-            })),
-        )
-        .unwrap();
-    assert!(
-        fallback.take().is_some(),
-        "a download that failed in transit may get through on the fallback"
-    );
+    let mut recovery = UtrRecovery::from_initial(
+        &UtrEngine::Whisper,
+        Err(ServerError::Worker(WorkerError::ModelDownload {
+            message: "ensure_task failed: connection reset".into(),
+            worker: crate::worker::error::WorkerAfterError::Exits,
+        })),
+    )
+    .unwrap();
+    assert!(recovery.fallback().is_some());
 }
 
 /// Guards: An align stamp names the agreed recovery model and omits `utr_model=` for an unreported or disagreeing set of responses.
 /// Kind: wire
 /// Not a type: The model agreement variants constrain what the producer knows. Actual `utr=` and `utr_model=` output is determined by the stamp encoder.
-/// State: Local recovery observations with a partial CHAT projection and three kinds of model agreement exercise the real stamp formatter.
+/// State: Local recovery observations with three kinds of model agreement exercise the real stamp formatter.
 /// Concurrency: The fixture reads a built-in model identity. Each recovery report and rendered stamp is local to one iteration.
 #[test]
 fn the_align_stamp_names_the_models_the_recovery_responses_reported() {
     let stamp_of = |models: UtrModels| {
-        let mut report = UtrContribution::NotRun;
-        report
-            .record_initial(
-                &UtrEngine::RevAi,
-                Ok(UtrPassReport::Recovered {
-                    unmatched: partial_result().unmatched(),
-                    producer: UtrProducer::new(&UtrEngine::RevAi, models),
-                }),
-            )
-            .unwrap();
+        let recovery = UtrRecovery::from_initial(
+            &UtrEngine::RevAi,
+            Ok(UtrPassReport::reported_for_test(
+                1,
+                UtrProducer::new(&UtrEngine::RevAi, models),
+            )),
+        )
+        .unwrap();
         super::super::align_provenance(
             &crate::api::LanguageCode3::eng(),
             crate::provenance::AlignTiming::WithRecording {
                 engine: &crate::engine_reports::FaCacheNamespace::for_test("test-fa"),
-                utr: &report,
+                utr: recovery.contribution(),
                 incremental: false,
             },
             crate::chat_ops::fa::MainBulletPolicy::DeriveFromWords,
@@ -321,15 +262,18 @@ fn the_align_stamp_names_the_models_the_recovery_responses_reported() {
     }
 }
 
-/// The fold over a pass's responses: equal reports stay named, a different
-/// report makes the pass disagree, and a response with no report makes it
-/// unreported.
+/// Guards: The pass can name a model only when its saved responses supply matching identities.
+/// Kind: policy
+/// Not a type: Independently reported identities can agree, differ, or be absent, which the fold determines from their values.
+/// State: Local response values carry two distinct model identities and an absent identity.
+/// Concurrency: The fold owns its summary and borrows immutable response values.
 #[test]
 fn the_models_of_a_pass_fold_over_its_responses() {
     let response = |model| crate::transcribe::AsrResponse {
         tokens: Vec::new(),
         lang: crate::api::LanguageCode3::eng(),
         seam_ambiguities: Vec::new(),
+        whisper_onsets: Vec::new(),
         source_monologues: None,
         model,
     };

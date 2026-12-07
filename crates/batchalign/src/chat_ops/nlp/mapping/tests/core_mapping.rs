@@ -1,14 +1,12 @@
-//! Core UD-to-CHAT mapping tests: simple POS, MWT assembly, GRA index shifting, feature mapping, generated-GRA validation, talkbank GRA conventions.
+//! Core UD-to-CHAT mapping tests: simple POS, MWT assembly, GRA index shifting, feature mapping, talkbank GRA conventions.
 
 #![allow(unused_imports, dead_code)]
 
 use super::*;
 
-use crate::chat_ops::nlp::mapping::validate_generated_gra;
 use crate::chat_ops::nlp::mapping::*;
 use crate::chat_ops::nlp::{UdId, UdPunctable, UdSentence, UdWord, UniversalPos};
 use crate::chat_ops::nlp::{clean_lemma, map_ud_word};
-use talkbank_model::model::GrammaticalRelation;
 use talkbank_model::model::dependent_tier::mor::Mor;
 
 #[test]
@@ -299,167 +297,6 @@ fn test_english_gerund_fix() {
     // No `Ger` by spelling: BA2 added one to any English noun ending in
     // `-ing`; nothing in the analysis says so, so nothing is written.
     assert_eq!(out, "noun|walk");
-}
-
-/// Guards: A relation list with neither a ROOT-headed word nor a ROOT self-loop is refused as InvalidRoot, the gate the L2 splice relies on after it rewrites %gra.
-/// Kind: policy
-/// Not a type: `GraHeadRef` makes each head ROOT-or-word, but rootedness belongs to the whole list; the mapper's builder refuses a rootless sentence earlier, so this branch is reached by spliced relations built from two tagger outputs.
-/// State: none
-/// Concurrency: none
-#[test]
-fn test_validate_generated_gra_rejects_no_root() {
-    let gras = vec![
-        GrammaticalRelation::from_numbers(
-            1,
-            2,
-            talkbank_model::GrammaticalRelationType::new("SUBJ")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-        GrammaticalRelation::from_numbers(
-            2,
-            3,
-            talkbank_model::GrammaticalRelationType::new("ROOT")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-        GrammaticalRelation::from_numbers(
-            3,
-            1,
-            talkbank_model::GrammaticalRelationType::new("OBJ").expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-        GrammaticalRelation::from_numbers(
-            4,
-            1,
-            talkbank_model::GrammaticalRelationType::new("PUNCT")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-    ];
-    let err = validate_generated_gra(&gras).unwrap_err();
-    assert!(
-        matches!(err, MappingError::InvalidRoot { .. }),
-        "Expected InvalidRoot, got: {err}"
-    );
-}
-
-/// Guards: Two ROOT relations among the non-terminator words are refused, although each relation alone is well formed.
-/// Kind: policy
-/// Not a type: Root count is a fact about the list, not a relation; the builder writes `GraHeadRef::Root` for every `ChunkHead::Root` the tagger reports, so a two-root analysis reaches this check rather than any constructor.
-/// State: none
-/// Concurrency: none
-#[test]
-fn test_validate_generated_gra_rejects_multiple_roots() {
-    let gras = vec![
-        GrammaticalRelation::from_numbers(
-            1,
-            1,
-            talkbank_model::GrammaticalRelationType::new("ROOT")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-        GrammaticalRelation::from_numbers(
-            2,
-            2,
-            talkbank_model::GrammaticalRelationType::new("ROOT")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-        GrammaticalRelation::from_numbers(
-            3,
-            1,
-            talkbank_model::GrammaticalRelationType::new("PUNCT")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-    ];
-    let err = validate_generated_gra(&gras).unwrap_err();
-    assert!(
-        matches!(err, MappingError::InvalidRoot { .. }),
-        "Expected InvalidRoot, got: {err}"
-    );
-}
-
-/// Guards: Two words headed by each other (a FLAT/APPOS loop beside a valid root) are refused as CircularDependency instead of being written as a tree.
-/// Kind: policy
-/// Not a type: Acyclicity needs a walk over every head; the heads are tagger data, and no per-relation type can see a loop that exists only across two relations.
-/// State: none
-/// Concurrency: none
-#[test]
-fn test_validate_generated_gra_rejects_cycle() {
-    let gras = vec![
-        GrammaticalRelation::from_numbers(
-            1,
-            2,
-            talkbank_model::GrammaticalRelationType::new("FLAT")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-        GrammaticalRelation::from_numbers(
-            2,
-            1,
-            talkbank_model::GrammaticalRelationType::new("APPOS")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-        GrammaticalRelation::from_numbers(
-            3,
-            3,
-            talkbank_model::GrammaticalRelationType::new("ROOT")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-        GrammaticalRelation::from_numbers(
-            4,
-            3,
-            talkbank_model::GrammaticalRelationType::new("PUNCT")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-    ];
-    let err = validate_generated_gra(&gras).unwrap_err();
-    assert!(
-        matches!(err, MappingError::CircularDependency { .. }),
-        "Expected CircularDependency, got: {err}"
-    );
-}
-
-/// Guards: A head pointing past the last relation (word 99 in a three-relation list) is refused as InvalidHeadReference.
-/// Kind: policy
-/// Not a type: `SemanticWordIndex1` rules out zero but not a position beyond the utterance; the upper bound is the list length, known only once the whole tier exists.
-/// State: none
-/// Concurrency: none
-#[test]
-fn test_validate_generated_gra_rejects_invalid_head() {
-    let gras = vec![
-        GrammaticalRelation::from_numbers(
-            1,
-            99,
-            talkbank_model::GrammaticalRelationType::new("SUBJ")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-        GrammaticalRelation::from_numbers(
-            2,
-            2,
-            talkbank_model::GrammaticalRelationType::new("ROOT")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-        GrammaticalRelation::from_numbers(
-            3,
-            2,
-            talkbank_model::GrammaticalRelationType::new("PUNCT")
-                .expect("fixture relation spelling"),
-        )
-        .expect("fixture relation"),
-    ];
-    let err = validate_generated_gra(&gras).unwrap_err();
-    assert!(
-        matches!(err, MappingError::InvalidHeadReference { .. }),
-        "Expected InvalidHeadReference, got: {err}"
-    );
 }
 
 /// Guards: UD deprels reach %gra in TalkBank spelling (upper case, `acl:relcl` as ACL-RELCL), the root keeps head 0, and the terminator's PUNCT points at the root word even when the root is not the first word.

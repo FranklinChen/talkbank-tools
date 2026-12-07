@@ -27,38 +27,11 @@
 //! that fails to expand them gets the same treatment; the rewrite never
 //! touches a token Stanza already expanded.
 
+use std::ops::RangeInclusive;
+
 use crate::morphosyntax::{
     CuratedFeats, FeatName, UdHead, UdId, UdSentence, UdWord, UdWordId, UniversalPos,
 };
-
-/// How one component of an expanded contraction attaches in the parse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Attachment {
-    /// The word that takes the token's place in the parse: its head and
-    /// relation, or the governed verb's when the host is raised over it.
-    Host,
-    /// The infinitival `to`: `mark` on the verb the host governs.
-    Marker,
-    /// An object pronoun of the host (`gimme` → `me`): `obj`, or `iobj` when
-    /// the host already has an object (`gimme that`).
-    Object,
-    /// A finite auxiliary of the host (`dunno` → `do`).
-    Auxiliary,
-    /// The negation particle of the host (`dunno` → `n't`).
-    Negation,
-}
-
-/// What the host governs, which decides whether the token's tree is reshaped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Complement {
-    /// A `to`-infinitive (`hafta go`): the verb becomes the host's `xcomp`
-    /// and `to` marks it.
-    Infinitive,
-    /// A bare infinitive (`lemme see`): the verb becomes the host's `xcomp`.
-    BareInfinitive,
-    /// Nothing (`gimme`, `dunno`): the tree keeps the token's attachment.
-    None,
-}
 
 /// One component of an expanded contraction.
 #[derive(Debug, Clone, Copy)]
@@ -70,30 +43,23 @@ struct Part {
     /// also carries the `Person` and `Number` Stanza read off the subject
     /// for the whole token, where the table does not fix them.
     feats: CuratedFeats,
-    attach: Attachment,
 }
 
-const fn to() -> Part {
-    Part {
-        text: "to",
-        lemma: "to",
-        upos: UniversalPos::Part,
-        feats: CuratedFeats::NONE,
-        attach: Attachment::Marker,
-    }
-}
+const TO: Part = Part {
+    text: "to",
+    lemma: "to",
+    upos: UniversalPos::Part,
+    feats: CuratedFeats::NONE,
+};
 
-const fn me() -> Part {
-    Part {
-        text: "me",
-        lemma: "I",
-        upos: UniversalPos::Pron,
-        feats: CuratedFeats::new("Case=Acc|Number=Sing|Person=1|PronType=Prs"),
-        attach: Attachment::Object,
-    }
-}
+const ME: Part = Part {
+    text: "me",
+    lemma: "I",
+    upos: UniversalPos::Pron,
+    feats: CuratedFeats::new("Case=Acc|Number=Sing|Person=1|PronType=Prs"),
+};
 
-const fn host(
+const fn part(
     text: &'static str,
     lemma: &'static str,
     upos: UniversalPos,
@@ -104,7 +70,6 @@ const fn host(
         lemma,
         upos,
         feats: CuratedFeats::new(feats),
-        attach: Attachment::Host,
     }
 }
 
@@ -113,113 +78,230 @@ const PRESENT_3SG: &str = "Mood=Ind|Number=Sing|Person=3|Tense=Pres|VerbForm=Fin
 const PAST: &str = "Mood=Ind|Tense=Past|VerbForm=Fin";
 const IMPERATIVE: &str = "Mood=Imp|VerbForm=Fin";
 
+/// The ways the contraction table can supply additional words. A table row
+/// always names one host. Its shape determines where the other parts go and
+/// whether the host may govern a following predicate.
+enum ContractionShape {
+    ToInfinitive,
+    BareInfinitiveWithPronoun,
+    ObjectPronoun,
+    AuxiliaryNegation,
+}
+
+enum PronounAttachment {
+    DirectObject,
+    IndirectObject,
+}
+
+impl PronounAttachment {
+    fn read(sentence: &UdSentence, id: UdWordId) -> Self {
+        if sentence
+            .words
+            .iter()
+            .any(|word| word.head.is(id) && word.deprel == "obj")
+        {
+            Self::IndirectObject
+        } else {
+            Self::DirectObject
+        }
+    }
+}
+
+enum TrailingPart {
+    To,
+    Me(PronounAttachment),
+}
+
+const DO_NOT: &[(Part, &str)] = &[
+    (part("do", "do", UniversalPos::Aux, PRESENT), "aux"),
+    (
+        part("n't", "not", UniversalPos::Part, "Polarity=Neg"),
+        "advmod",
+    ),
+];
+
+/// The mandatory host is separate from its dependents. This layout supplies
+/// every position used by the rewrite.
+struct ContractionParts {
+    host: Part,
+    leading: &'static [(Part, &'static str)],
+    trailing: Option<TrailingPart>,
+}
+
+/// The sentence and the lazily collected ranges from the model, in the
+/// sentence's current ID space. Each write advances both together.
+struct ContractionWalk {
+    sentence: UdSentence,
+    model_components: Option<Vec<RangeInclusive<usize>>>,
+}
+
+/// A table match admitted outside the model's ranges. Holds the sentence and
+/// its range evidence through renumbering and replacement.
+struct ContractionPlan<'sentence> {
+    sentence: &'sentence mut UdSentence,
+    model_components: &'sentence mut [RangeInclusive<usize>],
+    row: usize,
+    id: UdWordId,
+    original: UdWord,
+    parts: ContractionParts,
+    governance: Governance,
+}
+
+impl ContractionParts {
+    fn additional_words(&self) -> usize {
+        self.leading.len() + usize::from(self.trailing.is_some())
+    }
+}
+
+impl ContractionPlan<'_> {
+    /// Install the expansion and return the next original row in the walk.
+    fn write(self) -> usize {
+        let Self {
+            sentence,
+            model_components,
+            row,
+            id,
+            original,
+            parts,
+            governance,
+        } = self;
+        let shift = parts.additional_words();
+        let host_id = id.after(parts.leading.len());
+
+        renumber(sentence, id, shift, host_id);
+        let shifted = |word: UdWordId| if word > id { word.after(shift) } else { word };
+        let as_parsed = || (original.head.map_word(shifted), original.deprel.clone());
+        let (attachment, governed) = match governance {
+            Governance::ClauseHead { verb } | Governance::DanglingHead { verb } => {
+                (as_parsed(), Some(shifted(verb)))
+            }
+            Governance::Raisable(predicate) => {
+                let (attachment, verb) = predicate.raise(&mut sentence.words, shift, host_id);
+                (attachment, Some(verb))
+            }
+            Governance::StandsAlone => (as_parsed(), None),
+        };
+
+        let replacement = build_parts(parts, &original, id, host_id, attachment, governed);
+        sentence.words.splice(row..=row, replacement);
+        for range in model_components {
+            if *range.start() > id.get() {
+                *range = range.start() + shift..=range.end() + shift;
+            }
+        }
+        row + shift + 2
+    }
+}
+
 /// One contraction: its surface form (ASCII lowercase), its parts, and what
 /// its host governs.
 struct Contraction {
     surface: &'static str,
-    parts: &'static [Part],
-    complement: Complement,
+    host: Part,
+    shape: ContractionShape,
 }
 
-const fn infinitive(surface: &'static str, parts: &'static [Part]) -> Contraction {
+impl ContractionWalk {
+    fn admit(&mut self, row: usize) -> Option<ContractionPlan<'_>> {
+        let sentence = &mut self.sentence;
+        let word = &sentence.words[row];
+        if !matches!(word.id, UdId::Single(_)) {
+            return None;
+        }
+        // Id 0 is reserved; the alignment walk diagnoses a sentence using it.
+        let id = UdWordId::of_row(word)?;
+        let contraction = expansion_of(&word.text)?;
+        let model_components = self
+            .model_components
+            .get_or_insert_with(|| sentence.mwt_component_ranges().collect());
+        if model_components
+            .iter()
+            .any(|range| range.contains(&id.get()))
+        {
+            return None;
+        }
+
+        let original = word.clone();
+        let pronoun = || Some(TrailingPart::Me(PronounAttachment::read(sentence, id)));
+        let governed = || Governance::read(sentence, &original, id);
+        let (leading, trailing, governance) = match contraction.shape {
+            ContractionShape::ToInfinitive => (&[][..], Some(TrailingPart::To), governed()),
+            ContractionShape::BareInfinitiveWithPronoun => (&[][..], pronoun(), governed()),
+            ContractionShape::ObjectPronoun => (&[][..], pronoun(), Governance::StandsAlone),
+            ContractionShape::AuxiliaryNegation => (DO_NOT, None, Governance::StandsAlone),
+        };
+        Some(ContractionPlan {
+            sentence,
+            model_components,
+            row,
+            id,
+            original,
+            parts: ContractionParts {
+                host: contraction.host,
+                leading,
+                trailing,
+            },
+            governance,
+        })
+    }
+}
+
+const fn infinitive(surface: &'static str, host: Part) -> Contraction {
     Contraction {
         surface,
-        parts,
-        complement: Complement::Infinitive,
+        host,
+        shape: ContractionShape::ToInfinitive,
     }
 }
 
 /// The contractions and their expansions.
 const CONTRACTIONS: &[Contraction] = &[
-    infinitive(
-        "hafta",
-        &[host("have", "have", UniversalPos::Verb, PRESENT), to()],
-    ),
-    infinitive(
-        "havta",
-        &[host("have", "have", UniversalPos::Verb, PRESENT), to()],
-    ),
+    infinitive("hafta", part("have", "have", UniversalPos::Verb, PRESENT)),
+    infinitive("havta", part("have", "have", UniversalPos::Verb, PRESENT)),
     infinitive(
         "hasta",
-        &[host("has", "have", UniversalPos::Verb, PRESENT_3SG), to()],
+        part("has", "have", UniversalPos::Verb, PRESENT_3SG),
     ),
-    infinitive(
-        "hadta",
-        &[host("had", "have", UniversalPos::Verb, PAST), to()],
-    ),
+    infinitive("hadta", part("had", "have", UniversalPos::Verb, PAST)),
     infinitive(
         "oughta",
-        &[
-            host("ought", "ought", UniversalPos::Aux, "VerbForm=Fin"),
-            to(),
-        ],
+        part("ought", "ought", UniversalPos::Aux, "VerbForm=Fin"),
     ),
-    infinitive(
-        "useta",
-        &[host("used", "use", UniversalPos::Verb, PAST), to()],
-    ),
+    infinitive("useta", part("used", "use", UniversalPos::Verb, PAST)),
     infinitive(
         "sposta",
-        &[
-            host(
-                "supposed",
-                "suppose",
-                UniversalPos::Verb,
-                "Tense=Past|VerbForm=Part",
-            ),
-            to(),
-        ],
+        part(
+            "supposed",
+            "suppose",
+            UniversalPos::Verb,
+            "Tense=Past|VerbForm=Part",
+        ),
     ),
     infinitive(
         "gonna",
-        &[
-            host(
-                "going",
-                "go",
-                UniversalPos::Verb,
-                "Tense=Pres|VerbForm=Part",
-            ),
-            to(),
-        ],
+        part(
+            "going",
+            "go",
+            UniversalPos::Verb,
+            "Tense=Pres|VerbForm=Part",
+        ),
     ),
-    infinitive(
-        "wanna",
-        &[host("want", "want", UniversalPos::Verb, PRESENT), to()],
-    ),
-    infinitive(
-        "gotta",
-        &[host("got", "get", UniversalPos::Verb, PAST), to()],
-    ),
+    infinitive("wanna", part("want", "want", UniversalPos::Verb, PRESENT)),
+    infinitive("gotta", part("got", "get", UniversalPos::Verb, PAST)),
     Contraction {
         surface: "gimme",
-        parts: &[host("give", "give", UniversalPos::Verb, IMPERATIVE), me()],
-        complement: Complement::None,
+        host: part("give", "give", UniversalPos::Verb, IMPERATIVE),
+        shape: ContractionShape::ObjectPronoun,
     },
     Contraction {
         surface: "lemme",
-        parts: &[host("let", "let", UniversalPos::Verb, IMPERATIVE), me()],
-        complement: Complement::BareInfinitive,
+        host: part("let", "let", UniversalPos::Verb, IMPERATIVE),
+        shape: ContractionShape::BareInfinitiveWithPronoun,
     },
     Contraction {
         surface: "dunno",
-        parts: &[
-            Part {
-                text: "do",
-                lemma: "do",
-                upos: UniversalPos::Aux,
-                feats: CuratedFeats::new(PRESENT),
-                attach: Attachment::Auxiliary,
-            },
-            Part {
-                text: "n't",
-                lemma: "not",
-                upos: UniversalPos::Part,
-                feats: CuratedFeats::new("Polarity=Neg"),
-                attach: Attachment::Negation,
-            },
-            host("know", "know", UniversalPos::Verb, "VerbForm=Inf"),
-        ],
-        complement: Complement::None,
+        host: part("know", "know", UniversalPos::Verb, "VerbForm=Inf"),
+        shape: ContractionShape::AuxiliaryNegation,
     },
 ];
 
@@ -234,38 +316,19 @@ fn expansion_of(text: &str) -> Option<&'static Contraction> {
 /// Expand, in place, every whole token the table knows that Stanza left as a
 /// single word. Tokens Stanza already expanded are ranges and are skipped.
 #[must_use]
-pub fn expand_english_contractions(mut sentence: UdSentence) -> UdSentence {
-    // Component membership is read once; an expansion inserts a new range
-    // whose components are the just-built parts, which the loop steps over.
-    let mut components: Vec<std::ops::RangeInclusive<usize>> =
-        sentence.mwt_component_ranges().collect();
-    let mut i = 0;
-    while i < sentence.words.len() {
-        let word = &sentence.words[i];
-        let UdId::Single(id) = word.id else {
-            i += 1;
-            continue;
+pub(super) fn expand_english_contractions(sentence: UdSentence) -> UdSentence {
+    let mut walk = ContractionWalk {
+        sentence,
+        model_components: None,
+    };
+    let mut row = 0;
+    while row < walk.sentence.words.len() {
+        row = match walk.admit(row) {
+            Some(plan) => plan.write(),
+            None => row + 1,
         };
-        if components.iter().any(|r| r.contains(&id)) {
-            i += 1;
-            continue;
-        }
-        // Id 0 is reserved; the alignment walk rejects a sentence using it.
-        let (Some(contraction), Some(word_id)) = (expansion_of(&word.text), UdWordId::of_row(word))
-        else {
-            i += 1;
-            continue;
-        };
-        let inserted = expand_at(&mut sentence, i, word_id, contraction);
-        let shift = inserted - 2;
-        for range in &mut components {
-            if *range.start() > id {
-                *range = range.start() + shift..=range.end() + shift;
-            }
-        }
-        i += inserted;
     }
-    sentence
+    walk.sentence
 }
 
 /// Relations that belong to the clause, not to the verb's own phrase: when
@@ -296,70 +359,14 @@ const VERB_ARGUMENTS: &[&str] = &["obj", "iobj", "xcomp", "ccomp", "compound:prt
 /// which is where Stanza attaches it in the expanded sentence: `do` and
 /// `n't` in `I don't hafta go` to the host, `be` in `hafta be good` and a
 /// final `now` to the verb.
-fn moves_to_host(word: &UdWord, precedes_host: bool) -> bool {
+fn moves_to_host(word: &UdWord, host: UdWordId) -> bool {
     if CLAUSE_LEVEL.contains(&word.deprel.as_str()) {
         return true;
     }
     if VERB_ARGUMENTS.contains(&word.deprel.as_str()) {
         return false;
     }
-    precedes_host
-}
-
-/// Replace the single word at index `i` (UD id `id`) by a range parent and
-/// the contraction's components; returns how many words now occupy that slot.
-fn expand_at(
-    sentence: &mut UdSentence,
-    i: usize,
-    id: UdWordId,
-    contraction: &Contraction,
-) -> usize {
-    let parts = contraction.parts;
-    let shift = parts.len() - 1;
-    // Every table entry has a host (`every_contraction_has_one_host` checks
-    // the table); an entry without one is left unexpanded rather than
-    // half-expanded.
-    let Some(host_offset) = parts.iter().position(|p| p.attach == Attachment::Host) else {
-        return 1;
-    };
-    let host_id = id.after(host_offset);
-    let original = sentence.words[i].clone();
-    let governance = Governance::read(sentence, &original, id, contraction.complement);
-    let host_already_has_object = sentence
-        .words
-        .iter()
-        .any(|w| w.head.is(id) && w.deprel == "obj");
-
-    renumber(sentence, id, shift, host_id);
-    let shifted = |word: UdWordId| if word > id { word.after(shift) } else { word };
-    let as_parsed = || (original.head.map_word(shifted), original.deprel.clone());
-    let (attachment, governed) = match governance {
-        Governance::ClauseHead { verb } => (as_parsed(), Some(shifted(verb))),
-        // Raised when Stanza made the token a dependent of the verb it
-        // governs: the one route to `raise_host`, since only
-        // `Governance::read` makes this variant.
-        Governance::Raisable { verb } => {
-            let verb = shifted(verb);
-            (
-                raise_host(sentence, verb, host_id).unwrap_or_else(as_parsed),
-                Some(verb),
-            )
-        }
-        Governance::StandsAlone => (as_parsed(), None),
-    };
-
-    let replacement = build_parts(
-        parts,
-        &original,
-        id,
-        host_id,
-        attachment,
-        governed,
-        host_already_has_object,
-    );
-    let n = replacement.len();
-    sentence.words.splice(i..=i, replacement);
-    n
+    matches!(word.id, UdId::Single(id) if id < host.get())
 }
 
 /// Move every id and head after the token down by `shift`; what depended on
@@ -379,43 +386,52 @@ fn renumber(sentence: &mut UdSentence, id: UdWordId, shift: usize, host_id: UdWo
     }
 }
 
-/// Raise the host into the governed verb's place: the verb becomes the
-/// host's `xcomp` and its clause-level dependents move to the host. Returns
-/// the head and relation the host takes, or `None` when `verb` names no
-/// word (malformed input: nothing is reshaped).
-fn raise_host(
-    sentence: &mut UdSentence,
-    verb: UdWordId,
-    host_id: UdWordId,
-) -> Option<(UdHead, String)> {
-    let verb_word = sentence
-        .words
-        .iter_mut()
-        .find(|w| w.id == UdId::Single(verb.get()))?;
-    let taken = (verb_word.head, std::mem::take(&mut verb_word.deprel));
-    verb_word.head = UdHead::Word(host_id);
-    verb_word.deprel = "xcomp".to_string();
-    for w in &mut sentence.words {
-        let precedes_host = matches!(w.id, UdId::Single(n) if n < host_id.get());
-        if w.head.is(verb) && w.id != UdId::Single(verb.get()) && moves_to_host(w, precedes_host) {
-            w.head = UdHead::Word(host_id);
+/// The original row of a predicate proven present by the admission walk.
+#[derive(Debug, PartialEq, Eq)]
+struct RaisablePredicate {
+    id: UdWordId,
+    row: usize,
+}
+
+impl RaisablePredicate {
+    /// Raise the host into this predicate's place. The plan still owns the
+    /// same row layout, though IDs are now renumbered.
+    fn raise(
+        self,
+        words: &mut [UdWord],
+        shift: usize,
+        host: UdWordId,
+    ) -> ((UdHead, String), UdWordId) {
+        let predicate_id = self.id.after(shift);
+        let predicate = &mut words[self.row];
+        let attachment = (
+            predicate.head,
+            std::mem::replace(&mut predicate.deprel, "xcomp".into()),
+        );
+        predicate.head = UdHead::Word(host);
+        for word in words {
+            if word.head.is(predicate_id)
+                && word.id != UdId::Single(predicate_id.get())
+                && moves_to_host(word, host)
+            {
+                word.head = UdHead::Word(host);
+            }
         }
+        (attachment, predicate_id)
     }
-    Some(taken)
 }
 
 /// The range parent and the component words, ids from `id` upward.
 fn build_parts(
-    parts: &[Part],
+    parts: ContractionParts,
     original: &UdWord,
     id: UdWordId,
     host_id: UdWordId,
     (host_head, host_deprel): (UdHead, String),
     governed: Option<UdWordId>,
-    host_already_has_object: bool,
 ) -> Vec<UdWord> {
-    let shift = parts.len() - 1;
-    let mut replacement = Vec::with_capacity(parts.len() + 1);
+    let shift = parts.additional_words();
+    let mut replacement = Vec::with_capacity(shift + 2);
     // The range row carries no analysis of its own; its head is the root,
     // as on every range row the analysis sends.
     replacement.push(UdWord::synthetic(
@@ -427,31 +443,13 @@ fn build_parts(
         UdHead::Root,
         String::new(),
     ));
-    for (offset, part) in parts.iter().enumerate() {
-        let (head, deprel) = match part.attach {
-            Attachment::Host => (host_head, host_deprel.clone()),
-            Attachment::Marker => (
-                UdHead::Word(governed.unwrap_or(host_id)),
-                "mark".to_string(),
-            ),
-            Attachment::Object => (
-                UdHead::Word(host_id),
-                if host_already_has_object {
-                    "iobj"
-                } else {
-                    "obj"
-                }
-                .to_string(),
-            ),
-            Attachment::Auxiliary => (UdHead::Word(host_id), "aux".to_string()),
-            Attachment::Negation => (UdHead::Word(host_id), "advmod".to_string()),
-        };
+    let render = |id: UdWordId, part: Part, head: UdHead, deprel: String| {
         // The table's category and features, always: `gotta` renders as
         // `verb|get~part|to` from Stanza's own expansion, and `hafta` must
         // render the same way whether Stanza read the whole token as an
         // auxiliary, an adverb or an interjection.
         let mut word = UdWord::synthetic(
-            UdId::Single(id.get() + offset),
+            UdId::Single(id.get()),
             part.text,
             part.lemma,
             part.upos,
@@ -464,7 +462,29 @@ fn build_parts(
         if word.has_finite_verb_form() {
             word.adopt_observed(original.features(), &[FeatName::Person, FeatName::Number]);
         }
-        replacement.push(word);
+        word
+    };
+    for (offset, &(part, deprel)) in parts.leading.iter().enumerate() {
+        replacement.push(render(
+            id.after(offset),
+            part,
+            UdHead::Word(host_id),
+            deprel.into(),
+        ));
+    }
+    replacement.push(render(host_id, parts.host, host_head, host_deprel));
+    if let Some(trailing) = parts.trailing {
+        let (part, head, relation) = match trailing {
+            TrailingPart::To => (TO, governed.unwrap_or(host_id), "mark"),
+            TrailingPart::Me(PronounAttachment::DirectObject) => (ME, host_id, "obj"),
+            TrailingPart::Me(PronounAttachment::IndirectObject) => (ME, host_id, "iobj"),
+        };
+        replacement.push(render(
+            host_id.after(1),
+            part,
+            UdHead::Word(head),
+            relation.into(),
+        ));
     }
     replacement
 }
@@ -472,7 +492,7 @@ fn build_parts(
 /// What the contraction token governs, read once from Stanza's parse by the
 /// token's original ids ([`Governance::read`], its only constructor and the
 /// one checked edge).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Governance {
     /// Stanza already parsed the token as the clause head: `verb` is its
     /// `xcomp` (or `ccomp`) child, which the marker `to` attaches to.
@@ -485,10 +505,10 @@ enum Governance {
     /// the kind of dependent a misread contraction becomes (a verb, or a
     /// copular predicate such as `good` in `you hafta be good`): the host is
     /// raised over that predicate.
-    Raisable {
-        /// The governed predicate, the token's head in Stanza's parse.
-        verb: UdWordId,
-    },
+    Raisable(RaisablePredicate),
+    /// A raisable relation names an absent predicate. Retain the dangling
+    /// head for model validation and withhold authority to raise it.
+    DanglingHead { verb: UdWordId },
     /// Nothing to raise over: no infinitival complement, the token stands
     /// alone (`hafta .`), or Stanza made it anything other than a dependent
     /// of a following predicate (a relative-clause head with no complement
@@ -530,31 +550,36 @@ impl RaisableRelation {
 }
 
 impl Governance {
-    /// Read what the token governs from Stanza's parse, by its original ids.
-    fn read(
-        sentence: &UdSentence,
-        original: &UdWord,
-        id: UdWordId,
-        complement: Complement,
-    ) -> Self {
-        match complement {
-            Complement::None => return Self::StandsAlone,
-            Complement::Infinitive | Complement::BareInfinitive => {}
-        }
-        let complement_child = sentence.words.iter().find_map(|w| match w.id {
-            UdId::Single(_) if w.head.is(id) && matches!(w.deprel.as_str(), "xcomp" | "ccomp") => {
-                UdWordId::of_row(w)
-            }
-            UdId::Single(_) | UdId::Range(..) | UdId::Decimal(_) => None,
-        });
-        if let Some(verb) = complement_child {
-            return Self::ClauseHead { verb };
-        }
+    /// Read what an infinitival contraction governs from Stanza's original ids.
+    fn read(sentence: &UdSentence, original: &UdWord, id: UdWordId) -> Self {
         // The governed predicate always follows an English contraction; a
         // head before the token is a word it modifies, never one it governs.
-        match (RaisableRelation::of(&original.deprel), original.head.word()) {
-            (Some(_), Some(verb)) if verb > id => Self::Raisable { verb },
-            (Some(_) | None, Some(_) | None) => Self::StandsAlone,
+        let proposed_head = original
+            .head
+            .word()
+            .filter(|&head| head > id && RaisableRelation::of(&original.deprel).is_some());
+        let mut predicate = None;
+        for (row, word) in sentence.words.iter().enumerate() {
+            let UdId::Single(number) = word.id else {
+                continue;
+            };
+            if word.head.is(id)
+                && matches!(word.deprel.as_str(), "xcomp" | "ccomp")
+                && let Some(verb) = UdWordId::of_row(word)
+            {
+                return Self::ClauseHead { verb };
+            }
+            if predicate.is_none()
+                && let Some(verb) = proposed_head
+                && verb.get() == number
+            {
+                predicate = Some(RaisablePredicate { id: verb, row });
+            }
+        }
+        match (predicate, proposed_head) {
+            (Some(predicate), Some(_) | None) => Self::Raisable(predicate),
+            (None, Some(verb)) => Self::DanglingHead { verb },
+            (None, None) => Self::StandsAlone,
         }
     }
 }
@@ -563,9 +588,10 @@ impl Governance {
 mod tests {
     use super::*;
     use crate::morphosyntax::evidence::UtteranceEvidence;
-    use crate::morphosyntax::invariants::test_support::{english, mor_texts, punct, word};
+    use crate::morphosyntax::invariants::EnglishGrammar;
+    use crate::morphosyntax::invariants::test_support::{english, punct, word};
+    use crate::morphosyntax::map_ud_sentence;
     use crate::morphosyntax::{FeatSource, FeatValue, UdPunctable};
-    use crate::morphosyntax::{apply_grammatical_invariants, map_ud_sentence};
     use talkbank_model::WriteChat;
 
     /// Stanza 1.14.0 for `you hafta put that one in .`: `hafta` is a single
@@ -712,6 +738,11 @@ mod tests {
     /// A contraction Stanza made the SUBJECT or OBJECT of a following verb
     /// (a mention, or a misrecognition: `what hafta means`) is an argument of
     /// that verb, not its governor, so nothing is raised over it.
+    /// Guards: Subject and object readings of a mention leave the following verb as its governor.
+    /// Kind: policy
+    /// Not a type: The decision depends on the actual relation and head emitted by the model.
+    /// State: Two authored UD argument readings exercise governance admission in memory.
+    /// Concurrency: none
     #[test]
     fn a_contraction_that_is_an_argument_of_a_verb_stands_alone() {
         for relation in ["nsubj", "obj"] {
@@ -744,7 +775,6 @@ mod tests {
                     &sentence,
                     &sentence.words[1],
                     UdWordId::of_row(&sentence.words[1]).expect("id"),
-                    Complement::Infinitive,
                 ),
                 Governance::StandsAlone,
                 "{relation}"
@@ -752,42 +782,85 @@ mod tests {
         }
     }
 
-    /// A raisable relation whose head comes BEFORE the token is a word the
-    /// token modifies, never the predicate it governs.
+    /// Guards: An adverbial contraction leaves an earlier predicate in place. A missing following head stays missing after renumbering and is rejected by model admission.
+    /// Kind: boundary
+    /// Not a type: The input head's position and whether an actual row carries its ID are model-supplied facts. The rewrite must preserve them in the earlier and dangling cases.
+    /// State: Two authored UD responses exercise rewrite and production mapping in memory.
+    /// Concurrency: none
     #[test]
-    fn a_head_before_the_token_is_never_raised_over() {
-        let sentence = UdSentence {
-            words: vec![
-                word(
-                    1,
-                    "go",
-                    "go",
-                    UniversalPos::Verb,
-                    Some("VerbForm=Inf"),
-                    0,
-                    "root",
-                ),
-                word(2, "hafta", "hafta", UniversalPos::Adv, None, 1, "advmod"),
-                punct(3, ".", 1),
-            ],
-        };
-        assert_eq!(
-            Governance::read(
-                &sentence,
-                &sentence.words[1],
-                UdWordId::of_row(&sentence.words[1]).expect("id"),
-                Complement::Infinitive,
-            ),
-            Governance::StandsAlone
-        );
+    fn earlier_and_dangling_heads_do_not_authorize_raising() {
+        use crate::morphosyntax::MappingError;
+        use crate::morphosyntax::alignment::UdSentenceError;
+
+        for (head, host_head, marker_head) in [(1, 1, 2), (9, 10, 10)] {
+            let sentence = UdSentence {
+                words: vec![
+                    word(
+                        1,
+                        "go",
+                        "go",
+                        UniversalPos::Verb,
+                        Some("VerbForm=Inf"),
+                        0,
+                        "root",
+                    ),
+                    word(2, "hafta", "hafta", UniversalPos::Adv, None, head, "advmod"),
+                    punct(3, ".", 1),
+                ],
+            };
+            let out = expand_english_contractions(sentence);
+            assert_eq!(out.words[0].head, UdHead::Root);
+            assert_eq!(
+                (out.words[2].text.as_str(), out.words[2].head.conllu()),
+                ("have", host_head)
+            );
+            assert_eq!(
+                (out.words[3].text.as_str(), out.words[3].head.conllu()),
+                ("to", marker_head)
+            );
+            match map_ud_sentence(&out, &english()) {
+                Ok(_) => assert_eq!(head, 1),
+                Err(MappingError::Sentence(UdSentenceError::HeadOutsideSentence {
+                    head: missing,
+                    ..
+                })) => {
+                    assert_eq!(head, 9);
+                    assert_eq!(missing, host_head);
+                }
+                Err(error) => panic!("unexpected mapping failure: {error}"),
+            }
+        }
     }
 
-    /// The production seam: Stanza's whole-token analysis in, `%mor` out.
+    /// Guards: The whole-token reply writes the expanded contraction and a
+    /// grammar rooted at its host. Tense comes from the table and person from
+    /// the analysis, with both carried into the written form.
+    /// Kind: contract
+    /// Not a type: The mapper decides which stems, features and relation heads
+    /// appear in CHAT for this particular Stanza analysis.
+    /// State: An authored Stanza sentence enters the production dispatcher and mapper.
+    /// Concurrency: No worker or external resources.
     #[test]
-    fn hafta_expands_to_have_plus_to_in_mor() {
-        let mors = mor_texts(&stanza_hafta(), UtteranceEvidence::none(7));
+    fn hafta_writes_expanded_morphology_and_host_rooted_grammar() {
+        let ctx = english();
+        let rewritten = EnglishGrammar::for_context(&ctx)
+            .expect("English fixture")
+            .rewrite(stanza_hafta(), UtteranceEvidence::none);
+        let have = rewritten
+            .words
+            .iter()
+            .find(|word| word.id == UdId::Single(2))
+            .expect("the first component of the authored contraction");
+        let source = |name| have.features().get(name).map(FeatValue::source);
+        assert_eq!(source(FeatName::Tense), Some(FeatSource::Curated));
+        assert_eq!(source(FeatName::Person), Some(FeatSource::Analysis));
+        let (mors, gras) = map_ud_sentence(&rewritten, &ctx).expect("mapping succeeds");
+        let rendered_mor: Vec<_> = mors
+            .iter()
+            .map(talkbank_model::WriteChat::to_chat_string)
+            .collect();
         assert_eq!(
-            mors,
+            rendered_mor,
             vec![
                 "pron|you-Prs-Nom-2",
                 "verb|have-Fin-Ind-Pres-S2~part|to",
@@ -797,76 +870,6 @@ mod tests {
                 "adp|in",
             ]
         );
-    }
-
-    /// Stanza's shape for `you have to put that one in .`: `have` is the
-    /// root, `put` its `xcomp`, `to` marks `put`; the subject and the
-    /// terminator hang off `have`, the object and particle stay on `put`.
-    #[test]
-    fn expansion_raises_the_host_over_the_verb_it_governs() {
-        let out = expand_english_contractions(stanza_hafta());
-        let ids: Vec<UdId> = out.words.iter().map(|w| w.id.clone()).collect();
-        assert_eq!(
-            ids,
-            vec![
-                UdId::Single(1),
-                UdId::Range(2, 3),
-                UdId::Single(2),
-                UdId::Single(3),
-                UdId::Single(4),
-                UdId::Single(5),
-                UdId::Single(6),
-                UdId::Single(7),
-                UdId::Single(8),
-            ]
-        );
-        let have = &out.words[2];
-        assert_eq!((have.text.as_str(), have.lemma.as_str()), ("have", "have"));
-        assert_eq!(have.upos, UdPunctable::Value(UniversalPos::Verb));
-        assert_eq!((have.head.conllu(), have.deprel.as_str()), (0, "root"));
-        assert_eq!(
-            have.features().to_string(),
-            "Mood=Ind|Number=Sing|Person=2|Tense=Pres|VerbForm=Fin"
-        );
-        // The table spelled the tense; the person and number are the ones
-        // Stanza read off the subject, and say so.
-        let source = |name| have.features().get(name).map(FeatValue::source);
-        assert_eq!(source(FeatName::Tense), Some(FeatSource::Curated));
-        assert_eq!(source(FeatName::Person), Some(FeatSource::Analysis));
-        let to = &out.words[3];
-        assert_eq!(
-            (to.text.as_str(), to.head.conllu(), to.deprel.as_str()),
-            ("to", 4, "mark")
-        );
-        let heads: Vec<(&str, usize, &str)> = out.words[4..]
-            .iter()
-            .map(|w| (w.text.as_str(), w.head.conllu(), w.deprel.as_str()))
-            .collect();
-        assert_eq!(
-            heads,
-            vec![
-                ("put", 2, "xcomp"),
-                ("that", 6, "det"),
-                ("one", 4, "obj"),
-                ("in", 4, "compound:prt"),
-                (".", 2, "punct"),
-            ]
-        );
-        // The subject moved to the clause head.
-        assert_eq!(
-            (out.words[0].head.conllu(), out.words[0].deprel.as_str()),
-            (2, "nsubj")
-        );
-    }
-
-    /// The `%gra` the mapping builds from the raised tree is consistent with
-    /// the `%mor`: `have` is a verb and the root.
-    #[test]
-    fn hafta_gra_has_the_host_as_root() {
-        let ctx = english();
-        let rewritten =
-            apply_grammatical_invariants(&stanza_hafta(), &ctx, || UtteranceEvidence::none(7));
-        let (_mors, gras) = map_ud_sentence(&rewritten, &ctx).expect("mapping succeeds");
         let rendered: Vec<String> = gras
             .iter()
             .map(|g| {
@@ -1102,13 +1105,34 @@ mod tests {
         );
     }
 
+    /// Guards: Expanding whole contractions on either side of a model range
+    /// preserves the model's analysis and redirects heads to the expanded host.
+    /// Kind: boundary
+    /// Not a type: The model can supply the same spelling for a whole word
+    /// and a component. The supplied IDs determine membership after a shift.
+    /// State: An authored model sentence with a range between two contractions.
+    /// Concurrency: none
     #[test]
-    fn three_part_dunno() {
+    fn expands_whole_contractions_around_an_existing_model_range() {
+        let mut parent = word(0, "gonna", "", UniversalPos::X, None, 0, "");
+        parent.id = UdId::Range(3, 4);
         let sentence = UdSentence {
             words: vec![
-                word(1, "I", "I", UniversalPos::Pron, None, 2, "nsubj"),
+                word(1, "I", "I", UniversalPos::Pron, None, 5, "nsubj"),
+                word(2, "hafta", "have", UniversalPos::Verb, None, 5, "parataxis"),
+                parent,
+                word(3, "gon", "go", UniversalPos::Verb, None, 5, "xcomp"),
                 word(
-                    2,
+                    4,
+                    "gonna",
+                    "to",
+                    UniversalPos::Verb,
+                    Some("Tense=Pres|VerbForm=Part"),
+                    3,
+                    "mark",
+                ),
+                word(
+                    5,
                     "dunno",
                     "dunno",
                     UniversalPos::Verb,
@@ -1116,67 +1140,40 @@ mod tests {
                     0,
                     "root",
                 ),
-                punct(3, ".", 2),
+                punct(6, ".", 5),
             ],
         };
         let out = expand_english_contractions(sentence);
-        let texts: Vec<&str> = out.words.iter().map(|w| w.text.as_str()).collect();
-        assert_eq!(texts, vec!["I", "dunno", "do", "n't", "know", "."]);
-        assert_eq!(out.words[1].id, UdId::Range(2, 4));
-        // Stanza's shape for `I don't know .`: `know` is the root, `do` and
-        // `n't` depend on it, and so do the subject and the terminator.
-        let shape: Vec<(&str, usize, &str)> = out
+        let shape: Vec<_> = out
             .words
             .iter()
-            .filter(|w| matches!(w.id, UdId::Single(_)))
-            .map(|w| (w.text.as_str(), w.head.conllu(), w.deprel.as_str()))
+            .map(|w| (w.text.as_str(), &w.id, w.head.conllu(), w.deprel.as_str()))
             .collect();
         assert_eq!(
             shape,
-            vec![
-                ("I", 4, "nsubj"),
-                ("do", 4, "aux"),
-                ("n't", 4, "advmod"),
-                ("know", 0, "root"),
-                (".", 4, "punct"),
+            [
+                ("I", &UdId::Single(1), 8, "nsubj"),
+                ("hafta", &UdId::Range(2, 3), 0, ""),
+                ("have", &UdId::Single(2), 8, "parataxis"),
+                ("to", &UdId::Single(3), 2, "mark"),
+                ("gonna", &UdId::Range(4, 5), 0, ""),
+                ("gon", &UdId::Single(4), 8, "xcomp"),
+                ("gonna", &UdId::Single(5), 4, "mark"),
+                ("dunno", &UdId::Range(6, 8), 0, ""),
+                ("do", &UdId::Single(6), 8, "aux"),
+                ("n't", &UdId::Single(7), 8, "advmod"),
+                ("know", &UdId::Single(8), 0, "root"),
+                (".", &UdId::Single(9), 8, "punct"),
             ]
         );
         assert_eq!(
-            out.words[2].features().to_string(),
+            out.words[8].features().to_string(),
             "Mood=Ind|Number=Sing|Person=1|Tense=Pres|VerbForm=Fin"
         );
-        assert_eq!(out.words[5].id, UdId::Single(5));
-    }
-
-    #[test]
-    fn tokens_stanza_already_expanded_are_untouched() {
-        let mut parent = word(0, "gonna", "", UniversalPos::X, None, 0, "");
-        parent.id = UdId::Range(1, 2);
-        let sentence = UdSentence {
-            words: vec![
-                parent,
-                word(
-                    1,
-                    "gon",
-                    "go",
-                    UniversalPos::Verb,
-                    Some("Tense=Pres|VerbForm=Part"),
-                    0,
-                    "root",
-                ),
-                word(2, "na", "to", UniversalPos::Part, None, 3, "mark"),
-                word(
-                    3,
-                    "go",
-                    "go",
-                    UniversalPos::Verb,
-                    Some("VerbForm=Inf"),
-                    1,
-                    "xcomp",
-                ),
-            ],
-        };
-        assert_eq!(expand_english_contractions(sentence.clone()), sentence);
+        assert_eq!(
+            out.words[6].features().to_string(),
+            "Tense=Pres|VerbForm=Part"
+        );
     }
 
     /// `I don't hafta go there .` with Stanza's `hafta` as an adverb of
@@ -1373,44 +1370,5 @@ mod tests {
                 (".", 2, "punct"),
             ]
         );
-    }
-
-    #[test]
-    fn every_contraction_has_one_host() {
-        for contraction in CONTRACTIONS {
-            let hosts = contraction
-                .parts
-                .iter()
-                .filter(|p| p.attach == Attachment::Host)
-                .count();
-            assert_eq!(hosts, 1, "{}", contraction.surface);
-            let markers = contraction
-                .parts
-                .iter()
-                .filter(|p| p.attach == Attachment::Marker)
-                .count();
-            assert_eq!(
-                markers,
-                usize::from(contraction.complement == Complement::Infinitive),
-                "{}",
-                contraction.surface
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_words_are_untouched() {
-        let sentence = UdSentence {
-            words: vec![word(
-                1,
-                "hat",
-                "hat",
-                UniversalPos::Noun,
-                Some("Number=Sing"),
-                0,
-                "root",
-            )],
-        };
-        assert_eq!(expand_english_contractions(sentence.clone()), sentence);
     }
 }

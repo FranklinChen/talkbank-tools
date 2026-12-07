@@ -1,5 +1,6 @@
 //! Morphosyntax as consuming transitions over parsed, admitted and inferred data.
 
+mod division;
 mod language;
 mod states;
 #[cfg(test)]
@@ -114,22 +115,24 @@ async fn analyze_in_scope<D: AnalysisScope>(
         Box::pin(async { parsed.collect(options) }),
     )
     .await?;
+    // Particle division runs inside the inference stage: it is a model
+    // request too, and it must precede the analysis it feeds.
     let inferred = observe_stage(
         "morphotag",
         StageId::Infer,
-        Box::pin(collected.infer(options)),
+        Box::pin(async { collected.divide().await?.infer().await }),
     )
     .await?;
     let applied = observe_stage(
         "morphotag",
         StageId::ApplyResults,
-        Box::pin(inferred.apply(options)),
+        Box::pin(inferred.apply()),
     )
     .await?;
     let checked = observe_stage(
         "morphotag",
         StageId::PostValidate,
-        Box::pin(async { applied.postcheck(options) }),
+        Box::pin(async { applied.postcheck() }),
     )
     .await?;
     observe_stage(

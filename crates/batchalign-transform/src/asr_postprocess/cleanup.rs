@@ -100,7 +100,7 @@ static REPLACEMENT_MAP: LazyLock<HashMap<&'static str, HashMap<&'static str, Rep
 /// embedded `„` glued to word content reaches this predicate, where
 /// stripping it from a boundary is correct (ASR producers don't emit
 /// tag markers structurally).
-const fn is_boundary_quote(c: char) -> bool {
+pub(super) const fn is_boundary_quote(c: char) -> bool {
     use talkbank_model::chars::{
         LEFT_DOUBLE_QUOTE, LEFT_GUILLEMET, LEFT_SINGLE_QUOTE, RIGHT_DOUBLE_QUOTE, RIGHT_GUILLEMET,
         RIGHT_SINGLE_QUOTE, TAG_MARKER,
@@ -503,41 +503,12 @@ static EN_TITLE_PERIOD_SURFACES: LazyLock<HashSet<&'static str>> = LazyLock::new
     .collect()
 });
 
-/// Strip trailing period(s) from allowlisted English title /
-/// abbreviation surfaces **on raw ASR elements**, before stage 2
-/// word extraction.
-///
-/// This hook must fire earliest in the pipeline because stage 3
-/// `split_multiword_tokens` uses `.` as a split separator via
-/// `normalized_split_separator`. If `Dr.` reaches stage 3 intact,
-/// it becomes `Dr` + `.` (two tokens), and the subsequent
-/// utterance retokenizer (stage 6) splits on the trailing `.`
-/// fragmenting the utterance mid-sentence.
-///
-/// Stripping the period BEFORE stage 2 keeps `Dr` as a single
-/// element, which flows cleanly through every subsequent stage.
-///
-/// English-gated.
-pub fn strip_english_title_periods_on_elements(
-    mut elements: Vec<super::AsrElement>,
-    lang: &str,
-) -> Vec<super::AsrElement> {
-    if lang != "eng" {
-        return elements;
-    }
-    for element in elements.iter_mut() {
-        let lower = element.value.as_str().to_lowercase();
-        if EN_TITLE_PERIOD_SURFACES.contains(lower.as_str()) {
-            let stripped: String = element
-                .value
-                .as_str()
-                .chars()
-                .filter(|c| *c != '.')
-                .collect();
-            element.value = super::AsrRawText::new(stripped);
-        }
-    }
-    elements
+/// Remove periods only from a whole allowlisted English title or
+/// abbreviation. The original letter case survives. Raw ASR calls this
+/// before the lexical scanner can mistake the period for a sentence end.
+pub(super) fn without_english_title_periods(surface: &str) -> Option<String> {
+    (surface.ends_with('.') && EN_TITLE_PERIOD_SURFACES.contains(surface.to_lowercase().as_str()))
+        .then(|| surface.chars().filter(|&c| c != '.').collect())
 }
 
 /// Apply the two **pre-retokenize** English transcribe rules to a
@@ -603,9 +574,7 @@ fn apply_i_capitalization_to_words(words: &mut [AsrWord]) {
 /// `POST_STRICTLY_WORSE` in the probe matrix.
 fn apply_title_period_strip_to_words(words: &mut [AsrWord]) {
     for word in words.iter_mut() {
-        let lower = word.text.to_lowercase();
-        if EN_TITLE_PERIOD_SURFACES.contains(lower.as_str()) {
-            let stripped: String = word.text.as_str().chars().filter(|c| *c != '.').collect();
+        if let Some(stripped) = without_english_title_periods(word.text.as_str()) {
             word.text = AsrNormalizedText::new(stripped);
         }
     }

@@ -1,16 +1,11 @@
-//! Unit tests for the morphosyntax module's classifier, outcome
-//! conversion, UD type round-trips, and small text-sanitization
-//! helpers.
+//! Morphotag transcript, payload, and UD mapping controls.
 
 #![cfg(test)]
 
 use super::*;
-use talkbank_model::alignment::helpers::{MorAlignableWordCount, MorItemCount};
 use talkbank_model::model::ChatFile;
-use talkbank_model::model::{LanguageCode, SpeakerCode, Utterance};
+use talkbank_model::model::{LanguageCode, Utterance};
 use talkbank_parser::TreeSitterParser;
-
-use crate::inject::{MisalignmentClass, MisalignmentDiagnostic};
 
 mod response_admission;
 mod retokenization_annotations;
@@ -37,6 +32,68 @@ fn one_utterance(main_tier: &str) -> String {
     one_utterance_in("eng", main_tier)
 }
 
+/// Guards: A same-word incremental candidate with different isolation gets
+/// fresh morphology, using the current source’s observation in the rewrite.
+/// Kind: transcript
+/// Not a type: A filler can occupy a speech position without appearing in the
+/// diff words. Removing it changes whether English analysis reads a standalone
+/// communicator, which cannot be proved from response types.
+/// State: An authored prior CHAT and current revision, plus a synthetic noun reply.
+/// Concurrency: Source texts and model data belong to this test. No worker runs.
+#[test]
+fn changed_isolation_refuses_prior_morphology_and_guides_fresh_writeback() {
+    use talkbank_model::model::TranscriptName;
+    use talkbank_transform::parse_source_with_parser;
+
+    let prior_text = one_utterance("&-uh hello .\n%mor:\tnoun|hello .\n%gra:\t1|0|ROOT 2|1|PUNCT");
+    let parser = TreeSitterParser::new().expect("parser");
+    let prior = parse_source_with_parser(&parser, &prior_text)
+        .admit(TranscriptName::Anonymous, &talkbank_model::NullErrorSink)
+        .expect("valid prior CHAT");
+    let current = parse_chat(&one_utterance("hello ."));
+    let deltas = crate::diff::diff_chat(prior.document(), &current);
+    assert!(
+        matches!(
+            deltas.as_slice(),
+            [crate::diff::UtteranceDelta::Unchanged { .. }]
+        ),
+        "the MOR word diff must nominate this pair: {deltas:?}"
+    );
+    let IncrementalSelection {
+        plan: IncrementalMorphology::Inference(pending),
+        ..
+    } = select_incremental_morphology(
+        &prior,
+        current,
+        &deltas,
+        &LanguageCode::new("eng").expect("valid language"),
+        MultilingualPolicy::ProcessAll,
+    )
+    .expect("compatible language declarations")
+    else {
+        panic!("removing the filler must invalidate prior morphology");
+    };
+    let reply = AdmittedUdResponse::try_from(UdResponse {
+        sentences: vec![l2::pipeline_tests::ud_sentence(
+            "1 hello hello NOUN _ 0 root\n2 . . PUNCT _ 1 punct",
+        )],
+    })
+    .expect("one model sentence");
+    let (written, _) = pending
+        .inject(
+            &parser,
+            vec![reply],
+            TokenizationMode::Preserve,
+            &MwtDict::default(),
+        )
+        .expect("pending source and reply admit writeback");
+    let (mut output, reused) = written.into_parts();
+    validate_morphosyntax(&mut output);
+    assert!(reused.is_none());
+    let mor = first_utterance(&output).mor_tier().expect("written %mor");
+    assert_eq!(mor.items()[0].main.pos.as_ref(), "intj");
+}
+
 /// One-utterance fixture with an explicit `@Languages` list, for the
 /// code-switching cases where a second declared language is the point.
 pub fn one_utterance_in(languages: &str, main_tier: &str) -> String {
@@ -58,96 +115,6 @@ pub fn first_utterance(chat: &ChatFile) -> &Utterance {
         }
     }
     panic!("no utterance in chat file")
-}
-
-#[test]
-fn classify_filler_only() {
-    let mut chat = parse_chat(&one_utterance("&-hmm ."));
-    assert_eq!(
-        classify_not_applicable(first_utterance(&chat)),
-        NotApplicableReason::FillerOnly,
-    );
-    validate_morphosyntax(&mut chat);
-}
-
-/// Guards: An utterance with no Mor-alignable words is labelled by the one word kind it holds (filler, fragment, nonword, untranscribed, omission), and by the mixed label when it holds several, so the not-applicable evidence names what was actually there.
-/// Kind: policy
-/// Not a type: `WordKind` is a closed enum matched exhaustively from chatter's `WordCategory`, so no category can fall into the linguistic count; which reason each kind maps to, and that several kinds are reported as mixed, is a labelling choice only classification of real parsed utterances shows.
-/// State: None. Main tiers parsed in memory by chatter's parser; no model or worker.
-/// Concurrency: None. Each row parses its own transcript and classifies it before the next; no row shares a value with another.
-#[test]
-fn classify_names_the_one_kind_present() {
-    for (main_tier, expected) in [
-        ("&-hmm &-hmm .", NotApplicableReason::FillerOnly),
-        ("&+le .", NotApplicableReason::FragmentOnly),
-        ("&~ach .", NotApplicableReason::NonwordOnly),
-        ("xxx .", NotApplicableReason::UntranscribedOnly),
-        ("0is .", NotApplicableReason::OmissionOnly),
-        ("&-hmm &+le .", NotApplicableReason::MixedNonLinguistic),
-    ] {
-        let chat = parse_chat(&one_utterance(main_tier));
-        assert_eq!(
-            classify_not_applicable(first_utterance(&chat)),
-            expected,
-            "{main_tier}"
-        );
-    }
-}
-
-#[test]
-fn to_decision_record_aligned_is_none() {
-    let outcome = MorOutcome {
-        line_idx: 5,
-        speaker: SpeakerCode::new("CHI"),
-        kind: MorOutcomeKind::Aligned { n_words: 3 },
-    };
-    assert!(outcome.to_decision_record().is_none());
-}
-
-#[test]
-fn to_decision_record_not_applicable_has_reason() {
-    let outcome = MorOutcome {
-        line_idx: 5,
-        speaker: SpeakerCode::new("CHI"),
-        kind: MorOutcomeKind::NotApplicable {
-            reason: NotApplicableReason::FillerOnly,
-        },
-    };
-    let d = outcome.to_decision_record().unwrap();
-    assert!(matches!(
-        d.strategy,
-        crate::decisions::DecisionStrategy::Morphosyntax(
-            crate::decisions::MorphosyntaxStrategy::NotApplicable
-        )
-    ));
-    assert_eq!(d.reason, "reason=filler_only");
-    assert!(!d.needs_review);
-}
-
-#[test]
-fn to_decision_record_misalignment_has_diagnostic() {
-    let outcome = MorOutcome {
-        line_idx: 5,
-        speaker: SpeakerCode::new("CHI"),
-        kind: MorOutcomeKind::MisalignmentBug(MisalignmentDiagnostic {
-            chat_words: vec!["hello".into(), "world".into()],
-            stanza_tokens_after_mapping: vec!["hello".into()],
-            expected: MorAlignableWordCount::new(2),
-            actual: MorItemCount::new(1),
-            suspected_class: MisalignmentClass::MergeCrossesContent,
-        }),
-    };
-    let d = outcome.to_decision_record().unwrap();
-    assert!(matches!(
-        d.strategy,
-        crate::decisions::DecisionStrategy::Morphosyntax(
-            crate::decisions::MorphosyntaxStrategy::MisalignmentBug
-        )
-    ));
-    assert!(d.needs_review);
-    assert!(d.reason.contains("class=merge_crosses_content"));
-    assert!(d.reason.contains("expected=2"));
-    assert!(d.reason.contains("actual=1"));
 }
 
 #[test]
@@ -484,6 +451,24 @@ fn inject_one(
     primary: &str,
 ) -> (String, String, InjectionResult) {
     use talkbank_model::WriteChat;
+    let (chat, injection) = inject_preserve_fixture(languages, main_tier, primary);
+    let utt = first_utterance(&chat);
+    let mor = utt
+        .mor_tier()
+        .map(|t| t.to_chat_string())
+        .expect("injection writes %mor");
+    let gra = utt
+        .gra_tier()
+        .map(|t| t.to_chat_string())
+        .expect("injection writes %gra");
+    (mor, gra, injection)
+}
+
+fn inject_preserve_fixture(
+    languages: &str,
+    main_tier: &str,
+    primary: &str,
+) -> (talkbank_model::ChatFile, InjectionResult) {
     let mut chat = parse_chat(&one_utterance_in(languages, main_tier));
     let codes: Vec<LanguageCode> = languages
         .split(',')
@@ -508,16 +493,7 @@ fn inject_one(
         &std::collections::BTreeMap::new(),
     )
     .expect("injection");
-    let utt = first_utterance(&chat);
-    let mor = utt
-        .mor_tier()
-        .map(|t| t.to_chat_string())
-        .expect("injection writes %mor");
-    let gra = utt
-        .gra_tier()
-        .map(|t| t.to_chat_string())
-        .expect("injection writes %gra");
-    (mor, gra, injection)
+    (chat, injection)
 }
 
 /// A special form after a contraction is relabelled at its own chunk.
@@ -525,6 +501,11 @@ fn inject_one(
 /// `it's` is one `%mor` item of two chunks, so the special form is item 1
 /// but chunk 3. The relabel used to pair items with relations by position,
 /// so it rewrote chunk 2, the clitic `'s`, from `COP` to `DEP`.
+/// Guards: A special form after a contraction rewrites its own relation, preserving COP. A compound placeholder is declined by the relabel stage before either dependent tier is installed.
+/// Kind: transcript
+/// Not a type: The placeholder's width, grammatical head, and CHAT role depend on the authored model response and source. Admission decides before the writer can change a tier.
+/// State: In-memory source and UD responses exercise the production preserve injector.
+/// Concurrency: none
 #[test]
 fn a_special_form_after_a_contraction_is_relabelled_at_its_own_chunk() {
     let (mor, gra, _injection) = inject_one(
@@ -537,6 +518,26 @@ fn a_special_form_after_a_contraction_is_relabelled_at_its_own_chunk() {
     );
     assert!(mor.contains("~aux|be"), "{mor}");
     assert_eq!(gra, "%gra:\t1|3|NSUBJ 2|3|COP 3|0|ROOT 4|3|PUNCT");
+
+    let (chat, injection) = inject_preserve_fixture(
+        "eng",
+        "go gumma@c .",
+        "1 go go VERB VerbForm=Inf 0 root
+         2-3 xbxxx _ X _ 0 dep
+         2 xb xb NOUN Number=Sing 1 obj
+         3 xxx xxx NOUN Number=Sing 2 fixed",
+    );
+    let diagnostics = injection.into_parts().declined;
+    let [declined] = diagnostics.as_slice() else {
+        panic!("expected one declined utterance, got {diagnostics:?}");
+    };
+    assert_eq!(declined.cause, DeclineCause::MappingFailed);
+    assert!(
+        declined.reason.contains("maps to 2 chunks; expected one"),
+        "{declined:?}"
+    );
+    assert!(first_utterance(&chat).mor_tier().is_none());
+    assert!(first_utterance(&chat).gra_tier().is_none());
 }
 
 /// Placeholder spelling is not evidence of a special form. The same model
@@ -682,19 +683,54 @@ fn language_context_distinguishes_configured_absence_from_rejected_or_repeated_h
     );
 }
 
+/// Guards: A compound language marker keeps its placeholder and produces
+/// one unresolved-language finding while neighboring single targets defer
+/// with their own source words, positions, and question terminator.
+/// Kind: journey
+/// Not a type: CHAT marker resolution and model output determine which words
+/// can be placed. The test checks the actual written tiers and deferred input.
+/// State: One authored multilingual transcript and primary model reply use
+/// the production collector and writer in memory.
+/// Concurrency: none
 #[test]
-fn ambiguous_inline_language_keeps_surrounding_analysis_and_reports_its_absence() {
+fn unique_l2_targets_defer_even_when_another_marker_is_unresolved() {
     let (mor, _, injection) = inject_one(
         "eng, spa, fra",
-        "hello mundo@s:spa&fra .",
-        "1 hello hello INTJ _ 0 root\n2 mundo mundo NOUN _ 1 obj\n3 . . PUNCT _ 1 punct",
+        "hello mundo@s:spa&fra camino@s:spa rue@s:fra ?",
+        "1 hello hello INTJ _ 0 root
+2 mundo mundo NOUN _ 1 obj
+3 camino camino NOUN _ 1 obj
+4 rue rue NOUN _ 1 obj
+5 ? ? PUNCT _ 1 punct",
     );
-    assert_eq!(mor, "%mor:\tintj|hello L2|xxx .");
+    assert_eq!(mor, "%mor:\tintj|hello L2|xxx L2|xxx L2|xxx ?");
     let extraction = injection.into_parts().l2;
-    assert_eq!(extraction.unaligned().len(), 1);
-    assert_eq!(extraction.unaligned()[0].at_s_words, 1);
+    let [finding] = extraction.unaligned() else {
+        panic!(
+            "one unresolved-language finding: {:?}",
+            extraction.unaligned()
+        );
+    };
+    assert_eq!(finding.at_s_words, 1);
     assert!(matches!(
-        extraction.unaligned()[0].error,
+        finding.error,
         l2::L2ExtractError::LanguageUnresolved
     ));
+
+    let deferred: Vec<_> = extraction
+        .positions()
+        .iter()
+        .map(|position| {
+            assert!(matches!(
+                position.terminator(),
+                talkbank_model::Terminator::Question { .. }
+            ));
+            (
+                position.word_idx().as_usize(),
+                position.word().as_str(),
+                position.target_lang().as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(deferred, [(2, "camino", "spa"), (3, "rue", "fra")]);
 }

@@ -40,9 +40,9 @@ const PRESENT_PARTICIPLE: CuratedFeats = CuratedFeats::new("Tense=Pres|VerbForm=
 /// English-specific rewrite, in place. Returns the input untouched when no
 /// rescue applies.
 #[must_use]
-pub fn rescue_english_copula_progressive(mut sentence: UdSentence) -> UdSentence {
-    if let Some(plan) = detect_rescue(&sentence) {
-        apply_rescue(&mut sentence, plan);
+pub(super) fn rescue_english_copula_progressive(mut sentence: UdSentence) -> UdSentence {
+    if let Some(plan) = RescuePlan::admit(&mut sentence) {
+        plan.write();
     }
     sentence
 }
@@ -71,175 +71,158 @@ mod verb_lemma {
     }
 }
 
-/// An `-ing` word in one of the two misparse shapes, as one classification:
-/// its id, and its verb lemma when the analysis supplies one.
-struct IngHead {
+/// A single syntactic word's position in the sentence and its dependency ID.
+#[derive(Clone, Copy)]
+struct SyntacticRow {
+    index: usize,
     id: UdWordId,
+}
+
+impl SyntacticRow {
+    fn read(index: usize, word: &UdWord) -> Option<Self> {
+        Some(Self {
+            index,
+            id: single_id(word)?,
+        })
+    }
+}
+
+/// An `-ing` word in one of the two misparse shapes, with its verb lemma
+/// when the analysis supplies one.
+struct IngHead {
+    row: SyntacticRow,
     verb_lemma: Option<VerbLemma>,
 }
 
-#[derive(Debug, Clone)]
-struct RescuePlan {
-    roles: distinct_roles::Progressive,
-    old_root_id: UdWordId,
+/// The admitted rows and verbal lemma belong to this exact sentence.
+/// Admission establishes distinct IDs for the copula, subject and predicate.
+struct RescuePlan<'sentence> {
+    sentence: &'sentence mut UdSentence,
+    part: SyntacticRow,
+    subject: SyntacticRow,
+    predicate: SyntacticRow,
+    lemma: VerbLemma,
+    displaced_root: Option<SyntacticRow>,
 }
 
-/// A rewrite cannot bind the subject and predicate to the same syntactic word.
-/// Candidate admission establishes distinct roles; completion additionally
-/// requires the model's verbal lemma before mutation becomes available.
-mod distinct_roles {
-    use super::{IngHead, UdWordId, VerbLemma};
-
-    pub(super) struct Candidate {
-        part: UdWordId,
-        subject: UdWordId,
-        predicate: IngHead,
-    }
-
-    #[derive(Debug, Clone)]
-    pub(super) struct Progressive {
-        part: UdWordId,
-        subject: UdWordId,
-        predicate: UdWordId,
-        lemma: VerbLemma,
-    }
-
-    impl Candidate {
-        pub(super) fn admit(part: UdWordId, subject: UdWordId, predicate: IngHead) -> Option<Self> {
-            if part == subject || part == predicate.id || subject == predicate.id {
-                return None;
-            }
-            Some(Self {
-                part,
-                subject,
-                predicate,
-            })
+impl<'sentence> RescuePlan<'sentence> {
+    fn admit(sentence: &'sentence mut UdSentence) -> Option<Self> {
+        if sentence.words.iter().any(UdWord::has_finite_verb_form) {
+            return None;
         }
 
-        pub(super) const fn predicate(&self) -> UdWordId {
-            self.predicate.id
-        }
+        // Only sentences with a multi-word token (`sink's`) can carry the
+        // possessive-particle misreading this rescue corrects.
+        sentence.mwt_component_ranges().next()?;
 
-        pub(super) fn complete(self) -> Option<Progressive> {
-            Some(Progressive {
-                part: self.part,
-                subject: self.subject,
-                predicate: self.predicate.id,
-                lemma: self.predicate.verb_lemma?,
-            })
-        }
-    }
-
-    impl Progressive {
-        pub(super) const fn part(&self) -> UdWordId {
-            self.part
-        }
-        pub(super) const fn subject(&self) -> UdWordId {
-            self.subject
-        }
-        pub(super) const fn predicate(&self) -> UdWordId {
-            self.predicate
-        }
-        pub(super) fn into_lemma(self) -> VerbLemma {
-            self.lemma
-        }
-    }
-}
-
-fn detect_rescue(sentence: &UdSentence) -> Option<RescuePlan> {
-    if sentence.words.iter().any(UdWord::has_finite_verb_form) {
-        return None;
-    }
-
-    // Only sentences with a multi-word token (`sink's`) can carry the
-    // possessive-particle misreading this rescue corrects.
-    sentence.mwt_component_ranges().next()?;
-
-    let part = sentence.words.iter().find(|w| is_possessive_part(w))?;
-    let possessor_id = part.head.word()?;
-    let possessor = find_word_by_single_id(sentence, possessor_id)?;
-    let possessor_upos = match &possessor.upos {
-        UdPunctable::Value(u) => *u,
-        UdPunctable::Punct(_) => return None,
-    };
-    if !matches!(possessor_upos, UniversalPos::Noun | UniversalPos::Propn) {
-        return None;
-    }
-
-    let part_id = single_id(part)?;
-    let mut ing_heads = sentence
-        .words
-        .iter()
-        .filter_map(ing_head)
-        .filter_map(|head| distinct_roles::Candidate::admit(part_id, possessor_id, head));
-    let candidate = ing_heads.next()?;
-    let verb_id = candidate.predicate();
-    if ing_heads.next().is_some() {
-        return None;
-    }
-    // The two misparse shapes (module docs): a possessor of the noun phrase,
-    // or the subject of the gerund. Any other relation is not this defect.
-    match possessor.dep_rel() {
-        DepRel::NmodPoss => {}
-        DepRel::NSubj if possessor.head.is(verb_id) => {}
-        _ => return None,
-    }
-    // No verb lemma, no rescue: a VERB with a noun's lemma is the fabrication
-    // this rule exists to prevent.
-    let roles = candidate.complete()?;
-
-    let root = sentence
-        .words
-        .iter()
-        .find(|w| w.head == UdHead::Root && w.dep_rel() == DepRel::Root)?;
-    let old_root_id = single_id(root)?;
-    Some(RescuePlan { roles, old_root_id })
-}
-
-fn apply_rescue(sentence: &mut UdSentence, plan: RescuePlan) {
-    let RescuePlan { roles, old_root_id } = plan;
-    let part_id = roles.part();
-    let possessor_id = roles.subject();
-    let verb_id = roles.predicate();
-    let verb_lemma = roles.into_lemma();
-    // Moved into the one word it belongs to, the first time that word is met.
-    let mut verb_lemma = Some(verb_lemma.into_string());
-
-    for word in &mut sentence.words {
-        let Some(id_n) = single_id(word) else {
-            continue;
+        let (part_index, part) = sentence
+            .words
+            .iter()
+            .enumerate()
+            .find(|(_, w)| is_possessive_part(w))?;
+        let part_row = SyntacticRow::read(part_index, part)?;
+        let possessor_id = part.head.word()?;
+        let (subject_index, possessor) = sentence
+            .words
+            .iter()
+            .enumerate()
+            .find(|(_, word)| single_id(word) == Some(possessor_id))?;
+        let subject_row = SyntacticRow {
+            index: subject_index,
+            id: possessor_id,
         };
+        if !matches!(
+            possessor.upos,
+            UdPunctable::Value(UniversalPos::Noun | UniversalPos::Propn)
+        ) {
+            return None;
+        }
 
-        if id_n == part_id {
-            word.upos = UdPunctable::Value(UniversalPos::Aux);
-            word.lemma = "be".to_string();
-            word.xpos = Some("VBZ".to_string());
-            word.apply_curated(FINITE_COPULA_PRES_3SG);
-            word.deprel = DepRel::Aux.as_str().to_string();
-            word.head = UdHead::Word(verb_id);
-        } else if id_n == possessor_id {
-            word.deprel = DepRel::NSubj.as_str().to_string();
-            word.head = UdHead::Word(verb_id);
-        } else if id_n == verb_id {
-            word.upos = UdPunctable::Value(UniversalPos::Verb);
-            if let Some(lemma) = verb_lemma.take() {
-                word.lemma = lemma;
+        if part_row.id == subject_row.id {
+            return None;
+        }
+        let mut ing_heads = sentence
+            .words
+            .iter()
+            .enumerate()
+            .filter_map(|(index, word)| ing_head(index, word))
+            .filter(|head| head.row.id != part_row.id && head.row.id != subject_row.id);
+        let IngHead {
+            row: predicate,
+            verb_lemma,
+        } = ing_heads.next()?;
+        if ing_heads.next().is_some() {
+            return None;
+        }
+        // Admit a possessor of the noun phrase or the subject of this gerund.
+        match possessor.dep_rel() {
+            DepRel::NmodPoss => {}
+            DepRel::NSubj if possessor.head.is(predicate.id) => {}
+            _ => return None,
+        }
+        let lemma = verb_lemma?;
+
+        let (root_index, root) = sentence
+            .words
+            .iter()
+            .enumerate()
+            .find(|(_, w)| w.head == UdHead::Root && w.dep_rel() == DepRel::Root)?;
+        let root = SyntacticRow::read(root_index, root)?;
+        Some(Self {
+            sentence,
+            part: part_row,
+            subject: subject_row,
+            predicate,
+            lemma,
+            displaced_root: (root.id != predicate.id).then_some(root),
+        })
+    }
+
+    fn write(self) {
+        let Self {
+            sentence,
+            part,
+            subject,
+            predicate,
+            lemma,
+            displaced_root,
+        } = self;
+        let verb_id = predicate.id;
+        let copula = &mut sentence.words[part.index];
+        copula.upos = UdPunctable::Value(UniversalPos::Aux);
+        copula.lemma = "be".to_string();
+        copula.xpos = Some("VBZ".to_string());
+        copula.apply_curated(FINITE_COPULA_PRES_3SG);
+        copula.deprel = DepRel::Aux.as_str().to_string();
+        copula.head = UdHead::Word(verb_id);
+
+        let subject = &mut sentence.words[subject.index];
+        subject.deprel = DepRel::NSubj.as_str().to_string();
+        subject.head = UdHead::Word(verb_id);
+
+        let predicate = &mut sentence.words[predicate.index];
+        predicate.upos = UdPunctable::Value(UniversalPos::Verb);
+        predicate.lemma = lemma.into_string();
+        predicate.xpos = Some("VBG".to_string());
+        predicate.apply_curated(PRESENT_PARTICIPLE);
+        predicate.deprel = DepRel::Root.as_str().to_string();
+        predicate.head = UdHead::Root;
+
+        if let Some(root) = displaced_root {
+            let old_root = &mut sentence.words[root.index];
+            old_root.deprel = DepRel::Obj.as_str().to_string();
+            old_root.head = UdHead::Word(verb_id);
+            for word in &mut sentence.words {
+                if word.head.is(root.id)
+                    && single_id(word).is_some()
+                    && matches!(
+                        word.dep_rel(),
+                        DepRel::Cc | DepRel::Punct | DepRel::Discourse | DepRel::Mark,
+                    )
+                {
+                    word.head = UdHead::Word(verb_id);
+                }
             }
-            word.xpos = Some("VBG".to_string());
-            word.apply_curated(PRESENT_PARTICIPLE);
-            word.deprel = DepRel::Root.as_str().to_string();
-            word.head = UdHead::Root;
-        } else if id_n == old_root_id && old_root_id != verb_id {
-            word.deprel = DepRel::Obj.as_str().to_string();
-            word.head = UdHead::Word(verb_id);
-        } else if word.head.is(old_root_id)
-            && old_root_id != verb_id
-            && matches!(
-                word.dep_rel(),
-                DepRel::Cc | DepRel::Punct | DepRel::Discourse | DepRel::Mark,
-            )
-        {
-            word.head = UdHead::Word(verb_id);
         }
     }
 }
@@ -262,8 +245,8 @@ fn is_possessive_part(word: &UdWord) -> bool {
 /// Classify a word as an `-ing` head of either misparse shape, once: a NOUN
 /// (verb lemma from the worker's `VerbReadingLemma`), or a gerund VERB (verb
 /// lemma from Stanza). Only single-id words can head the clause.
-fn ing_head(word: &UdWord) -> Option<IngHead> {
-    let id = single_id(word)?;
+fn ing_head(index: usize, word: &UdWord) -> Option<IngHead> {
+    let row = SyntacticRow::read(index, word)?;
     if !ends_with_ing(&word.text) {
         return None;
     }
@@ -279,15 +262,11 @@ fn ing_head(word: &UdWord) -> Option<IngHead> {
         }
         _ => return None,
     };
-    Some(IngHead { id, verb_lemma })
+    Some(IngHead { row, verb_lemma })
 }
 
 fn ends_with_ing(text: &str) -> bool {
-    text.len() >= 4 && text.to_ascii_lowercase().ends_with("ing")
-}
-
-fn find_word_by_single_id(sentence: &UdSentence, id: UdWordId) -> Option<&UdWord> {
-    sentence.words.iter().find(|w| single_id(w) == Some(id))
+    text.len() >= 4 && text.as_bytes()[text.len() - 3..].eq_ignore_ascii_case(b"ing")
 }
 
 #[cfg(test)]
@@ -632,20 +611,25 @@ mod tests {
         assert_unchanged(s);
     }
 
+    /// Guards: A noun with an absent, empty or placeholder verb reading
+    /// cannot authorize the progressive rewrite.
+    /// Kind: boundary
+    /// Not a type: The worker can send these raw MISC values. The authored
+    /// sentence checks that refusal preserves the complete noun analysis.
+    /// State: A model sentence otherwise eligible for copula rescue.
+    /// Concurrency: none
     #[test]
-    fn noun_shape_without_a_verb_reading_is_left_alone() {
-        let mut s = fixture_lady();
-        for w in &mut s.words {
-            w.misc = None;
+    fn noun_shape_requires_a_verb_reading_from_the_model() {
+        for reading in [None, Some(""), Some("_")] {
+            let mut sentence = fixture_lady();
+            let predicate = sentence
+                .words
+                .iter_mut()
+                .find(|word| word.id == UdId::Single(4))
+                .expect("fixture has a potential predicate");
+            predicate.misc = reading.map(|lemma| format!("{VERB_READING_LEMMA_MISC_KEY}={lemma}"));
+            assert_unchanged(sentence);
         }
-        assert_unchanged(s);
-    }
-
-    #[test]
-    fn a_placeholder_lemma_is_not_a_verb_lemma() {
-        assert_eq!(VerbLemma::parse("_"), None);
-        assert_eq!(VerbLemma::parse(""), None);
-        assert!(VerbLemma::parse("bark").is_some());
     }
 
     #[test]

@@ -86,15 +86,16 @@ use crate::morphosyntax::identity::AppliedAnalyses;
 use crate::transcribe::types::AsrIdentity;
 use crate::utseg::AdmittedUtsegPrediction;
 use crate::utseg_evidence::UtsegEngineIdentities;
+use batchalign_transform::morphosyntax::TokenizationMode;
 use batchalign_transform::parse::parse_strict;
 
 mod utr;
 #[cfg(test)]
 pub(crate) use utr::UtrRecoveryFailure;
 pub(crate) use utr::{
-    PendingUtrFallback, UtrContribution, UtrModels, UtrPassOutcome, UtrPassReport, UtrProducer,
-    UtrRecognitionEvidence, UtrRecognitionWindow, UtrRecovery, UtrRecoveryStop, UtrTokenRejection,
-    UtrTokenRejectionReason,
+    PendingUtrFallback, RetainedUtrPass, UtrContribution, UtrModels, UtrPassReport, UtrProducer,
+    UtrRecognitionEvidence, UtrRecognitionWindow, UtrRecovery, UtrRecoveryStop,
+    UtrResponseTokenIndex, UtrTimingTokenSource, UtrTokenRejection, UtrTokenRejectionReason,
 };
 
 // ---------------------------------------------------------------------------
@@ -379,6 +380,24 @@ impl IntoIterator for EngineNames {
 // The comment and its codec
 // ---------------------------------------------------------------------------
 
+/// The system zone admitted for one pipeline. Each stamp still reads the
+/// clock when written and uses the zone's offset at that instant.
+#[derive(Debug)]
+pub(crate) struct ProvenanceClock(jiff::tz::TimeZone);
+
+impl ProvenanceClock {
+    pub(crate) fn admit_system_zone() -> Self {
+        Self(jiff::tz::TimeZone::system())
+    }
+
+    fn format_now(&self) -> String {
+        jiff::Timestamp::now()
+            .to_zoned_datetime(self.0.clone())
+            .strftime("%Y-%m-%dT%H:%M:%S%:z")
+            .to_string()
+    }
+}
+
 /// Processing provenance metadata for one batchalign3 command invocation.
 #[derive(Debug, Clone)]
 pub struct ProvenanceComment {
@@ -443,18 +462,17 @@ impl ProvenanceComment {
     /// prefix), under [`StampName::WRITTEN`], the only name this build writes.
     #[must_use]
     pub fn format(&self) -> String {
-        // The writing host's local time with its offset, whole seconds:
-        // the form these stamps have always had in the corpora.
-        let timestamp = jiff::ZonedDateTime::now()
-            .strftime("%Y-%m-%dT%H:%M:%S%:z")
-            .to_string();
+        self.format_with_clock(&ProvenanceClock::admit_system_zone())
+    }
+
+    fn format_with_clock(&self, clock: &ProvenanceClock) -> String {
         StampCodec::write(
             StampName::WRITTEN.opening(),
             self.command.as_str(),
             self.fields
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_str())),
-            &timestamp,
+            &clock.format_now(),
         )
     }
 }
@@ -878,8 +896,16 @@ pub fn inject_provenance(
     file: &mut ChatFile,
     comment: &ProvenanceComment,
 ) -> Result<(), talkbank_model::model::CommentTextError> {
-    let new_content = comment.format();
-    let content = talkbank_model::model::CommentContent::try_from_text(&new_content)?;
+    inject_provenance_with_clock(file, comment, &ProvenanceClock::admit_system_zone())
+}
+
+pub(crate) fn inject_provenance_with_clock(
+    file: &mut ChatFile,
+    comment: &ProvenanceComment,
+    clock: &ProvenanceClock,
+) -> Result<(), talkbank_model::model::CommentTextError> {
+    let content =
+        talkbank_model::model::CommentContent::try_from_text(comment.format_with_clock(clock))?;
 
     // Remove existing provenance comment for this command.
     retain_comments(file, |text| is_stamp_for(text, comment.command));
@@ -935,29 +961,57 @@ pub fn inject_provenance_into_text(
 /// The incremental builder below is the one that must account for two runs.
 pub(crate) fn morphotag_provenance(
     lang: &LanguageCode3,
-    applied: &AppliedAnalyses,
-    retokenize: bool,
+    evidence: MorphotagEvidence,
+    tokenization: TokenizationMode,
 ) -> ProvenanceComment {
-    morphotag_comment(
-        lang,
-        &applied.engine_names(),
-        retokenize,
-        applied.repair_count(),
-    )
+    let stamp = morphotag_comment(lang, tokenization);
+    match evidence.0 {
+        Some(installed) => installed.stamp(stamp),
+        None => stamp,
+    }
+}
+
+/// The installed models and their repairs, if the current run contributed any.
+/// Declines can own report entries without contributing model provenance.
+pub(crate) struct MorphotagEvidence(Option<InstalledMorphology>);
+
+struct InstalledMorphology {
+    names: EngineNames,
+    repairs: Option<NonZeroUsize>,
+}
+
+impl MorphotagEvidence {
+    pub(crate) const NO_MODEL: Self = Self(None);
+
+    pub(crate) fn from_applied(applied: &AppliedAnalyses) -> Self {
+        let names = applied.engine_names();
+        if names.is_empty() {
+            return Self::NO_MODEL;
+        }
+        Self(Some(InstalledMorphology {
+            names,
+            repairs: applied.repair_count(),
+        }))
+    }
+}
+
+impl InstalledMorphology {
+    fn stamp(&self, stamp: ProvenanceComment) -> ProvenanceComment {
+        stamp.engines(&self.names).field_if_some(
+            StampField::UdRepairs,
+            self.repairs.map(StampFieldValue::from),
+        )
+    }
 }
 
 /// The morphotag stamp's fields, shared by the full and incremental runs.
-fn morphotag_comment(
-    lang: &LanguageCode3,
-    names: &EngineNames,
-    retokenize: bool,
-    repairs: Option<NonZeroUsize>,
-) -> ProvenanceComment {
+fn morphotag_comment(lang: &LanguageCode3, tokenization: TokenizationMode) -> ProvenanceComment {
     ProvenanceComment::new(ReleasedCommand::Morphotag)
         .field(StampField::Lang, StampFieldValue::from(lang))
-        .engines(names)
-        .field_if(StampField::Retokenize, retokenize)
-        .field_if_some(StampField::UdRepairs, repairs.map(StampFieldValue::from))
+        .field_if(
+            StampField::Retokenize,
+            tokenization == TokenizationMode::StanzaRetokenize,
+        )
 }
 
 /// Why an incremental morphotag run cannot name the models behind the tiers it
@@ -1020,20 +1074,20 @@ pub(crate) fn finish_incremental_morphotag_provenance(
     destination: &mut ChatFile,
     reused: Option<batchalign_transform::morphosyntax::PriorMorphologyUse<'_>>,
     lang: &LanguageCode3,
-    applied: &AppliedAnalyses,
-    retokenize: bool,
+    evidence: MorphotagEvidence,
+    tokenization: TokenizationMode,
 ) -> Result<MorphologyProvenanceReport, talkbank_model::model::CommentTextError> {
     match reused {
         Some(source) => ObservedPriorMorphology::observe(source.into_source()).finish(
             destination,
             lang,
-            applied,
-            retokenize,
+            evidence,
+            tokenization,
         ),
         None => {
             inject_provenance(
                 destination,
-                &morphotag_provenance(lang, applied, retokenize),
+                &morphotag_provenance(lang, evidence, tokenization),
             )?;
             Ok(MorphologyProvenanceReport::Complete)
         }
@@ -1099,47 +1153,58 @@ impl<'a> ObservedPriorMorphology<'a> {
         self,
         destination: &mut ChatFile,
         lang: &LanguageCode3,
-        applied: &AppliedAnalyses,
-        retokenize: bool,
+        evidence: MorphotagEvidence,
+        tokenization: TokenizationMode,
     ) -> Result<MorphologyProvenanceReport, talkbank_model::model::CommentTextError> {
         let Self {
             records,
             attribution,
             marker,
         } = self;
-        let cause = match attribution {
-            Ok(_) if applied.ran_no_model() => {
+        let (cause, installed) = match (attribution, evidence.0) {
+            (Ok(_), None) => {
                 records.install(destination, None);
                 return Ok(MorphologyProvenanceReport::Complete);
             }
-            Ok(record) => match record.combine(lang, applied, retokenize) {
-                Ok(stamp) => {
+            (Ok(record), Some(installed)) => match record.combine(installed) {
+                Ok(combined) => {
                     // The new stamp subsumes the readable old attribution,
                     // so never clone or insert the old lines on this path.
+                    let stamp = combined
+                        .stamp(morphotag_comment(lang, tokenization))
+                        .field_if(StampField::Incremental, true);
                     inject_provenance(destination, &stamp)?;
                     return Ok(MorphologyProvenanceReport::Complete);
                 }
-                Err(cause) => cause,
+                Err((cause, installed)) => (cause, Some(installed)),
             },
-            Err(cause) => cause,
+            (Err(cause), installed) => (cause, installed),
         };
-        let new = if !applied.ran_no_model() || matches!(marker, IncompleteMarker::Absent) {
-            let names = applied
-                .engine_names()
-                .into_iter()
-                .filter(|name| !name.as_str().contains(EngineNames::JOINER.as_str()))
-                .collect();
-            let stamp = morphotag_comment(lang, &names, retokenize, applied.repair_count())
+        let incomplete_stamp = || {
+            morphotag_comment(lang, tokenization)
                 .field_if(StampField::Incremental, true)
-                .field_if(StampField::ProvenanceIncomplete, true);
-            let content = talkbank_model::model::CommentContent::try_from_text(stamp.format())?;
-            Some(Line::header(
-                Location::Unlocated,
-                Header::Comment { content },
-            ))
-        } else {
-            None
+                .field_if(StampField::ProvenanceIncomplete, true)
         };
+        let stamp = match (installed, marker) {
+            (Some(InstalledMorphology { mut names, repairs }), _) => {
+                names
+                    .0
+                    .retain(|name| !name.as_str().contains(EngineNames::JOINER.as_str()));
+                Some(
+                    incomplete_stamp()
+                        .engines(&names)
+                        .field_if_some(StampField::UdRepairs, repairs.map(StampFieldValue::from)),
+                )
+            }
+            (None, IncompleteMarker::Absent) => Some(incomplete_stamp()),
+            (None, IncompleteMarker::Present) => None,
+        };
+        let new = stamp
+            .map(|stamp| {
+                talkbank_model::model::CommentContent::try_from_text(stamp.format())
+                    .map(|content| Line::header(Location::Unlocated, Header::Comment { content }))
+            })
+            .transpose()?;
         records.install(destination, new);
         Ok(MorphologyProvenanceReport::Incomplete(cause))
     }
@@ -1193,23 +1258,29 @@ impl StampedMorphotagRecord {
 
     fn combine(
         mut self,
-        lang: &LanguageCode3,
-        applied: &AppliedAnalyses,
-        retokenize: bool,
-    ) -> Result<ProvenanceComment, IncrementalMorphotagStampError> {
-        for name in applied.engine_names() {
-            if name.as_str().contains(EngineNames::JOINER.as_str()) {
-                return Err(IncrementalMorphotagStampError::SeparatorInModelName(name));
-            }
-            self.engines.extend([name]);
+        installed: InstalledMorphology,
+    ) -> Result<InstalledMorphology, (IncrementalMorphotagStampError, InstalledMorphology)> {
+        if let Some(name) = installed
+            .names
+            .0
+            .iter()
+            .find(|name| name.as_str().contains(EngineNames::JOINER.as_str()))
+        {
+            return Err((
+                IncrementalMorphotagStampError::SeparatorInModelName(name.clone()),
+                installed,
+            ));
         }
+        self.engines.extend(installed.names);
         // Saturating prevents an impossible count from understating repairs.
         let repairs = NonZeroUsize::new(
             self.repairs
-                .saturating_add(applied.repair_count().map_or(0, NonZeroUsize::get)),
+                .saturating_add(installed.repairs.map_or(0, NonZeroUsize::get)),
         );
-        Ok(morphotag_comment(lang, &self.engines, retokenize, repairs)
-            .field_if(StampField::Incremental, true))
+        Ok(InstalledMorphology {
+            names: self.engines,
+            repairs,
+        })
     }
 }
 
@@ -1830,12 +1901,6 @@ mod tests {
 
     fn value(text: &'static str) -> StampFieldValue {
         StampFieldValue::from(StampSafeText::try_from(text).expect("valid test field value"))
-    }
-
-    fn empty_ud() -> crate::chat_ops::nlp::UdResponse {
-        crate::chat_ops::nlp::UdResponse {
-            sentences: Vec::new(),
-        }
     }
 
     /// The ASR identity a transcribe plan admits for `engine` with `extras`.
@@ -2748,34 +2813,6 @@ mod tests {
         ));
     }
 
-    /// Morphotag names the distinct models behind the responses it applied,
-    /// and no engine at all when none analyzed anything.
-    #[test]
-    fn morphotag_provenance_names_the_models_it_applied() {
-        use crate::morphosyntax::identity::AdmittedMorphosyntaxResponse;
-        let (_, applied) = AppliedAnalyses::take_applied(vec![
-            AdmittedMorphosyntaxResponse::for_test(empty_ud(), "1.11.1", "eng"),
-            AdmittedMorphosyntaxResponse::for_test(empty_ud(), "1.11.1", "eng"),
-        ]);
-        let comment = morphotag_provenance(&LanguageCode3::eng(), &applied, true).format();
-        assert!(
-            comment.starts_with(&format!(
-                "{}engine=stanza-1.11.1:eng:standard ; lang=eng ; retokenize=true | ",
-                written_stamp_opening("morphotag")
-            )),
-            "{comment}"
-        );
-        let nothing =
-            morphotag_provenance(&LanguageCode3::eng(), &AppliedAnalyses::none(), false).format();
-        assert!(
-            nothing.starts_with(&format!(
-                "{}lang=eng | ",
-                written_stamp_opening("morphotag")
-            )),
-            "{nothing}"
-        );
-    }
-
     /// One relation repair, as a worker reports it.
     fn a_repair(from_relation: &str, to_relation: &str) -> crate::types::worker_v2::UdRepairV2 {
         crate::types::worker_v2::UdRepairV2::Relation(crate::types::worker_v2::UdRelationRepairV2 {
@@ -2786,22 +2823,26 @@ mod tests {
         })
     }
 
-    /// A run that repaired relations counts them; one that repaired none
-    /// writes no count at all, because the field's ABSENCE is how the grammar
-    /// says "none" and `ud_repairs=0` would be a second spelling of it.
+    /// Guards: A written morphotag stamp counts worker repairs, names the
+    /// installed model, and omits fields for absent model and repair evidence.
+    /// Kind: wire
+    /// Not a type: Consumers depend on the exact names and omitted fields
+    /// in the serialized CHAT comment, beyond the producer's evidence type.
+    /// State: Pure formatter with explicit installed-model fixtures.
+    /// Concurrency: No shared state or external effects.
     #[test]
-    fn morphotag_provenance_counts_the_relations_it_repaired() {
-        use crate::morphosyntax::identity::AdmittedMorphosyntaxResponse;
-        let (_, applied) = AppliedAnalyses::take_applied(vec![
-            AdmittedMorphosyntaxResponse::for_test_with_repairs(
-                empty_ud(),
-                "1.11.1",
-                "eng",
-                vec![a_repair("iob", "iobj"), a_repair("IOB", "iobj")],
-            ),
-            AdmittedMorphosyntaxResponse::for_test(empty_ud(), "1.11.1", "eng"),
-        ]);
-        let comment = morphotag_provenance(&LanguageCode3::eng(), &applied, false).format();
+    fn morphotag_stamp_fields_follow_written_evidence() {
+        let applied = AppliedAnalyses::for_test_model(
+            "1.11.1",
+            "eng",
+            vec![a_repair("iob", "iobj"), a_repair("IOB", "iobj")],
+        );
+        let comment = morphotag_provenance(
+            &LanguageCode3::eng(),
+            MorphotagEvidence::from_applied(&applied),
+            TokenizationMode::Preserve,
+        )
+        .format();
         assert!(
             comment.starts_with(&format!(
                 "{}engine=stanza-1.11.1:eng:standard ; lang=eng ; ud_repairs=2 | ",
@@ -2810,15 +2851,29 @@ mod tests {
             "{comment}"
         );
 
-        let (_, repaired_nothing) =
-            AppliedAnalyses::take_applied(vec![AdmittedMorphosyntaxResponse::for_test(
-                empty_ud(),
-                "1.11.1",
-                "eng",
-            )]);
-        let comment =
-            morphotag_provenance(&LanguageCode3::eng(), &repaired_nothing, false).format();
+        let repaired_nothing = AppliedAnalyses::for_test_model("1.11.1", "eng", Vec::new());
+        let comment = morphotag_provenance(
+            &LanguageCode3::eng(),
+            MorphotagEvidence::from_applied(&repaired_nothing),
+            TokenizationMode::StanzaRetokenize,
+        )
+        .format();
         assert!(!comment.contains("ud_repairs"), "{comment}");
+        assert!(comment.contains("retokenize=true"), "{comment}");
+
+        let nothing = morphotag_provenance(
+            &LanguageCode3::eng(),
+            MorphotagEvidence::NO_MODEL,
+            TokenizationMode::Preserve,
+        )
+        .format();
+        assert!(
+            nothing.starts_with(&format!(
+                "{}lang=eng | ",
+                written_stamp_opening("morphotag")
+            )),
+            "{nothing}"
+        );
     }
 
     /// The `--before` document of an incremental morphotag test, carrying a
@@ -2839,25 +2894,12 @@ mod tests {
     /// What one analyzed utterance reported, as the incremental path collects
     /// it.
     fn applied_that_ran(stanza_version: &str) -> AppliedAnalyses {
-        use crate::morphosyntax::identity::AdmittedMorphosyntaxResponse;
-        AppliedAnalyses::take_applied(vec![AdmittedMorphosyntaxResponse::for_test(
-            empty_ud(),
-            stanza_version,
-            "eng",
-        )])
-        .1
+        AppliedAnalyses::for_test_model(stanza_version, "eng", Vec::new())
     }
 
     /// The same, having repaired `repairs` relations.
     fn applied_that_repaired(repairs: usize) -> AppliedAnalyses {
-        use crate::morphosyntax::identity::AdmittedMorphosyntaxResponse;
-        AppliedAnalyses::take_applied(vec![AdmittedMorphosyntaxResponse::for_test_with_repairs(
-            empty_ud(),
-            "1.11.1",
-            "eng",
-            vec![a_repair("iob", "iobj"); repairs],
-        )])
-        .1
+        AppliedAnalyses::for_test_model("1.11.1", "eng", vec![a_repair("iob", "iobj"); repairs])
     }
 
     /// Guards: Combined provenance replaces the prior records once and preserves the union of engine names and both runs' repair counts.
@@ -2877,8 +2919,8 @@ mod tests {
                 .finish(
                     &mut output,
                     &LanguageCode3::eng(),
-                    &applied_that_repaired(2),
-                    false,
+                    MorphotagEvidence::from_applied(&applied_that_repaired(2)),
+                    TokenizationMode::Preserve,
                 )
                 .expect("the old and new attribution can be combined");
             assert!(matches!(report, MorphologyProvenanceReport::Complete));
@@ -2893,8 +2935,8 @@ mod tests {
                 .finish(
                     &mut output,
                     &LanguageCode3::eng(),
-                    &AppliedAnalyses::none(),
-                    false,
+                    MorphotagEvidence::NO_MODEL,
+                    TokenizationMode::Preserve,
                 )
                 .expect("a reuse-only run can retain the combined record");
             assert!(matches!(report, MorphologyProvenanceReport::Complete));
@@ -2921,8 +2963,8 @@ mod tests {
                 .finish(
                     &mut output,
                     &LanguageCode3::eng(),
-                    &applied_that_repaired(2),
-                    false,
+                    MorphotagEvidence::from_applied(&applied_that_repaired(2)),
+                    TokenizationMode::Preserve,
                 )
                 .unwrap();
             assert!(matches!(report, MorphologyProvenanceReport::Incomplete(_)));
@@ -2938,8 +2980,8 @@ mod tests {
                 .finish(
                     &mut output,
                     &LanguageCode3::eng(),
-                    &AppliedAnalyses::none(),
-                    false,
+                    MorphotagEvidence::NO_MODEL,
+                    TokenizationMode::Preserve,
                 )
                 .unwrap();
             assert!(matches!(report, MorphologyProvenanceReport::Incomplete(_)));
@@ -2949,8 +2991,8 @@ mod tests {
                 &mut output,
                 None,
                 &LanguageCode3::eng(),
-                &applied_that_ran("1.12.0"),
-                false,
+                MorphotagEvidence::from_applied(&applied_that_ran("1.12.0")),
+                TokenizationMode::Preserve,
             )
             .unwrap();
             assert!(matches!(report, MorphologyProvenanceReport::Complete));
@@ -2964,8 +3006,8 @@ mod tests {
             .finish(
                 &mut output,
                 &LanguageCode3::eng(),
-                &applied_that_ran("1.11.1+cpu"),
-                false,
+                MorphotagEvidence::from_applied(&applied_that_ran("1.11.1+cpu")),
+                TokenizationMode::Preserve,
             )
             .unwrap();
         assert!(matches!(
@@ -2998,8 +3040,8 @@ mod tests {
             .finish(
                 &mut output,
                 &LanguageCode3::eng(),
-                &AppliedAnalyses::none(),
-                false,
+                MorphotagEvidence::NO_MODEL,
+                TokenizationMode::Preserve,
             )
             .expect("both original records can be retained");
         assert!(matches!(

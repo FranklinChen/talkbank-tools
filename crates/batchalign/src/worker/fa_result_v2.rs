@@ -287,6 +287,11 @@ pub fn read_fa_payload(response: &ExecuteResponseV2) -> Result<FaRawResponse, Fa
         TaskResultV2::WordSegmentationResult(_) => {
             return Err(FaPayloadRefusal::WrongResult("word-segmentation data"));
         }
+        TaskResultV2::UdPiecesResult(_) => {
+            return Err(FaPayloadRefusal::WrongResult(
+                "Universal Dependencies pieces data",
+            ));
+        }
         TaskResultV2::CorefResult(_) => {
             return Err(FaPayloadRefusal::WrongResult("coreference data"));
         }

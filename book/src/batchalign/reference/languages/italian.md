@@ -483,7 +483,7 @@ side-tables, no language awareness.
 
 ```mermaid
 sequenceDiagram
-    participant MUS as map_ud_sentence
+    participant MUS as map_preserved
     participant CI as check_italian_compound_imperative
     participant ACIO as apply_compound_imperative_override
     participant Item as MappedItem
@@ -500,15 +500,14 @@ sequenceDiagram
     Item-->>ACIO: 3 chunks, 3 provenance entries
     ACIO-->>MUS: MappedItem
     MUS->>BGV: items (each split into its Mor and provenance)
-    BGV->>P1: walk provenance; ci += chunks per Mor; map source_ud_ids → ci
-    BGV->>P2: walk provenance; emit one relation per chunk; resolve head by ChunkHead variant
-    P2-->>BGV: Vec&lt;GrammaticalRelation&gt;
+    BGV->>P1: Index source UD IDs by walking the MOR chunk provenance
+    BGV->>P2: Emit one relation per chunk and resolve its head from ChunkHead
+    P2-->>BGV: Ordered grammatical relations
     BGV->>BGV: append terminator relation, validate
 ```
 
-*Verified against: `map_ud_sentence` (synthesis sites at each
-reconciler branch), `map_ud_sentence_expanded` (uniform
-`push_ud` helper), `build_gra_and_validate`
+*Verified against: `map_preserved` (synthesis sites at each
+reconciler branch), `map_retokenized` (per-component mapping), `build_gra_and_validate`
 (language-neutral in
 `crates/batchalign-transform/src/morphosyntax/sentence_mapping.rs`,
 re-exported through `crates/batchalign/src/chat_ops/nlp/mapping/mod.rs`),

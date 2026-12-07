@@ -1,0 +1,20 @@
+{
+  "request_id": "req-ud-pieces-0001",
+  "task": "ud_pieces",
+  "payload": {
+    "kind": "ud_pieces",
+    "model": "stanza_japanese_combined",
+    "payload_ref_id": "text-ref-ud-0001",
+    "item_count": 1
+  },
+  "attachments": [
+    {
+      "kind": "prepared_text",
+      "id": "text-ref-ud-0001",
+      "path": "/tmp/batchalign3/worker-v2/text-ref-ud-0001.json",
+      "encoding": "utf8_json",
+      "byte_offset": 0,
+      "byte_len": 64
+    }
+  ]
+}

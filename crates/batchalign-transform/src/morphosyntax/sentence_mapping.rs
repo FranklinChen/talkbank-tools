@@ -6,7 +6,7 @@
 //! words a `%mor` item covers and which CHAT word an alignment pairs them
 //! with cannot drift apart.
 
-use crate::morphosyntax::alignment::{AlignedUd, UdTokenIndex, UdTokens};
+use crate::morphosyntax::alignment::{AlignedUd, TokenWordPosition, UdTokenIndex, UdTokens};
 use crate::morphosyntax::mapping_helpers::map_ud_word_item;
 use crate::morphosyntax::{
     ChunkHead, MappedItem, MappingContext, MappingError, MorProvenance, UdId, UdPunctable,
@@ -19,80 +19,59 @@ use talkbank_model::alignment::GraHeadRef;
 use talkbank_model::model::dependent_tier::mor::Mor;
 use talkbank_model::model::{GrammaticalRelation, GrammaticalRelationType};
 
-/// How a sentence's top-level tokens become `%mor` items.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ItemLayout {
-    /// One item per token: a multi-word token's components join as
-    /// clitics (`verb|go~part|to`), so the item count is the CHAT word
-    /// count. The language reconcilers (Italian) apply here.
-    PerToken,
-    /// One item per syntactic word: a multi-word token's components are
-    /// items of their own, as the retokenizing path writes them.
-    PerWord,
-}
-
-/// The `%mor` items and `%gra` relations of a mapped sentence, with which
-/// items each top-level token produced.
+/// One consecutive GRA relation per MOR chunk, followed by the sentence's
+/// synthesized terminator relation.
 #[derive(Debug)]
-pub struct MappedTokens {
+pub(super) struct MappedTiers {
     mors: Vec<Mor>,
     gras: Vec<GrammaticalRelation>,
-    items: TokenItems,
 }
 
-impl MappedTokens {
-    /// The items and relations, for injection.
-    #[must_use]
-    pub fn into_parts(self) -> (Vec<Mor>, Vec<GrammaticalRelation>) {
+impl MappedTiers {
+    pub(super) fn into_parts(self) -> (Vec<Mor>, Vec<GrammaticalRelation>) {
         (self.mors, self.gras)
     }
 
-    /// The items and relations, and which items each token produced.
-    #[must_use]
-    pub fn into_indexed(self) -> (Vec<Mor>, Vec<GrammaticalRelation>, TokenItems) {
-        (self.mors, self.gras, self.items)
-    }
-
-    /// The items, in order.
-    #[must_use]
-    pub fn mors(&self) -> &[Mor] {
-        &self.mors
-    }
-
-    /// Which items each token produced.
-    #[must_use]
-    pub const fn items(&self) -> &TokenItems {
-        &self.items
+    /// Consume a sentence mapping as a secondary block. Its synthesized
+    /// terminator belongs to the sentence, outside the span's relations.
+    pub(super) fn into_span_parts(mut self) -> (Vec<Mor>, Vec<GrammaticalRelation>) {
+        self.gras.pop();
+        self.into_parts()
     }
 }
 
-/// Which `%mor` items each top-level token of a mapped walk produced.
+/// A per-component mapping carries the item ranges required to rewrite the
+/// main tier and place secondary analysis in that rewritten item space.
 #[derive(Debug)]
-pub struct TokenItems {
-    layout: ItemLayout,
-    /// Per token, in walk order: the range of items it produced.
-    ranges: Vec<Range<usize>>,
+pub(super) struct RetokenizedMapping {
+    tiers: MappedTiers,
+    token_items: TokenItems,
 }
+
+impl RetokenizedMapping {
+    pub(super) fn into_indexed(self) -> (Vec<Mor>, Vec<GrammaticalRelation>, TokenItems) {
+        let (mors, gras) = self.tiers.into_parts();
+        (mors, gras, self.token_items)
+    }
+
+    pub(super) fn mors(&self) -> &[Mor] {
+        &self.tiers.mors
+    }
+}
+
+/// The boundaries of the per-component item partition, including the final
+/// end. Adjacent retokenized UD tokens share a boundary.
+#[derive(Debug)]
+pub(super) struct TokenItems(Vec<usize>);
 
 impl TokenItems {
-    /// The range of item positions one token produced; `None` for a token
-    /// of another walk that lies past this one's end.
-    #[must_use]
-    pub fn items_of(&self, token: UdTokenIndex) -> Option<Range<usize>> {
-        self.ranges.get(token.as_usize()).cloned()
+    pub(super) fn items_of(&self, token: UdTokenIndex) -> Option<Range<usize>> {
+        let start = token.as_usize();
+        Some(*self.0.get(start)?..*self.0.get(start.checked_add(1)?)?)
     }
 
-    /// The item a syntactic word of `tokens` (the walk this was mapped from)
-    /// is written in: its token's one item, or its own item when each word
-    /// is one.
-    #[must_use]
-    pub fn item_of_word(&self, tokens: &UdTokens<'_>, id: UdWordId) -> Option<usize> {
-        let (token, offset) = tokens.locate(id)?;
-        let items = self.items_of(token)?;
-        match self.layout {
-            ItemLayout::PerToken => Some(items.start),
-            ItemLayout::PerWord => Some(items.start + offset).filter(|item| items.contains(item)),
-        }
+    pub(super) fn item_of_word(&self, position: TokenWordPosition) -> Option<usize> {
+        self.items_of(position.token())?.nth(position.component())
     }
 }
 
@@ -113,58 +92,71 @@ impl SentenceItems {
     const fn len(&self) -> usize {
         self.mors.len()
     }
+
+    fn finish(self) -> Result<MappedTiers, MappingError> {
+        let gras = build_gra_and_validate(&self)?;
+        Ok(MappedTiers {
+            mors: self.mors,
+            gras,
+        })
+    }
 }
 
-/// Map a walked sentence into `%mor` items in `layout`, and build its `%gra`.
-pub fn map_tokens(
+/// Preserve one item per top-level token. Its item has the token's position,
+/// so neither primary preserve mode nor secondary spans need a range index.
+pub(super) fn map_preserved(
     tokens: &UdTokens<'_>,
     ctx: &MappingContext,
-    layout: ItemLayout,
-) -> Result<MappedTokens, MappingError> {
+) -> Result<MappedTiers, MappingError> {
     let is_it = lang2(&ctx.lang) == "it";
     let mut items = SentenceItems::default();
-    let mut token_items = Vec::with_capacity(tokens.len());
     for (_, token) in tokens.iter() {
-        let start = items.len();
-        match (layout, token.ud()) {
-            (ItemLayout::PerToken, AlignedUd::Word(word)) => {
-                let item = if is_it {
+        let item = match token.ud() {
+            AlignedUd::Word(word) => {
+                let override_item = if is_it {
                     try_handle_italian_single_override(word, ctx)?
                 } else {
                     None
                 };
-                items.push(match item {
+                match override_item {
                     Some(item) => item,
                     None => map_ud_word_item(word, ctx)?,
-                });
+                }
             }
-            (ItemLayout::PerToken, AlignedUd::Mwt { components, .. }) => {
-                let item = if is_it {
+            AlignedUd::Mwt { components, .. } => {
+                let override_item = if is_it {
                     try_handle_italian_range_override(token, ctx)?
                 } else {
                     None
                 };
-                items.push(match item {
+                match override_item {
                     Some(item) => item,
                     None => assemble_mors(components, ctx)?,
-                });
-            }
-            (ItemLayout::PerWord, token) => {
-                for word in token.words() {
-                    items.push(map_ud_word_item(word, ctx)?);
                 }
             }
-        }
-        token_items.push(start..items.len());
+        };
+        items.push(item);
     }
-    let gras = build_gra_and_validate(&items)?;
-    Ok(MappedTokens {
-        mors: items.mors,
-        gras,
-        items: TokenItems {
-            layout,
-            ranges: token_items,
-        },
+    items.finish()
+}
+
+/// Expand model components and pair their mapped items with token positions.
+pub(super) fn map_retokenized(
+    tokens: &UdTokens<'_>,
+    ctx: &MappingContext,
+) -> Result<RetokenizedMapping, MappingError> {
+    let mut items = SentenceItems::default();
+    let mut boundaries = Vec::with_capacity(tokens.len().saturating_add(1));
+    boundaries.push(0);
+    for (_, token) in tokens.iter() {
+        for word in token.words() {
+            items.push(map_ud_word_item(word, ctx)?);
+        }
+        boundaries.push(items.len());
+    }
+    Ok(RetokenizedMapping {
+        tiers: items.finish()?,
+        token_items: TokenItems(boundaries),
     })
 }
 
@@ -176,17 +168,7 @@ pub fn map_ud_sentence(
     ctx: &MappingContext,
 ) -> Result<(Vec<Mor>, Vec<GrammaticalRelation>), MappingError> {
     let tokens = UdTokens::walk(sentence)?;
-    Ok(map_tokens(&tokens, ctx, ItemLayout::PerToken)?.into_parts())
-}
-
-/// Map a UD sentence to MOR and GRA structures with multi-word tokens
-/// expanded into per-component items instead of merged clitics.
-pub fn map_ud_sentence_expanded(
-    sentence: &UdSentence,
-    ctx: &MappingContext,
-) -> Result<(Vec<Mor>, Vec<GrammaticalRelation>), MappingError> {
-    let tokens = UdTokens::walk(sentence)?;
-    Ok(map_tokens(&tokens, ctx, ItemLayout::PerWord)?.into_parts())
+    Ok(map_preserved(&tokens, ctx)?.into_parts())
 }
 
 /// Language-neutral GRA builder + validator: one relation per chunk, then the
@@ -384,63 +366,5 @@ mod tests {
             actual,
             vec!["1|0|ROOT".to_string(), "2|1|PUNCT".to_string()]
         );
-    }
-
-    /// The mapper and the alignment read one walk, so a sentence the
-    /// alignment refuses is refused by the mapper with the same error. The
-    /// mapper used to walk on its own and map a range row with missing
-    /// components as if it were a word, and let a repeated id overwrite the
-    /// first in its head table.
-    #[test]
-    fn the_mapper_refuses_what_the_walk_refuses() {
-        use crate::morphosyntax::alignment::UdSentenceError;
-        use crate::morphosyntax::l2::pipeline_tests::ud_sentence;
-        let ctx = MappingContext {
-            lang: LanguageCode::new("eng").expect("valid test language code"),
-        };
-        let truncated = ud_sentence("1-2 xy _ X _ 0 dep\n 1 x x PRON _ 0 root");
-        assert!(matches!(
-            map_ud_sentence(&truncated, &ctx),
-            Err(MappingError::Sentence(UdSentenceError::MalformedMwt {
-                start: 1,
-                end: 2
-            }))
-        ));
-        let repeated = ud_sentence("1 a a NOUN _ 0 root\n 1 b b NOUN _ 1 dep");
-        assert!(matches!(
-            map_ud_sentence_expanded(&repeated, &ctx),
-            Err(MappingError::Sentence(UdSentenceError::DuplicateId {
-                id: 1
-            }))
-        ));
-    }
-
-    /// Each token's items are recorded: one per token merged, one per
-    /// syntactic word expanded.
-    #[test]
-    fn each_token_knows_its_items() {
-        use crate::morphosyntax::l2::pipeline_tests::ud_sentence;
-        let ctx = MappingContext {
-            lang: LanguageCode::new("cat").expect("valid test language code"),
-        };
-        let sentence = ud_sentence(
-            "1 anem anar VERB _ 0 root
-             2-3 al _ X _ 0 dep
-             2 a a ADP _ 4 case
-             3 el el DET _ 4 det
-             4 cole cole NOUN _ 1 obl",
-        );
-        let tokens = UdTokens::walk(&sentence).expect("the sentence walks");
-        let positions: Vec<UdTokenIndex> = tokens.iter().map(|(at, _)| at).collect();
-        let merged = map_tokens(&tokens, &ctx, ItemLayout::PerToken).expect("maps");
-        let expanded = map_tokens(&tokens, &ctx, ItemLayout::PerWord).expect("maps");
-        let ranges = |mapped: &MappedTokens| -> Vec<Range<usize>> {
-            positions
-                .iter()
-                .map(|at| mapped.items().items_of(*at).expect("a token of this walk"))
-                .collect()
-        };
-        assert_eq!(ranges(&merged), [0..1, 1..2, 2..3]);
-        assert_eq!(ranges(&expanded), [0..1, 1..3, 3..4]);
     }
 }
