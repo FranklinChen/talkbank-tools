@@ -138,7 +138,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 ferrous-opencc = "0.4.0"
 
-walkdir = "^2.5"
+walkdir = "^3.0"
 # rusqlite was previously a workspace dep for xtask audit-docs; now
 # replaced by sqlx (with a small tokio runtime in xtask) so the
 # workspace links a single libsqlite3-sys version, and sqlx tracks
