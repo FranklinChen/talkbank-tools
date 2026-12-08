@@ -21,6 +21,10 @@ design; this file records how it changed.
   morphotag worker instead of 3 GB. Hosts without a declared tier or
   startup overrides are unchanged.
 
+- `batchalign3 serve start --foreground` prints the host's real RAM in its
+  memory-tier line. With a declared `memory_tier` it printed a figure
+  invented for the tier (16 GB for `small`, 256 GB for `fleet`) instead.
+
 - Mandarin (`zho`, `cmn`) utterance segmentation no longer cuts inside a
   dictionary word in a transcript written one character per word
   (`竖 起 耳 朵`, not `竖 起 耳 .` then `朵 ...`; likewise `知 道`, `休 息`).

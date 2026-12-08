@@ -3285,7 +3285,6 @@ crates/batchalign/src/host_memory.rs::ledger_times_are_whole_unix_seconds_on_dis
 crates/batchalign/src/host_memory.rs::pressure_levels_follow_available_headroom	0dc61c98a4ce7e7e
 crates/batchalign/src/host_memory.rs::set_worker_pid_makes_subsequent_prune_target_the_worker	ecc8c7140fc4667f
 crates/batchalign/src/host_memory.rs::the_startup_slot_on_disk_follows_the_kind	3f4101828fa5fcaa
-crates/batchalign/src/host_policy.rs::auto_job_slots_use_memory_cap	5b30923dc6e970e6
 crates/batchalign/src/host_policy.rs::constrained_hosts_clamp_sequential_fallback_commands	ee1f41192027ec70
 crates/batchalign/src/host_policy.rs::large_hosts_keep_profile_bootstrap	a751a71c142c4dba
 crates/batchalign/src/host_policy.rs::medium_hosts_choose_lazy_profile	74272e2c36b9ca2d
@@ -3578,8 +3577,6 @@ crates/batchalign/src/store/queries/file_state.rs::a_superseded_run_cannot_write
 crates/batchalign/src/store/queries/file_state.rs::mark_file_retry_pending_sets_deadline	ec082ee3459cfb11
 crates/batchalign/src/store/queries/lifecycle.rs::cancelled_job_is_not_resurrected_by_mark_running	1b47523f45f63084
 crates/batchalign/src/store/queries/lifecycle.rs::restart_preserves_successful_morphotag_results_and_requeues_failed_files	560e96b69e4f1cda
-crates/batchalign/src/store/queries/mod.rs::auto_max_concurrent_caps_large_hosts	aff3f14c9d3f1fef
-crates/batchalign/src/store/queries/mod.rs::auto_max_concurrent_respects_memory_tier	d8961e6c4c9c9a1c
 crates/batchalign/src/store/queries/mod.rs::cancel_persists_status_after_releasing_store_lock	e28d8d8e6b06cef6
 crates/batchalign/src/store/queries/mod.rs::claim_ready_queued_jobs_orders_by_submission_time	3f5deed6d7a1f1a3
 crates/batchalign/src/store/queries/mod.rs::claim_ready_queued_jobs_skips_deferred_and_reports_next_wake	10cb09fb43ad6355
@@ -3901,7 +3898,6 @@ crates/batchalign/src/types/runtime.rs::tier_aware_budget_uses_gpu_envelope_for_
 crates/batchalign/src/types/runtime.rs::tier_boundary_128gb_is_fleet	ddc2da51e47fdb0f
 crates/batchalign/src/types/runtime.rs::tier_boundary_24gb_is_medium	402bbf0c6b94f410
 crates/batchalign/src/types/runtime.rs::tier_boundary_48gb_is_large	b3580aa7439b0410
-crates/batchalign/src/types/runtime.rs::tier_detect_returns_valid_tier	65dc5f5ce6033158
 crates/batchalign/src/types/runtime.rs::toml_parses_successfully	c26daa9e77965fb2
 crates/batchalign/src/types/runtime.rs::worker_caps_are_positive	5f440cf1ed4ede3a
 crates/batchalign/src/types/scheduling.rs::a_lease_that_does_not_expire_after_its_heartbeat_is_refused	eb2399d27b933a90

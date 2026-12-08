@@ -36,13 +36,8 @@ impl ServerConfig {
 
     /// The tier the operator declared, if any.
     fn declared_memory_tier(&self) -> Option<crate::types::runtime::MemoryTier> {
-        use crate::types::runtime::{MemoryTier, MemoryTierKind};
-        self.memory_tier.map(|kind| match kind {
-            MemoryTierKind::Small => MemoryTier::from_total_mb(16_000),
-            MemoryTierKind::Medium => MemoryTier::from_total_mb(32_000),
-            MemoryTierKind::Large => MemoryTier::from_total_mb(64_000),
-            MemoryTierKind::Fleet => MemoryTier::from_total_mb(256_000),
-        })
+        self.memory_tier
+            .map(crate::types::runtime::MemoryTier::for_kind)
     }
 
     /// `tier` with the operator's per-profile startup reservations applied.

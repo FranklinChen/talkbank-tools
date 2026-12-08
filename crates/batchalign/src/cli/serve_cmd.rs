@@ -90,7 +90,7 @@ pub async fn start(
             } else {
                 ""
             },
-            tier.total_mb / 1000,
+            host.facts().ram_total_mb / 1000,
             tier.headroom_mb.0 / 1000,
             tier.stanza_startup_mb.0 / 1000,
             tier.gpu_startup_mb.0 / 1000,

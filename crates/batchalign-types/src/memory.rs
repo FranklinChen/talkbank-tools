@@ -84,16 +84,17 @@ pub const MIN_FREE_MEMORY_MB: MemoryMb = MemoryMb(2048);
 
 /// Concrete memory budget parameters for a detected tier.
 ///
-/// Constructed via [`MemoryTier::from_total_mb`] (pure, testable). The
-/// server resolves its tier once from its host reading and configuration
+/// Constructed via [`MemoryTier::for_kind`], or [`MemoryTier::from_total_mb`]
+/// for the kind a RAM total sizes to (both pure). The tier holds budgets
+/// only, never the host's RAM: a declared tier has no RAM figure of its own,
+/// and the host's total lives in its facts. The server resolves its tier
+/// once from its host reading and configuration
 /// (`ServerConfig::memory_tier_for_total` in the `batchalign` crate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 
 pub struct MemoryTier {
     /// Which tier was selected.
     pub kind: MemoryTierKind,
-    /// Total system RAM in MB (as detected).
-    pub total_mb: u64,
     /// Host headroom reserve: the coordinator refuses reservations that
     /// would leave available RAM below this threshold.
     pub headroom_mb: MemoryMb,
@@ -108,28 +109,38 @@ pub struct MemoryTier {
 }
 
 impl MemoryTier {
-    /// Select a tier from total system RAM (in MB). Pure function, no
+    /// Select the tier total system RAM (in MB) sizes to. Pure function, no
     /// sysinfo dependency, fully testable with arbitrary values.
     #[must_use]
     pub const fn from_total_mb(total_mb: u64) -> Self {
-        //                  (kind, headroom, gpu, stanza, io, max_workers)
-        let (kind, headroom, gpu, stanza, io, max_workers) = if total_mb < 24_000 {
-            (MemoryTierKind::Small, 2_000, 6_000, 3_000, 2_000, 1)
+        Self::for_kind(if total_mb < 24_000 {
+            MemoryTierKind::Small
         } else if total_mb < 48_000 {
+            MemoryTierKind::Medium
+        } else if total_mb < 128_000 {
+            MemoryTierKind::Large
+        } else {
+            MemoryTierKind::Fleet
+        })
+    }
+
+    /// The budgets of one tier kind: the one table of per-tier values.
+    #[must_use]
+    pub const fn for_kind(kind: MemoryTierKind) -> Self {
+        //                  (headroom, gpu, stanza, io, max_workers)
+        let (headroom, gpu, stanza, io, max_workers) = match kind {
+            MemoryTierKind::Small => (2_000, 6_000, 3_000, 2_000, 1),
             // Medium: LazyProfile mode: GPU worker starts empty, models loaded
             // on demand. Startup reservation is just process overhead (3 GB),
             // not full model weight. Max 1 worker to prevent OOM on 32 GB.
-            (MemoryTierKind::Medium, 4_000, 3_000, 6_000, 3_000, 1)
-        } else if total_mb < 128_000 {
+            MemoryTierKind::Medium => (4_000, 3_000, 6_000, 3_000, 1),
             // Large: matches existing TOML constants exactly
-            (MemoryTierKind::Large, 8_000, 16_000, 12_000, 4_000, 4)
-        } else {
+            MemoryTierKind::Large => (8_000, 16_000, 12_000, 4_000, 4),
             // Fleet, same budgets as Large, more workers
-            (MemoryTierKind::Fleet, 8_000, 16_000, 12_000, 4_000, 8)
+            MemoryTierKind::Fleet => (8_000, 16_000, 12_000, 4_000, 8),
         };
         Self {
             kind,
-            total_mb,
             headroom_mb: MemoryMb(headroom),
             gpu_startup_mb: MemoryMb(gpu),
             stanza_startup_mb: MemoryMb(stanza),
