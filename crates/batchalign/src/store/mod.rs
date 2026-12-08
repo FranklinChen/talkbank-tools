@@ -37,8 +37,6 @@ use crate::api::{
     FileStatusKind, JobStatus, MachineTime, NodeId, NonNegativeSeconds, OutputExclusionRecord,
 };
 use crate::config::ServerConfig;
-#[cfg(test)]
-use crate::host_policy::auto_max_concurrent_from as host_auto_max_concurrent_from;
 use crate::scheduling::FailureCategory;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, broadcast};
 use tracing::info;
@@ -1050,15 +1048,6 @@ impl JobStore {
     pub(crate) async fn acquire_job_slot(&self) -> Result<OwnedSemaphorePermit, AcquireError> {
         Arc::clone(&self.semaphore).acquire_owned().await
     }
-}
-
-// ---------------------------------------------------------------------------
-// Auto-tune concurrency
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-fn auto_max_concurrent_from(by_cpu: usize, by_memory: usize) -> usize {
-    host_auto_max_concurrent_from(by_cpu, by_memory)
 }
 
 #[cfg(test)]

@@ -19,10 +19,11 @@
 //!   bridge the legacy fields here.
 //!
 //! - **`EffectiveConfig`**: the resolved values. Constructed only
-//!   via `EffectiveConfig::resolve(overrides, facts)`. Holds the
-//!   detected `HostFacts` so per-command queries
+//!   via `EffectiveConfig::resolve(overrides, host)`, where `host` is
+//!   the facts with the memory tier the configuration resolves
+//!   ([`TieredFacts`]). Holds that host so per-command queries
 //!   (`max_workers_per_job(command)`) can recompute the
-//!   recommendation lazily without callers re-passing facts.
+//!   recommendation lazily without callers re-passing it.
 //!
 //! Layer 3 owns the merge-precedence rules; see
 //! `book/src/batchalign/developer/host-facts.md`.
@@ -30,10 +31,10 @@
 use crate::api::{MemoryMb, ReleasedCommand};
 use crate::config::ServerConfig;
 
-use super::HostFacts;
 use super::recommendations::{
     PerProfile, RecommendedKnobs, recommend, recommend_max_workers_per_job,
 };
+use super::{HostFacts, TieredFacts};
 
 /// Operator-supplied overrides, one per migrated knob. `None` means
 /// "no override; use the recommendation." `Some(v)` means "use `v`."
@@ -123,10 +124,10 @@ pub struct PerProfileOverrides {
 /// Resolved per-host configuration values, post-merge.
 ///
 /// Construction goes through [`EffectiveConfig::resolve`]. Holds the
-/// `HostFacts` snapshot internally so the per-command
-/// `max_workers_per_job` query can lazily compute the per-command
-/// recommendation when no override is set, without forcing callers
-/// to pass facts at every call site.
+/// tiered host internally so the per-command `max_workers_per_job`
+/// query can lazily compute the per-command recommendation when no
+/// override is set, without forcing callers to pass it at every call
+/// site.
 #[derive(Debug, Clone)]
 pub struct EffectiveConfig {
     /// Resolved `gpu_thread_pool_size`.
@@ -150,10 +151,11 @@ pub struct EffectiveConfig {
     /// recommendation computed from `host_facts`."
     max_workers_per_job_override: Option<u32>,
 
-    /// Snapshot of the facts used to construct this config, retained
-    /// for the per-command recommendation computation. Cloned once at
-    /// resolve time; the struct is small.
-    host_facts: HostFacts,
+    /// The facts and resolved memory tier this config was resolved
+    /// against, retained for the per-command recommendation and for
+    /// [`HostSnapshot`](super::HostSnapshot), which reads its facts and
+    /// tier from here rather than keeping copies of its own.
+    host: TieredFacts,
 }
 
 impl EffectiveConfig {
@@ -164,11 +166,14 @@ impl EffectiveConfig {
     /// Per-profile and per-command merges follow the same rule, applied
     /// per field / per command.
     ///
-    /// Pure function: same `(overrides, facts)` always produces the
+    /// Pure function: same `(overrides, host)` always produces the
     /// same `EffectiveConfig`. No I/O, no time-dependence.
+    ///
+    /// Private: production resolves through [`Self::for_config`], which
+    /// takes the overrides and the tier from the same configuration.
     #[must_use]
-    pub fn resolve(overrides: &ConfigOverrides, facts: &HostFacts) -> Self {
-        let r: RecommendedKnobs = recommend(facts);
+    fn resolve(overrides: &ConfigOverrides, host: TieredFacts) -> Self {
+        let r: RecommendedKnobs = recommend(&host);
 
         let max_workers_per_key_by_profile = PerProfile {
             gpu: overrides
@@ -200,8 +205,24 @@ impl EffectiveConfig {
                 .memory_gate_mb
                 .unwrap_or(batchalign_types::memory::MIN_FREE_MEMORY_MB),
             max_workers_per_job_override: overrides.max_workers_per_job,
-            host_facts: facts.clone(),
+            host,
         }
+    }
+
+    /// Resolve `config` against `facts`: its overrides, and the memory tier
+    /// it gives the facts, both from the one configuration.
+    #[must_use]
+    pub fn for_config(config: &ServerConfig, facts: HostFacts) -> Self {
+        Self::resolve(
+            &ConfigOverrides::from(config),
+            TieredFacts::resolve(config, facts),
+        )
+    }
+
+    /// The facts and memory tier this config was resolved against.
+    #[must_use]
+    pub const fn host(&self) -> &TieredFacts {
+        &self.host
     }
 
     /// Resolved `max_workers_per_job` for one command.
@@ -213,13 +234,16 @@ impl EffectiveConfig {
     #[must_use]
     pub fn max_workers_per_job(&self, command: &ReleasedCommand) -> u32 {
         self.max_workers_per_job_override
-            .unwrap_or_else(|| recommend_max_workers_per_job(&self.host_facts, command))
+            .unwrap_or_else(|| recommend_max_workers_per_job(&self.host, command))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{GpuPresence, test_helpers::apple_silicon_64gb};
+    use super::super::{
+        GpuPresence,
+        test_helpers::{apple_silicon_64gb, undeclared},
+    };
     use super::*;
 
     fn cmd(name: &str) -> ReleasedCommand {
@@ -238,9 +262,9 @@ mod tests {
     /// Concurrency: None. The snapshot, overrides and resolved config are local to this test.
     #[test]
     fn no_overrides_yields_recommendation() {
-        let facts = apple_silicon_64gb();
-        let effective = EffectiveConfig::resolve(&ConfigOverrides::default(), &facts);
-        let r = recommend(&facts);
+        let facts = undeclared(apple_silicon_64gb());
+        let effective = EffectiveConfig::resolve(&ConfigOverrides::default(), facts.clone());
+        let r = recommend(effective.host());
         assert_eq!(effective.gpu_thread_pool_size, r.gpu_thread_pool_size);
         assert_eq!(effective.force_cpu, r.force_cpu);
         assert_eq!(effective.max_total_workers, r.max_total_workers);
@@ -262,7 +286,7 @@ mod tests {
     /// Concurrency: None. The snapshot, overrides and resolved config are local to this test.
     #[test]
     fn scalar_overrides_win_over_recommendation() {
-        let facts = apple_silicon_64gb();
+        let facts = undeclared(apple_silicon_64gb());
         let overrides = ConfigOverrides {
             gpu_thread_pool_size: Some(7),
             max_total_workers: Some(2),
@@ -270,7 +294,7 @@ mod tests {
             memory_gate_mb: Some(MemoryMb(16_000)),
             ..Default::default()
         };
-        let effective = EffectiveConfig::resolve(&overrides, &facts);
+        let effective = EffectiveConfig::resolve(&overrides, facts.clone());
         assert_eq!(effective.gpu_thread_pool_size, 7);
         assert_eq!(effective.max_total_workers, 2);
         assert_eq!(effective.max_concurrent_jobs, 3);
@@ -284,26 +308,27 @@ mod tests {
     /// Concurrency: None. Each resolution owns its facts and result.
     #[test]
     fn force_cpu_override_survives_either_recommendation() {
-        let apple = apple_silicon_64gb();
+        let apple = undeclared(apple_silicon_64gb());
         assert!(recommend(&apple).force_cpu, "Apple Silicon recommends true");
         let false_override = ConfigOverrides {
             force_cpu: Some(false),
             ..Default::default()
         };
-        assert!(!EffectiveConfig::resolve(&false_override, &apple).force_cpu);
+        assert!(!EffectiveConfig::resolve(&false_override, apple.clone()).force_cpu);
 
-        let mut cuda = apple;
-        cuda.gpu = GpuPresence::NvidiaCuda {
+        let mut cuda_facts = apple.facts().clone();
+        cuda_facts.gpu = GpuPresence::NvidiaCuda {
             device_count: 1,
             total_vram_mb: 24_000,
             driver_version: "555.42".into(),
         };
+        let cuda = undeclared(cuda_facts);
         assert!(!recommend(&cuda).force_cpu, "CUDA recommends false");
         let true_override = ConfigOverrides {
             force_cpu: Some(true),
             ..Default::default()
         };
-        assert!(EffectiveConfig::resolve(&true_override, &cuda).force_cpu);
+        assert!(EffectiveConfig::resolve(&true_override, cuda.clone()).force_cpu);
     }
 
     /// Guards: Overriding one profile's per-key worker count leaves the other two profiles at their recommendations.
@@ -313,7 +338,7 @@ mod tests {
     /// Concurrency: None. The snapshot and resolved config are local to this test.
     #[test]
     fn max_workers_per_key_per_profile_override_is_independent() {
-        let facts = apple_silicon_64gb();
+        let facts = undeclared(apple_silicon_64gb());
         let r = recommend(&facts).max_workers_per_key_by_profile;
         let overrides = ConfigOverrides {
             max_workers_per_key_by_profile: PerProfileOverrides {
@@ -323,7 +348,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let effective = EffectiveConfig::resolve(&overrides, &facts);
+        let effective = EffectiveConfig::resolve(&overrides, facts.clone());
         assert_eq!(effective.max_workers_per_key_by_profile.gpu, 2);
         assert_eq!(effective.max_workers_per_key_by_profile.stanza, r.stanza);
         assert_eq!(effective.max_workers_per_key_by_profile.io, r.io);
@@ -341,8 +366,8 @@ mod tests {
     /// Concurrency: None. The resolved config is read-only across the loop.
     #[test]
     fn max_workers_per_job_no_override_matches_recommendation_per_command() {
-        let facts = apple_silicon_64gb();
-        let effective = EffectiveConfig::resolve(&ConfigOverrides::default(), &facts);
+        let facts = undeclared(apple_silicon_64gb());
+        let effective = EffectiveConfig::resolve(&ConfigOverrides::default(), facts.clone());
         for command in ReleasedCommand::ALL {
             assert_eq!(
                 effective.max_workers_per_job(&command),
@@ -359,12 +384,12 @@ mod tests {
     /// Concurrency: None. The resolved config is read-only across the loop.
     #[test]
     fn max_workers_per_job_override_applies_to_every_command() {
-        let facts = apple_silicon_64gb();
+        let facts = undeclared(apple_silicon_64gb());
         let overrides = ConfigOverrides {
             max_workers_per_job: Some(5),
             ..Default::default()
         };
-        let effective = EffectiveConfig::resolve(&overrides, &facts);
+        let effective = EffectiveConfig::resolve(&overrides, facts.clone());
         for command in ReleasedCommand::ALL {
             assert_eq!(
                 effective.max_workers_per_job(&command),
@@ -381,8 +406,8 @@ mod tests {
     /// Concurrency: None. All values are owned by this call.
     #[test]
     fn max_workers_per_job_lookup_by_arbitrary_instance() {
-        let facts = apple_silicon_64gb();
-        let effective = EffectiveConfig::resolve(&ConfigOverrides::default(), &facts);
+        let facts = undeclared(apple_silicon_64gb());
+        let effective = EffectiveConfig::resolve(&ConfigOverrides::default(), facts.clone());
         let value = effective.max_workers_per_job(&cmd("transcribe"));
         assert!(value >= 1);
     }
@@ -394,13 +419,13 @@ mod tests {
     /// Concurrency: None. Both resolutions are serial and own their values.
     #[test]
     fn resolve_is_pure() {
-        let facts = apple_silicon_64gb();
+        let facts = undeclared(apple_silicon_64gb());
         let overrides = ConfigOverrides {
             gpu_thread_pool_size: Some(2),
             ..Default::default()
         };
-        let a = EffectiveConfig::resolve(&overrides, &facts);
-        let b = EffectiveConfig::resolve(&overrides, &facts);
+        let a = EffectiveConfig::resolve(&overrides, facts.clone());
+        let b = EffectiveConfig::resolve(&overrides, facts.clone());
         assert_eq!(a.gpu_thread_pool_size, b.gpu_thread_pool_size);
         assert_eq!(a.force_cpu, b.force_cpu);
         assert_eq!(a.max_total_workers, b.max_total_workers);

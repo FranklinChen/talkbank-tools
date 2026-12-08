@@ -12,7 +12,7 @@ use crate::cli::python::resolve_python_executable;
 use crate::config::{self, RuntimeLayout};
 use crate::host_facts::{
     self, EffectiveConfig, HostFacts, HostFactsSource, RealHostFactsSource, RecommendedKnobs,
-    recommend,
+    TieredFacts, recommend,
 };
 
 use crate::media::tools::MediaTool;
@@ -96,14 +96,9 @@ struct EffectiveConfigSummary {
 
 impl EffectiveConfigSummary {
     /// Build the summary from the resolved [`EffectiveConfig`] plus
-    /// the original [`ServerConfig`] and [`HostFacts`] needed to
-    /// reconstruct the per-knob audit (recommended / override /
-    /// redundant flags).
-    fn from_effective(
-        e: &EffectiveConfig,
-        cfg: &crate::config::ServerConfig,
-        facts: &HostFacts,
-    ) -> Self {
+    /// the original [`ServerConfig`] needed to reconstruct the per-knob
+    /// audit (recommended / override / redundant flags).
+    fn from_effective(e: &EffectiveConfig, cfg: &crate::config::ServerConfig) -> Self {
         Self {
             gpu_thread_pool_size: e.gpu_thread_pool_size,
             force_cpu: e.force_cpu,
@@ -113,7 +108,7 @@ impl EffectiveConfigSummary {
             max_workers_per_key_gpu: e.max_workers_per_key_by_profile.gpu,
             max_workers_per_key_stanza: e.max_workers_per_key_by_profile.stanza,
             max_workers_per_key_io: e.max_workers_per_key_by_profile.io,
-            audit: ConfigAudit::build(cfg, facts),
+            audit: ConfigAudit::build(cfg, e.host()),
         }
     }
 }
@@ -174,8 +169,8 @@ struct ConfigAudit {
 }
 
 impl ConfigAudit {
-    fn build(cfg: &crate::config::ServerConfig, facts: &HostFacts) -> Self {
-        let r: RecommendedKnobs = recommend(facts);
+    fn build(cfg: &crate::config::ServerConfig, host: &TieredFacts) -> Self {
+        let r: RecommendedKnobs = recommend(host);
         // `max_workers_per_key` is the uniform-override-vs-per-profile
         // exception: the operator's single value is redundant only
         // when all three profile recommendations coincide AND match it.
@@ -195,7 +190,7 @@ impl ConfigAudit {
             max_total_workers: KnobAudit::new(r.max_total_workers, cfg.max_total_workers),
             max_concurrent_jobs: KnobAudit::new(r.max_concurrent_jobs, cfg.max_concurrent_jobs),
             memory_gate_mb: KnobAudit::new(
-                cfg.memory_tier_for_total(facts.ram_total_mb).headroom_mb.0,
+                host.tier().headroom_mb.0,
                 cfg.memory_gate_mb.map(|m| m.0),
             ),
             max_workers_per_key: mwpk_audit,
@@ -583,8 +578,8 @@ fn run_host_facts_only(
 /// listing the valid choices.
 fn run_explain(knob: &str, format: &crate::cli::args::DoctorFormat) -> Result<(), CliError> {
     let config = load_doctor_server_config()?;
-    let facts = RealHostFactsSource.detect()?;
-    let explanation = explain_knob(knob, &config, &facts).ok_or_else(|| {
+    let host = TieredFacts::resolve(&config, RealHostFactsSource.detect()?);
+    let explanation = explain_knob(knob, &config, &host).ok_or_else(|| {
         CliError::InvalidArgument(format!(
             "unknown knob `{knob}`; valid choices: \
              gpu_thread_pool_size, force_cpu, max_total_workers, \
@@ -641,8 +636,9 @@ struct KnobExplanation {
 fn explain_knob(
     knob: &str,
     cfg: &crate::config::ServerConfig,
-    facts: &HostFacts,
+    host: &TieredFacts,
 ) -> Option<KnobExplanation> {
+    let facts = host.facts();
     use host_facts::{
         recommend_force_cpu, recommend_gpu_thread_pool_size, recommend_max_concurrent_jobs,
         recommend_max_total_workers,
@@ -701,7 +697,7 @@ fn explain_knob(
             })
         }
         "max_concurrent_jobs" => {
-            let recommended = recommend_max_concurrent_jobs(facts);
+            let recommended = recommend_max_concurrent_jobs(host);
             let (resolved, source) = match cfg.max_concurrent_jobs {
                 Some(n) => (n, ValueSource::OperatorOverride),
                 None => (recommended, ValueSource::Recommendation),
@@ -715,8 +711,10 @@ fn explain_knob(
                        recommend_max_concurrent_jobs in host_facts/recommendations.rs)"
                     .to_owned(),
                 facts_used: format!(
-                    "ram_total_mb = {}, cpu_logical_count = {}",
-                    facts.ram_total_mb, facts.cpu_logical_count
+                    "memory tier = {:?}, ram_total_mb = {}, cpu_logical_count = {}",
+                    host.tier().kind,
+                    facts.ram_total_mb,
+                    facts.cpu_logical_count
                 ),
             })
         }
@@ -758,7 +756,7 @@ fn explain_knob(
             // it is the tier's headroom (the tier honors the operator's
             // `memory_tier` override).
             let resolved = cfg.resolved_memory_gate_mb();
-            let recommendation_value = cfg.memory_tier_for_total(facts.ram_total_mb).headroom_mb;
+            let recommendation_value = host.tier().headroom_mb;
             let source = if cfg.memory_gate_mb.is_some() {
                 ValueSource::OperatorOverride
             } else {
@@ -820,10 +818,9 @@ fn build_host_facts_report_from(
     source: &dyn HostFactsSource,
 ) -> Result<HostFactsReport, crate::host_memory::HostUnreadable> {
     let detected = source.detect()?;
-    let overrides = host_facts::ConfigOverrides::from(config);
-    let effective = EffectiveConfig::resolve(&overrides, &detected);
-    let validation = host_facts::validate(config, &detected);
-    let summary = EffectiveConfigSummary::from_effective(&effective, config, &detected);
+    let effective = EffectiveConfig::for_config(config, detected.clone());
+    let validation = host_facts::validate(config, effective.host());
+    let summary = EffectiveConfigSummary::from_effective(&effective, config);
     Ok(HostFactsReport {
         detected,
         effective: summary,
@@ -1364,7 +1361,6 @@ mod tests {
         }
     }
     use crate::config::ServerConfig;
-    use crate::host_facts::ConfigOverrides;
     use crate::host_facts::test_helpers::apple_silicon_64gb;
 
     /// `EffectiveConfigSummary::from_effective` projects every public
@@ -1376,9 +1372,8 @@ mod tests {
     fn effective_config_summary_includes_every_resolved_knob() {
         let facts = apple_silicon_64gb();
         let cfg = ServerConfig::default();
-        let overrides = ConfigOverrides::default();
-        let effective = EffectiveConfig::resolve(&overrides, &facts);
-        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg, &facts);
+        let effective = EffectiveConfig::for_config(&cfg, facts.clone());
+        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg);
         // gpu_thread_pool_size: Apple Silicon recommends 1
         assert_eq!(summary.gpu_thread_pool_size, 1);
         // force_cpu: Apple Silicon recommends true
@@ -1395,9 +1390,8 @@ mod tests {
     fn audit_with_no_overrides_has_empty_redundancy_list() {
         let facts = apple_silicon_64gb();
         let cfg = ServerConfig::default();
-        let overrides = ConfigOverrides::default();
-        let effective = EffectiveConfig::resolve(&overrides, &facts);
-        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg, &facts);
+        let effective = EffectiveConfig::for_config(&cfg, facts.clone());
+        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg);
         assert!(summary.audit.redundant_knob_names().is_empty());
         assert!(
             summary
@@ -1420,9 +1414,8 @@ mod tests {
             max_total_workers: Some(recommended_total),
             ..Default::default()
         };
-        let overrides = ConfigOverrides::from(&cfg);
-        let effective = EffectiveConfig::resolve(&overrides, &facts);
-        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg, &facts);
+        let effective = EffectiveConfig::for_config(&cfg, facts.clone());
+        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg);
         assert!(summary.audit.max_total_workers.redundant);
         assert_eq!(
             summary.audit.max_total_workers.operator_override,
@@ -1448,9 +1441,8 @@ mod tests {
             max_total_workers: Some(custom),
             ..Default::default()
         };
-        let overrides = ConfigOverrides::from(&cfg);
-        let effective = EffectiveConfig::resolve(&overrides, &facts);
-        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg, &facts);
+        let effective = EffectiveConfig::for_config(&cfg, facts.clone());
+        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg);
         assert!(!summary.audit.max_total_workers.redundant);
         assert_eq!(
             summary.audit.max_total_workers.recommended,
@@ -1476,8 +1468,11 @@ mod tests {
     fn validation_report_wire_shape() {
         let facts = apple_silicon_64gb();
         let wire = |cfg: &ServerConfig| {
-            serde_json::to_value(ValidationReport(host_facts::validate(cfg, &facts)))
-                .expect("serialize")
+            serde_json::to_value(ValidationReport(host_facts::validate(
+                cfg,
+                &TieredFacts::resolve(cfg, facts.clone()),
+            )))
+            .expect("serialize")
         };
         assert_eq!(
             wire(&ServerConfig::default()),
@@ -1516,7 +1511,14 @@ mod tests {
     fn explain_returns_none_for_unknown_knob() {
         let cfg = ServerConfig::default();
         let facts = apple_silicon_64gb();
-        assert!(explain_knob("not_a_real_knob", &cfg, &facts).is_none());
+        assert!(
+            explain_knob(
+                "not_a_real_knob",
+                &cfg,
+                &TieredFacts::resolve(&cfg, facts.clone())
+            )
+            .is_none()
+        );
     }
 
     /// Default config -> source = Recommendation; resolved value
@@ -1526,7 +1528,12 @@ mod tests {
     fn explain_gpu_thread_pool_size_with_no_override_uses_recommendation() {
         let cfg = ServerConfig::default();
         let facts = apple_silicon_64gb();
-        let exp = explain_knob("gpu_thread_pool_size", &cfg, &facts).expect("known knob");
+        let exp = explain_knob(
+            "gpu_thread_pool_size",
+            &cfg,
+            &TieredFacts::resolve(&cfg, facts.clone()),
+        )
+        .expect("known knob");
         assert!(matches!(exp.source, ValueSource::Recommendation));
         assert_eq!(exp.resolved_value, "1"); // Apple Silicon recommendation
         assert_eq!(exp.recommendation, "1");
@@ -1548,7 +1555,12 @@ mod tests {
             ..Default::default()
         };
         let facts = apple_silicon_64gb();
-        let exp = explain_knob("gpu_thread_pool_size", &cfg, &facts).expect("known knob");
+        let exp = explain_knob(
+            "gpu_thread_pool_size",
+            &cfg,
+            &TieredFacts::resolve(&cfg, facts.clone()),
+        )
+        .expect("known knob");
         assert!(matches!(exp.source, ValueSource::OperatorOverride));
         assert_eq!(exp.resolved_value, "4");
         assert_eq!(exp.recommendation, "1");
@@ -1603,7 +1615,12 @@ mod tests {
     fn snapshot_explain_gpu_thread_pool_size_default_apple_silicon_json() {
         let cfg = ServerConfig::default();
         let facts = apple_silicon_64gb();
-        let explanation = explain_knob("gpu_thread_pool_size", &cfg, &facts).expect("known knob");
+        let explanation = explain_knob(
+            "gpu_thread_pool_size",
+            &cfg,
+            &TieredFacts::resolve(&cfg, facts.clone()),
+        )
+        .expect("known knob");
         insta::assert_json_snapshot!(
             "explain_gpu_thread_pool_size_default_apple_silicon",
             explanation
@@ -1620,7 +1637,12 @@ mod tests {
             ..Default::default()
         };
         let facts = apple_silicon_64gb();
-        let explanation = explain_knob("gpu_thread_pool_size", &cfg, &facts).expect("known knob");
+        let explanation = explain_knob(
+            "gpu_thread_pool_size",
+            &cfg,
+            &TieredFacts::resolve(&cfg, facts.clone()),
+        )
+        .expect("known knob");
         insta::assert_json_snapshot!(
             "explain_gpu_thread_pool_size_overridden_apple_silicon",
             explanation
@@ -1642,7 +1664,7 @@ mod tests {
             "memory_gate_mb",
         ] {
             assert!(
-                explain_knob(knob, &cfg, &facts).is_some(),
+                explain_knob(knob, &cfg, &TieredFacts::resolve(&cfg, facts.clone())).is_some(),
                 "missing dispatcher arm for `{knob}`"
             );
         }
@@ -1726,17 +1748,9 @@ mod tests {
     /// Concurrency: [pure-doctor]
     #[test]
     fn host_facts_report_serializes_to_json() {
-        let cfg = ServerConfig::default();
-        let facts = apple_silicon_64gb();
-        let overrides = ConfigOverrides::from(&cfg);
-        let effective = EffectiveConfig::resolve(&overrides, &facts);
-        let validation = host_facts::validate(&cfg, &facts);
-        let facts_for_summary = facts.clone();
-        let report = HostFactsReport {
-            detected: facts,
-            effective: EffectiveConfigSummary::from_effective(&effective, &cfg, &facts_for_summary),
-            validation: ValidationReport(validation),
-        };
+        let source = host_facts::MockHostFactsSource::new(apple_silicon_64gb());
+        let report =
+            build_host_facts_report_from(&ServerConfig::default(), &source).expect("mock facts");
         let json = serde_json::to_value(&report).expect("serialize");
         // Top-level keys are the operator's contract.
         assert!(json.get("detected").is_some());

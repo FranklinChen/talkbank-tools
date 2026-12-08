@@ -5,6 +5,15 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- `batchalign3 doctor` and startup validation now report the job-slot count
+  the server actually runs with. When `server.yaml` declares a
+  `memory_tier`, both used the tier the host's RAM sizes to, while the
+  server used the declared one (a 64 GB host declared `fleet` was reported
+  as 4 job slots and ran 8). The recommended workers per job also follow a
+  declared tier now. Hosts without a declared tier are unchanged. A declared
+  test host's job slots no longer depend on the CPU count of the machine
+  running the tests.
+
 - Mandarin (`zho`, `cmn`) utterance segmentation no longer cuts inside a
   dictionary word in a transcript written one character per word
   (`竖 起 耳 朵`, not `竖 起 耳 .` then `朵 ...`; likewise `知 道`, `休 息`).

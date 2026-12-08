@@ -317,11 +317,11 @@ mod tests {
     use crate::db::JobDB;
     use crate::options::FaEngineName;
     use crate::scheduling::LeaseRecord;
+    use crate::store::FileStatus;
     use crate::store::job::{
         Job, JobDispatchConfig, JobExecutionState, JobFilesystemConfig, JobIdentity,
         JobRuntimeControl, JobScheduleState, JobSourceContext,
     };
-    use crate::store::{FileStatus, auto_max_concurrent_from};
     use crate::ws::BROADCAST_CAPACITY;
 
     pub(super) use crate::store::test_support::claim_registry_runner;
@@ -1216,17 +1216,5 @@ mod tests {
             store.renew_job_lease(&JobId::from("j1")).await,
             crate::store::LeaseRenewalOutcome::Stop
         );
-    }
-
-    #[test]
-    fn auto_max_concurrent_caps_large_hosts() {
-        assert_eq!(auto_max_concurrent_from(28, 8), 8);
-    }
-
-    #[test]
-    fn auto_max_concurrent_respects_memory_tier() {
-        assert_eq!(auto_max_concurrent_from(4, 1), 1);
-        assert_eq!(auto_max_concurrent_from(8, 2), 2);
-        assert_eq!(auto_max_concurrent_from(4, 8), 4);
     }
 }

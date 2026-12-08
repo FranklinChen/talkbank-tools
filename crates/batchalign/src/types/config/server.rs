@@ -57,11 +57,9 @@ pub struct ServerConfig {
     pub default_lang: LanguageCode3,
     /// Operator override for the maximum number of jobs processed in
     /// parallel. `None` (the canonical post-migration form) means
-    /// "let `JobStore::new` auto-tune from the resolved memory tier
-    /// plus CPU availability via
-    /// `HostExecutionPolicy::auto_max_concurrent_jobs`": Phase B4 of
-    /// the host-facts migration replaces that helper with
-    /// `EffectiveConfig::max_concurrent_jobs`. The `zero_as_none`
+    /// "use the recommendation for the resolved memory tier and the
+    /// host's CPU count" (`EffectiveConfig::max_concurrent_jobs`, which
+    /// `JobStore::new` reads through the host snapshot). The `zero_as_none`
     /// shim collapses pre-migration `max_concurrent_jobs: 0` to
     /// `None`; the field is unsigned, so the legacy sentinel has
     /// migrated to the type system.

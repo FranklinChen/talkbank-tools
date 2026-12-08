@@ -1,6 +1,6 @@
-//! Pure recommendation function: given `HostFacts`, return the
-//! `RecommendedKnobs` the binary would set if no operator override
-//! applied.
+//! Pure recommendation function: given the host's facts and resolved
+//! memory tier ([`TieredFacts`]), return the `RecommendedKnobs` the binary
+//! would set if no operator override applied.
 //!
 //! This module is the single place the formulas that previously lived
 //! "in operators' heads" or scattered across `host_policy::auto_*`,
@@ -16,7 +16,7 @@
 //! `max_total_workers`, `max_concurrent_jobs`, `max_workers_per_job`,
 //! and `max_workers_per_key_by_profile`.
 
-use super::HostFacts;
+use super::{HostFacts, TieredFacts};
 use crate::api::ReleasedCommand;
 use crate::types::runtime;
 use batchalign_types::domain::MemoryMb;
@@ -62,8 +62,10 @@ pub struct RecommendedKnobs {
 
     /// How many distinct jobs may run concurrently on this host.
     /// Derived from `min(cpu_logical_count.clamp(1, 8),
-    /// MemoryTier::from_total_mb(ram).max_suggested_workers)`. Subsumes
-    /// `HostExecutionPolicy::auto_max_concurrent_jobs()`.
+    /// tier.max_suggested_workers)`, where the tier is the one the
+    /// configuration resolves ([`TieredFacts`]). The server's job-slot
+    /// count is this value (through `EffectiveConfig`), so `doctor` and
+    /// the daemon cannot disagree about it.
     pub max_concurrent_jobs: u32,
 
     /// Per-`(profile, lang, engine)` worker-process cap, split by
@@ -134,18 +136,19 @@ impl<T: Copy> PerProfile<T> {
     }
 }
 
-/// Compute the recommended knob values for the given host facts.
+/// Compute the recommended knob values for the given host facts and tier.
 ///
 /// Every field of `RecommendedKnobs` is computed by its own helper so
 /// the per-knob rationale stays close to the per-knob value. Adding a
 /// new knob is a two-line change here plus a new helper plus tests.
 #[must_use]
-pub fn recommend(facts: &HostFacts) -> RecommendedKnobs {
+pub fn recommend(host: &TieredFacts) -> RecommendedKnobs {
+    let facts = host.facts();
     RecommendedKnobs {
         gpu_thread_pool_size: recommend_gpu_thread_pool_size(facts),
         force_cpu: recommend_force_cpu(facts),
         max_total_workers: recommend_max_total_workers(facts),
-        max_concurrent_jobs: recommend_max_concurrent_jobs(facts),
+        max_concurrent_jobs: recommend_max_concurrent_jobs(host),
         max_workers_per_key_by_profile: recommend_max_workers_per_key(facts),
     }
 }
@@ -279,8 +282,9 @@ pub fn recommend_max_total_workers(facts: &HostFacts) -> u32 {
 /// are decoupled: overriding one no longer cascades into the other.
 /// Both can be overridden independently (host-facts Layer 2, described in
 /// `book/src/batchalign/developer/host-facts.md`).
-pub(super) fn recommend_max_workers_per_job(facts: &HostFacts, command: &ReleasedCommand) -> u32 {
-    let tier = crate::runtime::MemoryTier::from_total_mb(facts.ram_total_mb);
+pub(super) fn recommend_max_workers_per_job(host: &TieredFacts, command: &ReleasedCommand) -> u32 {
+    let facts = host.facts();
+    let tier = host.tier();
     let by_cpu: usize = usize::try_from(facts.cpu_logical_count.max(1)).unwrap_or(usize::MAX);
     let is_gpu_heavy = batchalign_types::command_spec::command_spec_for(*command).profile
         == Some(batchalign_types::worker_profile::WorkerProfile::Gpu);
@@ -397,11 +401,17 @@ fn ram_divided(ram_total_mb: u64, divisor_mb: u64) -> u32 {
     u32::try_from(q).unwrap_or(u32::MAX)
 }
 
+/// Hard upper bound on recommended concurrent job slots.
+const MAX_CONCURRENT_JOB_SLOTS: u32 = 8;
+
 /// Recommend the number of concurrent job slots on this host.
 ///
-/// CPU clamped to `[1, 8]` against memory tier's
-/// `max_suggested_workers`, both inside
-/// `host_policy::auto_max_concurrent_from`.
+/// The facts' CPU count clamped to `[1, MAX_CONCURRENT_JOB_SLOTS]`, then
+/// bounded by the resolved memory tier's `max_suggested_workers` (at least
+/// 1). The CPU count is the facts' (`available_parallelism` when read live),
+/// never a second reading. This is the only formula for job slots: the
+/// server's count is this value or the operator's override, through
+/// `EffectiveConfig`.
 /// `MemoryTier::max_suggested_workers` per tier: Small/Medium → 1,
 /// Large → 4, Fleet → 8.
 ///
@@ -414,11 +424,13 @@ fn ram_divided(ram_total_mb: u64, divisor_mb: u64) -> u32 {
 /// pinned at 4; admission control moves to the live gates in
 /// `worker/pool/cpu_gate.rs` and `worker/pool/memory_gate.rs`.
 #[must_use]
-pub fn recommend_max_concurrent_jobs(facts: &HostFacts) -> u32 {
-    let tier = crate::runtime::MemoryTier::from_total_mb(facts.ram_total_mb);
-    let by_cpu: usize = usize::try_from(facts.cpu_logical_count.max(1)).unwrap_or(usize::MAX);
-    let raw = crate::host_policy::auto_max_concurrent_from(by_cpu, tier.max_suggested_workers);
-    u32::try_from(raw).unwrap_or(u32::MAX)
+pub fn recommend_max_concurrent_jobs(host: &TieredFacts) -> u32 {
+    let by_cpu = host
+        .facts()
+        .cpu_logical_count
+        .clamp(1, MAX_CONCURRENT_JOB_SLOTS);
+    let by_tier = u32::try_from(host.tier().max_suggested_workers.max(1)).unwrap_or(u32::MAX);
+    by_cpu.min(by_tier)
 }
 
 /// Recommend whether to disable GPU model loading on this host.
@@ -445,6 +457,7 @@ mod tests {
         CpuArch, DetectionWarning, GpuPresence, MpsExclusionReason, OperatingSystem,
     };
     use super::*;
+    use crate::host_facts::test_helpers::undeclared;
     // Test concurrency pure-recommendation: None. Every recommendation helper is a pure function of an in-memory `HostFacts` value, so these tests share no resource and can run in any order or in parallel.
 
     /// Synthesize a `HostFacts` for tests. Builder-style: callers tweak
@@ -714,7 +727,7 @@ mod tests {
         ];
         for (label, shape, expected) in cases {
             assert_eq!(
-                recommend_max_concurrent_jobs(&shape),
+                recommend_max_concurrent_jobs(&undeclared(shape)),
                 expected,
                 "{label} must recommend {expected} concurrent jobs"
             );
@@ -723,7 +736,7 @@ mod tests {
 
     /// Guards: Concurrent job slots depend on RAM and CPU, not GPU class.
     /// Kind: policy
-    /// Not a type: A private CPU-and-RAM view could hide GPU fields inside the formula, but the supported public helper takes `&HostFacts`; narrowing that interface is outside this review, so two equal-shape hosts remain the oracle that GPU class is ignored.
+    /// Not a type: A private CPU-and-RAM view could hide GPU fields inside the formula, but the supported public helper takes `&TieredFacts`; narrowing that interface is outside this review, so two equal-shape hosts remain the oracle that GPU class is ignored.
     /// State: None. Two declared in-memory shapes with identical RAM and CPU.
     /// Concurrency: [pure-recommendation]
     #[test]
@@ -740,8 +753,8 @@ mod tests {
         });
         let without = make(GpuPresence::None);
         assert_eq!(
-            recommend_max_concurrent_jobs(&with_cuda),
-            recommend_max_concurrent_jobs(&without)
+            recommend_max_concurrent_jobs(&undeclared(with_cuda)),
+            recommend_max_concurrent_jobs(&undeclared(without))
         );
     }
 
@@ -827,7 +840,7 @@ mod tests {
         ];
         for (label, shape, command, expected) in cases {
             assert_eq!(
-                recommend_max_workers_per_job(&shape, &cmd(command)),
+                recommend_max_workers_per_job(&undeclared(shape), &cmd(command)),
                 expected,
                 "{label} must recommend {expected} per-job workers"
             );
@@ -860,7 +873,7 @@ mod tests {
                 let is_gpu = command_spec_for(command).profile == Some(WorkerProfile::Gpu);
                 let expected = if is_gpu { gpu_cap } else { thread_cap };
                 assert_eq!(
-                    recommend_max_workers_per_job(shape, &command),
+                    recommend_max_workers_per_job(&undeclared(shape.clone()), &command),
                     expected,
                     "{label}: `{command:?}` (gpu profile: {is_gpu})"
                 );
@@ -943,21 +956,22 @@ mod tests {
     /// Concurrency: [pure-recommendation]
     #[test]
     fn recommend_bundles_per_knob_helpers() {
-        let host = apple_silicon(64);
-        let bundle = recommend(&host);
+        let tiered = undeclared(apple_silicon(64));
+        let host = tiered.facts();
+        let bundle = recommend(&tiered);
         assert_eq!(
             bundle.gpu_thread_pool_size,
-            recommend_gpu_thread_pool_size(&host)
+            recommend_gpu_thread_pool_size(host)
         );
-        assert_eq!(bundle.force_cpu, recommend_force_cpu(&host));
-        assert_eq!(bundle.max_total_workers, recommend_max_total_workers(&host));
+        assert_eq!(bundle.force_cpu, recommend_force_cpu(host));
+        assert_eq!(bundle.max_total_workers, recommend_max_total_workers(host));
         assert_eq!(
             bundle.max_concurrent_jobs,
-            recommend_max_concurrent_jobs(&host)
+            recommend_max_concurrent_jobs(&tiered)
         );
         assert_eq!(
             bundle.max_workers_per_key_by_profile,
-            recommend_max_workers_per_key(&host)
+            recommend_max_workers_per_key(host)
         );
     }
 }

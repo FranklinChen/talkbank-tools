@@ -1,5 +1,6 @@
 ---
 source: crates/batchalign/src/cli/doctor_cmd.rs
+assertion_line: 1586
 expression: report
 ---
 {
@@ -24,7 +25,7 @@ expression: report
     "gpu_thread_pool_size": 1,
     "force_cpu": true,
     "max_total_workers": 10,
-    "max_concurrent_jobs": 4,
+    "max_concurrent_jobs": 8,
     "memory_gate_mb": 2048,
     "max_workers_per_key_gpu": 4,
     "max_workers_per_key_stanza": 5,
@@ -49,8 +50,8 @@ expression: report
         "redundant": false
       },
       "max_concurrent_jobs": {
-        "effective": 4,
-        "recommended": 4,
+        "effective": 8,
+        "recommended": 8,
         "override": null,
         "redundant": false
       },

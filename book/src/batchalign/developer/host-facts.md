@@ -1,7 +1,7 @@
 # Host Facts Pipeline
 
 **Status:** Current
-**Last updated:** 2026-11-10 16:43 EST
+**Last updated:** 2026-12-08 16:36 EST
 
 The host-facts pipeline is the four-layer architecture that resolves
 operator overrides against detected host capabilities and warns when
@@ -22,10 +22,14 @@ graph TD
     A["Layer 1: HostFacts (snapshot)"] --> B
     A --> D
     C["Layer 1.5: ServerConfig (operator overrides, Option-typed)"] --> B
-    B["Layer 2: recommend_*(facts) -> RecommendedKnobs (pure)"] --> D
-    C --> D["Layer 3: EffectiveConfig::resolve(overrides, facts) -> resolved values"]
-    A --> E
-    C --> E["Layer 4: validate(cfg, facts) -> ConfigValidation"]
+    C --> T["TieredFacts::resolve(cfg, facts): facts plus the resolved memory tier"]
+    A --> T
+    T --> B["Layer 2: recommend_*(tiered facts or facts) -> RecommendedKnobs (pure)"]
+    B --> D
+    C --> D["Layer 3: EffectiveConfig::for_config(cfg, facts) -> resolved values"]
+    T --> D
+    D --> E
+    C --> E["Layer 4: validate(cfg, the snapshot's tiered facts) -> ConfigValidation"]
 ```
 
 ### Layer 1: `HostFacts`
@@ -52,17 +56,24 @@ hardware.
 
 ### Layer 2: `recommend_*` functions
 
-Pure per-knob functions that derive a recommendation from `&HostFacts`.
+Pure per-knob functions that derive a recommendation from the host.
 Each lives in `host_facts/recommendations.rs` with table-driven unit
-tests that pin the formula. The current per-knob recommenders:
+tests that pin the formula. A recommender that depends on the memory
+tier (job slots, workers per job) takes a `TieredFacts`
+(`host_facts/tiered.rs`): the facts together with the tier
+`ServerConfig::memory_tier_for_total` resolves, the operator's declared
+`memory_tier` or the one the RAM sizes to. `TieredFacts::resolve` is its
+only constructor, so no recommender can size a tier from RAM itself and
+disagree with the server about a declared one. The others take
+`&HostFacts`. The current per-knob recommenders:
 
 | Function | Formula |
 |---|---|
 | `recommend_gpu_thread_pool_size` | 4 on functional GPU, 1 otherwise |
 | `recommend_force_cpu` | `!gpu.is_functional_for_batchalign()` |
 | `recommend_max_total_workers` | `clamp(ram_total_mb / 6 GB, 2, 32)`; fallback 4 when ram = 0 |
-| `recommend_max_concurrent_jobs` | tier-and-CPU bounded (CPU clamped to `[1, 8]` against tier `max_suggested_workers`) |
-| `recommend_max_workers_per_job` | per-command formula honoring `gpu_thread_pool_size` cap |
+| `recommend_max_concurrent_jobs` | tier-and-CPU bounded (the facts' CPU count clamped to `[1, 8]` against the resolved tier's `max_suggested_workers`) |
+| `recommend_max_workers_per_job` | per-command formula honoring `gpu_thread_pool_size` cap and the resolved tier |
 | `recommend_max_workers_per_key` | per-profile RAM-derived (gpu = ram/16GB clamped to `[1,8]`, stanza = ram/12GB clamped to `[1,8]`, io = 1) |
 
 `recommend_memory_gate_mb` was retired on 2026-05-08 alongside the
@@ -101,16 +112,23 @@ re-rendered.
 ### Layer 3: `EffectiveConfig`
 
 The resolved per-host runtime view, built by the pure
-`EffectiveConfig::resolve(&overrides, &facts)`. Production code never
-calls it directly: it is one field of the host snapshot below.
+`EffectiveConfig::for_config(cfg, facts)`, which takes both the operator
+overrides and the memory tier from the one configuration (the two-input
+merge behind it is private, so overrides from one config cannot be paired
+with a tier from another). It keeps the `TieredFacts` it was resolved
+against, readable through `host()`. In the server it is one field of the
+host snapshot below; `doctor` builds one the same way.
 
 ### The host snapshot: one reading per process
 
-`HostSnapshot` (`host_facts/snapshot.rs`) holds the facts as read and
-everything derived from them for one `ServerConfig`: the
-`EffectiveConfig`, the memory tier (`ServerConfig::memory_tier_for_total`,
-the operator's declared tier or the one the RAM sizes to) and the
-`HostExecutionPolicy` the tier implies. Total RAM, CPU count and the GPU
+`HostSnapshot` (`host_facts/snapshot.rs`) holds everything derived from
+the facts for one `ServerConfig`: the `EffectiveConfig`, which carries the
+facts as read and the memory tier (`ServerConfig::memory_tier_for_total`,
+the operator's declared tier or the one the RAM sizes to), and the
+`HostExecutionPolicy` the tier implies. The server's job-slot count is
+`EffectiveConfig::max_concurrent_jobs`, the very value `doctor` reports;
+the snapshot keeps no copy of the facts, the tier or the slot count of its
+own. Total RAM, CPU count and the GPU
 are fixed for a process's lifetime, so each composition root reads the
 host exactly once:
 
@@ -192,7 +210,10 @@ field/command.
 
 ### Layer 4: `validate`
 
-Pure function `validate(cfg, facts) -> ConfigValidation`. Reads
+Pure function `validate(cfg, host: &TieredFacts) -> ConfigValidation`.
+The server passes its snapshot's resolved host
+(`host.effective().host()`) and `doctor` passes its `EffectiveConfig`'s,
+so validation judges the memory tier the server actually runs with. Reads
 operator overrides directly from `ServerConfig` (NOT from
 `EffectiveConfig`, which has already merged the two, the validator
 needs to distinguish "operator explicitly set X" from "fell through
@@ -245,7 +266,7 @@ sequenceDiagram
 
     CLI->>CLI: cfg.with_device_flags, HostSnapshot::read (fails on an unreadable host)
     CLI->>serve_with_runtime: cfg, host snapshot, pool_config, layout
-    serve_with_runtime->>Validate: cfg + host.facts()
+    serve_with_runtime->>Validate: cfg + host.effective().host()
     Validate-->>serve_with_runtime: Log warnings, stop startup on errors
     serve_with_runtime->>DispatchHostContext: from_store (the JobStore holds the snapshot)
     DispatchHostContext-->>Workers: WorkerRuntimeConfig from host.effective() and host.tier()
@@ -258,11 +279,12 @@ cannot disagree about the host, and dispatch never re-runs detection
 ## Adding a new knob
 
 1. **Recommendation**: add `recommend_NEW(facts: &HostFacts) -> T`
-   in `recommendations.rs` with table-driven unit tests covering
+   in `recommendations.rs` (take `&TieredFacts` instead if the value
+   depends on the memory tier) with table-driven unit tests covering
    the relevant fact shapes (Apple Silicon, CUDA, no-GPU).
 2. **Override slot**: add `NEW: Option<T>` to `ConfigOverrides` in
    `effective.rs` and to `EffectiveConfig` (resolved value).
-3. **Resolve**: extend `EffectiveConfig::resolve` with the merge
+3. **Resolve**: extend the private `EffectiveConfig::resolve` with the merge
    line `NEW: overrides.NEW.unwrap_or(r.NEW)`.
 4. **ServerConfig field**: add `NEW: Option<T>` with `zero_as_none`
    if T is integer-shaped (`#[serde(default,

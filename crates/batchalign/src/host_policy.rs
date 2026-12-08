@@ -1,25 +1,19 @@
 //! Host-level execution policy resolved once from runtime configuration.
 //!
-//! Command metadata says what a command *can* do. The host policy says what this
-//! machine should actually allow right now: how many jobs to admit, and whether
-//! local workers should bootstrap an entire shared profile or only one task to
-//! minimize resident memory.
+//! Command metadata says what a command *can* do. The host policy says how this
+//! machine runs it: whether local workers bootstrap an entire shared profile or
+//! only one task to minimize resident memory, and whether a command that falls
+//! back to sequential work on a constrained host must do so. How many jobs to
+//! admit is a host recommendation (`host_facts::recommend_max_concurrent_jobs`),
+//! not policy.
 
 use crate::command_model::ConstrainedHostPolicy;
 use crate::runtime::{MemoryTier, MemoryTierKind};
 use crate::worker::WorkerBootstrapMode;
 
-/// Hard upper bound on auto-tuned concurrent job slots.
-pub const AUTO_CONCURRENT_MAX_SLOTS: usize = 8;
-
-/// Fallback slot count when the CPU count cannot be detected.
-pub const AUTO_CONCURRENT_FALLBACK_SLOTS: usize = 4;
-
 /// Resolved host-level execution policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostExecutionPolicy {
-    /// Memory tier resolved for this host.
-    pub memory_tier: MemoryTier,
     /// How local worker processes should bootstrap.
     pub bootstrap_mode: WorkerBootstrapMode,
 }
@@ -39,15 +33,12 @@ impl HostExecutionPolicy {
     pub const fn from_memory_tier(memory_tier: MemoryTier) -> Self {
         match memory_tier.kind {
             MemoryTierKind::Small => Self {
-                memory_tier,
                 bootstrap_mode: WorkerBootstrapMode::Task,
             },
             MemoryTierKind::Medium => Self {
-                memory_tier,
                 bootstrap_mode: WorkerBootstrapMode::LazyProfile,
             },
             MemoryTierKind::Large | MemoryTierKind::Fleet => Self {
-                memory_tier,
                 bootstrap_mode: WorkerBootstrapMode::Profile,
             },
         }
@@ -61,15 +52,6 @@ impl HostExecutionPolicy {
     #[must_use]
     pub const fn is_constrained_host(self) -> bool {
         !matches!(self.bootstrap_mode, WorkerBootstrapMode::Profile)
-    }
-
-    /// Resolve auto job concurrency using the current host policy.
-    #[must_use]
-    pub fn auto_max_concurrent_jobs(self) -> usize {
-        let by_cpu = std::thread::available_parallelism()
-            .map(|parallelism| parallelism.get())
-            .unwrap_or(AUTO_CONCURRENT_FALLBACK_SLOTS);
-        auto_max_concurrent_from(by_cpu, self.memory_tier.max_suggested_workers)
     }
 
     /// Resolve the per-command file-parallelism hint under current host limits.
@@ -90,14 +72,6 @@ impl HostExecutionPolicy {
             suggested_parallelism.max(1)
         }
     }
-}
-
-/// Resolve auto job concurrency from CPU and memory caps.
-#[must_use]
-pub fn auto_max_concurrent_from(by_cpu: usize, by_memory: usize) -> usize {
-    by_cpu
-        .clamp(1, AUTO_CONCURRENT_MAX_SLOTS)
-        .min(by_memory.max(1))
 }
 
 #[cfg(test)]
@@ -139,11 +113,5 @@ mod tests {
             policy.resolved_file_parallelism(ConstrainedHostPolicy::DelegatedToSubcommands, 4),
             1
         );
-    }
-
-    #[test]
-    fn auto_job_slots_use_memory_cap() {
-        let policy = HostExecutionPolicy::from_memory_tier(MemoryTier::from_total_mb(16_000));
-        assert_eq!(policy.auto_max_concurrent_jobs(), 1);
     }
 }

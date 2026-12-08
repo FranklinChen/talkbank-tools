@@ -418,11 +418,9 @@ fn memory_gate_mb_round_trip_canonical_form() {
 // `max_concurrent_jobs` migration to `Option<u32>`, Phase C2.4.
 //
 // Same shape as C2.1 / C2.3 / C2.5. The single production consumer is
-// `JobStore::new`, which currently dispatches on `> 0`; after the
-// migration it pattern-matches on `Some(n) | None` and falls through
-// to `HostExecutionPolicy::auto_max_concurrent_jobs()` (a host-aware
-// auto-tune that Phase B4 will subsume into
-// `EffectiveConfig::max_concurrent_jobs`).
+// `JobStore::new`, which reads `EffectiveConfig::max_concurrent_jobs`
+// through the host snapshot: `Some(n)` wins, `None` takes the
+// recommendation for the resolved tier and CPU count.
 // ---------------------------------------------------------------------
 
 #[test]

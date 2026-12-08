@@ -104,3 +104,13 @@ pub fn linux_cuda_24gb() -> HostFacts {
         detection_warnings: Vec::new(),
     }
 }
+
+/// `facts` under a configuration that declares no memory tier, so the tier
+/// is the one their RAM sizes to: the input every tier-dependent
+/// recommendation takes ([`TieredFacts`]). Test-only: in production a
+/// tiered host is resolved from the server's own configuration.
+#[cfg(test)]
+#[must_use]
+pub fn undeclared(facts: HostFacts) -> super::TieredFacts {
+    super::TieredFacts::resolve(&crate::config::ServerConfig::default(), facts)
+}

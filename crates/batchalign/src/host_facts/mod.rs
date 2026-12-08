@@ -28,6 +28,7 @@ pub mod os;
 pub mod recommendations;
 pub mod snapshot;
 pub mod test_helpers;
+pub mod tiered;
 pub mod validation;
 pub mod warnings;
 
@@ -42,6 +43,7 @@ pub use gpu::{
 };
 pub use os::{CpuArch, OperatingSystem};
 pub use snapshot::{HostSnapshot, RuntimeHost};
+pub use tiered::TieredFacts;
 // `recommend_max_workers_per_job` is intentionally NOT re-exported.
 // External callers go through `EffectiveConfig::max_workers_per_job`,
 // which composes the operator override with the per-command

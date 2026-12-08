@@ -25,7 +25,7 @@
 //! the tier, the admission gates, the spawn guard, the job planner and the
 //! ledger describe one machine.
 
-use super::{ConfigOverrides, EffectiveConfig, HostFacts, HostFactsSource, RealHostFactsSource};
+use super::{EffectiveConfig, HostFacts, HostFactsSource, RealHostFactsSource};
 use crate::config::ServerConfig;
 use crate::host_memory::{
     DeclaredHost, HostMemoryCoordinator, HostMemoryRuntimeConfig, HostReadings, HostUnreadable,
@@ -35,12 +35,14 @@ use crate::host_policy::HostExecutionPolicy;
 use crate::types::runtime::MemoryTier;
 
 /// The host's fixed facts and everything derived from them for one config.
+///
+/// The facts, the memory tier and the job-slot count all live in
+/// `effective` (the facts and tier as its [`TieredFacts`]): one copy of
+/// each, and the job-slot count the server runs with is the one `doctor`
+/// reports.
 #[derive(Debug, Clone)]
 pub struct HostSnapshot {
-    facts: HostFacts,
     effective: EffectiveConfig,
-    tier: MemoryTier,
-    max_concurrent_jobs: usize,
     readings: HostReadings,
     ledger: HostMemoryRuntimeConfig,
 }
@@ -67,19 +69,9 @@ impl HostSnapshot {
         readings: HostReadings,
         ledger: HostMemoryRuntimeConfig,
     ) -> Self {
-        let effective = EffectiveConfig::resolve(&ConfigOverrides::from(config), &facts);
-        let tier = config.memory_tier_for_total(facts.ram_total_mb);
-        // `Some(n)` is the operator's explicit override; `None` falls through
-        // to the tier's auto-tune.
-        let max_concurrent_jobs = match config.max_concurrent_jobs {
-            Some(n) => n as usize,
-            None => HostExecutionPolicy::from_memory_tier(tier).auto_max_concurrent_jobs(),
-        };
+        let effective = EffectiveConfig::for_config(config, facts);
         Self {
-            facts,
             effective,
-            tier,
-            max_concurrent_jobs,
             readings,
             ledger,
         }
@@ -145,13 +137,13 @@ impl HostSnapshot {
             config.resolved_memory_gate_mb(),
             config.max_concurrent_worker_startups,
         );
-        Self::resolve(config, self.facts.clone(), self.readings, ledger)
+        Self::resolve(config, self.facts().clone(), self.readings, ledger)
     }
 
     /// The facts as read.
     #[must_use]
     pub const fn facts(&self) -> &HostFacts {
-        &self.facts
+        self.effective.host().facts()
     }
 
     /// The operator's overrides resolved against the facts.
@@ -163,20 +155,20 @@ impl HostSnapshot {
     /// The memory tier: the operator's declared tier, or the facts' RAM.
     #[must_use]
     pub const fn tier(&self) -> MemoryTier {
-        self.tier
+        self.effective.host().tier()
     }
 
     /// How many jobs may run at once: the operator's `max_concurrent_jobs`,
-    /// or the tier's auto-tune.
+    /// or the recommendation for the resolved tier and the facts' CPU count.
     #[must_use]
-    pub const fn max_concurrent_jobs(&self) -> usize {
-        self.max_concurrent_jobs
+    pub fn max_concurrent_jobs(&self) -> usize {
+        usize::try_from(self.effective.max_concurrent_jobs).unwrap_or(usize::MAX)
     }
 
     /// The execution policy the tier implies.
     #[must_use]
     pub const fn policy(&self) -> HostExecutionPolicy {
-        HostExecutionPolicy::from_memory_tier(self.tier)
+        HostExecutionPolicy::from_memory_tier(self.tier())
     }
 
     /// Where this host's live figures come from.
@@ -196,7 +188,7 @@ impl HostSnapshot {
     #[must_use]
     pub fn runtime_host(&self) -> RuntimeHost {
         RuntimeHost {
-            tier: self.tier,
+            tier: self.tier(),
             readings: self.readings,
             ledger: self.ledger.clone(),
         }
@@ -250,23 +242,20 @@ mod tests {
     use super::*;
     use crate::types::runtime::MemoryTierKind;
 
-    /// Guards: An explicitly declared memory tier overrides the facts' RAM tier, while an undeclared snapshot follows the facts.
-    /// Kind: policy
-    /// Not a type: `ServerConfig` carries `memory_tier` as Option and `HostSnapshot` resolves it once; the precedence between the two sources is a rule no type can forbid from being reversed.
+    /// Guards: The server's job-slot count follows the declared memory tier, not the facts' RAM: the 4-CPU test host gets 1 slot undeclared (its RAM sizes to Small) and 4 when declared Large.
+    /// Kind: journey
+    /// Not a type: `TieredFacts` fixes where the tier comes from, but that the snapshot's slot count is the recommender's value for that tier, rather than a second formula, is wiring observable only end to end from a config.
     /// State: None. Two declared test snapshots built fully in memory.
     /// Concurrency: None. Each snapshot owns its config and facts.
     #[test]
-    fn a_declared_tier_wins_over_the_facts_and_undeclared_follows_them() {
+    fn job_slots_follow_the_declared_tier() {
         let undeclared = HostSnapshot::for_tests(&ServerConfig::default());
-        assert_eq!(
-            undeclared.tier(),
-            MemoryTier::from_total_mb(undeclared.facts().ram_total_mb)
-        );
         let declared = HostSnapshot::for_tests(&ServerConfig {
             memory_tier: Some(MemoryTierKind::Large),
             ..Default::default()
         });
-        assert_eq!(declared.tier().kind, MemoryTierKind::Large);
+        assert_eq!(undeclared.max_concurrent_jobs(), 1);
+        assert_eq!(declared.max_concurrent_jobs(), 4);
     }
 
     /// Guards: A declared snapshot's readings equal its own facts and a live snapshot's readings are marked Live.
