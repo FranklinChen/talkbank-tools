@@ -3,19 +3,16 @@
 
 # Unmaintained advisories are informational (not vulnerabilities). Scope them
 # to "workspace" so they flag only crates a workspace member depends on
-# directly. Deep transitive unmaintained deps we cannot act on (gtk-rs via
-# Tauri's Linux backend, unic-* / instant / backoff / proc-macro-error via
-# transitive chains, bincode/yaml-rust via syntect -> comrak) would otherwise
-# block CI on issues outside our control. Real vulnerabilities are unaffected
-# by this scope and still fail the audit at any depth.
+# directly. Deep transitive unmaintained deps we cannot act on (for example
+# humantime via console-subscriber) would otherwise block CI on issues outside
+# our control. Real vulnerabilities are unaffected by this scope and still
+# fail the audit at any depth.
 [advisories]
 unmaintained = "workspace"
-ignore = [
-    # rsa Marvin Attack timing side-channel (RUSTSEC-2023-0071). No patched
-    # release upstream; only ever reachable transitively and not exploitable in
-    # our usage. Kept defensively in case it re-enters the dependency tree.
-    "RUSTSEC-2023-0071",
-]
+# No ignored advisories. Unmaintained notices for crates that are not direct
+# workspace dependencies are out of scope here and are listed in
+# `.cargo/audit.toml` instead.
+ignore = []
 
 [licenses]
 allow = [
