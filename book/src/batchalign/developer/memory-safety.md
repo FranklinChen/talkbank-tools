@@ -1,7 +1,7 @@
 # Memory Safety: Preventing Kernel OOM Crashes
 
 **Status:** Current
-**Last updated:** 2026-11-10 16:43 EST
+**Last updated:** 2026-12-08 16:40 EST
 
 ## The Problem
 
@@ -403,7 +403,10 @@ These values are defined exactly once in
 `MemoryTier::from_total_mb()` in `crates/batchalign/src/types/runtime.rs`
 , the sole canonical source per Principle 1. Operator overrides
 flow in via `RuntimeOverridesConfig.{gpu,stanza,io}_startup_mb`,
-which override the tier-derived values. Every tier now starts workers with
+which override the tier-derived values, and a declared `memory_tier`
+replaces the whole RAM-derived tier (`ServerConfig::memory_tier_for_total`). The
+host snapshot resolves this once, and the worker-startup gate and the job
+planner's per-worker clamp both read that resolved tier. Every tier now starts workers with
 only process overhead and loads model weights on demand. A lazy worker key still includes
 the selected engine recipe; two engines cannot share one task-only process.
 The host permit gate and idle-worker eviction bound how many recipe-specific

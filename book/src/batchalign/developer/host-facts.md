@@ -1,7 +1,7 @@
 # Host Facts Pipeline
 
 **Status:** Current
-**Last updated:** 2026-12-08 16:36 EST
+**Last updated:** 2026-12-08 16:45 EST
 
 The host-facts pipeline is the four-layer architecture that resolves
 operator overrides against detected host capabilities and warns when
@@ -193,15 +193,17 @@ flowchart LR
     read["HostSnapshot::read<br/>(live facts)"] --> snap["HostSnapshot<br/>tier, readings, ledger"]
     tests["HostSnapshot::for_tests<br/>(laptop_16gb)"] --> snap
     isolated["HostSnapshot::for_tests_in<br/>(same host, fixture-owned ledger)"] --> snap
-    snap -->|runtime_host| rh["RuntimeHost<br/>in WorkerRuntimeConfig"]
-    snap -->|memory_coordinator| planner["job planner, /health"]
+    snap -->|runtime_host| rh["RuntimeHost<br/>tier, readings, ledger"]
+    rh -->|memory_coordinator| planner["job planner (per-worker clamp by tier), /health"]
     rh --> gates["CPU and memory gates,<br/>spawn guard, eviction, ledger"]
 ```
 
 A worker launch carries the snapshot's `RuntimeHost` (tier, readings,
 ledger), made only by `HostSnapshot::runtime_host`, so a launch can never
-be sized for one machine while deciding on another's figures. Tests
-therefore never depend on the machine running them (see
+be sized for one machine while deciding on another's figures. The job
+planner's ledger coordinator is built only from a `RuntimeHost` too, so it
+clamps each worker's budget with the same tier the startup gate reserves
+against. Tests therefore never depend on the machine running them (see
 [Testing](testing.md#a-tests-outcome-must-not-depend-on-how-busy-the-machine-is)).
 
 The merge rule per knob is uniform: `override.unwrap_or(recommendation)`.

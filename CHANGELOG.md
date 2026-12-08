@@ -14,6 +14,13 @@ design; this file records how it changed.
   test host's job slots no longer depend on the CPU count of the machine
   running the tests.
 
+- A job's memory reservation now follows a declared `memory_tier` (and the
+  `*_startup_mb` overrides). The job planner clamped each worker's budget
+  with the tier the host's RAM sizes to, while worker startup used the
+  declared one, so a 64 GB host declared `small` reserved 12 GB per
+  morphotag worker instead of 3 GB. Hosts without a declared tier or
+  startup overrides are unchanged.
+
 - Mandarin (`zho`, `cmn`) utterance segmentation no longer cuts inside a
   dictionary word in a transcript written one character per word
   (`竖 起 耳 朵`, not `竖 起 耳 .` then `朵 ...`; likewise `知 道`, `休 息`).

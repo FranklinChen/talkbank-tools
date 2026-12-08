@@ -1,7 +1,7 @@
 # Batchalign Workers
 
 **Status:** Current
-**Last updated:** 2026-10-25 08:12 EDT
+**Last updated:** 2026-12-08 16:40 EST
 
 Per-app worker concerns specific to the Batchalign runtime: pool
 sizing, RAM-tier-aware memory budgets, model loading per worker,
@@ -324,9 +324,10 @@ increase via `--workers N` or `server.yaml`.
 ## RAM-Tier Adaptive Budgets
 
 All memory budgets are scaled automatically based on total system
-RAM. The server detects the tier once at startup and logs it. No
-user configuration, works on machines from 16 GB laptops to 256 GB
-servers.
+RAM. The server resolves the tier once at startup and logs it. It needs
+no configuration and works on machines from 16 GB laptops to 256 GB
+servers; an operator may instead declare `memory_tier` in `server.yaml`,
+which then wins over the RAM-derived tier.
 
 ```mermaid
 flowchart LR
@@ -356,9 +357,14 @@ behavior change. The TOML constants remain as the Large/Fleet
 baseline; the tier system scales them down for smaller machines.
 
 **Source:** `crates/batchalign/src/types/runtime.rs`,
-`MemoryTier::from_total_mb()` (pure, testable), applied to the one reading
-of the host each process takes at its composition root
-(`HostSnapshot::read` in `crates/batchalign/src/host_facts/snapshot.rs`).
+`MemoryTier::from_total_mb()` (pure, testable), chosen by
+`ServerConfig::memory_tier_for_total` (the declared tier, or this one, with
+any startup overrides) against the one reading of the host each process
+takes at its composition root (`HostSnapshot::read` in
+`crates/batchalign/src/host_facts/snapshot.rs`). Everything that sizes by
+tier reads that resolved tier: the recommendations, the worker-startup
+gate, and the job planner's per-worker budget, whose ledger coordinator is
+built only from the snapshot's `RuntimeHost`.
 A host that will not report its memory stops the process with an error; it
 is never sized as if it had none.
 

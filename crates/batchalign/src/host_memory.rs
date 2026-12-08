@@ -168,7 +168,7 @@ pub struct DeclaredHost {
 impl DeclaredHost {
     /// The host the facts describe.
     #[must_use]
-    pub const fn from_facts(facts: &crate::host_facts::HostFacts) -> Self {
+    pub(crate) const fn from_facts(facts: &crate::host_facts::HostFacts) -> Self {
         Self {
             memory: SystemMemory {
                 total_mb: MemoryMb(facts.ram_total_mb),
@@ -445,10 +445,9 @@ impl MachineMlTestLock {
     pub fn acquire(label: &str) -> Result<Self, BoundedRefusal> {
         // Live: ML tests load real models, so the lock is taken on the
         // machine that has to hold them.
-        let coordinator = HostMemoryCoordinator::new(
-            HostMemoryRuntimeConfig::from_server_config(&ServerConfig::default()),
-            HostReadings::Live,
-        );
+        let coordinator = crate::host_facts::HostSnapshot::read(&ServerConfig::default())
+            .map_err(|unreadable| BoundedRefusal::Final(FinalRefusal::Unusable(unreadable.into())))?
+            .memory_coordinator();
         let lease = coordinator.acquire_ml_test_lock(
             label,
             DEFAULT_TEST_LOCK_TIMEOUT,
@@ -1027,33 +1026,37 @@ impl SystemMemory {
 }
 
 /// Machine-local coordinator that serializes access to the shared memory ledger.
+///
+/// It decides with the host's resolved memory tier (the one the operator
+/// declared, or the one the RAM sizes to, with any startup overrides), so a
+/// job's per-worker budget is clamped to the same per-profile startup
+/// reservation the worker-startup gate reserves.
 #[derive(Debug, Clone)]
 pub struct HostMemoryCoordinator {
-    config: HostMemoryRuntimeConfig,
-    readings: HostReadings,
+    host: crate::host_facts::RuntimeHost,
 }
 
 impl HostMemoryCoordinator {
-    /// A coordinator for the ledger `config` names, deciding on `readings`.
-    ///
-    /// A server builds it from its host snapshot
-    /// (`HostSnapshot::memory_coordinator`), so the ledger reads the same
-    /// host its tier and admission gates describe.
+    /// A coordinator for `host`'s ledger, deciding on its readings and its
+    /// memory tier. Reached through `RuntimeHost::memory_coordinator` (and
+    /// `HostSnapshot::memory_coordinator`, which goes through it): a
+    /// [`RuntimeHost`](crate::host_facts::RuntimeHost) is made only from a
+    /// resolved host snapshot, so the three describe one machine.
     #[must_use]
-    pub const fn new(config: HostMemoryRuntimeConfig, readings: HostReadings) -> Self {
-        Self { config, readings }
+    pub(crate) const fn for_host(host: crate::host_facts::RuntimeHost) -> Self {
+        Self { host }
     }
 
     /// Return the shared ledger path backing this coordinator.
     #[must_use]
     pub fn coordinator_path(&self) -> &Path {
-        &self.config.coordinator_path
+        &self.host.ledger().coordinator_path
     }
 
     /// Return the current host-memory snapshot for health/status reporting.
     pub fn snapshot(&self) -> Result<HostMemorySnapshot, UnusableHost> {
-        with_locked_ledger(&self.config.coordinator_path, |ledger| {
-            let system = self.readings.memory()?;
+        with_locked_ledger(&self.host.ledger().coordinator_path, |ledger| {
+            let system = self.host.readings().memory()?;
             let active_reserved_mb =
                 effective_reserved_mb(ledger.leases.iter().map(MemoryLeaseRecord::reservation));
             let startup_leases = ledger
@@ -1078,15 +1081,18 @@ impl HostMemoryCoordinator {
                 .collect();
             Ok(HostMemorySnapshot {
                 total_mb: system.total_mb,
-                ceiling: self.readings.ceiling_of(system),
+                ceiling: self.host.readings().ceiling_of(system),
                 available_mb: system.available_mb,
-                reserve_mb: self.config.reserve_mb,
+                reserve_mb: self.host.ledger().reserve_mb,
                 active_reserved_mb: MemoryMb(active_reserved_mb),
                 startup_leases,
                 job_execution_leases,
                 ml_test_locks,
                 active_lease_labels,
-                pressure_level: pressure_level_for(system.available_mb, self.config.reserve_mb),
+                pressure_level: pressure_level_for(
+                    system.available_mb,
+                    self.host.ledger().reserve_mb,
+                ),
             })
         })
     }
@@ -1256,8 +1262,8 @@ impl HostMemoryCoordinator {
         requested_workers: NumWorkers,
         label: &str,
     ) -> Result<JobExecutionPlan, HostMemoryError> {
-        with_locked_ledger(&self.config.coordinator_path, |ledger| {
-            let system = self.readings.memory()?;
+        with_locked_ledger(&self.host.ledger().coordinator_path, |ledger| {
+            let system = self.host.readings().memory()?;
             // Tier-aware envelope: clamp the fleet-conservative
             // worst-case to this host's per-profile startup
             // reservation. Without the clamp, a 16 GB host that
@@ -1266,15 +1272,17 @@ impl HostMemoryCoordinator {
             // every spawn, and the pool stays dead-on-arrival.
             // memory_gate.rs admission and memory_guard.rs
             // in-spawn remain the safety net for actual at-spawn
-            // OOM. See `batchalign_types::command_spec::CommandSpec`
-            // and `batchalign_types::memory::estimate_per_worker_peak_mb_with_profile`.
-            let tier = runtime::MemoryTier::from_total_mb(system.total_mb.0);
+            // OOM. The tier is the host's resolved one, the same the
+            // worker-startup gate reserves against. See
+            // `batchalign_types::command_spec::CommandSpec` and
+            // `batchalign_types::memory::estimate_per_worker_peak_mb_with_profile`.
+            let tier = &self.host.tier();
             let spec = batchalign_types::command_spec::command_spec_for(command);
             let worst_case = spec.execution_budget_mb(runtime::python_runtime());
             let per_worker_budget = match spec.profile {
                 Some(profile) => {
                     batchalign_types::memory::estimate_per_worker_peak_mb_with_profile(
-                        worst_case, profile, &tier,
+                        worst_case, profile, tier,
                     )
                 }
                 // Native encoder slots still reserve host memory, but there
@@ -1286,15 +1294,21 @@ impl HostMemoryCoordinator {
             // this host idle at its ceiling: the planner's own reserve
             // policy, not a second formula that could refuse for good a job
             // the planner would grant.
-            let ceiling = self.readings.ceiling_of(system).mb().0;
-            if plan_job_reservation(1, per_worker_budget.0, ceiling, self.config.reserve_mb.0, 0)
-                .is_none()
+            let ceiling = self.host.readings().ceiling_of(system).mb().0;
+            if plan_job_reservation(
+                1,
+                per_worker_budget.0,
+                ceiling,
+                self.host.ledger().reserve_mb.0,
+                0,
+            )
+            .is_none()
             {
                 return Err(HostMemoryError::NeverFits(NeverFits {
                     label: label.to_owned(),
                     needed_mb: per_worker_budget.0,
                     ceiling_mb: ceiling,
-                    reserve_mb: effective_reserve_mb(self.config.reserve_mb.0, ceiling),
+                    reserve_mb: effective_reserve_mb(self.host.ledger().reserve_mb.0, ceiling),
                 }));
             }
             let pending_reserved_mb =
@@ -1303,7 +1317,7 @@ impl HostMemoryCoordinator {
                 requested_workers.0,
                 per_worker_budget.0,
                 system.available_mb.0,
-                self.config.reserve_mb.0,
+                self.host.ledger().reserve_mb.0,
                 pending_reserved_mb,
             ) else {
                 return Err(HostMemoryError::CapacityRejected {
@@ -1313,7 +1327,7 @@ impl HostMemoryCoordinator {
                     requested_mb: per_worker_budget
                         .0
                         .saturating_mul(requested_workers.0 as u64),
-                    reserve_mb: self.config.reserve_mb.0,
+                    reserve_mb: self.host.ledger().reserve_mb.0,
                     total_mb: system.total_mb.0,
                 });
             };
@@ -1327,8 +1341,10 @@ impl HostMemoryCoordinator {
                 label: label.to_owned(),
                 created_at: ledger_now(),
             };
-            let lease =
-                HostMemoryLease::new(self.config.coordinator_path.clone(), record.id.clone());
+            let lease = HostMemoryLease::new(
+                self.host.ledger().coordinator_path.clone(),
+                record.id.clone(),
+            );
             ledger.leases.push(record);
             Ok(JobExecutionPlan {
                 granted_workers: NumWorkers(granted_workers),
@@ -1364,7 +1380,7 @@ impl HostMemoryCoordinator {
         &self,
         request: MemoryLeaseRequest,
     ) -> Result<HostMemoryLease, HostMemoryError> {
-        with_locked_ledger(&self.config.coordinator_path, |ledger| {
+        with_locked_ledger(&self.host.ledger().coordinator_path, |ledger| {
             if request.kind == MemoryLeaseKind::MlTestExclusive {
                 let holders: Vec<String> = ledger
                     .leases
@@ -1383,16 +1399,16 @@ impl HostMemoryCoordinator {
                     .iter()
                     .filter(|lease| lease.kind.holds_startup_slot())
                     .count();
-                if active_slots >= self.config.max_concurrent_worker_startups.get() {
+                if active_slots >= self.host.ledger().max_concurrent_worker_startups.get() {
                     return Err(HostMemoryError::StartupSlotsBusy {
                         label: request.label.clone(),
                         active_slots,
-                        max_slots: self.config.max_concurrent_worker_startups.get(),
+                        max_slots: self.host.ledger().max_concurrent_worker_startups.get(),
                     });
                 }
             }
 
-            let system = self.readings.memory()?;
+            let system = self.host.readings().memory()?;
             // What this request can never be granted without: itself and the
             // models its own worker keeps resident, which cannot be freed
             // while it waits. A wait for more than the host can ever offer
@@ -1415,15 +1431,15 @@ impl HostMemoryCoordinator {
                     })
                     .unwrap_or(0),
             );
-            let ceiling = self.readings.ceiling_of(system);
+            let ceiling = self.host.readings().ceiling_of(system);
             if request.reserved_mb.0 > 0
-                && !ceiling.admits(MemoryMb(needed_mb), self.config.reserve_mb)
+                && !ceiling.admits(MemoryMb(needed_mb), self.host.ledger().reserve_mb)
             {
                 return Err(HostMemoryError::NeverFits(NeverFits {
                     label: request.label.clone(),
                     needed_mb,
                     ceiling_mb: ceiling.mb().0,
-                    reserve_mb: self.config.reserve_mb.0,
+                    reserve_mb: self.host.ledger().reserve_mb.0,
                 }));
             }
             let pending_reserved_mb =
@@ -1452,13 +1468,13 @@ impl HostMemoryCoordinator {
             let adds_demand = projected_reserved_mb > pending_reserved_mb;
             let projected_available_mb =
                 system.available_mb.0.saturating_sub(projected_reserved_mb);
-            if adds_demand && projected_available_mb < self.config.reserve_mb.0 {
+            if adds_demand && projected_available_mb < self.host.ledger().reserve_mb.0 {
                 return Err(HostMemoryError::CapacityRejected {
                     label: request.label.clone(),
                     available_mb: system.available_mb.0,
                     pending_reserved_mb,
                     requested_mb: request.reserved_mb.0,
-                    reserve_mb: self.config.reserve_mb.0,
+                    reserve_mb: self.host.ledger().reserve_mb.0,
                     total_mb: system.total_mb.0,
                 });
             }
@@ -1472,8 +1488,10 @@ impl HostMemoryCoordinator {
                 label: request.label,
                 created_at: ledger_now(),
             };
-            let lease =
-                HostMemoryLease::new(self.config.coordinator_path.clone(), record.id.clone());
+            let lease = HostMemoryLease::new(
+                self.host.ledger().coordinator_path.clone(),
+                record.id.clone(),
+            );
             ledger.leases.push(record);
             Ok(lease)
         })
@@ -1927,9 +1945,8 @@ fn host_ledger_suffix() -> String {
 mod tests {
     use super::{
         HostMemoryCoordinator, HostMemoryError, HostMemoryLease, HostMemoryPressureLevel,
-        HostMemoryRuntimeConfig, HostReadings, MemoryLeaseKind, MemoryLeaseRecord,
-        MemoryLeaseRequest, MemoryLedger, NoIdleWorkers, plan_job_reservation, pressure_level_for,
-        with_locked_ledger,
+        HostMemoryRuntimeConfig, MemoryLeaseKind, MemoryLeaseRecord, MemoryLeaseRequest,
+        MemoryLedger, NoIdleWorkers, plan_job_reservation, pressure_level_for, with_locked_ledger,
     };
     use crate::api::MachineTime;
 
@@ -2027,7 +2044,7 @@ mod tests {
     #[tokio::test]
     async fn a_queued_load_is_granted_when_a_held_lease_is_released() {
         let (_dir, config) = test_runtime_config();
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         let held = coordinator
             .try_acquire_lease(other_worker_load(5_000).0)
             .expect("the first lease fits");
@@ -2081,7 +2098,7 @@ mod tests {
     #[tokio::test]
     async fn a_queued_load_retires_an_idle_worker_to_make_room() {
         let (_dir, config) = test_runtime_config();
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         let idle = OneIdleWorker(std::sync::Mutex::new(Some(
             coordinator
                 .try_acquire_lease(other_worker_load(5_000).0)
@@ -2121,7 +2138,7 @@ mod tests {
     async fn a_startup_waiting_for_a_slot_retires_no_idle_worker() {
         let (_dir, config) =
             test_runtime_config_with_startups(crate::config::WorkerStartupLimit::literal::<1>());
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         let startup = || {
             super::WorkerLeaseRequest::worker_startup(
                 crate::worker::WorkerProfile::Io,
@@ -2164,7 +2181,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_queued_wait_ends_and_takes_no_lease() {
         let (_dir, config) = test_runtime_config();
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         let held = coordinator
             .try_acquire_lease(other_worker_load(5_000).0)
             .expect("the first lease fits");
@@ -2205,7 +2222,7 @@ mod tests {
     #[tokio::test]
     async fn an_impossible_load_is_refused_at_once() {
         let (_dir, config) = test_runtime_config();
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         let observer = RecordingObserver::default();
         let outcome = coordinator
             .queue_for_lease_every(model_load(20_000), &observer, &NoIdleWorkers, POLL, POLL)
@@ -2233,7 +2250,7 @@ mod tests {
     #[test]
     fn a_load_inside_its_owners_job_lease_is_admitted_on_a_full_host() {
         let (_dir, config) = test_runtime_config();
-        let coordinator = HostMemoryCoordinator::new(config.clone(), test_readings());
+        let coordinator = test_coordinator(config.clone());
         inject_lease(
             &config,
             MemoryLeaseKind::JobExecution,
@@ -2266,7 +2283,7 @@ mod tests {
     #[test]
     fn a_settled_lease_counts_its_new_reservation() {
         let (_dir, config) = test_runtime_config();
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         let lease = coordinator
             .try_acquire_lease(model_load(4_000).0)
             .expect("fits");
@@ -2285,7 +2302,7 @@ mod tests {
     #[test]
     fn a_model_lease_for_a_dead_worker_is_reclaimed() {
         let (_dir, config) = test_runtime_config();
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         let lease = coordinator
             .try_acquire_lease(
                 super::WorkerLeaseRequest::model_load(WorkerPid(4_000_000), "coref", MemoryMb(500))
@@ -2299,9 +2316,27 @@ mod tests {
         );
     }
 
-    fn test_readings() -> HostReadings {
-        crate::host_facts::HostSnapshot::for_tests(&crate::config::ServerConfig::default())
-            .readings()
+    /// A coordinator for a declared host (`facts` under `server`, so its
+    /// readings and its resolved tier), keeping its leases in `ledger`.
+    fn declared_coordinator(
+        server: &crate::config::ServerConfig,
+        facts: crate::host_facts::HostFacts,
+        ledger: HostMemoryRuntimeConfig,
+    ) -> HostMemoryCoordinator {
+        crate::host_facts::HostSnapshot::declared_in(server, facts, ledger.coordinator_path.clone())
+            .runtime_host()
+            .with_ledger(ledger)
+            .memory_coordinator()
+    }
+
+    /// A coordinator for the default declared test host, keeping its leases
+    /// in `ledger`.
+    fn test_coordinator(ledger: HostMemoryRuntimeConfig) -> HostMemoryCoordinator {
+        declared_coordinator(
+            &crate::config::ServerConfig::default(),
+            crate::host_facts::test_helpers::laptop_16gb(),
+            ledger,
+        )
     }
 
     fn test_runtime_config() -> (TempDir, HostMemoryRuntimeConfig) {
@@ -2357,7 +2392,7 @@ mod tests {
     #[test]
     fn lease_for_dead_worker_pid_is_pruned_on_next_ledger_access() {
         let (_dir, config) = test_runtime_config();
-        let coord = HostMemoryCoordinator::new(config.clone(), test_readings());
+        let coord = test_coordinator(config.clone());
 
         // PID 4_000_000 is a known-dead PID per the reaper test convention.
         let dead_worker_pid: u32 = 4_000_000;
@@ -2399,7 +2434,7 @@ mod tests {
     #[test]
     fn set_worker_pid_makes_subsequent_prune_target_the_worker() {
         let (_dir, config) = test_runtime_config();
-        let coord = HostMemoryCoordinator::new(config.clone(), test_readings());
+        let coord = test_coordinator(config.clone());
 
         // 1. Acquire a synthetic lease the way the daemon would
         //    owner_pid = daemon (this process), worker_pid = None.
@@ -2458,7 +2493,7 @@ mod tests {
     #[test]
     fn a_lease_is_admitted_exactly_up_to_the_reserve_on_a_declared_host() {
         let (_dir, config) = test_runtime_config();
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         let request = |reserved_mb| MemoryLeaseRequest {
             kind: MemoryLeaseKind::WorkerStartup,
             reserved_mb: MemoryMb(reserved_mb),
@@ -2535,7 +2570,7 @@ mod tests {
     #[test]
     fn contract_b_lease_reclaimed_when_bound_process_dies() {
         let (_dir, config) = test_runtime_config();
-        let coord = HostMemoryCoordinator::new(config.clone(), test_readings());
+        let coord = test_coordinator(config.clone());
         let dead_pid: u32 = 4_000_000;
         inject_lease(
             &config,
@@ -2569,7 +2604,7 @@ mod tests {
     #[test]
     fn contract_d_worker_startup_does_not_double_count_with_job_execution() {
         let (_dir, config) = test_runtime_config();
-        let coord = HostMemoryCoordinator::new(config.clone(), test_readings());
+        let coord = test_coordinator(config.clone());
 
         // Inject a JobExecution lease that already reserves 96 GB
         // (the worst-case 8-worker × 12 GB plan).
@@ -2624,7 +2659,7 @@ mod tests {
     #[test]
     fn contract_e_pre_spawn_reservation_without_worker_pid_must_have_deadline() {
         let (_dir, config) = test_runtime_config();
-        let coord = HostMemoryCoordinator::new(config.clone(), test_readings());
+        let coord = test_coordinator(config.clone());
 
         // Inject a "pending spawn" reservation: owner = daemon (alive),
         // worker_pid = None (no worker exists yet), age beyond any
@@ -2722,7 +2757,7 @@ mod tests {
     #[test]
     fn contract_f_dead_daemon_pid_leases_reclaimed_at_first_access() {
         let (_dir, config) = test_runtime_config();
-        let coord = HostMemoryCoordinator::new(config.clone(), test_readings());
+        let coord = test_coordinator(config.clone());
 
         let dead_daemon_pid: u32 = 4_000_001;
         inject_lease(
@@ -2749,7 +2784,7 @@ mod tests {
     #[test]
     fn lease_for_live_worker_pid_is_retained() {
         let (_dir, config) = test_runtime_config();
-        let coord = HostMemoryCoordinator::new(config.clone(), test_readings());
+        let coord = test_coordinator(config.clone());
 
         // Use the test process's own PID, guaranteed alive.
         let live_pid = std::process::id();
@@ -2842,7 +2877,7 @@ mod tests {
             4_000,
             "load",
         );
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         match coordinator.try_acquire_lease(worker_request(own, 3_000)) {
             Err(HostMemoryError::NeverFits(super::NeverFits {
                 needed_mb,
@@ -2869,7 +2904,7 @@ mod tests {
             4_000,
             "load",
         );
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         match coordinator.try_acquire_lease(worker_request(std::process::id(), 3_000)) {
             Err(HostMemoryError::CapacityRejected { requested_mb, .. }) => {
                 assert_eq!(requested_mb, 3_000);
@@ -2882,7 +2917,9 @@ mod tests {
     /// RAM, a declared machine's available RAM.
     #[test]
     fn a_declared_host_can_never_offer_more_than_it_declares_available() {
-        let readings = test_readings();
+        let readings =
+            crate::host_facts::HostSnapshot::for_tests(&crate::config::ServerConfig::default())
+                .readings();
         let ceiling = readings.ceiling_of(readings.memory().expect("declared host"));
         assert_eq!(ceiling.mb(), MemoryMb(14_000));
         assert!(ceiling.admits(MemoryMb(6_000), MemoryMb(8_000)));
@@ -2900,7 +2937,7 @@ mod tests {
             MemoryMb(20_000),
             crate::config::WorkerStartupLimit::literal::<4>(),
         );
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         let lock = MemoryLeaseRequest {
             kind: MemoryLeaseKind::MlTestExclusive,
             reserved_mb: MemoryMb(0),
@@ -2931,7 +2968,7 @@ mod tests {
             4_000,
             "sibling",
         );
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         match coordinator.try_acquire_lease(worker_request(own, 3_000)) {
             Err(HostMemoryError::CapacityRejected { .. }) => {}
             other => panic!("expected congestion, got {other:?}"),
@@ -2953,8 +2990,8 @@ mod tests {
         let mut facts = crate::host_facts::test_helpers::laptop_16gb();
         facts.ram_total_mb = 256;
         facts.ram_available_mb = 256;
-        let tiny = super::HostReadings::Declared(super::DeclaredHost::from_facts(&facts));
-        let coordinator = HostMemoryCoordinator::new(config, tiny);
+        let coordinator =
+            declared_coordinator(&crate::config::ServerConfig::default(), facts, config);
         match coordinator.try_plan_job_execution(
             crate::api::ReleasedCommand::Morphotag,
             crate::api::NumWorkers(1),
@@ -2972,6 +3009,38 @@ mod tests {
         }
     }
 
+    /// Guards: A job's per-worker budget is clamped to the host's resolved memory tier: the same 64 GB host plans one morphotag worker at the Small tier's 3 GB Stanza envelope when the operator declares Small, and at a larger envelope when nothing is declared and the RAM sizes it Large.
+    /// Kind: journey
+    /// Not a type: The coordinator can only be built from a resolved `RuntimeHost`, so it holds the declared tier; that the planner clamps with that tier, rather than one sized from the readings, is wiring observable only by planning.
+    /// State: Two declared 64 GB hosts, each with a private temporary ledger; no worker starts.
+    /// Concurrency: None. Each plan takes and drops a lease in its own ledger.
+    #[test]
+    fn a_job_plan_follows_the_declared_memory_tier() {
+        let planned_mb = |server: crate::config::ServerConfig| {
+            let (_dir, ledger) = test_runtime_config();
+            let coordinator = declared_coordinator(
+                &server,
+                crate::host_facts::test_helpers::apple_silicon_64gb(),
+                ledger,
+            );
+            let plan = coordinator
+                .try_plan_job_execution(
+                    crate::api::ReleasedCommand::Morphotag,
+                    crate::api::NumWorkers(1),
+                    "plan",
+                )
+                .expect("one worker fits an idle 64 GB host");
+            plan.reserved_mb
+        };
+        let declared_small = planned_mb(crate::config::ServerConfig {
+            memory_tier: Some(crate::types::runtime::MemoryTierKind::Small),
+            ..Default::default()
+        });
+        let undeclared = planned_mb(crate::config::ServerConfig::default());
+        assert_eq!(declared_small, MemoryMb(3_000));
+        assert!(undeclared > declared_small, "{undeclared:?}");
+    }
+
     /// A large configured reserve does not refuse for good a job the
     /// planner would grant: the planner caps the reserve at a quarter of
     /// what is available, and the never-fits check uses the same policy.
@@ -2983,7 +3052,7 @@ mod tests {
             MemoryMb(13_900),
             crate::config::WorkerStartupLimit::literal::<4>(),
         );
-        let coordinator = HostMemoryCoordinator::new(config, test_readings());
+        let coordinator = test_coordinator(config);
         let plan = coordinator
             .try_plan_job_execution(
                 crate::api::ReleasedCommand::Morphotag,

@@ -84,8 +84,9 @@ pub const MIN_FREE_MEMORY_MB: MemoryMb = MemoryMb(2048);
 
 /// Concrete memory budget parameters for a detected tier.
 ///
-/// Constructed via [`MemoryTier::from_total_mb`] (pure, testable) or
-/// [`MemoryTier::detect`] (reads system RAM via sysinfo).
+/// Constructed via [`MemoryTier::from_total_mb`] (pure, testable). The
+/// server resolves its tier once from its host reading and configuration
+/// (`ServerConfig::memory_tier_for_total` in the `batchalign` crate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 
 pub struct MemoryTier {

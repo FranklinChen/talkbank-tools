@@ -178,10 +178,10 @@ impl HostSnapshot {
     }
 
     /// The host-memory ledger coordinator for this host: the operator's
-    /// ledger settings, deciding on this host's readings.
+    /// ledger settings, deciding on this host's readings and memory tier.
     #[must_use]
     pub fn memory_coordinator(&self) -> HostMemoryCoordinator {
-        HostMemoryCoordinator::new(self.ledger.clone(), self.readings)
+        HostMemoryCoordinator::for_host(self.runtime_host())
     }
 
     /// The part of this host a worker launch carries.
@@ -222,10 +222,16 @@ impl RuntimeHost {
         &self.readings
     }
 
-    /// A ledger coordinator deciding on this host's readings.
+    /// A ledger coordinator deciding on this host's readings and memory tier.
     #[must_use]
     pub fn memory_coordinator(&self) -> HostMemoryCoordinator {
-        HostMemoryCoordinator::new(self.ledger.clone(), self.readings)
+        HostMemoryCoordinator::for_host(self.clone())
+    }
+
+    /// The ledger this host's leases go in.
+    #[must_use]
+    pub(crate) const fn ledger(&self) -> &HostMemoryRuntimeConfig {
+        &self.ledger
     }
 
     /// The same host with another ledger (a test's own path or reserve).
