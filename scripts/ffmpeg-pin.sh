@@ -18,6 +18,6 @@
 # scripts/install-pinned-ffmpeg.sh (CI's build of exactly this release), which
 # is why the assignments below are unused within this file.
 # shellcheck disable=SC2034  # read by the scripts that source this file
-FFMPEG_VERSION=9.0.2
+FFMPEG_VERSION=9.1
 # shellcheck disable=SC2034  # read by the scripts that source this file
-FFMPEG_SOURCE_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+FFMPEG_SOURCE_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
