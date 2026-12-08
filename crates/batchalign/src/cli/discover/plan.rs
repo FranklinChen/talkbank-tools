@@ -17,7 +17,10 @@ pub struct PlannedServerInput {
 }
 
 impl PlannedServerInput {
-    /// Canonical source read by either transport.
+    /// Canonical source read by either transport: symlinks resolved, so a
+    /// shared-filesystem server derives a source's companions (a
+    /// benchmark's gold `.cha`) beside the link's target, never beside the
+    /// link.
     #[must_use]
     pub fn source(&self) -> &Path {
         &self.source

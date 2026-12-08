@@ -1,7 +1,7 @@
 # Benchmarks
 
 **Status:** Current
-**Last updated:** 2026-11-05 14:17 EST
+**Last updated:** 2026-12-08 16:43 EST
 
 Batchalign provides a `benchmark` command to evaluate ASR accuracy against
 gold transcripts. It transcribes each audio file, compares the result
@@ -196,10 +196,14 @@ basename in the same directory**:
 | `sample.mp3` | `sample.cha` |
 | `/data/recording.mp4` | `/data/recording.cha` |
 
-**Important:** Benchmark resolves symlinks before looking for the gold file.
-If you symlink `audio.mp3` → `/real/path/audio.mp3`, benchmark will look for
-`/real/path/audio.cha`, not the symlink's directory. **Copy audio files**
-into the working directory rather than symlinking them.
+Benchmark always runs on a server that reads your paths (a recording cannot
+be sent to another host, so a non-loopback `--server` is refused), and the CLI
+resolves every input to its canonical path before submitting
+(`plan_server_inputs`). The gold file is therefore looked for beside the
+recording's real location: for `audio.mp3` linking to `/real/path/audio.mp3`,
+benchmark looks for `/real/path/audio.cha`, never beside the link. To pair a
+recording with a gold file in another directory, copy the recording next to
+the gold file rather than symlinking it.
 
 If no gold file is found, the file is skipped with an `InputMissing` error.
 
