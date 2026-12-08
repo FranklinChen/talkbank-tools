@@ -317,11 +317,20 @@ from the error-free source utterance BA3 hands it (`split_source` in
 with the terminator the segmentation predicted at the cut after it (a period
 when the ends are `Unstated`), the last child keeps the parent's own
 terminator, and a partitioned `%wor` tier gets the same terminator as its
-main tier. BA3 passes the predicted ends in; the plan writes them. For a file whose `@Languages` names English first
-(`SplitChildOrthography::EnglishInitial`), every non-first child's first
+main tier. BA3 passes the predicted ends in; the plan writes them. Every child is then
+finished under the file's `SplitChildConvention`, read once from its
+`@Languages` declaration; a `FinishedChild` is the only form a child can be
+spliced into the file in. For a file whose `@Languages` names English first,
+every non-first child's first
 capitalizable word is capitalized under the same rule the pre-CHAT pass
 applies to every utterance (markers, fillers, fragments, retrace copies and
 letter forms skipped), on the main tier and on the corroborating `%wor` word.
+A child whose every uttered word is marked for one other declared language
+becomes an utterance in that language: `我 们 走 吧 good@s:eng job@s:eng .`
+cut before `good` gives `我 们 走 吧 .` and `[- eng] good job .`, through
+Chatter's own whole-utterance language rewrite (the one `chatter fix-s`
+applies); with its word markers kept, Chatter would refuse the child as
+E255.
 Until 2026-11-03 every non-last child was written with `.` and every
 non-first child began lowercase. The pinned Chatter (v0.34.3) split plan has
 no way to take a terminator per child, which is why the terminator is set

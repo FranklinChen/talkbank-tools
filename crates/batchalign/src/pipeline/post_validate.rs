@@ -595,7 +595,7 @@ impl LocalizedDiagnosis {
         ),
         crate::error::ServerError,
     > {
-        use batchalign_transform::utseg::{PlannedSplits, SplitChildOrthography};
+        use batchalign_transform::utseg::{PlannedSplits, SplitChildConvention};
         use talkbank_model::ErrorFreeDocument;
         let command = self.diagnosed.command;
         let remainder = self
@@ -608,7 +608,7 @@ impl LocalizedDiagnosis {
         // utterance that is not held out.
         let ordinals = (0..).filter(|&ordinal| !held_out.contains(ordinal));
         let planned = PlannedSplits::plan(
-            SplitChildOrthography::for_file(remainder.document()),
+            &SplitChildConvention::for_file(remainder.document()),
             ordinals.zip(remainder.error_free_ref().error_free_utterances()),
             segmentations,
         )?;

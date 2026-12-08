@@ -423,45 +423,78 @@ pub enum UtsegApplyRefusal {
     },
 }
 
-/// Whether the new children of a split take an utterance-initial capital.
+/// How the new children of a split are finished, decided once per file from
+/// its language declaration.
 ///
-/// Decided once per file from its language declaration, so a split's children
-/// are written the way the pre-CHAT pass writes every utterance it makes for
-/// that language. Until 2026-11-03 no capital followed a post-CHAT split, so
-/// every non-first child began lowercase (`and he likes cake .`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SplitChildOrthography {
-    /// The file's primary language is English: the first capitalizable word
-    /// of every non-first child is capitalized, with the skips the pre-CHAT
-    /// pass applies (markers, fillers, fragments, retrace copies, letter
-    /// forms).
-    EnglishInitial,
-    /// Any other primary language, no `@Languages` header, or one the model
-    /// refuses: children keep their words as the source spells them.
-    AsSpoken,
+/// Read through the model's one admission of `@Languages` (the same one
+/// morphotag and WER normalization read), so an unusable header is refused
+/// here as it is there rather than read as its first code. The only
+/// constructor is [`Self::for_file`], so a split cannot finish its children
+/// under some other file's declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitChildConvention(Convention);
+
+/// The two states a file's declaration leaves a split in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Convention {
+    /// The file declares its languages. A child whose every uttered word is
+    /// marked for one other declared language becomes an utterance in that
+    /// language (`[- eng]`), as Chatter's E255 requires; children of an
+    /// English-primary file that begin a new utterance take an initial
+    /// capital, as the pre-CHAT pass writes every utterance it makes. Until
+    /// 2026-11-03 no capital followed a post-CHAT split; until 2026-12-08 a
+    /// child of `@s:eng` words kept its word markers and was refused.
+    Declared(talkbank_model::model::DeclaredLanguages),
+    /// No usable declaration: children keep their words as the source spells
+    /// them, and no switch is rewritten, since no language is declared to
+    /// rewrite to.
+    Undeclared,
 }
 
-impl SplitChildOrthography {
-    /// The orthography a file's language declaration asks for, read through
-    /// the model's one admission of `@Languages` (the same one morphotag and
-    /// WER normalization read), so an unusable header is refused here as it
-    /// is there rather than read as its first code.
+impl SplitChildConvention {
+    /// The convention `chat_file`'s language declaration asks for.
     pub fn for_file(chat_file: &ChatFile) -> Self {
         use talkbank_model::LanguageDeclarationError;
         match chat_file.language_declaration() {
-            Ok(codes) if codes.primary().as_str() == "eng" => Self::EnglishInitial,
-            Ok(_) | Err(LanguageDeclarationError::Absent) => Self::AsSpoken,
+            Ok(declared) => Self(Convention::Declared(declared.to_owned())),
+            Err(LanguageDeclarationError::Absent) => Self(Convention::Undeclared),
             Err(
                 error @ (LanguageDeclarationError::Empty
                 | LanguageDeclarationError::Rejected
                 | LanguageDeclarationError::Repeated),
             ) => {
                 tracing::warn!(%error, "split children keep their spelling because language metadata is unusable");
-                Self::AsSpoken
+                Self(Convention::Undeclared)
             }
         }
     }
+
+    /// Finish child `index` of a split (0 begins where the source did): the
+    /// one transition from a rebuilt child to a line of the file.
+    fn finish(&self, mut child: Utterance, index: usize) -> Result<FinishedChild, WordTextRefusal> {
+        match &self.0 {
+            Convention::Declared(declared) => {
+                let declared = declared.as_ref();
+                if index > 0 && declared.primary().as_str() == "eng" {
+                    capitalize_child_initial(&mut child)?;
+                }
+                // A child is a new utterance, so a run of `@s:LANG` words that
+                // was a code switch inside its source can be the whole of it.
+                if let Some(rewrite) = child.language_switch_rewrite(declared) {
+                    rewrite.apply();
+                }
+            }
+            Convention::Undeclared => {}
+        }
+        Ok(FinishedChild(child))
+    }
 }
+
+/// A split child finished under its file's [`SplitChildConvention`]: the only
+/// form in which a child reaches the target document, so a child that missed
+/// its capital or its language rewrite cannot be spliced.
+#[derive(Debug, Clone)]
+pub struct FinishedChild(Utterance);
 
 /// Every split a segmentation asks for, planned from lent error-free
 /// utterances before any line of the target document changes.
@@ -474,7 +507,7 @@ impl SplitChildOrthography {
 /// can leave a partially split document.
 pub struct PlannedSplits {
     /// The children of each split utterance, by its ordinal in the target.
-    children: HashMap<usize, Vec<Utterance>>,
+    children: HashMap<usize, Vec<FinishedChild>>,
     /// Dependent tiers the splits could not carry, in input order.
     invalidated: Vec<UtsegTierInvalidation>,
     retained_separator_cuts: Vec<RetainedSeparatorCut>,
@@ -497,7 +530,7 @@ impl PlannedSplits {
     /// stops it when a segmentation
     /// names an utterance the split was not given.
     pub fn plan<'source>(
-        orthography: SplitChildOrthography,
+        convention: &SplitChildConvention,
         sources: impl IntoIterator<Item = (usize, ErrorFreeUtterance<'source>)>,
         segmentations: &HashMap<usize, UtteranceSegmentation>,
     ) -> Result<Self, UtsegApplyRefusal> {
@@ -511,7 +544,7 @@ impl PlannedSplits {
                 continue;
             };
             consumed.insert(ordinal);
-            match split_source(source, segmentation, orthography, ordinal)? {
+            match split_source(source, segmentation, convention, ordinal)? {
                 // One child: the source stands exactly as it is, with every
                 // dependent tier, so its line is not replaced.
                 FinishedSplit::Unchanged => {}
@@ -564,7 +597,7 @@ impl PlannedSplits {
 
 /// The children of each split utterance, by its ordinal in the target, ready
 /// to replace their sources in the target's own lines.
-pub struct SplitChildren(HashMap<usize, Vec<Utterance>>);
+pub struct SplitChildren(HashMap<usize, Vec<FinishedChild>>);
 
 impl SplitChildren {
     /// Where target utterance `ordinal`, which no split replaced, stands in
@@ -589,7 +622,10 @@ impl SplitChildren {
             lines,
             |ordinal, utterance| -> Result<_, std::convert::Infallible> {
                 Ok(match self.0.remove(&ordinal) {
-                    Some(children) => children,
+                    Some(children) => children
+                        .into_iter()
+                        .map(|FinishedChild(child)| child)
+                        .collect(),
                     None => vec![*utterance],
                 })
             },
@@ -679,7 +715,7 @@ pub fn apply_utseg_results(
 ) -> Result<(ChatFile, UtsegApplied), UtsegApplyRefusal> {
     use talkbank_model::ErrorFreeDocument;
     let planned = PlannedSplits::plan(
-        SplitChildOrthography::for_file(admitted.document()),
+        &SplitChildConvention::for_file(admitted.document()),
         admitted
             .error_free_ref()
             .error_free_utterances()
@@ -698,10 +734,10 @@ enum FinishedSplit<'source> {
     Unchanged,
     /// The output must keep the source and record the refused separator cut.
     RetainedSeparatorCut(RetainedSeparatorCut),
-    /// Two or more children, each with its end and orthography decided, and
+    /// Two or more children, each finished under the file's convention, and
     /// the dependent tiers the split could not carry.
     Split {
-        children: Vec<Utterance>,
+        children: Vec<FinishedChild>,
         losses: Vec<InvalidatedTier<'source>>,
     },
 }
@@ -712,13 +748,13 @@ enum FinishedSplit<'source> {
 /// terminator its cut predicted, or a period where it stated none) and keeps
 /// the parent's own terminator on the last, on the main tier and on the
 /// child's `%wor` together; the plan counts the stated ends against the
-/// boundaries itself. What is left here is the capital the file's language
-/// asks for, the one transition between a rebuilt child and a line of the
-/// file.
+/// boundaries itself. What is left here is the file's
+/// [`SplitChildConvention`]: the capital and the language switch, the one
+/// transition between a rebuilt child and a line of the file.
 fn split_source<'source>(
     source: ErrorFreeUtterance<'source>,
     segmentation: &UtteranceSegmentation,
-    orthography: SplitChildOrthography,
+    convention: &SplitChildConvention,
     ordinal: usize,
 ) -> Result<FinishedSplit<'source>, UtsegApplyRefusal> {
     let stated: Vec<ChildEnding>;
@@ -760,7 +796,7 @@ fn split_source<'source>(
             let children = children
                 .into_iter()
                 .enumerate()
-                .map(|(index, child)| finish_child(child, index, orthography))
+                .map(|(index, child)| convention.finish(child, index))
                 .collect::<Result<_, _>>()
                 .map_err(|source| UtsegApplyRefusal::InitialCapital {
                     utterance_ordinal: ordinal,
@@ -780,22 +816,6 @@ const fn child_ending(predicted: BoundaryTerminator) -> ChildEnding {
         BoundaryTerminator::Question => ChildEnding::Question,
         BoundaryTerminator::Exclamation => ChildEnding::Exclamation,
     }
-}
-
-/// The capital the file's orthography gives a child that begins a new
-/// utterance (every child but the first, which begins where the source did).
-fn finish_child(
-    mut child: Utterance,
-    index: usize,
-    orthography: SplitChildOrthography,
-) -> Result<Utterance, WordTextRefusal> {
-    match orthography {
-        SplitChildOrthography::EnglishInitial if index > 0 => {
-            capitalize_child_initial(&mut child)?;
-        }
-        SplitChildOrthography::EnglishInitial | SplitChildOrthography::AsSpoken => {}
-    }
-    Ok(child)
 }
 
 /// Capitalize the first word of a child that owns the utterance-initial
@@ -935,13 +955,14 @@ fn admitted_fixture(chat: &ChatFile) -> talkbank_model::validation::ValidChatFil
 }
 
 /// The production split of a fixture's first utterance, for a test: an
-/// unstated segmentation (every cut a period) with English orthography.
+/// unstated segmentation (every cut a period) under the fixture's own
+/// language convention.
 #[cfg(test)]
 fn split_utterance(chat: &ChatFile, assignments: &[usize]) -> Vec<Utterance> {
     split_segmented(
         chat,
         &UtteranceSegmentation::unstated(assignments.to_vec()),
-        SplitChildOrthography::EnglishInitial,
+        &SplitChildConvention::for_file(chat),
     )
 }
 
@@ -949,7 +970,7 @@ fn split_utterance(chat: &ChatFile, assignments: &[usize]) -> Vec<Utterance> {
 fn split_segmented(
     chat: &ChatFile,
     segmentation: &UtteranceSegmentation,
-    orthography: SplitChildOrthography,
+    convention: &SplitChildConvention,
 ) -> Vec<Utterance> {
     use talkbank_model::ErrorFreeDocument;
     let valid = admitted_fixture(chat);
@@ -958,11 +979,14 @@ fn split_segmented(
         .error_free_utterances()
         .next()
         .expect("fixture has an utterance");
-    match split_source(source, segmentation, orthography, 0).expect("admitted test partition") {
+    match split_source(source, segmentation, convention, 0).expect("admitted test partition") {
         FinishedSplit::Unchanged | FinishedSplit::RetainedSeparatorCut(_) => {
             vec![source.utterance().clone()]
         }
-        FinishedSplit::Split { children, .. } => children,
+        FinishedSplit::Split { children, .. } => children
+            .into_iter()
+            .map(|FinishedChild(child)| child)
+            .collect(),
     }
 }
 
@@ -1053,7 +1077,7 @@ mod tests {
     /// cake`, the defect.
     /// Guards: An English file's second split child takes an utterance-initial capital while a non-English file keeps it as spoken (the lowercase `and he likes cake` defect of 2026-11-03).
     /// Kind: policy
-    /// Not a type: SplitChildOrthography already names the two choices; whether the rendered child words carry the capital is only visible in the words themselves.
+    /// Not a type: SplitChildConvention already names the two states; whether the rendered child words carry the capital is only visible in the words themselves.
     /// State: none
     /// Concurrency: none
     #[test]
@@ -1069,11 +1093,11 @@ mod tests {
         assert!(out0.contains("I eat cookies"), "First split: {out0}");
         assert!(out1.contains("And he likes cake"), "Second split: {out1}");
 
-        // A file in another language keeps its children as spoken.
+        // A file without a usable declaration keeps its children as spoken.
         let as_spoken = split_segmented(
             &chat,
             &UtteranceSegmentation::unstated(vec![0, 0, 0, 1, 1, 1, 1]),
-            SplitChildOrthography::AsSpoken,
+            &SplitChildConvention(Convention::Undeclared),
         );
         assert!(
             as_spoken[1].to_chat_string().contains("and he likes cake"),
@@ -1404,7 +1428,7 @@ mod tests {
                 None,
                 None,
             ]),
-            SplitChildOrthography::EnglishInitial,
+            &SplitChildConvention::for_file(&chat),
         );
         assert_eq!(result.len(), 2);
         assert!(
@@ -1665,6 +1689,43 @@ mod tests {
             result[1].main.content.linkers.is_empty(),
             "non-first child must have no linkers"
         );
+    }
+
+    /// A split child made only of `@s:eng` words is a new utterance in
+    /// English, so it is written with the utterance precode `[- eng]` and no
+    /// word markers; with the markers Chatter refuses it as E255 (the Taiwan
+    /// Mandarin M016 utseg output of 2026-12, which was refused whole).
+    /// Guards: A Mandarin child keeps its words as they were, an all-`@s:eng` child becomes `[- eng]` with its word markers cleared, and the spliced file validates.
+    /// Kind: policy
+    /// Not a type: Whether a child's uttered words all resolve to one other declared language is known only by walking the content the model's cut put in that child.
+    /// State: none
+    /// Concurrency: none
+    #[test]
+    fn utseg_split_child_of_switched_words_becomes_an_utterance_in_that_language() {
+        let chat_text = "@UTF8\n@Begin\n@Languages:\tzho, eng\n\
+            @Participants:\tINV Investigator\n\
+            @ID:\tzho|test|INV|||||Investigator|||\n\
+            *INV:\t我 们 走 吧 good@s:eng job@s:eng .\n\
+            @End\n";
+        let mut chat = parse_chat(chat_text);
+
+        apply_to_fixture(
+            &mut chat,
+            &HashMap::from([(0, UtteranceSegmentation::unstated(vec![0, 0, 0, 0, 1, 1]))]),
+        )
+        .expect("admitted partition");
+
+        let written: Vec<String> = (0..count_utterances(&chat))
+            .map(|index| get_utterance(&chat, index).to_chat_string())
+            .collect();
+        assert_eq!(
+            written,
+            ["*INV:\t我 们 走 吧 .\n", "*INV:\t[- eng] good job .\n"],
+            "{written:?}"
+        );
+        // The spliced file is valid CHAT (no E255): the fixture admission
+        // panics otherwise.
+        admitted_fixture(&chat);
     }
 
     /// Language code propagation: utterance-level `[- code]` applies

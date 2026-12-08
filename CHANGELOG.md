@@ -5,6 +5,12 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- Post-CHAT utterance segmentation writes a split child whose every uttered
+  word is marked for one other declared language as an utterance in that
+  language (`[- eng] good job .` instead of `good@s:eng job@s:eng .`).
+  Before, such a child was refused by validation as E255 and the file's
+  whole segmented output was refused with it.
+
 - BA3 uses Chatter 0.39.0. Newly generated `%wor` tiers leave an
   utterance's language precode on its main tier. Alignment refresh carries
   the admitted order of timed, untimed and omitted stretch markers directly

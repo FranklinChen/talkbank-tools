@@ -107,7 +107,7 @@ split (standalone `utseg` and transcribe's second pass) when the file's
 capitalized on the main tier and on its `%wor` word, with the same skips
 (walked past a retrace node, a filler, an event; stopped at a letter form).
 Until 2026-11-03 a split child began lowercase (`and he likes cake .`). See
-`SplitChildOrthography` in `crates/batchalign-transform/src/utseg.rs`.
+`SplitChildConvention` in `crates/batchalign-transform/src/utseg.rs`.
 
 **Probe-verdict lock**: `_UTTERANCE_INITIAL_CASES` (POST_NEUTRAL × 3)
 , `hello`, `the`, `what` all show case-invariant Stanza POS.
