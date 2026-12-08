@@ -162,6 +162,16 @@ fn test_garbage_deprel_rejected() {
     );
 }
 
+/// Guards: A PUNCT word is a terminator only when its text is a CHAT
+/// terminator: `.` and `+...` are; content punctuation, tag markers and the
+/// CA-prosody arrows (separators per CHECK) are not; and a `.` tagged with
+/// a non-PUNCT UPOS is not.
+/// Kind: policy
+/// Not a type: The input is a UD word from Stanza whose text is a free
+/// string; which strings name a terminator is CHAT's vocabulary applied to
+/// that text, and the arrows' exclusion is a classification ruling.
+/// State: None. In-memory UD words built by the test.
+/// Concurrency: None. Pure classification over values the test owns.
 #[test]
 fn is_terminator_punct_matches_only_sentence_terminators() {
     let make = |text: &str, lemma: &str| {
@@ -190,13 +200,9 @@ fn is_terminator_punct_matches_only_sentence_terminators() {
     // Content punctuation MUST NOT be classified as a terminator: a comma
     // flows through `map_ud_word` (`cm|cm`), and the tag markers `„` and `‡`
     // are written by `TagMarker::mor` after `map_ud_word_item` classifies
-    // them. The CA-prosody arrows
-    // (`⇗ ↗ → ↘ ⇘ ≋ ≈`) belong here too: per CHECK they are
-    // SEPARATORS, not terminators (BUG-009, 2026-05-01).
-    // `Terminator::CaRisingToHigh` and friends remain as model variants
-    // pending the full reclassification pass, but `try_from_chat_str`
-    // does NOT construct them, so `is_terminator_punct` returns false
-    // for the codepoints, which is the correct behavior.
+    // them. The CA-prosody arrows (`⇗ ↗ → ↘ ⇘ ≋ ≈`) belong here too: per
+    // CHECK they are separators, not terminators (BUG-009), and the model
+    // has no terminator for them.
     for t in [
         ",",
         ";",

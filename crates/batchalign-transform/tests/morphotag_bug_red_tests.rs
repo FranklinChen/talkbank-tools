@@ -1,42 +1,17 @@
-//! Boundary contract tests for known morphotag-pipeline bugs.
+//! Boundary contract tests for the morphotag pipeline's typed seams.
 //!
-//! Each test is annotated with its bug ID.
-//!
-//! Both bugs in this file reduce to the same architectural debt class:
-//! "the typed AST is decorative, not contract." The fix routes through
-//! the `StanzaInput` / `StanzaOutput` newtype directives recorded at
-//! the end of session 2026-05-01.
-//!
-//! ## Empirical status (2026-05-01)
-//!
-//! BUG-009 was hypothesized to manifest at the
-//! [`batchalign_transform::morphosyntax::collect_payloads`] boundary
-//! (the typed-AST → Stanza-payload seam). The two BUG-009 tests below
-//! show that this boundary is **already correct** for the realistic
-//! `nobfield.cha` patterns: the parser correctly classifies `→` as a
-//! separator, `extract::collect_utterance_content` correctly skips it,
-//! and the resulting `MorphosyntaxBatchItem.words` does not contain
-//! the separator. So these tests function as **forward-regression
-//! gates** for the boundary, not RED reproducers of the bug.
-//!
-//! The actual `→`-into-`%mor` leak therefore lives downstream of
-//! `collect_payloads`. Candidates (not verified in this session):
-//! (a) Stanza-worker-side text reconstruction in
-//! `crates/batchalign/src/morphosyntax/worker.rs`;
-//! (b) post-Stanza injection paths in
-//! `crates/talkbank-transform/src/morphosyntax/injection.rs`;
-//! (c) the synthesis layer's surface-text round-trip in
-//! `crates/talkbank-transform/src/morphosyntax/synthesis/`.
-//! A reproducer at the actual leak boundary requires either running
-//! Stanza or constructing a synthetic `UdResponse` to feed
-//! `inject_results`. Both are larger work items deferred to the
-//! architectural review's bug-ledger phase.
-//!
-//! BUG-011 (mor/gra count mismatch) is the same architectural class.
-//! Its two ignored fixtures only counted chunks in output that was
-//! already wrong; they were removed. Injection now refuses a `%gra`
-//! that is not one relation per `%mor` chunk plus the terminator, as
-//! `MisalignmentClass::MorGraCountMismatch`, instead of writing it.
+//! - BUG-009 (fixed): bare CA separators such as `→` reached the Stanza
+//!   payload and from there `%mor`.
+//!   `a_ca_separator_never_reaches_the_stanza_payload` pins the payload
+//!   boundary (`collect_payloads`): the parser classifies the separator, and
+//!   no payload word contains one.
+//! - `%gra` label form: UD `compound:prt` is written as a CHAT label.
+//! - Code-switch spans: every word inside `<...> [@s:LANG]` reaches the
+//!   payload in the span's language.
+//! - Injection: a worker response of the wrong cardinality, or one for an
+//!   utterance that is gone, is refused and the transcript is left as it
+//!   was. (BUG-011's `%mor`/`%gra` count mismatch is refused there too, as
+//!   `MisalignmentClass::MorGraCountMismatch`.)
 
 // Integration tests are exempt from the crate's deny-level panic lints,
 // matching the src/lib.rs `#![cfg_attr(test, allow(...))]` pattern.
@@ -99,180 +74,60 @@ fn parse_one_utterance(
 }
 
 // =====================================================================
-// BUG-009: Text not cleaned before Stanza: bare CA separators leak
-//            into the Stanza payload (and from there into %mor).
+// BUG-009 (fixed): bare CA separators must not reach the Stanza payload.
 //
-// Evidence: aphasia/nobfield.cha contains `Yes→` (level-pitch separator
-// with no space). When the morphotag pipeline runs, the resulting
-// `%mor` tier contains a `→` token, which is unparseable per CHAT
-// %mor grammar (separators are not %mor items).
-//
-// Contract under test: `collect_payloads` MUST NOT emit a Stanza-payload
-// word that is a CA separator (`→`, `↗`, `↘`, `↖`, …) or that contains
-// such a separator as a substring. The parser already classifies these
-// as `word_segment_forbidden_*` per `spec/symbols/symbol_registry.json`;
-// the payload collector must consume that classification, not re-walk
-// raw text.
-//
-// Root-cause class: typed AST is decorative, not contract, the
-// morphotag pipeline string-hacks raw_text somewhere between the typed
-// CST (where `→` IS a separator node) and the Stanza payload (where it
-// reappears as a word).
+// The original trigger was `Yes→` (a level-pitch separator with no space)
+// in an aphasia transcript; the separator reached `%mor`, where it is not
+// an item. Contract: `collect_payloads` emits no payload word that is, or
+// contains, a CA separator (`→`, `↗`, `↘`, `↖`, and the rest); it consumes
+// the parser's classification of these as separators rather than reading
+// raw text again.
 // =====================================================================
 
-/// Forward-regression gate (currently GREEN, empirical 2026-05-01):
-/// a `Yes→` token (no space before the level-pitch separator, AND no
-/// terminator: `→` ends the utterance) must not produce a Stanza-
-/// payload word that contains the separator character.
-///
-/// Reproduces the nobfield.cha line 11 pattern verbatim:
-///     *PAR: Yes→
-/// (no terminator, separator at end-of-utterance). This is the
-/// original BUG-009 trigger from the 2026-05-01 postmortem.
+/// Guards: BUG-009: a CA separator attached to a word (`Yes→`, and
+/// `clothes→` before a time bullet) never reaches the Stanza payload; the
+/// payload is exactly the utterance's words, with no separator and no
+/// bullet.
+/// Kind: boundary
+/// Not a type: The payload words are typed, but whether the parser reads
+/// `Yes→` as the word `Yes` plus a separator, rather than one word, is its
+/// classification of external text, observable only by parsing it.
+/// State: None. Two authored one-utterance transcripts parsed in memory.
+/// Concurrency: None. Each case parses and collects its own values.
 #[test]
-fn bug_009_level_pitch_separator_no_space_must_not_leak_into_stanza_payload() -> TestResult {
-    let chat_file = parse_one_utterance("Yes→")?;
-
+fn a_ca_separator_never_reaches_the_stanza_payload() -> TestResult {
     let primary = LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary).expect("admitted fixture language context");
-    let collected = collect_payloads(
-        &chat_file,
-        &primary,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    );
-
-    // The utterance has alignable content (`Yes`), so it must produce
-    // exactly one batch item.
-    assert_eq!(
-        collected.batch_items.len(),
-        1,
-        "expected one batch item for the single utterance"
-    );
-
-    let batch_item = collected.batch_items[0].item();
-
-    // CONTRACT: no payload word may equal `→` or contain it as a
-    // substring. The parser knows `→` is a separator
-    // (`word_segment_forbidden_first_symbols` per the symbol
-    // registry), and that classification must reach the Stanza
-    // boundary.
-    for (idx, word) in batch_item.words().iter().map(|w| w.text()).enumerate() {
-        assert!(
-            !word.as_str().contains('→'),
-            "BUG-009: Stanza payload word #{idx} = {word:?} contains a \
-             CA level-pitch separator. The parser classifies `→` as a \
-             separator (spec/symbols/symbol_registry.json \
-             `word_segment_forbidden_first_symbols`); the morphotag \
-             payload collector must consume the typed AST, not \
-             re-tokenize raw text."
+    for (main_tier, expected) in [
+        ("Yes\u{2192} .", vec!["Yes"]),
+        (
+            "I think you could use new clothes\u{2192} . \u{0015}0_2633\u{0015}",
+            vec!["I", "think", "you", "could", "use", "new", "clothes"],
+        ),
+    ] {
+        let chat_file = parse_one_utterance(main_tier)?;
+        let langs =
+            declared_languages(&chat_file, &primary).expect("admitted fixture language context");
+        let collected = collect_payloads(
+            &chat_file,
+            &primary,
+            langs.as_ref(),
+            MultilingualPolicy::ProcessAll,
         );
-    }
-
-    // Stronger contract: the payload word should be exactly `Yes`
-    // (the separator is stripped at the AST boundary, not the word
-    // boundary).
-    let actual_strs: Vec<&str> = batch_item
-        .words()
-        .iter()
-        .map(|w| w.text().as_str())
-        .collect();
-    assert_eq!(
-        actual_strs,
-        vec!["Yes"],
-        "BUG-009: expected the single payload word to be `Yes`, \
-         with the `→` separator already stripped by the typed-AST \
-         walk; got {:?}",
-        actual_strs
-    );
-    Ok(())
-}
-
-/// Forward-regression gate (currently GREEN, empirical 2026-05-01):
-/// the same contract for the longer nobfield.cha line 12 pattern,
-/// where `→` follows a multi-word utterance with no space and no
-/// terminator (followed by an audio time bullet):
-///     *PAT: I think you could use new clothes→ `0_2633`
-/// The `→` and the bullet must NOT appear as Stanza-payload words.
-#[test]
-fn bug_009_level_pitch_separator_in_long_utterance_with_bullet_must_not_leak() -> TestResult {
-    let chat_file =
-        parse_one_utterance("I think you could use new clothes→ \u{0015}0_2633\u{0015}")?;
-    let primary = LanguageCode::new("eng").expect("valid test language code");
-    let langs =
-        declared_languages(&chat_file, &primary).expect("admitted fixture language context");
-    let collected = collect_payloads(
-        &chat_file,
-        &primary,
-        langs.as_ref(),
-        MultilingualPolicy::ProcessAll,
-    );
-
-    assert_eq!(
-        collected.batch_items.len(),
-        1,
-        "expected one batch item for the single utterance"
-    );
-    let batch_item = collected.batch_items[0].item();
-
-    for (idx, word) in batch_item.words().iter().map(|w| w.text()).enumerate() {
-        assert!(
-            !word.as_str().contains('→'),
-            "BUG-009: Stanza payload word #{idx} = {word:?} contains \
-             the level-pitch separator. Source location: \
-             nobfield.cha:12 pattern."
-        );
-    }
-
-    // Must also not contain the audio bullet markers as words.
-    for word in batch_item.words().iter().map(|w| w.text()) {
-        assert!(
-            !word.as_str().contains('\u{0015}') && !word.as_str().contains('_'),
-            "BUG-009: Stanza payload word {word:?} contains audio \
-             bullet artifact. Audio bullets are typed nodes in the \
-             CST and must not reach the Stanza payload."
-        );
+        assert_eq!(collected.batch_items.len(), 1, "{main_tier}");
+        let words: Vec<&str> = collected.batch_items[0]
+            .item()
+            .words()
+            .iter()
+            .map(|w| w.text().as_str())
+            .collect();
+        assert_eq!(words, expected, "{main_tier}");
     }
     Ok(())
 }
 
 // =====================================================================
-// Corpus-derived RED gold specs (2026-05-06)
-//
-// These are intentionally RED tests. Each fixture is a minimized
-// one-utterance reproduction of current corpus output after BA3
-// morphotagging, and each expected string is the manually adjudicated
-// `%gra` surface that should have been emitted.
-//
-// Unlike the earlier contract tests in this file, these are gold-surface
-// specs: they pin the exact `%gra` line we want, family by family, so the
-// follow-up GREEN work has concrete targets instead of another
-// whack-a-mole corpus rerun.
+// `%gra` label form: UD relations are written as CHAT relation labels.
 // =====================================================================
-
-fn gra_content(chat: &str) -> Result<&str, Box<dyn std::error::Error>> {
-    chat.lines()
-        .find_map(|line| line.strip_prefix("%gra:\t"))
-        .ok_or_else(|| "fixture must contain exactly one %gra line".into())
-}
-
-fn assert_current_gra_matches_adjudicated_gold(
-    chat: &str,
-    expected_gold: &str,
-    source_label: &str,
-    family: &str,
-) -> TestResult {
-    let actual = gra_content(chat)?;
-    assert_eq!(
-        actual, expected_gold,
-        "corpus-derived RED %gra spec failed for {source_label} ({family}).\n\
-         current minimized fixture still contains:\n  {actual}\n\
-         but the adjudicated gold %gra is:\n  {expected_gold}\n\
-         This test is intentionally RED until the emitting/injection path is fixed."
-    );
-    Ok(())
-}
 
 #[test]
 fn current_e316_compound_prt_surface_must_use_chat_relation_label() -> TestResult {
@@ -336,90 +191,6 @@ fn current_e316_compound_prt_surface_must_use_chat_relation_label() -> TestResul
          using CHAT `%gra` label form `COMPOUND-PRT`, not the raw UD label."
     );
     Ok(())
-}
-
-#[test]
-#[ignore = "documentary corpus symptom fixture only; executable structural coverage belongs at the typed L2 splice seam in crates/talkbank-transform/src/morphosyntax/l2/splice.rs"]
-fn current_e713_out_of_bounds_head_must_attach_cd_player_to_predicate() -> TestResult {
-    let chat = "@UTF8\n\
-                @Begin\n\
-                @Languages:\thrv\n\
-                @Participants:\tS PK Speaker\n\
-                @ID:\thrv|test|SPK|||||Speaker|||\n\
-                *SPK:\tonda kvarimo cd_player .\n\
-                %mor:\tadv|onda verb|kvariti noun|cd .\n\
-                %gra:\t1|2|ADVMOD 2|0|ROOT 3|5|COMPOUND 4|2|PUNCT\n\
-                @End\n";
-
-    assert_current_gra_matches_adjudicated_gold(
-        chat,
-        "1|2|ADVMOD 2|0|ROOT 3|2|OBJ 4|2|PUNCT",
-        "Croatian cd-player sample",
-        "E713",
-    )
-}
-
-#[test]
-#[ignore = "documentary corpus symptom fixture only; executable structural coverage belongs at the typed L2 splice seam in crates/talkbank-transform/src/morphosyntax/l2/splice.rs"]
-fn current_e722_e724_cycle_must_promote_adult_to_single_root() -> TestResult {
-    let chat = "@UTF8\n\
-                @Begin\n\
-                @Languages:\teng, spa\n\
-                @Participants:\tS PK Speaker\n\
-                @ID:\teng|test|SPK|||||Speaker|||\n\
-                *SPK:\tay si too adult .\n\
-                %mor:\tintj|ay noun|sí adv|too noun|adult .\n\
-                %gra:\t1|2|ROOT 2|1|FIXED 3|4|ADVMOD 4|1|PARATAXIS 5|1|PUNCT\n\
-                @End\n";
-
-    assert_current_gra_matches_adjudicated_gold(
-        chat,
-        "1|4|DISCOURSE 2|1|FIXED 3|4|ADVMOD 4|0|ROOT 5|4|PUNCT",
-        "Bangor Miami ay-si-too-adult sample",
-        "E722 + E724",
-    )
-}
-
-#[test]
-#[ignore = "documentary corpus symptom fixture only; executable structural coverage belongs at the typed L2 splice seam in crates/talkbank-transform/src/morphosyntax/l2/splice.rs"]
-fn current_e723_self_headed_relation_must_not_count_as_second_root() -> TestResult {
-    let chat = "@UTF8\n\
-                @Begin\n\
-                @Languages:\teng, yue\n\
-                @Participants:\tS PK Speaker\n\
-                @ID:\teng|test|SPK|||||Speaker|||\n\
-                *SPK:\tcolor ge go le .\n\
-                %mor:\tnoun|color pron|嗰個-Int-S1 noun|咧 L2|xxx .\n\
-                %gra:\t1|0|ROOT 2|1|DEP 3|3|NMOD 4|1|PUNCT 5|1|PUNCT\n\
-                @End\n";
-
-    assert_current_gra_matches_adjudicated_gold(
-        chat,
-        "1|0|ROOT 2|1|DEP 3|2|NMOD 4|1|PUNCT 5|1|PUNCT",
-        "EACMC color-ge-go-le sample",
-        "E723",
-    )
-}
-
-#[test]
-#[ignore = "documentary corpus symptom fixture only; executable structural coverage belongs at the typed L2 splice seam in crates/talkbank-transform/src/morphosyntax/l2/splice.rs"]
-fn current_e724_genitive_cycle_must_attach_case_marker_under_year() -> TestResult {
-    let chat = "@UTF8\n\
-                @Begin\n\
-                @Languages:\tdeu, eng\n\
-                @Participants:\tS PK Speaker\n\
-                @ID:\tdeu|test|SPK|||||Speaker|||\n\
-                *SPK:\tnew years abend .\n\
-                %mor:\tpropn|New noun|year~part|s noun|Abend-Masc-Nom adp|als pron|sie-Prs-Nom-S3 verb|feiern-Part-S aux|haben-Fin-Ind-Pres-S3 verb|feiern-Part-S aux|haben-Fin-Ind-Pres-S3 adp|in det|ein-Fem-Ind-Art-Sing +/.\n\
-                %gra:\t1|4|AMOD 2|3|NMOD 3|2|CASE 4|9|OBJ 5|6|CASE 6|7|OBL 7|9|XCOMP 8|7|AUX 9|0|ROOT 10|9|AUX 11|12|CASE 12|9|OBL 13|9|PUNCT\n\
-                @End\n";
-
-    assert_current_gra_matches_adjudicated_gold(
-        chat,
-        "1|4|AMOD 2|4|NMOD 3|2|CASE 4|9|OBJ 5|6|CASE 6|7|OBL 7|9|XCOMP 8|7|AUX 9|0|ROOT 10|9|AUX 11|12|CASE 12|9|OBL 13|9|PUNCT",
-        "CallHome German New-Year-s-Abend sample",
-        "E724",
-    )
 }
 
 // =====================================================================

@@ -366,6 +366,10 @@ mod tests {
     use super::*;
     use batchalign_types::segmentation::BoundaryTerminator;
 
+    // Test state jieba-dictionary: jieba's embedded Mandarin dictionary,
+    // loaded once per process and only read; each test then guards its own
+    // in-memory request and stated cuts.
+
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_owned).collect()
     }
@@ -413,7 +417,8 @@ mod tests {
     /// Kind: policy
     /// Not a type: Which character pairs are one word is jieba's dictionary
     /// applied to these characters, known only by segmenting them.
-    /// State: jieba's embedded dictionary, loaded once per process.
+    /// State: [jieba-dictionary] with the BUG-031 reproducer request and its
+    /// stated cuts.
     /// Concurrency: none
     #[test]
     fn a_cut_inside_a_dictionary_word_is_removed_and_others_stand() {
@@ -452,7 +457,8 @@ mod tests {
     /// Kind: policy
     /// Not a type: Whether a segmenter invents a word across a boundary is a
     /// property of its model on these characters.
-    /// State: jieba's embedded dictionary, loaded once per process.
+    /// State: [jieba-dictionary] with an eleven-character request cut after
+    /// 耶.
     /// Concurrency: none
     #[test]
     fn an_invented_word_never_removes_a_cut() {
@@ -469,7 +475,8 @@ mod tests {
     /// Kind: contract
     /// Not a type: The record is read back from disk; whether it agrees with
     /// the request's words is a fact about those bytes.
-    /// State: jieba's embedded dictionary, loaded once per process.
+    /// State: [jieba-dictionary] with the BUG-031 reproducer, its live record
+    /// and three edited copies of it.
     /// Concurrency: none
     #[test]
     fn a_retained_record_is_readmitted_only_as_decided() {

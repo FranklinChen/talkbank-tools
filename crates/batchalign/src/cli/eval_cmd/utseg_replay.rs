@@ -987,6 +987,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // Test concurrency replay-tempdir: none shared; every replay writes its
+    // evidence and retained output into its own temporary directory, which
+    // it alone reads.
+
     /// Guards: Replay applies distinct admission rules to segmentation input and rebuilt output.
     /// Kind: transcript
     /// Not a type: A retained CHAT can have a timing or header defect allowed on only one side.
@@ -1086,7 +1090,7 @@ mod tests {
     /// Kind: journey
     /// Not a type: Input and retained output artifacts can disagree despite well-formed versioned evidence.
     /// State: A private directory holds a generated split and matching evidence.
-    /// Concurrency: Every replay owns its temporary artifacts.
+    /// Concurrency: [replay-tempdir]
     #[test]
     fn reapplied_evidence_reproduces_the_document_the_run_wrote() {
         let split = vec![0, 0, 1, 1, 1];
@@ -1120,7 +1124,7 @@ mod tests {
     /// Kind: journey
     /// Not a type: Two valid assignment arrays can describe a different split of the same transcript.
     /// State: A saved split output and conflicting evidence enter the actual replay command.
-    /// Concurrency: Every replay owns its temporary artifacts.
+    /// Concurrency: [replay-tempdir]
     #[test]
     fn different_boundaries_are_reported_as_a_difference_not_a_failure() {
         let retained = retained_output(vec![0, 0, 1, 1, 1]);
@@ -1143,7 +1147,7 @@ mod tests {
     /// Kind: wire
     /// Not a type: External evidence can contain a well-formed but unsupported version envelope.
     /// State: A current serialized fixture is deliberately encoded as version two.
-    /// Concurrency: Every replay owns its temporary artifacts.
+    /// Concurrency: [replay-tempdir]
     #[test]
     fn evidence_from_an_older_schema_is_refused_by_name() {
         let retained = retained_output(vec![0, 0, 1, 1, 1]);
@@ -1171,7 +1175,7 @@ mod tests {
     /// Kind: wire
     /// Not a type: Real arrays can disagree in cardinality despite valid individual values and serialization.
     /// State: A versioned artifact with an incompatible assignment count and retained CHAT.
-    /// Concurrency: Every replay owns its temporary artifacts.
+    /// Concurrency: [replay-tempdir]
     #[test]
     fn evidence_whose_prediction_does_not_fit_its_request_is_refused_by_position() {
         let retained = retained_output(vec![0, 0, 1, 1, 1]);
@@ -1191,7 +1195,7 @@ mod tests {
     /// Kind: journey
     /// Not a type: Actual retained comments may match the command's ownership mark or only resemble it.
     /// State: Real evidence and CHAT files include a recognized stamp and refusal controls.
-    /// Concurrency: Every replay owns its temporary artifacts.
+    /// Concurrency: [replay-tempdir]
     #[test]
     fn a_stamp_on_the_retained_output_is_set_aside_not_compared() {
         let split = vec![0, 0, 1, 1, 1];
@@ -1251,7 +1255,7 @@ mod tests {
     /// Kind: policy
     /// Not a type: Command inputs can request rebuild properties the retained evidence cannot independently establish.
     /// State: Synthetic trace and CHAT exercise actual compatibility refusals and rendered actions.
-    /// Concurrency: Every replay owns its temporary artifacts.
+    /// Concurrency: [replay-tempdir]
     #[test]
     fn a_rebuild_property_the_evidence_cannot_check_is_refused_not_compared() {
         let with_media = parse_fixture(&INPUT.replace("*CHI:", "@Media:\tclip, audio\n*CHI:"));
