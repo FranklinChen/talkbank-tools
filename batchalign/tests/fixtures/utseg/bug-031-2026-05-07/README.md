@@ -1,7 +1,7 @@
 # BUG-031 reproducer fixtures: 2026-05-07
 
 **Status:** Reference
-**Last updated:** 2026-05-08 12:10 EDT
+**Last updated:** 2026-12-08 15:30 EST
 
 ## Provenance
 
@@ -29,19 +29,21 @@ diff /tmp/utseg-out/02.cha       02-bad-output.cha    # → empty
 diff /tmp/utseg-out/40517d.cha   40517d-bad-output.cha # → empty
 ```
 
-## When this fixture is no longer the bad output
+## Status, December 2026
 
-When BUG-031 is fixed (decode-time word-cohesion mask, model
-retrain, or both), the `*-bad-output.cha` files will become stale
-they're pinning broken behavior. At that point:
+The `*-bad-output.cha` files stay as the May evidence; they are not
+regenerated. Rerun on a December 2026 build, neither input reproduces the
+documented cuts: the boundary normalization and adjacency policy added since
+May changed what the model is asked and how its answer is decided. To run
+them at all, the inputs needed three edits in a scratch copy, none touching
+segmentation: the corrupt `@ID` corpus field (control characters and
+replacement characters) written as `corpus_name`, the file named after its
+`@Media`, and `unlinked` added to `@Media`, since the transcripts have no
+timing.
 
-1. Replace each `*-bad-output.cha` with a `*-good-output.cha` that
-   reflects the new, correct behavior.
-2. Add a regression test that loads the inputs, runs them through
-   the pipeline, and asserts (a) no boundary inserted inside the
-   known-bad bigrams (耳朵, 李明, 原來, 手機, 正確), and (b) the
-   output matches `*-good-output.cha`.
-3. Update BUG-031's `**State**` to GREEN with a pointer to the
-   regression test.
-
-Until then, the bad outputs are evidence, not aspiration.
+Cuts inside a word still occur on conversational Mandarin written one
+character per word, at a low rate. Mandarin utseg now removes any cut inside
+a word of jieba's dictionary (`crates/batchalign-transform/src/utseg_lexical.rs`,
+whose unit tests take their characters from `02-input.cha`). Names the
+dictionary lacks, such as 李明, are not protected, and Cantonese is not
+guarded; the reasons are in the utterance segmentation reference.

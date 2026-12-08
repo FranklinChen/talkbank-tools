@@ -11,9 +11,11 @@ use crate::api::{InvalidStampSafeText, StampJoiner, StampSafeText};
 use crate::provenance::EngineNames;
 use crate::types::worker_v2::{HubCommitV2, UtsegBoundaryModelEvidenceV2};
 use crate::utseg::{
-    AdmittedUtsegPrediction, LocalUtsegDecisionReceipt, UtsegPredictionOrigin, admit_prediction,
+    AdmittedUtsegPrediction, ApplicableUtsegPrediction, LocalUtsegDecisionReceipt,
+    UtsegPredictionOrigin, admit_prediction,
 };
 use batchalign_transform::utseg::UtsegBatchItem;
+use batchalign_transform::utseg_lexical::{LexicalGuard, UtsegLexicon};
 
 /// The evidence schema this build writes, and the only one it reads back.
 ///
@@ -38,7 +40,7 @@ use batchalign_transform::utseg::UtsegBatchItem;
 /// and tells an operator to regenerate it, which is cheap: these sidecars are
 /// `--debug-dir` research artifacts, not a result cache, and no placeholder is
 /// invented for the ones that never recorded a revision.
-const SCHEMA_VERSION: u8 = 5;
+const SCHEMA_VERSION: u8 = 6;
 
 /// Location in transcribe at which utterance segmentation ran.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,24 +74,28 @@ impl fmt::Display for UtsegEvidencePhase {
 /// definition and the replay cannot drift from the writer.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UtsegEvidenceTrace {
-    /// 5 since the local decision receipt lost its exact-retrace suppression
+    /// 6 since each item records how its segmentation was kept out of
+    /// lexical words (`lexical_guard`); 5 since the local decision receipt
+    /// lost its exact-retrace suppression
     /// revision; 4 since a boundary model's revision became required; 3
     /// removed the top-level `engine_version`, which inside transcribe
     /// carried the ASR engine's version and never the segmenter's. Each
     /// item's prediction already names its own source and model.
     schema_version: u8,
     phase: UtsegEvidencePhase,
-    language: String,
+    language: crate::api::LanguageCode3,
     items: Vec<UtsegEvidenceItem>,
 }
 
-/// One request and the admitted prediction that is safe to apply to it.
+/// One request, the admitted prediction the segmenter made for it, and how
+/// that prediction was kept out of lexical words before it was applied.
 #[derive(Debug, Serialize, Deserialize)]
 struct UtsegEvidenceItem {
     item_ordinal: usize,
     words: Vec<String>,
     text: String,
     prediction: UtsegEvidencePrediction,
+    lexical_guard: LexicalGuard,
 }
 
 /// Closed set of inference sources that can produce utseg assignments.
@@ -124,9 +130,9 @@ impl UtsegEvidenceTrace {
     /// prediction. Admission has already established all per-word invariants.
     pub(crate) fn from_predictions(
         phase: UtsegEvidencePhase,
-        language: &str,
+        language: &crate::api::LanguageCode3,
         requests: &[(usize, UtsegBatchItem)],
-        predictions: &[AdmittedUtsegPrediction],
+        predictions: &[ApplicableUtsegPrediction],
     ) -> Result<Self, UtsegEvidenceShapeError> {
         if requests.len() != predictions.len() {
             return Err(UtsegEvidenceShapeError {
@@ -142,7 +148,8 @@ impl UtsegEvidenceTrace {
                 item_ordinal: *item_ordinal,
                 words: request.words.clone(),
                 text: request.text.clone(),
-                prediction: match prediction {
+                lexical_guard: prediction.lexical_guard().clone(),
+                prediction: match prediction.admitted() {
                     AdmittedUtsegPrediction::BoundaryModelWorkerDeclared {
                         segmentation,
                         evidence,
@@ -177,7 +184,7 @@ impl UtsegEvidenceTrace {
         Ok(Self {
             schema_version: SCHEMA_VERSION,
             phase,
-            language: language.to_owned(),
+            language: language.clone(),
             items,
         })
     }
@@ -188,11 +195,12 @@ impl UtsegEvidenceTrace {
 /// Existence proves three things about the bytes it was read from: they are
 /// this build's schema, they record the phase the replay asked for, and every
 /// item's prediction passed the same admission a live worker result passes
-/// ([`admit_prediction`]). A replay can therefore reapply what it holds without
+/// ([`admit_prediction`]), and its lexical guard record is what guarding that
+/// prediction with the recorded words decides. A replay can therefore reapply what it holds without
 /// re-checking anything, and cannot reapply an artifact that was never checked,
 /// because there is no other way to obtain this type.
 pub struct AdmittedUtsegEvidence {
-    language: String,
+    language: crate::api::LanguageCode3,
     items: Vec<AdmittedUtsegEvidenceItem>,
 }
 
@@ -203,8 +211,9 @@ pub struct AdmittedUtsegEvidenceItem {
     pub(crate) item_ordinal: usize,
     /// The words and text exactly as they were dispatched.
     pub(crate) request: UtsegBatchItem,
-    /// The prediction that was applied, re-admitted against that request.
-    pub(crate) prediction: AdmittedUtsegPrediction,
+    /// The prediction that was applied, re-admitted against that request
+    /// together with its lexical guard record.
+    pub(crate) prediction: ApplicableUtsegPrediction,
 }
 
 /// Why a retained evidence artifact cannot be admitted.
@@ -262,13 +271,21 @@ impl AdmittedUtsegEvidence {
         bytes: &[u8],
         expected_phase: UtsegEvidencePhase,
     ) -> Result<Self, UtsegEvidenceAdmissionError> {
-        let trace: UtsegEvidenceTrace = serde_json::from_slice(bytes)?;
-        if trace.schema_version != SCHEMA_VERSION {
+        // The version is read on its own first: an artifact of another
+        // schema need not have this schema's fields, and its refusal must
+        // name the version rather than whichever field it lacks.
+        #[derive(Deserialize)]
+        struct Envelope {
+            schema_version: u8,
+        }
+        let Envelope { schema_version } = serde_json::from_slice(bytes)?;
+        if schema_version != SCHEMA_VERSION {
             return Err(UtsegEvidenceAdmissionError::UnsupportedSchema {
-                found: trace.schema_version,
+                found: schema_version,
                 expected: SCHEMA_VERSION,
             });
         }
+        let trace: UtsegEvidenceTrace = serde_json::from_slice(bytes)?;
         if trace.phase != expected_phase {
             return Err(UtsegEvidenceAdmissionError::WrongPhase {
                 found: trace.phase,
@@ -314,6 +331,13 @@ impl AdmittedUtsegEvidence {
                         .map_err(refuse)?
                 }
             };
+            let prediction = ApplicableUtsegPrediction::readmit(
+                &trace.language,
+                &request.words,
+                prediction,
+                item.lexical_guard,
+            )
+            .map_err(refuse)?;
             items.push(AdmittedUtsegEvidenceItem {
                 item_ordinal,
                 request,
@@ -330,7 +354,7 @@ impl AdmittedUtsegEvidence {
     /// The language the run recorded, and the admitted items, together: the
     /// two halves of the artifact a replay needs, handed over at once so
     /// neither is read from a different artifact than the other.
-    pub(crate) fn into_parts(self) -> (String, Vec<AdmittedUtsegEvidenceItem>) {
+    pub(crate) fn into_parts(self) -> (crate::api::LanguageCode3, Vec<AdmittedUtsegEvidenceItem>) {
         (self.language, self.items)
     }
 }
@@ -350,6 +374,8 @@ enum UtsegEngineIdentity<'a> {
     StanzaConstituency,
     /// A worker that returned assignments without exposing their source.
     UnobservedWorker,
+    /// The lexical segmenter that kept the cuts out of words.
+    LexicalSegmenter(UtsegLexicon),
 }
 
 impl<'a> UtsegEngineIdentity<'a> {
@@ -404,6 +430,9 @@ impl UtsegEngineIdentity<'_> {
                 const { StampSafeText::from_static("stanza-constituency") },
             )),
             Self::UnobservedWorker => Ok(None),
+            Self::LexicalSegmenter(UtsegLexicon::JiebaMandarinDictionary) => Ok(Some(
+                const { StampSafeText::from_static(UtsegLexicon::JiebaMandarinDictionary.engine_name()) },
+            )),
         }
     }
 }
@@ -419,8 +448,23 @@ pub struct UtsegEngineIdentities<'a>(BTreeSet<UtsegEngineIdentity<'a>>);
 
 impl<'a> UtsegEngineIdentities<'a> {
     /// `None` when there were no predictions, because nothing was segmented.
-    pub(crate) fn from_predictions(predictions: &'a [AdmittedUtsegPrediction]) -> Option<Self> {
-        let identities: BTreeSet<_> = predictions.iter().map(UtsegEngineIdentity::of).collect();
+    ///
+    /// A lexical segmenter is named beside the boundary source whenever it
+    /// checked a prediction's runs, because its words decided which of the
+    /// boundary source's cuts were applied.
+    pub(crate) fn from_predictions(predictions: &'a [ApplicableUtsegPrediction]) -> Option<Self> {
+        let identities: BTreeSet<_> = predictions
+            .iter()
+            .flat_map(|prediction| {
+                let segmenter = match prediction.lexical_guard() {
+                    LexicalGuard::Checked { lexicon, .. } => {
+                        Some(UtsegEngineIdentity::LexicalSegmenter(*lexicon))
+                    }
+                    LexicalGuard::NoLexicon | LexicalGuard::NoHanRun { .. } => None,
+                };
+                std::iter::once(UtsegEngineIdentity::of(prediction.admitted())).chain(segmenter)
+            })
+            .collect();
         (!identities.is_empty()).then_some(Self(identities))
     }
 }
@@ -561,7 +605,7 @@ mod tests {
         UtsegAdjacencyPolicyRevisionV2, UtsegBoundaryModelEvidenceV2, UtsegNormalizationRevisionV2,
         UtsegWordBoundaryEvidenceV2,
     };
-    use crate::utseg::AdmittedUtsegPrediction;
+    use crate::utseg::{AdmittedUtsegPrediction, ApplicableUtsegPrediction};
     use batchalign_transform::utseg::UtsegBatchItem;
     use batchalign_types::segmentation::UtteranceSegmentation;
 
@@ -611,14 +655,15 @@ mod tests {
     fn trace_keeps_request_assignments_source_and_model_provenance_together() {
         let trace = UtsegEvidenceTrace::from_predictions(
             UtsegEvidencePhase::PreChat,
-            "eng",
+            &crate::api::LanguageCode3::eng(),
             &[(0, request())],
-            &[prediction()],
+            &[applicable(prediction())],
         )
         .expect("parallel admitted predictions should form a trace");
 
         let value = serde_json::to_value(trace).expect("serialize evidence trace");
-        assert_eq!(value["schema_version"], 5);
+        assert_eq!(value["schema_version"], 6);
+        assert_eq!(value["items"][0]["lexical_guard"]["kind"], "no_lexicon");
         assert_eq!(value["phase"], "pre_chat");
         assert_eq!(value["language"], "eng");
         assert!(value.get("engine_version").is_none());
@@ -641,7 +686,7 @@ mod tests {
     fn trace_refuses_to_zip_different_request_and_prediction_counts() {
         let error = UtsegEvidenceTrace::from_predictions(
             UtsegEvidencePhase::PostChat,
-            "eng",
+            &crate::api::LanguageCode3::eng(),
             &[(0, request())],
             &[],
         )
@@ -664,9 +709,9 @@ mod tests {
         };
         let trace = UtsegEvidenceTrace::from_predictions(
             UtsegEvidencePhase::PreChat,
-            "eng",
+            &crate::api::LanguageCode3::eng(),
             &[(0, request())],
-            &[prediction()],
+            &[applicable(prediction())],
         )
         .expect("trace");
         let expected = serde_json::to_value(&trace).expect("serialize expected trace");
@@ -681,9 +726,17 @@ mod tests {
         assert_eq!(value, expected);
     }
 
+    /// An English request's prediction made applicable as the live batch
+    /// makes it: English has no lexicon, so the guard records exactly that.
+    fn applicable(prediction: AdmittedUtsegPrediction) -> ApplicableUtsegPrediction {
+        let english = crate::api::LanguageCode3::eng();
+        ApplicableUtsegPrediction::guarded_in_process(&english, &request().words, prediction)
+    }
+
     /// The `engine=` value the sources behind `predictions` join into.
     fn joined(predictions: &[AdmittedUtsegPrediction]) -> Option<String> {
-        UtsegEngineIdentities::from_predictions(predictions)
+        let predictions: Vec<_> = predictions.iter().cloned().map(applicable).collect();
+        UtsegEngineIdentities::from_predictions(&predictions)
             .expect("predictions were applied")
             .engine_names()
             .expect("stamp-safe sources")
@@ -718,5 +771,92 @@ mod tests {
             ))
         );
         assert_eq!(UtsegEngineIdentities::from_predictions(&[]), None);
+    }
+
+    /// Guards: BUG-031's Mandarin request keeps its lexical guard through the
+    /// artifact: the trace records the cuts jieba's words removed, the stamp
+    /// names jieba beside the boundary source, admission re-derives the same
+    /// guard, and an artifact whose suppressed cuts were edited is refused.
+    /// Kind: wire
+    /// Not a type: The artifact is bytes on disk, and whether its guard is
+    /// the one its words decide is known only by deciding it again.
+    /// State: jieba's embedded dictionary; the trace is serialized in memory.
+    /// Concurrency: none
+    #[test]
+    fn a_mandarin_guard_survives_the_artifact_and_an_edited_one_is_refused() {
+        let words: Vec<String> = "竖 起 耳 朵 仔 细 听 好 吧 当 李 明 在 客 厅 里 看 书"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let request = UtsegBatchItem {
+            text: words.join(" "),
+            words,
+        };
+        // The model's cuts: after 耳 (inside 耳朵), after 吧, after 李 (inside
+        // 李明, a name the dictionary lacks, so that cut stands).
+        let assignments = vec![0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3, 3, 3, 3];
+        let admitted =
+            admit_prediction(&request, assignments, UtsegPredictionOrigin::UnnamedWorker)
+                .expect("parallel assignments");
+        let mandarin = crate::api::LanguageCode3::zho();
+        let live =
+            ApplicableUtsegPrediction::guarded_in_process(&mandarin, &request.words, admitted);
+        assert_eq!(
+            live.applicable().assignments(),
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2]
+        );
+        assert_eq!(
+            UtsegEngineIdentities::from_predictions(std::slice::from_ref(&live))
+                .expect("applied")
+                .engine_names()
+                .expect("stamp-safe")
+                .joined()
+                .map(|names| names.as_str().to_owned()),
+            Some("jieba-rs".to_owned())
+        );
+
+        let trace = UtsegEvidenceTrace::from_predictions(
+            UtsegEvidencePhase::PostChat,
+            &mandarin,
+            &[(0, request)],
+            std::slice::from_ref(&live),
+        )
+        .expect("trace");
+        let mut value = serde_json::to_value(&trace).expect("serialize");
+        assert_eq!(value["items"][0]["lexical_guard"]["kind"], "checked");
+        assert_eq!(
+            value["items"][0]["lexical_guard"]["suppressed"][0]["after_word"],
+            2
+        );
+        assert_eq!(
+            value["items"][0]["lexical_guard"]["suppressed"][0]["word"],
+            "耳朵"
+        );
+
+        let (_, items) = AdmittedUtsegEvidence::admit(
+            &serde_json::to_vec(&value).expect("bytes"),
+            UtsegEvidencePhase::PostChat,
+        )
+        .expect("the live artifact is admitted")
+        .into_parts();
+        assert_eq!(
+            items[0].prediction.applicable().assignments(),
+            live.applicable().assignments()
+        );
+
+        value["items"][0]["lexical_guard"]["suppressed"]
+            .as_array_mut()
+            .expect("suppressed cuts")
+            .pop();
+        let Err(refusal) = AdmittedUtsegEvidence::admit(
+            &serde_json::to_vec(&value).expect("bytes"),
+            UtsegEvidencePhase::PostChat,
+        ) else {
+            panic!("an edited guard must be refused");
+        };
+        assert!(
+            matches!(refusal, UtsegEvidenceAdmissionError::Item { index: 0, .. }),
+            "{refusal}"
+        );
     }
 }

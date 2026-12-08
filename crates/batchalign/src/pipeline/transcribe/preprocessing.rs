@@ -142,7 +142,7 @@ fn prechat_utseg_item(chunk: &PreparedMonologueChunk) -> UtsegBatchItem {
 /// cannot cut before it. Each piece carries the terminator its cut predicted.
 pub fn apply_prechat_segmentations(
     chunks: Vec<PreparedMonologueChunk>,
-    predictions: &[crate::utseg::AdmittedUtsegPrediction],
+    predictions: &[crate::utseg::ApplicableUtsegPrediction],
     lang: &str,
 ) -> Result<Vec<asr_postprocess::SegmentedChunk>, ServerError> {
     // One prediction per chunk, by position: a `zip` would drop whichever
@@ -158,7 +158,7 @@ pub fn apply_prechat_segmentations(
     for (chunk_index, (chunk, prediction)) in chunks.into_iter().zip(predictions.iter()).enumerate()
     {
         let split = asr_postprocess::RetraceAnalyzedChunk::analyze(chunk, lang)
-            .split(prediction.segmentation())
+            .split(prediction.applicable())
             .map_err(|error| {
                 ServerError::Validation(format!(
                     "pre-CHAT segmentation of chunk {chunk_index} is not the chunk's: {error}"
@@ -457,7 +457,7 @@ async fn process_asr_with_prechat_segmentation<P: TranscribePlan>(
     if let UtsegEvidenceSink::Enabled(sink) = &ctx.utseg.evidence_sink {
         let evidence = UtsegEvidenceTrace::from_predictions(
             UtsegEvidencePhase::PreChat,
-            resolved_lang.as_ref(),
+            resolved_lang,
             &requests,
             &predictions,
         )
@@ -576,7 +576,7 @@ mod prechat_segmentation_tests {
     /// the admitted prediction that will be projected onto it.
     struct BoundaryFixture {
         chunk: PreparedMonologueChunk,
-        prediction: crate::utseg::AdmittedUtsegPrediction,
+        prediction: crate::utseg::ApplicableUtsegPrediction,
     }
 
     impl BoundaryFixture {
@@ -624,6 +624,12 @@ mod prechat_segmentation_tests {
                 UtsegPredictionOrigin::BoundaryModel(&evidence),
             )
             .expect("a worker-declared prediction is admitted");
+            let english = crate::api::LanguageCode3::try_new("eng").expect("fixture language");
+            let prediction = crate::utseg::ApplicableUtsegPrediction::guarded_in_process(
+                &english,
+                &request.words,
+                prediction,
+            );
             Self { chunk, prediction }
         }
 

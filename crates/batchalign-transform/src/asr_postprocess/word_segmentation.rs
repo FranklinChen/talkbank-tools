@@ -20,29 +20,13 @@
 //! has at least one run, so an empty request cannot reach the worker.
 //! [`SegmentationPlan::apply`] refuses any token list that does not re-spell
 //! its run exactly: a segmenter that dropped, added or changed a character
-//! would otherwise move timings onto characters they do not belong to.
+//! would otherwise move timings onto characters they do not belong to. What a
+//! run is, and the re-spelling check, belong to [`crate::han_runs`], which
+//! utterance segmentation shares.
 
 use super::prepare::is_cjk_ideograph;
 use super::{AdmittedInterval, AsrWord, MonologueWords, WordTiming};
-
-/// One run of consecutive one-character Han words inside one monologue.
-#[derive(Debug)]
-struct Run {
-    /// Index of the monologue the run is in.
-    monologue: usize,
-    /// Index of the run's first word in that monologue.
-    start: usize,
-    /// The run's characters, one per word, so its word count is its
-    /// character count.
-    text: String,
-}
-
-impl Run {
-    /// How many words (one character each) the run spans.
-    fn len(&self) -> usize {
-        self.text.chars().count()
-    }
-}
+use crate::han_runs::{HanRuns, SegmentationRefusal, SegmentedRun};
 
 /// What a search of the monologues for runs found.
 #[derive(Debug)]
@@ -54,37 +38,17 @@ pub enum PlannedSegmentation {
 }
 
 /// Monologues awaiting segmentation, with the runs (at least one) to send to
-/// the segmenter.
+/// the segmenter, kept per monologue.
 #[derive(Debug)]
 pub struct SegmentationPlan {
     monologues: Vec<MonologueWords>,
-    runs: Vec<Run>,
+    runs: HanRuns,
 }
 
-/// Why a segmenter's answer was refused.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SegmentationRefusal {
-    /// The segmenter answered for a different number of runs.
-    #[error("the segmenter returned {returned} token lists for {sent} runs")]
-    RunCount {
-        /// Runs sent.
-        sent: usize,
-        /// Token lists returned.
-        returned: usize,
-    },
-    /// A token list does not re-spell its run.
-    #[error("the segmenter re-spelled run {run:?} as {tokens:?}")]
-    Respelled {
-        /// The run's characters.
-        run: String,
-        /// The tokens returned for it.
-        tokens: Vec<String>,
-    },
-}
-
-/// A regular word that is exactly one Han character.
-fn single_han(word: &AsrWord) -> bool {
-    word.sole_char().is_some_and(is_cjk_ideograph)
+/// The character of a regular word that is exactly one Han character.
+fn single_han(word: &AsrWord) -> Option<char> {
+    word.sole_char()
+        .filter(|character| is_cjk_ideograph(*character))
 }
 
 impl PlannedSegmentation {
@@ -92,33 +56,14 @@ impl PlannedSegmentation {
     /// constructor of a [`SegmentationPlan`].
     #[must_use]
     pub fn new(monologues: Vec<MonologueWords>) -> Self {
-        let mut runs = Vec::new();
-        for (index, monologue) in monologues.iter().enumerate() {
-            let words = &monologue.words;
-            let mut position = 0;
-            while position < words.len() {
-                let start = position;
-                while position < words.len() && single_han(&words[position]) {
-                    position += 1;
-                }
-                if position == start {
-                    position += 1;
-                    continue;
-                }
-                runs.push(Run {
-                    monologue: index,
-                    start,
-                    text: words[start..position]
-                        .iter()
-                        .map(|w| w.text.as_str())
-                        .collect(),
-                });
-            }
-        }
-        if runs.is_empty() {
-            Self::NothingToSegment(monologues)
-        } else {
-            Self::Runs(SegmentationPlan { monologues, runs })
+        let found = HanRuns::find(
+            monologues
+                .iter()
+                .map(|monologue| monologue.words.iter().map(single_han)),
+        );
+        match found {
+            None => Self::NothingToSegment(monologues),
+            Some(runs) => Self::Runs(SegmentationPlan { monologues, runs }),
         }
     }
 }
@@ -126,14 +71,15 @@ impl PlannedSegmentation {
 impl SegmentationPlan {
     /// The runs' texts, in the order their token lists must come back.
     pub fn texts(&self) -> impl Iterator<Item = &str> {
-        self.runs.iter().map(|run| run.text.as_str())
+        self.runs.texts()
     }
 
     /// Replace each run by the words the segmenter found in it.
     ///
     /// `tokens` holds one list per run, in [`Self::texts`] order. Each list
-    /// must re-spell its run exactly. A word's timing is the span covering
-    /// its characters that have one; a word with none stays untimed.
+    /// must re-spell its run exactly ([`HanRuns::respelled_by`]). A word's
+    /// timing is the span covering its characters that have one; a word with
+    /// none stays untimed.
     pub fn apply(
         self,
         tokens: Vec<Vec<String>>,
@@ -142,32 +88,18 @@ impl SegmentationPlan {
             mut monologues,
             runs,
         } = self;
-        if tokens.len() != runs.len() {
-            return Err(SegmentationRefusal::RunCount {
-                sent: runs.len(),
-                returned: tokens.len(),
-            });
-        }
-        // Check every run before changing any monologue.
-        for (run, list) in runs.iter().zip(&tokens) {
-            let respelled = list.iter().flat_map(|token| token.chars());
-            if list.iter().any(String::is_empty) || !respelled.eq(run.text.chars()) {
-                return Err(SegmentationRefusal::Respelled {
-                    run: run.text.clone(),
-                    tokens: list.clone(),
-                });
-            }
-        }
+        // Every run is checked before any monologue changes.
+        let segmented = runs.respelled_by(tokens)?;
         // One forward pass per monologue: copy the words between runs and
         // merge each run's characters into its tokens.
-        let mut pending = runs.into_iter().zip(tokens).peekable();
-        for (index, monologue) in monologues.iter_mut().enumerate() {
+        // `segmented` holds one list per monologue, in monologue order.
+        for (monologue, runs) in monologues.iter_mut().zip(segmented) {
             let mut old = std::mem::take(&mut monologue.words).into_iter();
             let mut words = Vec::with_capacity(old.len());
             let mut position = 0;
-            while let Some((run, list)) = pending.next_if(|(run, _)| run.monologue == index) {
-                words.extend(old.by_ref().take(run.start - position));
-                position = run.start + run.len();
+            for (run, list) in runs.into_iter().map(SegmentedRun::into_parts) {
+                words.extend(old.by_ref().take(run.start() - position));
+                position = run.start() + run.word_count();
                 for token in list {
                     let mut span: Option<AdmittedInterval> = None;
                     let mut ancestry = super::PreparedTokenAncestry::default();

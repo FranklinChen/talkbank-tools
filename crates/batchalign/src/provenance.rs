@@ -84,7 +84,6 @@ use crate::chat_ops::{ChatFile, Header, Line};
 use crate::engine_reports::FaCacheNamespace;
 use crate::morphosyntax::identity::AppliedAnalyses;
 use crate::transcribe::types::AsrIdentity;
-use crate::utseg::AdmittedUtsegPrediction;
 use crate::utseg_evidence::UtsegEngineIdentities;
 use batchalign_transform::morphosyntax::TokenizationMode;
 use batchalign_transform::parse::parse_strict;
@@ -1447,7 +1446,7 @@ pub(crate) enum TextStamp {
 /// stamp-safe text where it is born.
 pub(crate) fn utseg_provenance(
     lang: &LanguageCode3,
-    predictions: &[AdmittedUtsegPrediction],
+    predictions: &[crate::utseg::ApplicableUtsegPrediction],
 ) -> Result<TextStamp, InvalidStampSafeText> {
     let Some(engines) = UtsegEngineIdentities::from_predictions(predictions) else {
         return Ok(TextStamp::NotStamped(NoStampReason::NothingApplied));

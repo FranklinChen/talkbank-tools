@@ -28,7 +28,7 @@ const WORDS: [&str; 5] = ["hello", "there", "how", "are", "you"];
 /// Evidence for `INPUT` recording `assignments`, in the shape a run writes.
 fn evidence_json(assignments: &[usize]) -> String {
     serde_json::json!({
-        "schema_version": 5,
+        "schema_version": 6,
         "phase": "post_chat",
         "language": "eng",
         "items": [{
@@ -38,7 +38,8 @@ fn evidence_json(assignments: &[usize]) -> String {
             "prediction": {
                 "source": "unobserved_assignments",
                 "assignments": assignments,
-            }
+            },
+            "lexical_guard": { "kind": "no_lexicon" },
         }]
     })
     .to_string()

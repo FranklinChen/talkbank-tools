@@ -55,6 +55,9 @@ assert_cmd = "2.2"
 axum = { version = "0.8", features = ["ws"] }
 blake3 = "1.8"
 jiff = "1.1"
+# Mandarin dictionary words for utterance segmentation (BUG-031): jieba's
+# embedded dictionary, used without its HMM. MIT.
+jieba-rs = "0.12.0"
 
 # CLI and tools
 clap = { version = "4.6", features = ["derive", "env"] }

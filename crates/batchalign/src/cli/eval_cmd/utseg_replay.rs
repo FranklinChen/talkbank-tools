@@ -48,8 +48,8 @@ use crate::cli::eval_cmd::InputIdentity;
 use crate::error::SourceRefusal;
 use crate::provenance::{GeneratedComment, UnparseableStamp, recognize_generated_comment};
 use crate::utseg::{
-    AdmittedUtsegPrediction, apply_utseg_document, collect_utseg_batch_items,
-    integrate_admitted_segmentations,
+    ApplicableUtsegPrediction, apply_utseg_document, collect_utseg_batch_items,
+    integrate_applicable_segmentations,
 };
 use crate::utseg_evidence::{
     AdmittedUtsegEvidence, AdmittedUtsegEvidenceItem, UtsegEvidenceAdmissionError,
@@ -294,9 +294,9 @@ enum UtsegReplayRefusal {
     )]
     LanguageDisagreement {
         /// The language the response records.
-        response: String,
+        response: crate::api::LanguageCode3,
         /// The language the evidence records.
-        evidence: String,
+        evidence: crate::api::LanguageCode3,
     },
     /// This build collects a different number of requests than the run did.
     #[error(
@@ -693,7 +693,7 @@ struct UtsegReplayReport {
     evidence: InputIdentity,
     retained_output: InputIdentity,
     /// The language the retained evidence records.
-    language: String,
+    language: crate::api::LanguageCode3,
     /// Requests bound one-to-one to retained evidence items.
     bound_items: usize,
     set_aside: SetAsideComments,
@@ -720,11 +720,11 @@ impl UtsegReplayReport {
 /// deleting the call, or reordering it after the reach, still compiled and
 /// silently compared a population nothing had checked, in the one command
 /// whose entire output is a reproduce-or-not verdict.
-struct BoundPredictions(Vec<AdmittedUtsegPrediction>);
+struct BoundPredictions(Vec<ApplicableUtsegPrediction>);
 
 impl BoundPredictions {
     /// The bound predictions, in transcript order.
-    fn as_slice(&self) -> &[AdmittedUtsegPrediction] {
+    fn as_slice(&self) -> &[ApplicableUtsegPrediction] {
         &self.0
     }
 
@@ -852,7 +852,7 @@ fn replay_post_chat(
     let utterances_before = admitted_input.document().utterances().count();
     let mut segmentations: HashMap<usize, batchalign_types::segmentation::UtteranceSegmentation> =
         HashMap::new();
-    integrate_admitted_segmentations(&mut segmentations, &collected, bound.as_slice());
+    integrate_applicable_segmentations(&mut segmentations, &collected, bound.as_slice());
     // The split consumes the admitted input, as the pipeline's does.
     let chat = apply_utseg_document(admitted_input, &segmentations)?;
     let utterances_after = chat.utterances().count();
@@ -898,9 +898,9 @@ fn replay_pre_asr(args: &UtsegPreAsrReplayArgs) -> Result<UtsegReplayReport, Uts
 
     // Two artifacts of one run, or the transcript would be built under a
     // language the boundaries were never produced for.
-    if response.lang.as_ref() != language.as_str() {
+    if response.lang != language {
         return Err(UtsegReplayRefusal::LanguageDisagreement {
-            response: response.lang.to_string(),
+            response: response.lang.clone(),
             evidence: language,
         });
     }
@@ -1022,7 +1022,7 @@ mod tests {
     /// Evidence for `INPUT` recording `assignments`, in the shape a run writes.
     fn evidence_json(assignments: &[usize]) -> String {
         json!({
-            "schema_version": 5,
+            "schema_version": 6,
             "phase": "post_chat",
             "language": "eng",
             "items": [{
@@ -1032,7 +1032,8 @@ mod tests {
                 "prediction": {
                     "source": "unobserved_assignments",
                     "assignments": assignments,
-                }
+                },
+                "lexical_guard": { "kind": "no_lexicon" },
             }]
         })
         .to_string()
@@ -1147,7 +1148,7 @@ mod tests {
     fn evidence_from_an_older_schema_is_refused_by_name() {
         let retained = retained_output(vec![0, 0, 1, 1, 1]);
         let legacy =
-            evidence_json(&[0, 0, 1, 1, 1]).replace("\"schema_version\":5", "\"schema_version\":2");
+            evidence_json(&[0, 0, 1, 1, 1]).replace("\"schema_version\":6", "\"schema_version\":2");
         // The substitution is the whole fixture. If the writer's shape changes
         // and this stops matching, the "legacy" artifact would still be current
         // and readable, and the test would quietly prove nothing instead of
@@ -1161,7 +1162,7 @@ mod tests {
         let refusal = report.expect_err("an unreadable schema must refuse, never compare");
         let rendered = refusal.to_string();
         assert!(
-            rendered.contains("schema 2") && rendered.contains("schema 5"),
+            rendered.contains("schema 2") && rendered.contains("schema 6"),
             "the refusal must name both schemas, got: {rendered}"
         );
     }

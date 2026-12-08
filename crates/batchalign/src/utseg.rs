@@ -14,6 +14,7 @@ use crate::api::LanguageCode3;
 use crate::chat_ops::ChatFile;
 use crate::types::worker_v2::{
     UtsegAdjacencyPolicyRevisionV2, UtsegBoundaryModelEvidenceV2, UtsegItemResultV2,
+    UtsegWordBoundaryEvidenceV2,
 };
 use crate::worker::artifacts_v2::PreparedArtifactRuntimeV2;
 use crate::worker::execute_result_v2::ModelLocality;
@@ -21,6 +22,7 @@ use crate::worker::pool::WorkerPool;
 use crate::worker::text_request_v2::{PreparedTextRequestIdsV2, build_utseg_request_v2};
 use crate::worker::text_result_v2::parse_utseg_result_v2;
 use batchalign_transform::utseg::{UtsegBatchItem, apply_utseg_results, collect_utseg_payloads};
+use batchalign_transform::utseg_lexical::{GuardedSegmentation, LexicalGuard, RequestLexicalWords};
 use batchalign_types::segmentation::UtteranceSegmentation;
 
 /// Thin adapter matching the legacy `fn(&ChatFile) -> Vec<(usize, Item)>`
@@ -276,7 +278,7 @@ pub(crate) async fn process_localized_utseg_with_evidence(
         services,
         utseg_hooks(split_localized),
         async move |pool, items, _lang| {
-            infer_admitted_batch_with_policy(pool, items, route, decision_policy, cancellation)
+            infer_applicable_batch_with_policy(pool, items, route, decision_policy, cancellation)
                 .await
         },
         post_chat_evidence_observer(route.language(), evidence_filename, evidence_sink),
@@ -289,7 +291,7 @@ fn post_chat_evidence_observer<'a>(
     lang: &'a LanguageCode3,
     evidence_filename: &'a str,
     evidence_sink: &'a crate::utseg_evidence::UtsegEvidenceSink,
-) -> impl FnOnce(&[(usize, UtsegBatchItem)], &[AdmittedUtsegPrediction]) -> Result<(), ServerError> + 'a
+) -> impl FnOnce(&[(usize, UtsegBatchItem)], &[ApplicableUtsegPrediction]) -> Result<(), ServerError> + 'a
 {
     move |requests, predictions| {
         let crate::utseg_evidence::UtsegEvidenceSink::Enabled(sink) = evidence_sink else {
@@ -297,7 +299,7 @@ fn post_chat_evidence_observer<'a>(
         };
         let trace = crate::utseg_evidence::UtsegEvidenceTrace::from_predictions(
             crate::utseg_evidence::UtsegEvidencePhase::PostChat,
-            lang.as_ref(),
+            lang,
             requests,
             predictions,
         )
@@ -321,10 +323,15 @@ pub(crate) async fn infer_utseg_predictions_with_policy(
     indexed_items: &[(usize, UtsegBatchItem)],
     decision_policy: UtsegDecisionPolicy,
     cancellation: Cancellation<'_>,
-) -> Result<Vec<AdmittedUtsegPrediction>, ServerError> {
-    let item_results =
-        infer_admitted_batch_with_policy(pool, indexed_items, route, decision_policy, cancellation)
-            .await?;
+) -> Result<Vec<ApplicableUtsegPrediction>, ServerError> {
+    let item_results = infer_applicable_batch_with_policy(
+        pool,
+        indexed_items,
+        route,
+        decision_policy,
+        cancellation,
+    )
+    .await?;
     crate::text_batch::unwrap_per_item_results("utseg", item_results)
         .map_err(|err| ServerError::Validation(err.to_string()))
 }
@@ -349,14 +356,14 @@ fn utseg_hooks<Input, Placement>(
 ) -> TextPipelineHooks<
     UtsegBatchItem,
     UtteranceSegmentation,
-    AdmittedUtsegPrediction,
+    ApplicableUtsegPrediction,
     Input,
     Placement,
 > {
     TextPipelineHooks {
         command: crate::api::ReleasedCommand::Utseg,
         collect: collect_utseg_batch_items,
-        integrate: integrate_admitted_segmentations,
+        integrate: integrate_applicable_segmentations,
         apply,
         provenance: crate::provenance::utseg_provenance,
     }
@@ -372,7 +379,7 @@ async fn run_utseg_impl_observed<Observe>(
 ) -> Result<crate::pipeline::post_validate::PostValidated, ServerError>
 where
     Observe:
-        FnOnce(&[(usize, UtsegBatchItem)], &[AdmittedUtsegPrediction]) -> Result<(), ServerError>,
+        FnOnce(&[(usize, UtsegBatchItem)], &[ApplicableUtsegPrediction]) -> Result<(), ServerError>,
 {
     crate::pipeline::text_infer::run_admitted_text_pipeline(
         document,
@@ -383,7 +390,7 @@ where
         // command-specific state, so capture the admitted route and the
         // cancellation here and bind them onto each `infer_batch` invocation.
         async move |pool, items, _lang| {
-            infer_admitted_batch_with_policy(pool, items, route, decision_policy, cancellation)
+            infer_applicable_batch_with_policy(pool, items, route, decision_policy, cancellation)
                 .await
         },
         observe,
@@ -411,24 +418,25 @@ async fn run_utseg_batch_impl(
         // to bare responses: the evidence they carry is what names the
         // boundary model in this file's stamp.
         async move |pool, items, _lang| {
-            infer_admitted_batch(pool, items, route, cancellation).await
+            infer_applicable_batch(pool, items, route, cancellation).await
         },
     )
     .await
 }
 
-/// Apply one file's admitted predictions.
+/// Apply one file's applicable predictions.
 ///
 /// `admit_worker_item` has already proved that each prediction is parallel
-/// to its request words. The source partition is judged separately during
+/// to its request words, and `guard_admitted_batch` has kept its cuts out of
+/// lexical words. The source partition is judged separately during
 /// application, which can retain an utterance with a refused separator cut.
 fn apply_utseg_predictions(
     admitted: talkbank_model::validation::ValidChatFile,
     items: &[(usize, UtsegBatchItem)],
-    predictions: &[AdmittedUtsegPrediction],
+    predictions: &[ApplicableUtsegPrediction],
 ) -> Result<ChatFile, ServerError> {
     let mut segmentations: HashMap<usize, UtteranceSegmentation> = HashMap::new();
-    integrate_admitted_segmentations(&mut segmentations, items, predictions);
+    integrate_applicable_segmentations(&mut segmentations, items, predictions);
     Ok(apply_utseg_document(admitted, &segmentations)?)
 }
 
@@ -567,8 +575,10 @@ pub(crate) enum AdmittedUtsegPrediction {
 }
 
 impl AdmittedUtsegPrediction {
-    /// Borrow the segmentation known to be parallel to the dispatched words.
-    pub(crate) const fn segmentation(&self) -> &UtteranceSegmentation {
+    /// The segmentation the segmenter predicted, parallel to the dispatched
+    /// words. Private to this module: what is applied anywhere else is the
+    /// guarded segmentation of an [`ApplicableUtsegPrediction`].
+    const fn predicted(&self) -> &UtteranceSegmentation {
         match self {
             Self::BoundaryModelWorkerDeclared {
                 segmentation,
@@ -581,6 +591,28 @@ impl AdmittedUtsegPrediction {
             }
             | Self::UnobservedAssignments { segmentation }
             | Self::Constituency { segmentation } => segmentation,
+        }
+    }
+
+    /// The boundary model's evidence, for the two sources that carry it.
+    pub(crate) const fn boundary_model_evidence(&self) -> Option<&UtsegBoundaryModelEvidenceV2> {
+        match self {
+            Self::BoundaryModelWorkerDeclared { evidence, .. }
+            | Self::BoundaryModelLocallyReapplied { evidence, .. } => Some(evidence),
+            Self::UnobservedAssignments { .. } | Self::Constituency { .. } => None,
+        }
+    }
+
+    /// The boundary model's probability, in millionths, of a cut after
+    /// `word`, when the model classified that word.
+    fn boundary_probability_micros(&self, word: usize) -> Option<u32> {
+        match self.boundary_model_evidence()?.word_evidence.get(word)? {
+            UtsegWordBoundaryEvidenceV2::Classified {
+                boundary_probability_micros,
+                ..
+            } => Some(u32::from(*boundary_probability_micros)),
+            UtsegWordBoundaryEvidenceV2::NormalizationOmission
+            | UtsegWordBoundaryEvidenceV2::ModelShortCircuit => None,
         }
     }
 
@@ -661,6 +693,147 @@ impl AdmittedUtsegPrediction {
                 Err("cannot reapply an utterance-boundary policy to constituency output".into())
             }
         }
+    }
+}
+
+/// An admitted prediction made applicable: its segmentation with every cut
+/// that fell inside a lexical word removed
+/// ([`batchalign_transform::utseg_lexical`], BUG-031).
+///
+/// The only form in which a segmentation reaches a split, before CHAT
+/// (`apply_prechat_segmentations`) or after it
+/// ([`integrate_applicable_segmentations`]). The admitted prediction is kept
+/// beside it unchanged, because it is what the segmenter said and what a
+/// retained artifact records; the guarded segmentation is what is applied.
+/// Made only by [`Self::guarded`] (the live batch, [`guard_admitted_batch`])
+/// and, for a replay, [`Self::readmit`].
+#[derive(Debug, Clone)]
+pub(crate) struct ApplicableUtsegPrediction {
+    admitted: AdmittedUtsegPrediction,
+    guarded: GuardedSegmentation,
+}
+
+impl ApplicableUtsegPrediction {
+    /// The segmentation to apply.
+    pub(crate) const fn applicable(&self) -> &UtteranceSegmentation {
+        self.guarded.segmentation()
+    }
+
+    /// What the segmenter said, as admitted.
+    pub(crate) const fn admitted(&self) -> &AdmittedUtsegPrediction {
+        &self.admitted
+    }
+
+    /// How the segmentation was kept out of lexical words.
+    pub(crate) const fn lexical_guard(&self) -> &LexicalGuard {
+        self.guarded.record()
+    }
+
+    /// Re-admit a retained prediction with its retained guard record, for a
+    /// request with `words` in `language`: the record must be exactly what
+    /// guarding the admitted segmentation with its recorded words decides.
+    pub(crate) fn readmit(
+        language: &LanguageCode3,
+        words: &[String],
+        admitted: AdmittedUtsegPrediction,
+        record: LexicalGuard,
+    ) -> Result<Self, String> {
+        let guarded =
+            GuardedSegmentation::readmit(language, words, admitted.predicted().clone(), record)
+                .map_err(|refusal| format!("utseg lexical guard record {refusal}"))?;
+        Ok(Self { admitted, guarded })
+    }
+
+    /// Guard an admitted prediction with its own request's lexical words.
+    fn guarded(request: RequestLexicalWords, admitted: AdmittedUtsegPrediction) -> Self {
+        Self {
+            guarded: request.guard(admitted.predicted().clone()),
+            admitted,
+        }
+    }
+}
+
+#[cfg(test)]
+impl ApplicableUtsegPrediction {
+    /// Make one admitted prediction applicable as the live batch does.
+    pub(crate) fn guarded_in_process(
+        language: &LanguageCode3,
+        words: &[String],
+        admitted: AdmittedUtsegPrediction,
+    ) -> Self {
+        let [request] = <[RequestLexicalWords; 1]>::try_from(
+            RequestLexicalWords::for_batch(language, std::iter::once(words))
+                .expect("the segmenter re-spells its runs"),
+        )
+        .expect("one value per request");
+        Self::guarded(request, admitted)
+    }
+}
+
+/// Make every admitted prediction of one batch applicable: segment the runs
+/// of one-character Han words in its requests with the language's lexicon
+/// and remove every cut that falls inside a word. A language without a
+/// lexicon passes through as stated, and says so in each prediction's record.
+///
+/// A segmenter answer that does not re-spell its runs refuses the batch: it
+/// is a contract failure of the segmenter, not a property of one item.
+fn guard_admitted_batch(
+    language: &LanguageCode3,
+    items: &[(usize, UtsegBatchItem)],
+    admitted: Vec<Result<AdmittedUtsegPrediction, EngineItemFailure>>,
+) -> Result<Vec<Result<ApplicableUtsegPrediction, EngineItemFailure>>, ServerError> {
+    let requests =
+        RequestLexicalWords::for_batch(language, items.iter().map(|(_, item)| &item.words))
+            .map_err(|refusal| {
+                ServerError::Validation(format!("utseg lexical words refused: {refusal}"))
+            })?;
+    // `requests` has one value per item by construction, and the caller
+    // admitted exactly one prediction per item before calling.
+    Ok(items
+        .iter()
+        .zip(requests)
+        .zip(admitted)
+        .map(|(((utterance, item), request), prediction)| {
+            prediction.map(|admitted| {
+                let applicable = ApplicableUtsegPrediction::guarded(request, admitted);
+                log_suppressed_cuts(*utterance, &item.words, &applicable);
+                applicable
+            })
+        })
+        .collect())
+}
+
+/// Report each cut the lexical guard removed, with the lexical word it fell
+/// inside, the boundary model's probability for that cut (when the model
+/// exposed it) and the words around it, so what the guard changed in a run
+/// can be read from the log without an evidence directory.
+fn log_suppressed_cuts(utterance: usize, words: &[String], prediction: &ApplicableUtsegPrediction) {
+    let LexicalGuard::Checked {
+        lexicon,
+        suppressed,
+        ..
+    } = prediction.lexical_guard()
+    else {
+        return;
+    };
+    for removed in suppressed {
+        let after_word = removed.cut.after_word;
+        let before = after_word.saturating_sub(5);
+        let after = (after_word + 7).min(words.len());
+        info!(
+            utterance,
+            after_word,
+            word = removed.word.as_str(),
+            segmenter = lexicon.engine_name(),
+            boundary_probability_micros =
+                prediction.admitted().boundary_probability_micros(after_word),
+            context = %format!(
+                "{} | {}",
+                words[before..=after_word].join(" "),
+                words[after_word + 1..after].join(" ")
+            ),
+            "utseg lexical guard removed a cut inside a word"
+        );
     }
 }
 
@@ -776,13 +949,13 @@ fn admit_worker_item(
 ///
 /// The request names the route's segmenter, so the worker runs exactly the
 /// one admitted here.
-async fn infer_admitted_batch(
+async fn infer_applicable_batch(
     pool: &WorkerPool,
     items: &[(usize, UtsegBatchItem)],
     route: &ServableUtsegRoute,
     cancellation: Cancellation<'_>,
-) -> Result<Vec<Result<AdmittedUtsegPrediction, EngineItemFailure>>, ServerError> {
-    infer_admitted_batch_with_policy(
+) -> Result<Vec<Result<ApplicableUtsegPrediction, EngineItemFailure>>, ServerError> {
+    infer_applicable_batch_with_policy(
         pool,
         items,
         route,
@@ -792,13 +965,13 @@ async fn infer_admitted_batch(
     .await
 }
 
-async fn infer_admitted_batch_with_policy(
+async fn infer_applicable_batch_with_policy(
     pool: &WorkerPool,
     items: &[(usize, UtsegBatchItem)],
     route: &ServableUtsegRoute,
     decision_policy: UtsegDecisionPolicy,
     cancellation: Cancellation<'_>,
-) -> Result<Vec<Result<AdmittedUtsegPrediction, EngineItemFailure>>, ServerError> {
+) -> Result<Vec<Result<ApplicableUtsegPrediction, EngineItemFailure>>, ServerError> {
     let lang = route.language();
     let payload_items: Vec<_> = items.iter().map(|(_, item)| item.clone()).collect();
     let artifacts = PreparedArtifactRuntimeV2::new("utseg_v2").map_err(|error| {
@@ -841,16 +1014,16 @@ async fn infer_admitted_batch_with_policy(
         );
     }
 
-    Ok(admitted)
+    guard_admitted_batch(lang, items, admitted)
 }
 
-pub(crate) fn integrate_admitted_segmentations(
+pub(crate) fn integrate_applicable_segmentations(
     segmentations: &mut HashMap<usize, UtteranceSegmentation>,
     misses: &[(usize, UtsegBatchItem)],
-    predictions: &[AdmittedUtsegPrediction],
+    predictions: &[ApplicableUtsegPrediction],
 ) {
     for ((utt_ordinal, _item), prediction) in misses.iter().zip(predictions.iter()) {
-        segmentations.insert(*utt_ordinal, prediction.segmentation().clone());
+        segmentations.insert(*utt_ordinal, prediction.applicable().clone());
     }
 }
 
@@ -1074,7 +1247,7 @@ mod tests {
                 UtsegAdjacencyPolicyRevisionV2::SuppressEarlierAdjacentBoundariesV1,
             ))
             .expect("candidate replay");
-        assert_eq!(reapplied.segmentation().assignments(), &[0, 1]);
+        assert_eq!(reapplied.predicted().assignments(), &[0, 1]);
         let AdmittedUtsegPrediction::BoundaryModelLocallyReapplied {
             segmentation,
             evidence,

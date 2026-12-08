@@ -5,6 +5,15 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- Mandarin (`zho`, `cmn`) utterance segmentation no longer cuts inside a
+  dictionary word in a transcript written one character per word
+  (`竖 起 耳 朵`, not `竖 起 耳 .` then `朵 ...`; likewise `知 道`, `休 息`).
+  Words come from `jieba-rs`'s dictionary, without its HMM, which on
+  conversational Mandarin invented words across real utterance boundaries.
+  Names the dictionary lacks are not protected, and Cantonese is not
+  guarded. Utseg evidence is schema 6 and records each removed cut; schema 5
+  artifacts are refused by name. Addresses BUG-031, reported in May.
+
 - Post-CHAT utterance segmentation writes a split child whose every uttered
   word is marked for one other declared language as an utterance in that
   language (`[- eng] good job .` instead of `good@s:eng job@s:eng .`).

@@ -276,6 +276,64 @@ flowchart LR
     P -->|"retokenize, finalize"| U["Utterances\n(ModelBoundary ends keep ?/!)"]
 ```
 
+### Mandarin: no cut inside a dictionary word
+
+The Mandarin model classifies one CHAT word at a time, and a transcript that
+writes Chinese one character per word (`竖 起 耳 朵`) lets it cut between two
+characters of one word (`耳 . 朵`). Nothing in the model prevents it. So for
+`zho` and `cmn` an admitted prediction is not applied as it stands: it first
+becomes an `ApplicableUtsegPrediction`, the only form any split (pre-CHAT or
+post-CHAT) accepts.
+
+```mermaid
+flowchart LR
+    A["Batch's request words"] --> B["RequestLexicalWords::for_batch<br/>(language)"]
+    B -->|"no lexicon, or no run"| R
+    B -->|"zho / cmn: jieba-rs,<br/>dictionary only"| W["Words admitted only if<br/>they re-spell each run"]
+    W --> R["one RequestLexicalWords<br/>per request"]
+    P["Admitted prediction"] --> G
+    R --> G["guard (consumes both):<br/>remove cuts inside a word"]
+    G --> X["ApplicableUtsegPrediction<br/>(segmentation + record)"]
+```
+
+1. **Runs.** A run is a maximal stretch of consecutive one-character Han
+   words in one request (`HanRuns`, shared with transcribe's Taiwanese word
+   segmentation). Words of two or more characters are already a
+   transcriber's word division and are left alone.
+2. **Dictionary words.** Each run is segmented in Rust by `jieba-rs` with
+   its HMM off, so only words in jieba's dictionary count. The answer is
+   admitted only if it re-spells each run exactly.
+3. **Guard.** Every model cut that falls between two characters of one
+   dictionary word is removed, never moved: where else the utterance ended
+   is not something the model said. Cuts between words keep their predicted
+   terminators.
+
+Why the HMM is off, and why Cantonese is not guarded. On one-character-per-
+word Mandarin conversation, about 0.3% of the model's cuts fell inside a
+real word (`知|道`, `休|息`, `差|不多`, and names). With the HMM on, jieba
+also invents words across sentence-final particles and verbs of saying
+(`耶|是`, `講|他`), and on that material the invented words straddled real
+boundaries far more often than they protected a word, so the guard removed
+mostly real boundaries. Dictionary words mostly caught true inside-word
+cuts. The cost is that names the dictionary lacks (李明) are not protected.
+PyCantonese's segmenter, the available Cantonese lexicon, has no
+dictionary-only mode and invents long words on unpunctuated runs; on the
+same kind of test it removed only real boundaries, so `yue` passes through
+unguarded.
+
+The admitted prediction is kept unchanged beside the guarded segmentation,
+because it is what the model said. Evidence artifacts (schema 6) record both:
+each item's `lexical_guard` says whether the language has no lexicon, the
+request had no run, or the runs were checked, and in the last case each
+run's words and every suppressed cut with the word it fell inside and its
+predicted terminator. Admission guards the request again, with the recorded
+words standing in for jieba (after the same re-spelling check), and accepts
+the record only if it is exactly what that decides, so the lexicon, the runs
+and the suppressed cuts are checked by one comparison. The `@Comment` stamp names `jieba-rs`
+beside the boundary model, and the server log reports each removed cut with
+the word it fell inside, the model's boundary probability and the words
+around it.
+
 ## Stanza Utterance Segmentation (CHAT-text path)
 
 Separately from ASR post-processing, the `utseg` NLP task can also use
@@ -389,3 +447,5 @@ To add utterance segmentation for a new language:
 | `batchalign/models/utterance/evidence.py` | Closed model-action and per-word evidence states |
 | `crates/batchalign-types/src/worker_v2/utseg_evidence.rs` | Canonical Rust IPC evidence types |
 | `crates/batchalign/src/utseg_evidence.rs` | Versioned pre/post-CHAT experiment artifacts |
+| `crates/batchalign-transform/src/han_runs.rs` | Runs of one-character Han words and the admission of a segmenter's words for them |
+| `crates/batchalign-transform/src/utseg_lexical.rs` | Mandarin dictionary-word guard: lexicon per language, `jieba-rs`, guard record and its re-admission |

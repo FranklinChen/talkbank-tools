@@ -88,12 +88,13 @@ pub use utterance::{
     utterances_from_segmented_chunks,
 };
 
+pub use crate::han_runs::SegmentationRefusal;
 use prepare::trim_word_boundaries;
 pub use prepare::{
     is_cjk_ideograph, prepare_words_pre_expansion, prepare_words_pre_expansion_with_snapshot,
 };
 pub(crate) use retrace::analyze_exact_retraces;
-pub use word_segmentation::{PlannedSegmentation, SegmentationPlan, SegmentationRefusal};
+pub use word_segmentation::{PlannedSegmentation, SegmentationPlan};
 
 // ---------------------------------------------------------------------------
 // Types

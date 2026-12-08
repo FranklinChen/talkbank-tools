@@ -82,6 +82,7 @@ pub mod coref;
 pub mod decisions;
 pub mod diff;
 pub mod dp_align;
+pub mod han_runs;
 pub mod inject;
 pub mod morphosyntax;
 pub mod notes;
@@ -91,6 +92,7 @@ pub mod tokenizer_realign;
 pub mod translate;
 pub mod utseg;
 pub mod utseg_compute;
+pub mod utseg_lexical;
 pub mod wer_conform;
 
 /// The embedded abbreviation list (`data/abbrev.json`), parsed once for the

@@ -31,6 +31,7 @@ thiserror = { workspace = true } #unified
 tracing = { workspace = true }
 whatlang = { workspace = true }
 ferrous-opencc = { workspace = true }
+jieba-rs = { workspace = true }
 
 [dev-dependencies]
 talkbank-parser-tests = { workspace = true }

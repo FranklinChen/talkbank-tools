@@ -157,6 +157,86 @@ impl UtteranceSegmentation {
     }
 }
 
+/// A cut a segmentation lost because it fell inside a lexical word: after
+/// request word `after_word`, which one word joins to the next.
+///
+/// Kept with what the segmenter predicted there, so a record of the decision
+/// shows what the model said as well as that it was overruled.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuppressedCut {
+    /// The request word the cut followed.
+    pub after_word: usize,
+    /// The terminator the segmenter predicted at the cut, when it stated one.
+    pub predicted: Option<BoundaryTerminator>,
+}
+
+impl UtteranceSegmentation {
+    /// This segmentation with every cut after a word that `inside_word`
+    /// places inside a word removed: the two segments around such a cut
+    /// become one, and every other cut keeps its predicted end. Each removed
+    /// cut is returned with the reason `inside_word` gave for it (the word it
+    /// fell inside), so a caller never looks the reason up a second time.
+    ///
+    /// A removed cut is never moved: where else the speaker's utterance ended
+    /// is not something the segmenter said. The tail is untouched, since no
+    /// word follows it. The assignments are rewritten in place: a word's new
+    /// group never exceeds its old one, and each old value is read before it
+    /// is overwritten.
+    #[must_use]
+    pub fn without_cuts_inside_words<Reason>(
+        self,
+        mut inside_word: impl FnMut(usize) -> Option<Reason>,
+    ) -> (Self, Vec<(SuppressedCut, Reason)>) {
+        let Self {
+            mut assignments,
+            ends,
+        } = self;
+        let predicted_cuts = match &ends {
+            SegmentEnds::Predicted { cuts, .. } => Some(cuts.as_slice()),
+            SegmentEnds::Unstated => None,
+        };
+        let mut kept_cuts = Vec::new();
+        let mut suppressed = Vec::new();
+        let mut group = 0;
+        // The ordinal of the next cut in the original segmentation.
+        let mut cut = 0;
+        let mut previous: Option<usize> = None;
+        for (word, slot) in assignments.iter_mut().enumerate() {
+            let original = *slot;
+            // A change of group between the previous word and this one is a
+            // cut after the previous word.
+            if previous.is_some_and(|before| before != original) {
+                let after_word = word - 1;
+                let predicted = predicted_cuts.and_then(|cuts| cuts.get(cut).copied());
+                cut += 1;
+                match inside_word(after_word) {
+                    Some(reason) => suppressed.push((
+                        SuppressedCut {
+                            after_word,
+                            predicted,
+                        },
+                        reason,
+                    )),
+                    None => {
+                        group += 1;
+                        kept_cuts.extend(predicted);
+                    }
+                }
+            }
+            previous = Some(original);
+            *slot = group;
+        }
+        let ends = match ends {
+            SegmentEnds::Predicted { cuts: _, tail } => SegmentEnds::Predicted {
+                cuts: kept_cuts,
+                tail,
+            },
+            SegmentEnds::Unstated => SegmentEnds::Unstated,
+        };
+        (Self { assignments, ends }, suppressed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +288,61 @@ mod tests {
                 cuts: Vec::new(),
                 tail: None
             }
+        );
+    }
+
+    /// Guards: A cut inside a lexical word joins its two segments, the
+    /// other cuts keep their predicted ends, and the removed cut is reported
+    /// with what was predicted there.
+    /// Kind: policy
+    /// Not a type: Which cuts survive depends on where the words fall, a
+    /// value only the segmenter's answer supplies.
+    /// State: none
+    /// Concurrency: none
+    #[test]
+    fn a_cut_inside_a_word_joins_its_segments_and_the_others_keep_their_ends() {
+        // 耳 | 朵 仔 . 细 听 ?  with words 0 and 1 one lexical word.
+        let segmentation = UtteranceSegmentation::from_boundaries([
+            Some(BoundaryTerminator::Period),
+            None,
+            Some(BoundaryTerminator::Period),
+            None,
+            Some(BoundaryTerminator::Question),
+        ]);
+        let (kept, suppressed) =
+            segmentation.without_cuts_inside_words(|word| (word == 0).then_some("耳朵"));
+        assert_eq!(kept.assignments(), &[0, 0, 0, 1, 1]);
+        assert_eq!(
+            kept.ends(),
+            &SegmentEnds::Predicted {
+                cuts: vec![BoundaryTerminator::Period],
+                tail: Some(BoundaryTerminator::Question),
+            }
+        );
+        assert_eq!(
+            suppressed,
+            [(
+                SuppressedCut {
+                    after_word: 0,
+                    predicted: Some(BoundaryTerminator::Period),
+                },
+                "耳朵"
+            )]
+        );
+
+        let (unstated, suppressed) = UtteranceSegmentation::unstated(vec![0, 1, 1, 2])
+            .without_cuts_inside_words(|word| (word == 2).then_some(()));
+        assert_eq!(unstated.assignments(), &[0, 1, 1, 1]);
+        assert_eq!(unstated.ends(), &SegmentEnds::Unstated);
+        assert_eq!(
+            suppressed,
+            [(
+                SuppressedCut {
+                    after_word: 2,
+                    predicted: None,
+                },
+                ()
+            )]
         );
     }
 }
