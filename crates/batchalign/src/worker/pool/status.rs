@@ -81,6 +81,12 @@ impl WorkerPool {
         self.config.runtime.host.memory_coordinator()
     }
 
+    /// The free memory this pool's ledger keeps: the gate its admissions
+    /// enforce, as the host snapshot resolved it.
+    pub(crate) fn memory_reserve_mb(&self) -> crate::api::MemoryMb {
+        self.config.runtime.host.ledger().reserve_mb
+    }
+
     /// What preparing one of this pool's workers for a load needs: the
     /// host's admission of each load's memory lease (none for a test-echo
     /// pool, whose workers build nothing), retiring this pool's idle workers

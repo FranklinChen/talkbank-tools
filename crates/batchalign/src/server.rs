@@ -397,7 +397,7 @@ pub async fn serve_with_runtime(
     // host. Warnings surface as `tracing::warn!` lines so operators see them
     // in startup logs; errors abort startup with a message that includes the
     // recommendation.
-    let validation = crate::host_facts::validate(&config, host.effective().host());
+    let validation = crate::host_facts::validate(host.effective());
     for warning in &validation.warnings {
         warn!(
             target: "batchalign::host_facts::validate",

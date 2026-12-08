@@ -111,12 +111,18 @@ re-rendered.
 
 ### Layer 3: `EffectiveConfig`
 
-The resolved per-host runtime view, built by the pure
+The resolved per-host runtime view, built only by the pure
 `EffectiveConfig::for_config(cfg, facts)`, which takes both the operator
-overrides and the memory tier from the one configuration (the two-input
-merge behind it is private, so overrides from one config cannot be paired
-with a tier from another). It keeps the `TieredFacts` it was resolved
-against, readable through `host()`. In the server it is one field of the
+overrides and the memory tier from the one configuration, so overrides
+from one config cannot be paired with a tier from another. Each knob is a
+`Resolved<T>`: the recommendation and the override side by side, with the
+value derived from them, so a reader can ask which one won
+(`source()`), what the host recommended, and whether an override is
+redundant. It keeps the `TieredFacts` it was resolved against, readable
+through `host()`. The memory gate is one of its knobs: the host-memory
+ledger's reserve is `memory_gate_mb.value()`, set when the snapshot is
+built, so the reserve the ledger enforces, the one `/health` reports and
+the one `doctor` audits are the same number. In the server it is one field of the
 host snapshot below; `doctor` builds one the same way.
 
 ### The host snapshot: one reading per process
@@ -206,20 +212,25 @@ clamps each worker's budget with the same tier the startup gate reserves
 against. Tests therefore never depend on the machine running them (see
 [Testing](testing.md#a-tests-outcome-must-not-depend-on-how-busy-the-machine-is)).
 
-The merge rule per knob is uniform: `override.unwrap_or(recommendation)`.
-Per-profile and per-command merges follow the same rule, applied per
-field/command.
+Each knob resolves to a `Resolved<T>`: the recommendation and the
+operator's override, with the value in force derived as
+`override.unwrap_or(recommendation)` in `Resolved::value`, the one
+statement of the merge rule. Per-profile and per-command merges follow
+the same rule, applied per field/command. Doctor's override audit and
+`--explain` project these same `Resolved` values rather than resolving
+again: an earlier audit that did its own resolution reported the
+retired tier headroom as the memory gate's recommendation, 8000 MB
+where the server enforces 2048.
 
 ### Layer 4: `validate`
 
-Pure function `validate(cfg, host: &TieredFacts) -> ConfigValidation`.
-The server passes its snapshot's resolved host
-(`host.effective().host()`) and `doctor` passes its `EffectiveConfig`'s,
-so validation judges the memory tier the server actually runs with. Reads
-operator overrides directly from `ServerConfig` (NOT from
-`EffectiveConfig`, which has already merged the two, the validator
-needs to distinguish "operator explicitly set X" from "fell through
-to recommendation").
+Pure function `validate(effective: &EffectiveConfig) -> ConfigValidation`.
+The server passes its snapshot's `EffectiveConfig` and `doctor` passes
+the one it reports, so validation judges the memory tier and the
+recommendations the server actually runs with. It needs to distinguish
+"operator explicitly set X" from "fell through to the recommendation",
+and `Resolved` keeps both: each rule reads `operator_override()` and
+compares it with `recommended()`.
 
 The result is a `ConfigValidation { warnings, verdict }`: the warnings
 either outcome may carry, and a `StartupVerdict` that is `Admitted` or
@@ -268,10 +279,10 @@ sequenceDiagram
 
     CLI->>CLI: cfg.with_device_flags, HostSnapshot::read (fails on an unreadable host)
     CLI->>serve_with_runtime: cfg, host snapshot, pool_config, layout
-    serve_with_runtime->>Validate: cfg + host.effective().host()
+    serve_with_runtime->>Validate: host.effective()
     Validate-->>serve_with_runtime: Log warnings, stop startup on errors
     serve_with_runtime->>DispatchHostContext: from_store (the JobStore holds the snapshot)
-    DispatchHostContext-->>Workers: WorkerRuntimeConfig from host.effective() and host.tier()
+    DispatchHostContext-->>Workers: WorkerRuntimeConfig::local(host)
 ```
 
 Validation and every job's dispatch read the same snapshot, so they
@@ -284,35 +295,39 @@ cannot disagree about the host, and dispatch never re-runs detection
    in `recommendations.rs` (take `&TieredFacts` instead if the value
    depends on the memory tier) with table-driven unit tests covering
    the relevant fact shapes (Apple Silicon, CUDA, no-GPU).
-2. **Override slot**: add `NEW: Option<T>` to `ConfigOverrides` in
-   `effective.rs` and to `EffectiveConfig` (resolved value).
-3. **Resolve**: extend the private `EffectiveConfig::resolve` with the merge
-   line `NEW: overrides.NEW.unwrap_or(r.NEW)`.
-4. **ServerConfig field**: add `NEW: Option<T>` with `zero_as_none`
+2. **ServerConfig field**: add `NEW: Option<T>` with `zero_as_none`
    if T is integer-shaped (`#[serde(default,
    deserialize_with = "zero_as_none", skip_serializing_if =
    "Option::is_none")]`); for `bool` use plain
    `#[serde(default, skip_serializing_if = "Option::is_none")]`.
-5. **Bridge**: extend `From<&ServerConfig> for ConfigOverrides` to
-   populate the new field.
-6. **Consumers**: production builders (`serve_cmd::start`,
-   `dispatch::build_direct_pool_config`) read from
-   `effective.NEW` when populating `WorkerRuntimeConfig` /
-   `PoolConfig`.
-7. **Tests**: 4 RED -> GREEN serde tests in
+3. **Resolve**: add `NEW: Resolved<T>` to `EffectiveConfig` in
+   `effective.rs`, and `NEW: Resolved::of(r.NEW, config.NEW)` to
+   `EffectiveConfig::for_config`. That constructor reads the
+   `ServerConfig` field directly; nothing else reads it.
+4. **Consumers**: read `effective.NEW.value()`, never the
+   `ServerConfig` field. A worker launch input goes in
+   `WorkerRuntimeConfig::launch`, a pool input in
+   `dispatch::build_local_pool_config`: those are the one runtime and
+   the one pool every launcher (server, direct run, `doctor`, `worker`,
+   `replay`, the eval replays) builds.
+5. **Tests**: 4 RED -> GREEN serde tests in
    `types/config/tests.rs` (legacy zero, explicit, absent,
-   round-trip). Plus the `propagates_to_config_overrides` shape if
-   relevant.
-8. **Validation** (if the knob has a contradiction-with-fact mode):
+   round-trip), and the new knob in `effective.rs`'s
+   `each_override_reaches_its_own_knob`.
+6. **Validation** (if the knob has a contradiction-with-fact mode):
    add a `ConfigWarning::NEW { ... }` variant with a self-explaining
-   `Display`, the rule in `validate()`, and 5 tests (above, equal,
-   below, None, Display contract).
-9. **Doctor**: add an arm to `explain_knob` in
-   `crates/batchalign/src/cli/doctor_cmd.rs` so
-   `doctor --explain NEW` works. The
-   `explain_handles_every_documented_knob` test catches forgotten
-   arms.
-10. **Pyinfra render** (if the knob is rendered into `server.yaml`
+   `Display`, and the rule in `validate()`, which reads
+   `effective.NEW.operator_override()` and `.recommended()`. Add 5 tests
+   (above, equal, below, None, Display contract).
+7. **Doctor**: add a row to the `knob_table!` in
+   `crates/batchalign/src/cli/args/commands.rs` (it generates the
+   `Knob` variant, `Knob::ALL` and `name()`, the one spelling, for the
+   command line and the reports), a field to `ConfigAudit` in
+   `crates/batchalign/src/cli/doctor_cmd.rs`, and the arms the
+   compiler then asks for in `ConfigAudit::redundant` and
+   `explain_knob`. All three read `effective.NEW`, so doctor reports
+   the resolution the server runs with.
+8. **Pyinfra render** (if the knob is rendered into `server.yaml`
     by pyinfra): add an `Optional[T]` field to
     `BatchalignServerConfig` in
     `automation/src/talkbank_automation/batchalign_render.py` with
@@ -338,3 +353,37 @@ are NOT part of the operator API; they can evolve freely as long as
 the projections still produce the documented JSON shape. This split
 exists so internal refactoring doesn't accidentally leak into the
 operator contract.
+
+## Known gaps in the types
+
+These are places where the types still admit a wrong value that only a
+test, or a reader, would notice. Each is owed type work, not a settled
+design.
+
+- **Count knobs admit zero.** `gpu_thread_pool_size`,
+  `max_total_workers`, `max_concurrent_jobs` and the per-key counts are
+  `u32` from `ServerConfig` through `Resolved` into `WorkerRuntimeConfig`
+  and `PoolConfig`. The `zero_as_none` shim rejects a zero at parse time,
+  but a zero set in code still compiles, and `Semaphore::new(0)` would
+  block every job without an error; `WorkerServing::decide` re-checks for
+  zero because the type does not carry the proof. Carrying `NonZeroU32`
+  end to end removes that re-check and the `usize::MAX` fallback in
+  `HostSnapshot::max_concurrent_jobs`.
+- **Knobs of the same type can be swapped.** Several knobs are
+  `Resolved<u32>`, so pairing one knob's recommendation with another's
+  override, or reading `max_concurrent_jobs` into
+  `PoolConfig::max_total_workers`, compiles. Only
+  `each_override_reaches_its_own_knob` notices the first. A knob-indexed
+  `Resolved<K: KnobSpec>`, with `K::Value` and `K::NAME`, would close it
+  and would also give `knob_table!` its names from the knob itself.
+- **`max_workers_per_job` is outside `Resolved`.** It resolves per
+  command (`EffectiveConfig::max_workers_per_job(command)`), so it has no
+  `Knob` row, no audit and no `--explain`. A per-command resolution type
+  would bring it in.
+- **`ServerConfig`'s knob fields are public.** `EffectiveConfig::for_config`
+  is their only reader apart from one log line in the job store, but
+  `--sequential` (`apply_sequential_config`), the daemon and
+  `with_device_flags` write them, and 16 integration-test files build
+  `ServerConfig` as a struct literal. `deny_unknown_fields` rules out
+  nesting the knobs with `serde(flatten)`, so making them private needs
+  another shape.

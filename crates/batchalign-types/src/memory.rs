@@ -67,19 +67,14 @@ impl std::fmt::Display for MemoryTierKind {
 // MemoryTier: concrete per-tier parameters
 // ---------------------------------------------------------------------------
 
-/// Default host headroom reserve, in MB: the floor `ServerConfig` falls back
-/// to when no `memory_gate_mb` override is set, and the number the worker
-/// pool's admission gate enforces.
+/// Host headroom reserve, in MB: the recommendation `memory_gate_mb` resolves
+/// to when the operator sets no override, and so the reserve the host-memory
+/// ledger keeps free. It is the same on every host: the memory tier
+/// sizes workers, never this OS-protection floor (tiers once carried a
+/// headroom of their own, which nothing enforced and doctor misreported).
 ///
-/// Lives here, beside [`MemoryTier::headroom_mb`], because this module already
-/// declares itself the canonical source for memory budgets and every sibling
-/// value is a `MemoryMb`. It spent time in `worker/pool/memory_gate.rs`, whose
-/// own doc comment conceded that the config resolver and the host-memory
-/// coordinator both had to reach into the pool to read it, and then briefly in
-/// `batchalign::types::config`, which was a third home in a second crate.
-///
-/// The authoritative TIER-AWARE floor is [`MemoryTier::headroom_mb`]; this is
-/// only the flat default. The two are deliberately allowed to differ.
+/// Lives here because this module is the canonical source for memory budgets
+/// and every sibling value is a `MemoryMb`.
 pub const MIN_FREE_MEMORY_MB: MemoryMb = MemoryMb(2048);
 
 /// Concrete memory budget parameters for a detected tier.
@@ -95,9 +90,6 @@ pub const MIN_FREE_MEMORY_MB: MemoryMb = MemoryMb(2048);
 pub struct MemoryTier {
     /// Which tier was selected.
     pub kind: MemoryTierKind,
-    /// Host headroom reserve: the coordinator refuses reservations that
-    /// would leave available RAM below this threshold.
-    pub headroom_mb: MemoryMb,
     /// Startup reservation for a GPU worker (Whisper, `Wave2Vec`, speaker).
     pub gpu_startup_mb: MemoryMb,
     /// Startup reservation for a Stanza worker (morphosyntax, utseg, coref).
@@ -127,21 +119,20 @@ impl MemoryTier {
     /// The budgets of one tier kind: the one table of per-tier values.
     #[must_use]
     pub const fn for_kind(kind: MemoryTierKind) -> Self {
-        //                  (headroom, gpu, stanza, io, max_workers)
-        let (headroom, gpu, stanza, io, max_workers) = match kind {
-            MemoryTierKind::Small => (2_000, 6_000, 3_000, 2_000, 1),
+        //                  (gpu, stanza, io, max_workers)
+        let (gpu, stanza, io, max_workers) = match kind {
+            MemoryTierKind::Small => (6_000, 3_000, 2_000, 1),
             // Medium: LazyProfile mode: GPU worker starts empty, models loaded
             // on demand. Startup reservation is just process overhead (3 GB),
             // not full model weight. Max 1 worker to prevent OOM on 32 GB.
-            MemoryTierKind::Medium => (4_000, 3_000, 6_000, 3_000, 1),
+            MemoryTierKind::Medium => (3_000, 6_000, 3_000, 1),
             // Large: matches existing TOML constants exactly
-            MemoryTierKind::Large => (8_000, 16_000, 12_000, 4_000, 4),
+            MemoryTierKind::Large => (16_000, 12_000, 4_000, 4),
             // Fleet, same budgets as Large, more workers
-            MemoryTierKind::Fleet => (8_000, 16_000, 12_000, 4_000, 8),
+            MemoryTierKind::Fleet => (16_000, 12_000, 4_000, 8),
         };
         Self {
             kind,
-            headroom_mb: MemoryMb(headroom),
             gpu_startup_mb: MemoryMb(gpu),
             stanza_startup_mb: MemoryMb(stanza),
             io_startup_mb: MemoryMb(io),

@@ -29,7 +29,7 @@ use super::{EffectiveConfig, HostFacts, HostFactsSource, RealHostFactsSource};
 use crate::config::ServerConfig;
 use crate::host_memory::{
     DeclaredHost, HostMemoryCoordinator, HostMemoryRuntimeConfig, HostReadings, HostUnreadable,
-    PrivateLedger, private_test_ledger_path,
+    PrivateLedger, default_host_memory_ledger_path, private_test_ledger_path,
 };
 use crate::host_policy::HostExecutionPolicy;
 use crate::types::runtime::MemoryTier;
@@ -54,22 +54,31 @@ impl HostSnapshot {
             config,
             RealHostFactsSource.detect()?,
             HostReadings::Live,
-            HostMemoryRuntimeConfig::from_server_config(config),
+            default_host_memory_ledger_path(),
         ))
     }
 
     /// Resolve `config` against `facts`, whose live figures come from
-    /// `readings` and whose leases go in `ledger`. Private: a snapshot is
-    /// either read (live, the machine's ledger) or declared (declared
-    /// figures, a ledger of its own), and the two constructors are what pair
-    /// them.
+    /// `readings` and whose leases go in the ledger at `ledger_path`. Private:
+    /// a snapshot is either read (live, the machine's ledger) or declared
+    /// (declared figures, a ledger of its own), and the two constructors are
+    /// what pair them.
+    ///
+    /// The ledger's reserve is the resolved `memory_gate_mb`: the gate the
+    /// ledger enforces is the one `doctor` reports, because both read this
+    /// one resolution.
     fn resolve(
         config: &ServerConfig,
         facts: HostFacts,
         readings: HostReadings,
-        ledger: HostMemoryRuntimeConfig,
+        ledger_path: std::path::PathBuf,
     ) -> Self {
         let effective = EffectiveConfig::for_config(config, facts);
+        let ledger = HostMemoryRuntimeConfig::from_sources(
+            ledger_path,
+            effective.memory_gate_mb.value(),
+            config.max_concurrent_worker_startups,
+        );
         Self {
             effective,
             readings,
@@ -117,12 +126,7 @@ impl HostSnapshot {
         ledger_path: std::path::PathBuf,
     ) -> Self {
         let readings = HostReadings::Declared(DeclaredHost::from_facts(&facts));
-        let ledger = HostMemoryRuntimeConfig::from_sources(
-            ledger_path,
-            config.resolved_memory_gate_mb(),
-            config.max_concurrent_worker_startups,
-        );
-        Self::resolve(config, facts, readings, ledger)
+        Self::resolve(config, facts, readings, ledger_path)
     }
 
     /// This machine, as `config` resolves it: the same facts, readings and
@@ -132,12 +136,12 @@ impl HostSnapshot {
     /// runs with; [`PreparedWorkers::host_for`](crate::PreparedWorkers::host_for)
     /// refuses one whose runtime half differs from the workers'.
     pub(crate) fn reconfigured(&self, config: &ServerConfig) -> Self {
-        let ledger = HostMemoryRuntimeConfig::from_sources(
+        Self::resolve(
+            config,
+            self.facts().clone(),
+            self.readings,
             self.ledger.coordinator_path.clone(),
-            config.resolved_memory_gate_mb(),
-            config.max_concurrent_worker_startups,
-        );
-        Self::resolve(config, self.facts().clone(), self.readings, ledger)
+        )
     }
 
     /// The facts as read.
@@ -162,7 +166,7 @@ impl HostSnapshot {
     /// or the recommendation for the resolved tier and the facts' CPU count.
     #[must_use]
     pub fn max_concurrent_jobs(&self) -> usize {
-        usize::try_from(self.effective.max_concurrent_jobs).unwrap_or(usize::MAX)
+        usize::try_from(self.effective.max_concurrent_jobs.value()).unwrap_or(usize::MAX)
     }
 
     /// The execution policy the tier implies.

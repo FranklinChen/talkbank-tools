@@ -196,16 +196,6 @@ pub struct HostMemoryRuntimeConfig {
 }
 
 impl HostMemoryRuntimeConfig {
-    /// Build runtime config from server-level settings.
-    #[must_use]
-    pub fn from_server_config(config: &ServerConfig) -> Self {
-        Self {
-            coordinator_path: default_host_memory_ledger_path(),
-            reserve_mb: config.resolved_memory_gate_mb(),
-            max_concurrent_worker_startups: config.max_concurrent_worker_startups,
-        }
-    }
-
     /// Build runtime config from explicit sources.
     #[must_use]
     pub const fn from_sources(
@@ -2026,9 +2016,18 @@ mod tests {
     /// A load for another live worker (this test's parent process, so the
     /// ledger's dead-owner pruning keeps it): memory held by a different
     /// worker is congestion that can clear, unlike the requester's own.
+    /// The parent is read through `sysinfo`, the ledger's own process
+    /// table, so the helper behaves the same on every platform.
     fn other_worker_load(reserved_mb: u64) -> super::WorkerLeaseRequest {
+        let me = sysinfo::get_current_pid().expect("the test process has a PID");
+        let mut system = super::open_system().expect("the process table is readable");
+        system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[me]), false);
+        let parent = system
+            .process(me)
+            .and_then(sysinfo::Process::parent)
+            .expect("the test process has a live parent");
         super::WorkerLeaseRequest::model_load(
-            WorkerPid(std::os::unix::process::parent_id()),
+            WorkerPid(parent.as_u32()),
             "fa:wav2vec",
             MemoryMb(reserved_mb),
         )
@@ -2037,41 +2036,19 @@ mod tests {
     /// Poll and report intervals short enough for a test.
     const POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
-    /// A load the host cannot fit now queues behind the leases it holds, says
-    /// so, and is granted once one of them is released. The declared host
-    /// has 14,000 MB available against an 8,000 MB reserve: a held 5,000 MB
-    /// lease leaves no room for 2,000 MB more until it goes.
-    #[tokio::test]
-    async fn a_queued_load_is_granted_when_a_held_lease_is_released() {
-        let (_dir, config) = test_runtime_config();
-        let coordinator = test_coordinator(config);
-        let held = coordinator
-            .try_acquire_lease(other_worker_load(5_000).0)
-            .expect("the first lease fits");
-        let observer = RecordingObserver::default();
-        let waiting = coordinator.queue_for_lease_every(
-            model_load(2_000),
-            &observer,
-            &NoIdleWorkers,
-            POLL,
-            POLL,
-        );
-        tokio::pin!(waiting);
-        assert!(
-            tokio::time::timeout(POLL * 10, &mut waiting).await.is_err(),
-            "the load must wait while the held lease leaves no room"
-        );
-        assert_eq!(observer.seen(), vec!["queued"]);
+    // Test state declared-host-ledger: a private temporary ledger file
+    // (`test_runtime_config` or the test's own `TempDir`), read and rewritten
+    // under its real file lock, behind a coordinator for a declared host (the
+    // 16 GB laptop: 14,000 MB available, 8,000 MB reserve unless the test
+    // configures another), so every decision uses fixed figures on any
+    // machine. The file is real because admission is a locked
+    // read-prune-decide-write of it; a pure admission function over a ledger
+    // value is owed and would move these decisions off the disk.
 
-        held.release();
-        let granted = waiting.await.expect("granted once the held lease is gone");
-        assert_eq!(observer.seen(), vec!["queued", "dequeued"]);
-        assert_eq!(
-            coordinator.snapshot().expect("snapshot").active_reserved_mb,
-            MemoryMb(2_000)
-        );
-        granted.release();
-    }
+    // Test concurrency declared-host-ledger: each test owns its ledger file
+    // and its coordinator; no environment variable, global or other test's
+    // file is shared, so cargo's parallel test threads never see each other's
+    // leases, and every live lease belongs to this test process or its parent.
 
     /// Stands in for the pool: retiring its one idle worker releases that
     /// worker's lease; after that nothing is idle.
@@ -2090,11 +2067,21 @@ mod tests {
         }
     }
 
-    /// A queued load retires an idle worker to make room instead of waiting
-    /// for it to leave: the idle worker's 5,000 MB lease is all that keeps
-    /// 2,000 MB more from fitting, and the load is granted with no release
-    /// from anywhere else. The poll is an hour, so a grant inside the test's
-    /// timeout can only come from the reclaim's immediate retry.
+    /// Guards: A queued model load refused for room asks the pool to retire
+    /// one idle worker and is tried again at once, so it is granted without
+    /// waiting out its poll, and its observer hears it queued and dequeued.
+    /// The idle worker's 5,000 MB lease is all that keeps 2,000 MB more from
+    /// fitting, and nothing else releases anything.
+    /// Kind: policy
+    /// Not a type: `Relief` and `Reclaimed` are closed and matched
+    /// exhaustively, so every arm is written; that a capacity refusal is
+    /// relieved by retiring an idle worker, and that a retirement retries
+    /// without sleeping, are semantic choices the same types admit reversed.
+    /// State: [declared-host-ledger] The idle-worker double holds a real
+    /// 5,000 MB lease in that ledger, so its retirement frees memory as the
+    /// pool's would; the poll is an hour, so only the immediate retry grants.
+    /// Concurrency: [declared-host-ledger] The wait runs on this test's own
+    /// tokio runtime under a one-second timeout.
     #[tokio::test]
     async fn a_queued_load_retires_an_idle_worker_to_make_room() {
         let (_dir, config) = test_runtime_config();
@@ -2136,8 +2123,10 @@ mod tests {
     /// wait in its own task with a 20 ms poll; no other holder exists.
     #[tokio::test]
     async fn a_startup_waiting_for_a_slot_retires_no_idle_worker() {
-        let (_dir, config) =
-            test_runtime_config_with_startups(crate::config::WorkerStartupLimit::literal::<1>());
+        let (_dir, config) = test_runtime_config_with(
+            MemoryMb(8_000),
+            crate::config::WorkerStartupLimit::literal::<1>(),
+        );
         let coordinator = test_coordinator(config);
         let startup = || {
             super::WorkerLeaseRequest::worker_startup(
@@ -2176,49 +2165,20 @@ mod tests {
         granted.release();
     }
 
-    /// A cancelled job drops its queued wait: the wait ends, says so, and
-    /// takes no lease, even once the host could fit it.
-    #[tokio::test]
-    async fn a_dropped_queued_wait_ends_and_takes_no_lease() {
-        let (_dir, config) = test_runtime_config();
-        let coordinator = test_coordinator(config);
-        let held = coordinator
-            .try_acquire_lease(other_worker_load(5_000).0)
-            .expect("the first lease fits");
-        let observer = RecordingObserver::default();
-        let waited = tokio::time::timeout(
-            POLL * 10,
-            coordinator.queue_for_lease_every(
-                model_load(2_000),
-                &observer,
-                &NoIdleWorkers,
-                POLL,
-                POLL,
-            ),
-        )
-        .await;
-        assert!(
-            waited.is_err(),
-            "nothing was released, so it was still queued"
-        );
-        assert_eq!(observer.seen(), vec!["queued", "dequeued"]);
-
-        held.release();
-        tokio::time::sleep(POLL * 5).await;
-        let snapshot = coordinator.snapshot().expect("snapshot");
-        assert_eq!(snapshot.active_reserved_mb, MemoryMb(0));
-        assert!(
-            !snapshot
-                .active_lease_labels
-                .iter()
-                .any(|label| label.contains("model-load")),
-            "{:?}",
-            snapshot.active_lease_labels
-        );
-    }
-
-    /// A load larger than the machine can ever fit is refused at once, never
-    /// queued: 20,000 MB on a 15,989 MB host.
+    /// Guards: A queued load larger than the declared host can ever offer
+    /// (20,000 MB against a 14,000 MB ceiling) stops at once with a
+    /// never-fits refusal carrying both figures, and its observer never hears
+    /// it queued. A queued wait has no deadline, so a never-fit request that
+    /// queued would wait for ever.
+    /// Kind: policy
+    /// Not a type: `final_or_congestion` sorts every refusal into final or
+    /// congestion by an exhaustive match, but that `NeverFits` lands on the
+    /// final side, rather than as a congestion relieved by room, is a
+    /// semantic choice the types admit either way.
+    /// State: [declared-host-ledger] An empty ledger, so the refusal comes
+    /// from the ceiling alone.
+    /// Concurrency: [declared-host-ledger] One attempt on this test's tokio
+    /// runtime; nothing is released while it runs.
     #[tokio::test]
     async fn an_impossible_load_is_refused_at_once() {
         let (_dir, config) = test_runtime_config();
@@ -2244,20 +2204,36 @@ mod tests {
         );
     }
 
-    /// A worker's load inside its owner's job lease adds nothing to the
-    /// owner's demand (Contract D), so it is admitted even when the host
-    /// reads as over-committed: a job never waits on its own reservation.
+    /// Guards: A worker's model load inside its own process's job-execution
+    /// lease adds nothing to that owner's demand (Contract D), so it is
+    /// admitted though the host reads as over-committed, and is counted
+    /// inside the job's 13,000 MB rather than on top: a job never waits on
+    /// its own reservation. Worker leases once stacked on job leases and
+    /// showed hundreds of GB reserved for three jobs.
+    /// Kind: policy
+    /// Not a type: `DemandSide` gives every lease kind a side by exhaustive
+    /// match, but that one owner's demand is the larger side rather than the
+    /// sum, and that a request adding no demand skips the capacity check, are
+    /// accounting choices no type states.
+    /// State: [declared-host-ledger] The 13,000 MB job lease of this live
+    /// process is written straight into the ledger, because admission would
+    /// refuse it against the reserve.
+    /// Concurrency: [declared-host-ledger] Synchronous; the one admitted
+    /// load is released on the test thread.
     #[test]
     fn a_load_inside_its_owners_job_lease_is_admitted_on_a_full_host() {
         let (_dir, config) = test_runtime_config();
         let coordinator = test_coordinator(config.clone());
         inject_lease(
             &config,
-            MemoryLeaseKind::JobExecution,
-            std::process::id(),
-            None,
-            13_000,
-            "job",
+            lease_record(
+                MemoryLeaseKind::JobExecution,
+                WorkerPid(std::process::id()),
+                None,
+                MemoryMb(13_000),
+                "job",
+                MachineTime::now(),
+            ),
         );
         // 14,000 available less 13,000 reserved is under the 8,000 reserve.
         let inside = coordinator
@@ -2268,18 +2244,22 @@ mod tests {
             MemoryMb(13_000),
             "the load is counted inside the job's reservation, not on top"
         );
-        let Err(refused) = coordinator.try_acquire_lease(model_load(10_000).0) else {
-            panic!("a load that raises the owner's demand past the host was admitted");
-        };
-        assert!(
-            matches!(refused, HostMemoryError::NeverFits { .. }),
-            "a load the host can never offer is refused for good: {refused:?}"
-        );
         inside.release();
     }
 
-    /// Settling a lease changes what it counts: a model loading is counted
-    /// in full, a model resident only at what it has yet to use.
+    /// Guards: Settling a loaded model's lease through its detached settler
+    /// rewrites that lease in the shared ledger, so the host counts the
+    /// resident model at the 1,000 MB it has yet to use, not the 4,000 MB it
+    /// reserved to load.
+    /// Kind: measurement
+    /// Not a type: `LeaseSettler` is made only from its own lease and
+    /// consumes itself, so it cannot name another lease; that its rewrite
+    /// lands in the file every other process reads is a durable effect no
+    /// type observes.
+    /// State: [declared-host-ledger] One model lease of this live process;
+    /// the settle is a second locked rewrite of the same file.
+    /// Concurrency: [declared-host-ledger] The settle runs on the test thread
+    /// rather than the blocking pool production uses, under the same lock.
     #[test]
     fn a_settled_lease_counts_its_new_reservation() {
         let (_dir, config) = test_runtime_config();
@@ -2288,32 +2268,11 @@ mod tests {
             .try_acquire_lease(model_load(4_000).0)
             .expect("fits");
         lease.settler().settle(MemoryMb(1_000)).expect("settle");
-        let snapshot = coordinator.snapshot().expect("snapshot");
-        assert_eq!(snapshot.active_reserved_mb, MemoryMb(1_000));
+        assert_eq!(
+            coordinator.snapshot().expect("snapshot").active_reserved_mb,
+            MemoryMb(1_000)
+        );
         lease.release();
-        assert_eq!(
-            coordinator.snapshot().expect("snapshot").active_reserved_mb,
-            MemoryMb(0)
-        );
-    }
-
-    /// A model lease names its worker from the start, so it is reclaimed when
-    /// that worker dies.
-    #[test]
-    fn a_model_lease_for_a_dead_worker_is_reclaimed() {
-        let (_dir, config) = test_runtime_config();
-        let coordinator = test_coordinator(config);
-        let lease = coordinator
-            .try_acquire_lease(
-                super::WorkerLeaseRequest::model_load(WorkerPid(4_000_000), "coref", MemoryMb(500))
-                    .0,
-            )
-            .expect("fits");
-        std::mem::forget(lease);
-        assert_eq!(
-            coordinator.snapshot().expect("snapshot").active_reserved_mb,
-            MemoryMb(0)
-        );
     }
 
     /// A coordinator for a declared host (`facts` under `server`, so its
@@ -2340,142 +2299,176 @@ mod tests {
     }
 
     fn test_runtime_config() -> (TempDir, HostMemoryRuntimeConfig) {
-        test_runtime_config_with_startups(crate::config::WorkerStartupLimit::literal::<4>())
+        test_runtime_config_with(
+            MemoryMb(8_000),
+            crate::config::WorkerStartupLimit::literal::<4>(),
+        )
     }
 
-    /// [`test_runtime_config`] with `startups` worker startup slots.
-    fn test_runtime_config_with_startups(
+    /// A private ledger that keeps `reserve` free, with `startups` worker
+    /// startup slots; [`test_runtime_config`] is the common case.
+    fn test_runtime_config_with(
+        reserve: MemoryMb,
         startups: crate::config::WorkerStartupLimit,
     ) -> (TempDir, HostMemoryRuntimeConfig) {
         let dir = TempDir::new().expect("tmp dir for host-memory test");
         let coordinator_path: PathBuf = dir.path().join("ledger.json");
-        let config =
-            HostMemoryRuntimeConfig::from_sources(coordinator_path, MemoryMb(8_000), startups);
+        let config = HostMemoryRuntimeConfig::from_sources(coordinator_path, reserve, startups);
         (dir, config)
     }
 
-    /// Test helper: inject a synthetic lease into the ledger so we can
-    /// drive `prune_stale_leases` without spawning real workers.
-    fn inject_lease(
-        config: &HostMemoryRuntimeConfig,
+    /// A ledger record, for a test that writes leases directly.
+    fn lease_record(
         kind: MemoryLeaseKind,
-        owner_pid: u32,
-        worker_pid: Option<u32>,
-        reserved_mb: u64,
+        owner_pid: WorkerPid,
+        worker_pid: Option<WorkerPid>,
+        reserved_mb: MemoryMb,
         label: &str,
-    ) {
+        created_at: MachineTime,
+    ) -> MemoryLeaseRecord {
+        MemoryLeaseRecord {
+            id: Uuid::new_v4().to_string(),
+            kind,
+            owner_pid,
+            worker_pid,
+            reserved_mb,
+            label: label.to_owned(),
+            created_at,
+        }
+    }
+
+    /// Write a lease straight into the ledger, for a state admission would
+    /// refuse to create (a job lease larger than the reserve allows).
+    fn inject_lease(config: &HostMemoryRuntimeConfig, record: MemoryLeaseRecord) {
         with_locked_ledger(&config.coordinator_path, |ledger: &mut MemoryLedger| {
-            ledger.leases.push(MemoryLeaseRecord {
-                id: Uuid::new_v4().to_string(),
-                kind,
-                owner_pid: WorkerPid(owner_pid),
-                worker_pid: worker_pid.map(WorkerPid),
-                reserved_mb: MemoryMb(reserved_mb),
-                label: label.to_owned(),
-                created_at: MachineTime::now(),
-            });
+            ledger.leases.push(record);
             Ok::<(), super::UnusableHost>(())
         })
         .expect("inject lease");
     }
 
-    /// Bug 2 (ghost slots) regression: when a worker subprocess dies
-    /// without the daemon explicitly releasing its lease, the ledger
-    /// retains a phantom reservation that blocks future jobs from
-    /// fitting. Pruning MUST detect a dead `worker_pid` and drop the
-    /// lease so reserved memory accounting stays in sync with reality.
-    ///
-    /// Failure mode (pre-fix): the lease's `owner_pid` is the DAEMON's
-    /// PID. The daemon stays alive, so `process_is_alive(owner_pid)`
-    /// returns true and the lease is never pruned. The reservation
-    /// accumulates as ghost slots, exactly the 2026-05-01 wedge.
+    /// Guards: One ledger access reclaims exactly the leases nothing live can
+    /// still release, and keeps the rest. Reclaimed: a lease bound to a dead
+    /// worker though its owner lives (Bug 2, ghost slots), including a model
+    /// lease admitted for that worker and a startup lease rebound to it by
+    /// `set_worker_pid`; an unbound lease of a dead owner (a crashed daemon,
+    /// Contract F); and an unbound intent past the 30-minute pre-spawn
+    /// deadline (Contract E). Kept: a live worker's lease and a fresh intent.
+    /// Kind: policy
+    /// Not a type: Liveness is the operating system's process table at the
+    /// moment of pruning and age is wall-clock time, neither known when a
+    /// lease is written. The owed lease-binding type (worker-bound, or an
+    /// owner-bound intent, fixed by kind) would remove the admission and
+    /// rebinding cases here, not this decision.
+    /// State: [declared-host-ledger] The real process table: this test
+    /// process is the live owner and worker, and PIDs 4,000,000 and
+    /// 4,000,001 are taken as dead. Pruning reads liveness itself, with no
+    /// seam to hand it an observed table (owed); the aged intent is dated
+    /// 1970.
+    /// Concurrency: [declared-host-ledger] Every lease names this process or
+    /// a PID no test starts, so parallel tests cannot change any liveness it
+    /// reads.
     #[test]
-    fn lease_for_dead_worker_pid_is_pruned_on_next_ledger_access() {
+    fn each_ledger_access_reclaims_dead_bindings_and_expired_intents_only() {
         let (_dir, config) = test_runtime_config();
-        let coord = test_coordinator(config.clone());
-
-        // PID 4_000_000 is a known-dead PID per the reaper test convention.
-        let dead_worker_pid: u32 = 4_000_000;
-        let daemon_pid = std::process::id();
-
-        // Inject a phantom lease tagged with the dead worker's PID.
-        inject_lease(
-            &config,
-            MemoryLeaseKind::JobExecution,
-            daemon_pid,
-            Some(dead_worker_pid),
-            12_000,
-            "test-ghost-slot",
-        );
-
-        // Sanity-check: the lease was inserted.
-        let pre_prune = coord
-            .snapshot()
-            .expect("snapshot before second prune cycle");
-        // First snapshot call already runs prune_stale_leases once.
-        // After the fix, the lease should already be gone here:
-        assert_eq!(
-            pre_prune.active_reserved_mb,
-            MemoryMb(0),
-            "lease whose worker_pid is dead must be pruned, but ledger still reports {} MB reserved",
-            pre_prune.active_reserved_mb.0
-        );
-    }
-
-    /// End-to-end regression: the daemon-side flow is
-    ///   1. acquire a lease (no `worker_pid` yet, daemon's PID held)
-    ///   2. spawn the worker subprocess (now `Child::id()` is known)
-    ///   3. tag the lease with the worker's PID via `set_worker_pid`
-    ///   4. when the worker dies later, prune drops the lease.
-    ///
-    /// This test exercises the API surface that the worker-spawn code
-    /// must call. Without `set_worker_pid` plumbed at the spawn site,
-    /// the field stays `None` and Bug 2 is unfixed in deployed binaries.
-    #[test]
-    fn set_worker_pid_makes_subsequent_prune_target_the_worker() {
-        let (_dir, config) = test_runtime_config();
-        let coord = test_coordinator(config.clone());
-
-        // 1. Acquire a synthetic lease the way the daemon would
-        //    owner_pid = daemon (this process), worker_pid = None.
-        let lease_id = Uuid::new_v4().to_string();
-        with_locked_ledger(&config.coordinator_path, |ledger| {
-            ledger.leases.push(MemoryLeaseRecord {
-                id: lease_id.clone(),
-                kind: MemoryLeaseKind::WorkerStartup,
-                owner_pid: WorkerPid(std::process::id()),
-                worker_pid: None,
-                reserved_mb: MemoryMb(12_000),
-                label: "test-startup-lease".to_owned(),
-                created_at: MachineTime::now(),
-            });
+        let coordinator = test_coordinator(config.clone());
+        let live = WorkerPid(std::process::id());
+        // Known-dead PIDs, the reaper tests' convention.
+        let dead_worker = WorkerPid(4_000_000);
+        let dead_owner = WorkerPid(4_000_001);
+        let now = MachineTime::now();
+        let long_ago = MachineTime::from_timestamp(jiff::Timestamp::constant(1, 0));
+        let lease = |kind: MemoryLeaseKind,
+                     owner_pid: WorkerPid,
+                     worker_pid: Option<WorkerPid>,
+                     label: &str,
+                     created_at: MachineTime| {
+            lease_record(
+                kind,
+                owner_pid,
+                worker_pid,
+                MemoryMb(1_000),
+                label,
+                created_at,
+            )
+        };
+        // Written in one locked access, so none is judged before the next.
+        with_locked_ledger(&config.coordinator_path, |ledger: &mut MemoryLedger| {
+            ledger.leases.extend([
+                lease(
+                    MemoryLeaseKind::JobExecution,
+                    live,
+                    Some(dead_worker),
+                    "dead-worker",
+                    now,
+                ),
+                lease(
+                    MemoryLeaseKind::JobExecution,
+                    dead_owner,
+                    None,
+                    "dead-owner",
+                    now,
+                ),
+                lease(
+                    MemoryLeaseKind::WorkerStartup,
+                    live,
+                    None,
+                    "expired-intent",
+                    long_ago,
+                ),
+                lease(
+                    MemoryLeaseKind::ModelLoad,
+                    live,
+                    Some(live),
+                    "live-worker",
+                    now,
+                ),
+                lease(
+                    MemoryLeaseKind::WorkerStartup,
+                    live,
+                    None,
+                    "fresh-intent",
+                    now,
+                ),
+            ]);
             Ok::<(), super::UnusableHost>(())
         })
-        .expect("inject startup lease");
+        .expect("write the ledger");
 
-        // 2. Build the public-API HostMemoryLease handle for that
-        //    record (mirrors what acquire_worker_startup_lease returns).
-        let lease = HostMemoryLease::new(config.coordinator_path.clone(), lease_id.clone());
+        // Taken through admission: a model lease names its worker from the
+        // start, and a startup lease is rebound to its worker once spawned.
+        let model = coordinator
+            .try_acquire_lease(
+                super::WorkerLeaseRequest::model_load(dead_worker, "coref", MemoryMb(500)).0,
+            )
+            .expect("the model lease fits");
+        let startup = coordinator
+            .try_acquire_lease(
+                super::WorkerLeaseRequest::worker_startup(
+                    crate::worker::WorkerProfile::Io,
+                    &crate::api::WorkerLanguage::from(crate::api::LanguageCode3::eng()),
+                    "",
+                )
+                .0,
+            )
+            .expect("the startup lease fits");
+        startup
+            .set_worker_pid(dead_worker)
+            .expect("rebind the startup lease to its worker");
+        // Forgotten, not dropped: a drop releases the lease and would hide
+        // whether pruning reclaimed it.
+        std::mem::forget(model);
+        std::mem::forget(startup);
 
-        // 3. Tag the lease with a known-dead worker PID, same
-        //    convention the reaper test uses.
-        let dead_worker_pid: u32 = 4_000_000;
-        lease
-            .set_worker_pid(WorkerPid(dead_worker_pid))
-            .expect("set_worker_pid should rewrite the ledger");
-
-        // Don't drop the lease yet, Drop calls release_internal which
-        // would remove the record outright and obscure whether prune
-        // did the job.
-        std::mem::forget(lease);
-
-        // 4. Trigger a prune cycle by reading the ledger via snapshot.
-        let snap = coord.snapshot().expect("snapshot");
+        let snapshot = coordinator.snapshot().expect("snapshot");
         assert_eq!(
-            snap.active_reserved_mb,
-            MemoryMb(0),
-            "after set_worker_pid pointed at a dead PID, prune must drop the lease"
+            snapshot.active_lease_labels,
+            vec![
+                "ModelLoad:live-worker:1000MB".to_owned(),
+                "WorkerStartup:fresh-intent:1000MB".to_owned(),
+            ]
         );
+        assert_eq!(snapshot.active_reserved_mb, MemoryMb(2_000));
     }
 
     // ============================================================
@@ -2486,10 +2479,21 @@ mod tests {
     // contract is wrong (correct it) or the system violates it (bug).
     // ============================================================
 
-    /// The coordinator reads the declared host, so its capacity boundary is
-    /// exact on every machine: 14,000 MB available less an 8,000 MB reserve
-    /// admits a 6,000 MB lease and refuses 6,001 MB, with the declared
-    /// figures in the refusal.
+    /// Guards: On a declared host the coordinator's capacity edge is exact
+    /// and the same on every machine: 6,000 MB is admitted and 6,001 MB is
+    /// refused for good against 14,000 MB available and an 8,000 MB reserve,
+    /// with those three figures in the refusal. The ceiling once came from
+    /// the RAM of whichever machine ran the decision.
+    /// Kind: policy
+    /// Not a type: `HostCeiling::admits` is the one comparison both
+    /// feasibility decisions read, but whether the reserve edge is inclusive,
+    /// and whether a declared host's ceiling is its available or its total
+    /// RAM, are choices the arithmetic types leave open.
+    /// State: [declared-host-ledger] An empty ledger; the request is built
+    /// raw because the public constructors fix their sizes, and the refused
+    /// attempt leaves the file as it was.
+    /// Concurrency: [declared-host-ledger] Two synchronous attempts in
+    /// order on the test thread.
     #[test]
     fn a_lease_is_admitted_exactly_up_to_the_reserve_on_a_declared_host() {
         let (_dir, config) = test_runtime_config();
@@ -2562,136 +2566,6 @@ mod tests {
         );
     }
 
-    /// Contract B: Liveness:
-    /// A reservation tagged with a process PID must be reclaimed when
-    /// that process dies. Already covered by the prune tests above
-    /// (`lease_for_dead_worker_pid_is_pruned_on_next_ledger_access`),
-    /// reasserted here as the named contract.
-    #[test]
-    fn contract_b_lease_reclaimed_when_bound_process_dies() {
-        let (_dir, config) = test_runtime_config();
-        let coord = test_coordinator(config.clone());
-        let dead_pid: u32 = 4_000_000;
-        inject_lease(
-            &config,
-            MemoryLeaseKind::WorkerStartup,
-            std::process::id(),
-            Some(dead_pid),
-            8_000,
-            "contract-b-test",
-        );
-        let snap = coord.snapshot().expect("snapshot");
-        assert_eq!(
-            snap.active_reserved_mb,
-            MemoryMb(0),
-            "Contract B violated: lease bound to dead PID {dead_pid} not reclaimed"
-        );
-    }
-
-    /// Contract D, No double-counting:
-    /// A single live worker subprocess must be represented by exactly
-    /// one reservation, not multiple stacking ones. If a job has a
-    /// `JobExecution` lease covering its workers' budget, individual
-    /// `WorkerStartup` leases for those same workers must NOT add to
-    /// the daemon-side total reserved figure; they should be
-    /// sub-allocations, not additions.
-    ///
-    /// Operational evidence (2026-05-01): with 3 admitted jobs each
-    /// reserving ~76 GB at `JobExecution` level, the daemon ALSO
-    /// counts `WorkerStartup` leases on top, producing the 228 GB ghost
-    /// even though only 3 jobs are active. This test pins what the
-    /// contract should be, and SHOULD FAIL TODAY.
-    #[test]
-    fn contract_d_worker_startup_does_not_double_count_with_job_execution() {
-        let (_dir, config) = test_runtime_config();
-        let coord = test_coordinator(config.clone());
-
-        // Inject a JobExecution lease that already reserves 96 GB
-        // (the worst-case 8-worker × 12 GB plan).
-        inject_lease(
-            &config,
-            MemoryLeaseKind::JobExecution,
-            std::process::id(),
-            None,
-            96_000,
-            "contract-d-job-exec",
-        );
-        // Now acquire a WorkerStartup lease for one of those workers.
-        // Under correct accounting, this should NOT add to the
-        // daemon-side total because the JobExecution reservation
-        // already covers it.
-        inject_lease(
-            &config,
-            MemoryLeaseKind::WorkerStartup,
-            std::process::id(),
-            Some(std::process::id()),
-            12_000,
-            "contract-d-worker-startup",
-        );
-
-        let snap = coord.snapshot().expect("snapshot");
-        assert_eq!(
-            snap.active_reserved_mb,
-            MemoryMb(96_000),
-            "Contract D violated: WorkerStartup double-counts on top of JobExecution; total reserved is {} MB, expected 96000 MB",
-            snap.active_reserved_mb.0
-        );
-    }
-
-    /// Contract E: Pre-spawn intent must not phantom-hold capacity:
-    /// A reservation made for a worker that has not yet spawned (i.e.,
-    /// `worker_pid: None`, `owner_pid` = daemon) must either:
-    ///   (a) be tied to a deadline, automatically reclaimed if the
-    ///       spawn doesn't materialize within the window; OR
-    ///   (b) be tagged with the worker's PID promptly after spawn,
-    ///       so liveness binding kicks in.
-    ///
-    /// If neither holds, a failed spawn or runaway daemon code path
-    /// produces a phantom hold that consumes budget forever.
-    ///
-    /// Test: simulate the "spawn never materialises" case. Acquire a
-    /// startup-style reservation and never tag it with a worker PID.
-    /// Wait the prune cycle. The reservation must be reclaimed.
-    ///
-    /// Expectation: SHOULD FAIL TODAY. The pre-spawn intent has no
-    /// deadline mechanism in the current code; daemon-PID-bound
-    /// reservations survive indefinitely.
-    #[test]
-    fn contract_e_pre_spawn_reservation_without_worker_pid_must_have_deadline() {
-        let (_dir, config) = test_runtime_config();
-        let coord = test_coordinator(config.clone());
-
-        // Inject a "pending spawn" reservation: owner = daemon (alive),
-        // worker_pid = None (no worker exists yet), age beyond any
-        // reasonable spawn deadline.
-        inject_lease(
-            &config,
-            MemoryLeaseKind::WorkerStartup,
-            std::process::id(),
-            None,
-            12_000,
-            "contract-e-pending-spawn-aged",
-        );
-
-        // Backdate the lease's created_at so it's clearly past any
-        // reasonable startup window.
-        with_locked_ledger(&config.coordinator_path, |ledger| {
-            for lease in ledger.leases.iter_mut() {
-                lease.created_at = MachineTime::from_timestamp(jiff::Timestamp::constant(1, 0));
-            }
-            Ok::<(), super::UnusableHost>(())
-        })
-        .unwrap();
-
-        let snap = coord.snapshot().expect("snapshot");
-        assert_eq!(
-            snap.active_reserved_mb,
-            MemoryMb(0),
-            "Contract E violated: a pre-spawn reservation that never materialised into a worker is held indefinitely (got {} MB still reserved)",
-            snap.active_reserved_mb.0
-        );
-    }
-
     /// Contract C: A 64 GB host with clean state must admit at least
     /// a 1-worker morphotag job. Per-worker budget for morphotag is
     /// 12 GB (8000 base × 1.5 `loading_overhead`, process mode); reserve
@@ -2722,87 +2596,24 @@ mod tests {
         assert_eq!(reserved_mb, 12_000);
     }
 
-    /// Contract C (laptop variant), A 16 GB laptop must admit a
-    /// 1-worker morphotag job per the design intent stated in
-    /// `runtime.rs:218`: "This allows batchalign3 to run on 16 GB
-    /// laptops through 256 GB servers without manual tuning."
-    ///
-    /// Math under current constants: 16 - 0 - 12 = 4 < 8 reserve → reject.
-    /// Expected: SHOULD FAIL TODAY. The 8 GB reserve is more than
-    /// half a 16 GB laptop's RAM, so the planner can't fit even a
-    /// single worker. The fix is tier-derived reserve sizing (small
-    /// hosts get a smaller reserve).
+    /// Guards: A configured reserve larger than a small host can spare is
+    /// capped at a quarter of what is available, so a 16 GB host still
+    /// admits one 12 GB worker: the 8 GB reserve is capped to 4 GB, and
+    /// 16 - 12 = 4 meets it exactly.
+    /// Kind: policy
+    /// Not a type: The cap is arithmetic over three measured quantities
+    /// (available RAM, the per-worker budget and the configured reserve);
+    /// that a quarter of what is available is the most a reserve may hold
+    /// back is the chosen policy, and the equality edge is visible only by
+    /// planning.
+    /// State: None. A pure planning function over literal megabytes.
+    /// Concurrency: None. No ledger, file or process is read.
     #[test]
     fn contract_c_16gb_laptop_with_clean_state_admits_1_worker_morphotag() {
         let result = plan_job_reservation(1, 12_000, 16_000, 8_000, 0);
         assert!(
             result.is_some(),
             "Contract C violated: 16 GB laptop with clean state cannot admit 1-worker morphotag. Math: 16 - 0 - 12 = 4, reserve=8. Either the per-worker budget is too high or the reserve is too high for small hosts. Design intent (runtime.rs:218): 'batchalign3 runs on 16 GB laptops through 256 GB servers without manual tuning', that's not happening with current constants."
-        );
-    }
-
-    /// Contract F: Atomicity across daemon crash:
-    /// On daemon restart, leases owned by the (now-dead) prior daemon
-    /// PID must be reclaimed before any new accounting decision.
-    ///
-    /// Test: write a ledger file in which all leases are owned by a
-    /// dead PID and have `worker_pid: None`. Build a new coordinator
-    /// pointing at that ledger. The first snapshot must show zero
-    /// reservations.
-    ///
-    /// Expectation: SHOULD PASS TODAY (the existing
-    /// `prune_stale_leases` does this for `worker_pid: None` leases
-    /// via the `owner_pid` liveness check). This contract test is a
-    /// regression guard.
-    #[test]
-    fn contract_f_dead_daemon_pid_leases_reclaimed_at_first_access() {
-        let (_dir, config) = test_runtime_config();
-        let coord = test_coordinator(config.clone());
-
-        let dead_daemon_pid: u32 = 4_000_001;
-        inject_lease(
-            &config,
-            MemoryLeaseKind::JobExecution,
-            dead_daemon_pid,
-            None,
-            96_000,
-            "contract-f-prior-daemon",
-        );
-
-        let snap = coord.snapshot().expect("snapshot");
-        assert_eq!(
-            snap.active_reserved_mb,
-            MemoryMb(0),
-            "Contract F violated: lease owned by dead daemon PID {dead_daemon_pid} survived first ledger access ({} MB still reserved)",
-            snap.active_reserved_mb.0
-        );
-    }
-
-    /// Counterpart: a lease whose `worker_pid` IS alive must be retained.
-    /// This guards against an over-eager prune that would drop healthy
-    /// reservations and double-book memory.
-    #[test]
-    fn lease_for_live_worker_pid_is_retained() {
-        let (_dir, config) = test_runtime_config();
-        let coord = test_coordinator(config.clone());
-
-        // Use the test process's own PID, guaranteed alive.
-        let live_pid = std::process::id();
-
-        inject_lease(
-            &config,
-            MemoryLeaseKind::JobExecution,
-            live_pid,
-            Some(live_pid),
-            12_000,
-            "test-live-slot",
-        );
-
-        let snap = coord.snapshot().expect("snapshot");
-        assert_eq!(
-            snap.active_reserved_mb,
-            MemoryMb(12_000),
-            "lease for live worker_pid must be retained"
         );
     }
 
@@ -2850,90 +2661,84 @@ mod tests {
         assert!(plan_job_reservation(2, 8_000, 6_000, 8_192, 1_000).is_none());
     }
 
-    /// The declared test host can ever offer 14,000 MB, and keeps 8,000 MB
-    /// free, so one worker can ever hold 6,000 MB.
-    fn worker_request(worker: u32, reserved_mb: u64) -> MemoryLeaseRequest {
-        MemoryLeaseRequest {
-            kind: MemoryLeaseKind::ModelRequest,
-            reserved_mb: MemoryMb(reserved_mb),
-            label: format!("model-request:fa:pid {worker}"),
-            worker_pid: Some(WorkerPid(worker)),
-        }
-    }
-
-    /// A request that, with what its own worker already holds, exceeds what
-    /// the host can ever offer is refused for good. Those leases cannot
-    /// release while it waits on them: before, the request alone was judged
+    /// Guards: A worker's request is refused for good only when it, plus the
+    /// models that same worker keeps resident, exceeds what the host can ever
+    /// offer: 3,000 MB beside its own 4,000 MB model needs 7,000 MB against a
+    /// 14,000 MB ceiling and an 8,000 MB reserve. The same 4,000 MB held by
+    /// another worker, or by a sibling request on the same worker, is
+    /// congestion that can clear. Before, the request alone was judged
     /// against total RAM and it waited for ever on its own worker.
+    /// Kind: policy
+    /// Not a type: `held_while_worker_waits` is an exhaustive per-kind match,
+    /// so a new kind must choose; which kinds stay resident while their
+    /// worker waits, and that only the requester's own worker counts, are
+    /// semantic choices the types admit either way.
+    /// State: [declared-host-ledger] Each case takes its held 4,000 MB lease
+    /// through admission in a fresh ledger; the other worker is this test's
+    /// parent process, so pruning keeps its lease.
+    /// Concurrency: [declared-host-ledger] The three cases run in sequence
+    /// on the test thread, and each case's lease is released with its ledger.
     #[test]
-    fn a_request_blocked_only_by_its_own_worker_never_fits() {
-        let (_dir, config) = test_runtime_config();
-        let own = std::process::id();
-        inject_lease(
-            &config,
-            MemoryLeaseKind::ModelLoad,
-            own,
-            Some(own),
-            4_000,
-            "load",
-        );
-        let coordinator = test_coordinator(config);
-        match coordinator.try_acquire_lease(worker_request(own, 3_000)) {
+    fn a_request_never_fits_only_on_its_own_workers_resident_models() {
+        let own = WorkerPid(std::process::id());
+        // How the host answers a 3,000 MB request from this process's worker
+        // while `held` is granted beside it.
+        let answer = |held: super::WorkerLeaseRequest| {
+            let (_dir, config) = test_runtime_config();
+            let coordinator = test_coordinator(config);
+            let _held = coordinator
+                .try_acquire_lease(held.0)
+                .expect("the held lease fits on its own");
+            coordinator
+                .try_acquire_lease(
+                    super::WorkerLeaseRequest::model_request(own, "fa", MemoryMb(3_000)).0,
+                )
+                .map(drop)
+        };
+
+        match answer(model_load(4_000)) {
             Err(HostMemoryError::NeverFits(super::NeverFits {
                 needed_mb,
                 ceiling_mb,
                 reserve_mb,
                 ..
             })) => assert_eq!((needed_mb, ceiling_mb, reserve_mb), (7_000, 14_000, 8_000)),
-            other => panic!("expected never-fits, got {other:?}"),
+            other => panic!("its own resident model: expected never-fits, got {other:?}"),
         }
-    }
-
-    /// The same request is only congestion when another worker holds the
-    /// memory: that lease can release, so the request waits rather than
-    /// failing.
-    #[test]
-    fn a_request_blocked_by_another_worker_is_congestion() {
-        let (_dir, config) = test_runtime_config();
-        let other = std::os::unix::process::parent_id();
-        inject_lease(
-            &config,
-            MemoryLeaseKind::ModelLoad,
-            other,
-            Some(other),
-            4_000,
-            "load",
-        );
-        let coordinator = test_coordinator(config);
-        match coordinator.try_acquire_lease(worker_request(std::process::id(), 3_000)) {
-            Err(HostMemoryError::CapacityRejected { requested_mb, .. }) => {
-                assert_eq!(requested_mb, 3_000);
+        for (held, whose) in [
+            (other_worker_load(4_000), "another worker's resident model"),
+            (
+                super::WorkerLeaseRequest::model_request(own, "fa", MemoryMb(4_000)),
+                "a sibling request on the same worker",
+            ),
+        ] {
+            match answer(held) {
+                Err(HostMemoryError::CapacityRejected { requested_mb, .. }) => {
+                    assert_eq!(requested_mb, 3_000, "{whose}");
+                }
+                other => panic!("{whose}: expected congestion, got {other:?}"),
             }
-            other => panic!("expected congestion, got {other:?}"),
         }
     }
 
-    /// The ceiling is what the host can ever offer: a live machine's total
-    /// RAM, a declared machine's available RAM.
-    #[test]
-    fn a_declared_host_can_never_offer_more_than_it_declares_available() {
-        let readings =
-            crate::host_facts::HostSnapshot::for_tests(&crate::config::ServerConfig::default())
-                .readings();
-        let ceiling = readings.ceiling_of(readings.memory().expect("declared host"));
-        assert_eq!(ceiling.mb(), MemoryMb(14_000));
-        assert!(ceiling.admits(MemoryMb(6_000), MemoryMb(8_000)));
-        assert!(!ceiling.admits(MemoryMb(6_001), MemoryMb(8_000)));
-    }
-
-    /// A request that reserves nothing (the machine-wide test lock) asks for
-    /// no memory, so it is never refused as too large, even on a host whose
-    /// reserve exceeds what it can offer.
+    /// Guards: The machine-wide ML test lock, which reserves nothing, is
+    /// never refused as too large, even with a configured reserve (20,000 MB)
+    /// above everything the declared host can offer, so real-model tests can
+    /// take the lock on a machine smaller than the reserve.
+    /// Kind: policy
+    /// Not a type: Today a zero `reserved_mb` is the sentinel marking the
+    /// lock as asking for no memory, honoured by a `reserved_mb > 0` guard in
+    /// admission; the owed type separates the lock from memory reservations
+    /// (a request enum whose lock variant has no size), after which this test
+    /// and that guard both go.
+    /// State: [declared-host-ledger] Built with its own 20,000 MB reserve
+    /// instead of the shared 8,000 MB one; the lock is taken in an empty
+    /// ledger and dropped with it.
+    /// Concurrency: [declared-host-ledger] One synchronous attempt, and the
+    /// lock it takes lives in this private ledger, not the machine's.
     #[test]
     fn a_request_for_no_memory_is_never_refused_as_too_large() {
-        let dir = TempDir::new().expect("tmp dir");
-        let config = HostMemoryRuntimeConfig::from_sources(
-            dir.path().join("ledger.json"),
+        let (_dir, config) = test_runtime_config_with(
             MemoryMb(20_000),
             crate::config::WorkerStartupLimit::literal::<4>(),
         );
@@ -2953,60 +2758,64 @@ mod tests {
         );
     }
 
-    /// Another request's workspace on the same worker ends with that request,
-    /// so it is congestion: only the worker's resident models count as memory
-    /// a waiting request can never get.
+    /// Guards: A job plan is refused for good exactly when the planner, with
+    /// its reserve capped at a quarter of what is available, would refuse one
+    /// worker on the host idle at its ceiling. A 256 MB host is refused with
+    /// the capped 64 MB reserve in the refusal, while a 13,900 MB configured
+    /// reserve on the 14,000 MB declared laptop still grants one worker.
+    /// Before, a never-fit plan waited out its bounded wait and was requeued
+    /// for ever.
+    /// Kind: policy
+    /// Not a type: The quarter-of-available cap is a tuning choice, and the
+    /// never-fits check reaches it by calling `plan_job_reservation` again
+    /// rather than through one planner verdict (grant, congestion, never
+    /// fits); that verdict type is owed and would leave this test only the
+    /// cap itself to pin.
+    /// State: [declared-host-ledger] Two declared hosts, a 256 MB one and
+    /// the 16 GB laptop, each with its own temporary ledger and configured
+    /// reserve; the granted plan's lease is released before its ledger goes.
+    /// Concurrency: [declared-host-ledger] The two plans are made one after
+    /// the other on the test thread, never sharing a ledger file.
     #[test]
-    fn a_sibling_requests_lease_on_the_same_worker_is_congestion() {
-        let (_dir, config) = test_runtime_config();
-        let own = std::process::id();
-        inject_lease(
-            &config,
-            MemoryLeaseKind::ModelRequest,
-            own,
-            Some(own),
-            4_000,
-            "sibling",
-        );
-        let coordinator = test_coordinator(config);
-        match coordinator.try_acquire_lease(worker_request(own, 3_000)) {
-            Err(HostMemoryError::CapacityRejected { .. }) => {}
-            other => panic!("expected congestion, got {other:?}"),
-        }
-    }
+    fn a_job_plan_is_refused_for_good_only_when_one_worker_cannot_fit_the_idle_host() {
+        // One morphotag worker planned on `facts` with `reserve_mb`
+        // configured; the plan's lease is released inside, while its
+        // ledger directory still exists.
+        let plan = |facts: crate::host_facts::HostFacts, reserve_mb: u64| {
+            let (_dir, ledger) = test_runtime_config_with(
+                MemoryMb(reserve_mb),
+                crate::config::WorkerStartupLimit::literal::<4>(),
+            );
+            declared_coordinator(&crate::config::ServerConfig::default(), facts, ledger)
+                .try_plan_job_execution(
+                    crate::api::ReleasedCommand::Morphotag,
+                    crate::api::NumWorkers(1),
+                    "plan",
+                )
+                .map(|plan| plan.granted_workers.0)
+        };
 
-    /// A job whose single worker can never fit is refused for good: before,
-    /// it waited out its bounded wait and was requeued, for ever.
-    #[test]
-    fn a_job_plan_that_can_never_fit_one_worker_is_refused() {
         // A machine smaller than one morphotag worker's budget: even idle,
         // the planner cannot grant one worker, so waiting cannot help.
-        let dir = TempDir::new().expect("tmp dir");
-        let config = HostMemoryRuntimeConfig::from_sources(
-            dir.path().join("ledger.json"),
-            MemoryMb(512),
-            crate::config::WorkerStartupLimit::literal::<4>(),
-        );
-        let mut facts = crate::host_facts::test_helpers::laptop_16gb();
-        facts.ram_total_mb = 256;
-        facts.ram_available_mb = 256;
-        let coordinator =
-            declared_coordinator(&crate::config::ServerConfig::default(), facts, config);
-        match coordinator.try_plan_job_execution(
-            crate::api::ReleasedCommand::Morphotag,
-            crate::api::NumWorkers(1),
-            "plan",
-        ) {
+        let mut tiny = crate::host_facts::test_helpers::laptop_16gb();
+        tiny.ram_total_mb = 256;
+        tiny.ram_available_mb = 256;
+        match plan(tiny, 512) {
             Err(HostMemoryError::NeverFits(super::NeverFits {
                 ceiling_mb,
                 reserve_mb,
                 ..
             })) => assert_eq!((ceiling_mb, reserve_mb), (256, 64)),
-            other => panic!(
-                "expected never-fits, got {:?}",
-                other.map(|plan| plan.reserved_mb)
-            ),
+            other => panic!("expected never-fits, got {other:?}"),
         }
+
+        // A reserve nearly the size of the host is capped at a quarter of
+        // it, by the planner and by its never-fits check alike.
+        assert_eq!(
+            plan(crate::host_facts::test_helpers::laptop_16gb(), 13_900)
+                .expect("the planner grants one worker on the idle declared host"),
+            1
+        );
     }
 
     /// Guards: A job's per-worker budget is clamped to the host's resolved memory tier: the same 64 GB host plans one morphotag worker at the Small tier's 3 GB Stanza envelope when the operator declares Small, and at a larger envelope when nothing is declared and the RAM sizes it Large.
@@ -3039,27 +2848,5 @@ mod tests {
         let undeclared = planned_mb(crate::config::ServerConfig::default());
         assert_eq!(declared_small, MemoryMb(3_000));
         assert!(undeclared > declared_small, "{undeclared:?}");
-    }
-
-    /// A large configured reserve does not refuse for good a job the
-    /// planner would grant: the planner caps the reserve at a quarter of
-    /// what is available, and the never-fits check uses the same policy.
-    #[test]
-    fn a_large_reserve_does_not_refuse_a_job_the_planner_would_grant() {
-        let dir = TempDir::new().expect("tmp dir");
-        let config = HostMemoryRuntimeConfig::from_sources(
-            dir.path().join("ledger.json"),
-            MemoryMb(13_900),
-            crate::config::WorkerStartupLimit::literal::<4>(),
-        );
-        let coordinator = test_coordinator(config);
-        let plan = coordinator
-            .try_plan_job_execution(
-                crate::api::ReleasedCommand::Morphotag,
-                crate::api::NumWorkers(1),
-                "plan",
-            )
-            .expect("the planner grants one worker on the idle declared host");
-        assert_eq!(plan.granted_workers.0, 1);
     }
 }

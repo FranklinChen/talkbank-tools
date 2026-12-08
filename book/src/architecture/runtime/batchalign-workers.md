@@ -191,7 +191,7 @@ graph TD
 
     E["max_workers_per_key\n(PoolConfig, default: 8)"] --> F["Worker Pool\n(Python processes per profile+lang)"]
 
-    G["gpu_thread_pool_size (default 4)"] --> H["dispatch_semaphore\n(Rust, SharedGpuWorker)"]
+    G["gpu_thread_pool_size\n(4 with a working GPU, else 1)"] --> H["dispatch_semaphore\n(Rust, SharedGpuWorker)"]
     G --> I["ThreadPoolExecutor\n(Python, max_workers=K)"]
     H --> J["execute_v2 in flight ≤ K\n(matches Python serving capacity)"]
     I --> J
@@ -333,10 +333,10 @@ which then wins over the RAM-derived tier.
 flowchart LR
     detect["sysinfo::total_memory()"]
     tier{"MemoryTier::from_total_mb()"}
-    small["Small &lt; 24 GB\nheadroom: 2 GB\nstanza: 3 GB\ngpu: 6 GB\nworkers: 1"]
-    medium["Medium 24-48 GB\nheadroom: 4 GB\nstanza: 6 GB\ngpu: 3 GB (LazyProfile)\nworkers: 1"]
-    large["Large 48-128 GB\nheadroom: 8 GB\nstanza: 12 GB\ngpu: 16 GB\nworkers: 4"]
-    fleet["Fleet &ge; 128 GB\nheadroom: 8 GB\nstanza: 12 GB\ngpu: 16 GB\nworkers: 8"]
+    small["Small &lt; 24 GB\nstanza: 3 GB\ngpu: 6 GB\nworkers: 1"]
+    medium["Medium 24-48 GB\nstanza: 6 GB\ngpu: 3 GB (LazyProfile)\nworkers: 1"]
+    large["Large 48-128 GB\nstanza: 12 GB\ngpu: 16 GB\nworkers: 4"]
+    fleet["Fleet &ge; 128 GB\nstanza: 12 GB\ngpu: 16 GB\nworkers: 8"]
 
     detect --> tier
     tier -->|"&lt; 24 GB"| small
@@ -344,6 +344,10 @@ flowchart LR
     tier -->|"48-128 GB"| large
     tier -->|"&ge; 128 GB"| fleet
 ```
+
+The tier sizes workers only. The free-memory floor every admission keeps
+is the same on every tier: `MIN_FREE_MEMORY_MB` (2 GB), or the operator's
+`memory_gate_mb`.
 
 Medium-tier GPU uses **LazyProfile** mode: the GPU worker starts
 with only process overhead (~3 GB), loading model weights on demand
@@ -376,12 +380,11 @@ fleet defaults are infeasible:
 
 - **Stanza startup 12 GB** exceeds available memory (~9 GB on macOS)
   → daemon can never start.
-- **Host headroom 8 GB** leaves no room for any worker at all.
 - **GPU startup 16 GB** exceeds total system RAM.
 
 The Small tier reduces these to match actual model sizes: Stanza
-uses ~2-3 GB RSS, Whisper float32 ~4-5 GB. The reduced headroom
-(2 GB) still prevents OOM while allowing the single-worker model to
+uses ~2-3 GB RSS, Whisper float32 ~4-5 GB. With the flat 2 GB floor,
+that still prevents OOM while allowing the single-worker model to
 function.
 
 ## Memory Check Flow
@@ -422,7 +425,7 @@ flowchart TD
 **Key behavior.** No Python process runs until the first job
 arrives. The daemon starts in <1 second and uses zero memory at
 idle. Memory guards only fire when actual work is requested, using
-tier-scaled budgets (Small tier: 3 GB Stanza, 2 GB headroom →
+tier-scaled budgets against the flat floor (Small tier: 3 GB Stanza, 2 GB floor →
 `9000 − 3000 = 6000 ≥ 2000` passes on 16 GB).
 
 ## Worker-Pool Saturation Safeguards

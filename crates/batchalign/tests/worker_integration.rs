@@ -279,6 +279,9 @@ async fn pool_dispatch_batch_infer_spawns_and_processes() {
     let python = crate::prerequisite::worker_test_python();
     let pool = WorkerPool::new(PoolConfig {
         test_echo: true,
+        // Profile grouping is what this test exercises; the declared test
+        // host (Small tier) would start one worker per task instead.
+        runtime: WorkerRuntimeConfig::for_tests().with_bootstrap_mode(WorkerBootstrapMode::Profile),
         ..PoolConfig::for_tests_with_python(python)
     });
     let lang = LanguageCode3::eng();
@@ -384,6 +387,9 @@ async fn pool_pre_scale_uses_infer_targets() {
         test_echo: true,
         max_workers_per_key: PerProfile::uniform(8),
         verbose: 0,
+        // Profile grouping is what this test exercises; the declared test
+        // host (Small tier) would start one worker per task instead.
+        runtime: WorkerRuntimeConfig::for_tests().with_bootstrap_mode(WorkerBootstrapMode::Profile),
         ..PoolConfig::for_tests_with_python(python)
     });
 
@@ -886,6 +892,9 @@ async fn profile_groups_related_tasks_into_single_worker() {
     let python = crate::prerequisite::worker_test_python();
     let pool = WorkerPool::new(PoolConfig {
         test_echo: true,
+        // Profile grouping is what this test exercises; the declared test
+        // host (Small tier) would start one worker per task instead.
+        runtime: WorkerRuntimeConfig::for_tests().with_bootstrap_mode(WorkerBootstrapMode::Profile),
         ..PoolConfig::for_tests_with_python(python)
     });
     let lang = LanguageCode3::eng();

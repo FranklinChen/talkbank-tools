@@ -5,6 +5,24 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- `batchalign3 replay` and `batchalign3 worker` start workers the way a
+  server on the same host would. `replay` launched every worker on the GPU
+  with a pool of 4 even on a host the server runs on the CPU (Apple
+  Silicon, or no working GPU), and `worker` ignored `allow_mps` in
+  `server.yaml`. Both now take the device, the GPU pool size and the
+  bootstrap mode from the host's resolved configuration.
+
+- `batchalign3 doctor` reports the memory gate's recommendation as the
+  2048 MB floor the server enforces. Its override audit and `--explain`
+  showed a per-tier figure (8000 MB on a large host) that nothing enforced,
+  so an 8000 MB `memory_gate_mb` override was called redundant when
+  deleting it would lower the gate to 2048. `--explain memory_gate_mb`
+  prints the value without the `MB` suffix (the knob's name carries the
+  unit), and an unknown `--explain` knob is now rejected by the argument
+  parser, which lists the valid names. `serve start --foreground` no longer
+  prints a per-tier headroom figure. Nothing changes in what the server
+  admits.
+
 - `batchalign3 doctor` and startup validation now report the job-slot count
   the server actually runs with. When `server.yaml` declares a
   `memory_tier`, both used the tier the host's RAM sizes to, while the

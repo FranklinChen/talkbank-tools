@@ -1196,7 +1196,16 @@ load. The rules that remove it:
   (`PoolConfig::for_tests()`, `WorkerRuntimeConfig::for_tests()`,
   `WorkerConfig::for_tests()`, test servers) is built from that one
   snapshot, so the gates run in tests and decide the same way on every
-  machine, and a boundary can be tested exactly (see
+  machine. A test worker launch also takes that host's resolution, as a
+  server on it would: CPU only, a GPU pool of 1, and the Small tier's
+  per-task bootstrap. A test whose subject is another machine (a CUDA
+  host's shared GPU workers) declares that machine with
+  `HostSnapshot::declared_in` and a `test_helpers` fact set, and builds
+  its pool, workers and runner from that one snapshot
+  (`gpu_concurrent_dispatch`'s `gpu_host`). A test whose subject is pool
+  mechanics under one bootstrap mode states the mode
+  (`with_bootstrap_mode`, the route a replay uses for a recorded launch).
+  Neither inherits the laptop's resolution by accident, and a boundary can be tested exactly (see
   `a_lease_is_admitted_exactly_up_to_the_reserve_on_a_declared_host`). A
   worker launch carries a `RuntimeHost` (tier, readings, ledger) that only
   `HostSnapshot::runtime_host` makes, so the three always describe one

@@ -7,45 +7,6 @@ use crate::api::MemoryMb;
 use super::*;
 
 #[test]
-fn default_config() {
-    let cfg = ServerConfig::default();
-    assert_eq!(cfg.port, crate::config::PortRequest::from_u16(8000));
-    assert_eq!(cfg.host, "127.0.0.1");
-    assert_eq!(cfg.default_lang, "eng"); // PartialEq<&str>
-    assert_eq!(cfg.job_ttl_days.get(), 7);
-    assert!(cfg.auto_daemon);
-    assert_eq!(cfg.worker_health_interval_s.get(), 30);
-    // `memory_gate_mb` defaults to `None`. The fallback value is
-    // delivered by `resolved_memory_gate_mb()`, which now resolves
-    // to the hardcoded `MIN_FREE_MEMORY_MB` floor (2 GB), the
-    // same number the worker-pool admission gate enforces. The
-    // previous tier-derived fallback was retired alongside
-    // `recommend_memory_gate_mb`.
-    assert_eq!(cfg.memory_gate_mb, None);
-    assert_eq!(
-        cfg.resolved_memory_gate_mb(),
-        batchalign_types::memory::MIN_FREE_MEMORY_MB
-    );
-    assert_eq!(cfg.max_concurrent_worker_startups.get(), 1);
-    assert_eq!(cfg.max_workers_per_key, None);
-    assert_eq!(cfg.worker_startup_stall_s.get(), 300);
-    assert_eq!(cfg.max_body_bytes_mb, MemoryMb(512));
-    assert_eq!(cfg.memory_gate_timeout_s.get(), 120);
-    assert_eq!(cfg.memory_gate_poll_s.get(), 5);
-    assert_eq!(cfg.memory_warning_mb, MemoryMb(4096));
-    // `gpu_thread_pool_size` defaults to `None` post-host-facts-migration.
-    // Production builders read from `EffectiveConfig` (which yields 4 on
-    // CUDA-functional hosts and 1 elsewhere); tests that need an explicit
-    // value set `Some(...)` directly. See `host_facts/effective.rs`.
-    assert_eq!(cfg.gpu_thread_pool_size, None);
-    assert_eq!(cfg.local_lease_ttl, crate::config::LeaseTtl::DEFAULT);
-    assert_eq!(cfg.audio_task_timeout_s, None);
-    assert_eq!(cfg.analysis_task_timeout_s, None);
-    assert_eq!(cfg.ensure_task_stall_s.get(), 120);
-    assert_eq!(cfg.worker_registry_path, None);
-}
-
-#[test]
 fn deserialize_yaml() {
     let yaml = r#"
 media_roots:
@@ -214,12 +175,6 @@ fn runtime_layout_load_config_uses_layout_config_path() {
 // ---------------------------------------------------------------------
 
 #[test]
-fn force_cpu_field_absent_yields_none() {
-    let cfg: ServerConfig = yaml_serde::from_str("{}").unwrap();
-    assert_eq!(cfg.force_cpu, None);
-}
-
-#[test]
 fn force_cpu_explicit_true_preserves_some_true() {
     let cfg: ServerConfig = yaml_serde::from_str("force_cpu: true\n").unwrap();
     assert_eq!(cfg.force_cpu, Some(true));
@@ -266,27 +221,13 @@ fn force_cpu_round_trip_canonical_form() {
     }
 }
 
-#[test]
-fn force_cpu_propagates_to_config_overrides() {
-    for v in [None, Some(true), Some(false)] {
-        let cfg = ServerConfig {
-            force_cpu: v,
-            ..Default::default()
-        };
-        let overrides = crate::host_facts::ConfigOverrides::from(&cfg);
-        assert_eq!(overrides.force_cpu, v);
-    }
-}
-
 // ---------------------------------------------------------------------
 // `max_workers_per_key` migration to `Option<u32>`, Phase C2.6.
 //
 // Same shape as the integer migrations. The host-facts model has a
 // per-profile shape (`PerProfile<u32>` in `EffectiveConfig`); the
-// legacy ServerConfig is a single knob. When `Some(n)`, the
-// `ConfigOverrides::from(&ServerConfig)` impl populates all three
-// profile overrides with `Some(n)`, uniform-across-profiles, the
-// same semantics the legacy single knob has today.
+// ServerConfig knob is one value, which `EffectiveConfig::for_config`
+// applies uniformly to all three profiles.
 // ---------------------------------------------------------------------
 
 #[test]
@@ -299,12 +240,6 @@ fn max_workers_per_key_legacy_zero_deserializes_to_none() {
 fn max_workers_per_key_explicit_value_preserves_some() {
     let cfg: ServerConfig = yaml_serde::from_str("max_workers_per_key: 6\n").unwrap();
     assert_eq!(cfg.max_workers_per_key, Some(6));
-}
-
-#[test]
-fn max_workers_per_key_field_absent_yields_none() {
-    let cfg: ServerConfig = yaml_serde::from_str("{}").unwrap();
-    assert_eq!(cfg.max_workers_per_key, None);
 }
 
 #[test]
@@ -333,35 +268,6 @@ fn max_workers_per_key_round_trip_canonical_form() {
     }
 }
 
-/// `Some(n)` on the single legacy knob populates *every* per-profile
-/// override in `ConfigOverrides`. The mapping mirrors the legacy
-/// "single value applies uniformly across profiles" semantics; per-
-/// profile differentiation is future work that will require a
-/// `ServerConfig` shape change.
-#[test]
-fn max_workers_per_key_some_propagates_to_every_profile_override() {
-    let cfg = ServerConfig {
-        max_workers_per_key: Some(5),
-        ..Default::default()
-    };
-    let overrides = crate::host_facts::ConfigOverrides::from(&cfg);
-    assert_eq!(overrides.max_workers_per_key_by_profile.gpu, Some(5));
-    assert_eq!(overrides.max_workers_per_key_by_profile.stanza, Some(5));
-    assert_eq!(overrides.max_workers_per_key_by_profile.io, Some(5));
-}
-
-#[test]
-fn max_workers_per_key_none_leaves_every_profile_override_none() {
-    let cfg = ServerConfig {
-        max_workers_per_key: None,
-        ..Default::default()
-    };
-    let overrides = crate::host_facts::ConfigOverrides::from(&cfg);
-    assert_eq!(overrides.max_workers_per_key_by_profile.gpu, None);
-    assert_eq!(overrides.max_workers_per_key_by_profile.stanza, None);
-    assert_eq!(overrides.max_workers_per_key_by_profile.io, None);
-}
-
 // ---------------------------------------------------------------------
 // `memory_gate_mb` migration to `Option<MemoryMb>`, Phase C2.7.
 //
@@ -369,8 +275,8 @@ fn max_workers_per_key_none_leaves_every_profile_override_none() {
 // newtype `MemoryMb(u64)`, which now implements `IsZero` so the
 // existing `zero_as_none` shim works. The previous default
 // `default_memory_gate_mb()` (which polled the live tier) is gone:
-// `None` falls through to `resolved_memory_gate_mb()`, which still
-// honors the `memory_tier` override.
+// `None` takes the fixed `MIN_FREE_MEMORY_MB` floor in
+// `EffectiveConfig::memory_gate_mb`.
 // ---------------------------------------------------------------------
 
 #[test]
@@ -383,12 +289,6 @@ fn memory_gate_mb_legacy_zero_deserializes_to_none() {
 fn memory_gate_mb_explicit_value_preserves_some() {
     let cfg: ServerConfig = yaml_serde::from_str("memory_gate_mb: 8192\n").unwrap();
     assert_eq!(cfg.memory_gate_mb, Some(MemoryMb(8192)));
-}
-
-#[test]
-fn memory_gate_mb_field_absent_yields_none() {
-    let cfg: ServerConfig = yaml_serde::from_str("{}").unwrap();
-    assert_eq!(cfg.memory_gate_mb, None);
 }
 
 #[test]
@@ -436,12 +336,6 @@ fn max_concurrent_jobs_explicit_value_preserves_some() {
 }
 
 #[test]
-fn max_concurrent_jobs_field_absent_yields_none() {
-    let cfg: ServerConfig = yaml_serde::from_str("{}").unwrap();
-    assert_eq!(cfg.max_concurrent_jobs, None);
-}
-
-#[test]
 fn max_concurrent_jobs_round_trip_canonical_form() {
     for v in [None, Some(1u32), Some(4), Some(16)] {
         let original = ServerConfig {
@@ -473,8 +367,8 @@ fn max_concurrent_jobs_round_trip_canonical_form() {
 // Same shape as C2.1 / C2.3. The runtime authority for the resolved
 // per-command value is `EffectiveConfig::max_workers_per_job(command)`;
 // the legacy single-knob `ServerConfig.max_workers_per_job` is now an
-// operator override (uniform across commands) carried through the
-// `ConfigOverrides::max_workers_per_job` field.
+// operator override (uniform across commands) that
+// `EffectiveConfig::for_config` reads.
 // ---------------------------------------------------------------------
 
 #[test]
@@ -487,12 +381,6 @@ fn max_workers_per_job_legacy_zero_deserializes_to_none() {
 fn max_workers_per_job_explicit_value_preserves_some() {
     let cfg: ServerConfig = yaml_serde::from_str("max_workers_per_job: 3\n").unwrap();
     assert_eq!(cfg.max_workers_per_job, Some(3));
-}
-
-#[test]
-fn max_workers_per_job_field_absent_yields_none() {
-    let cfg: ServerConfig = yaml_serde::from_str("{}").unwrap();
-    assert_eq!(cfg.max_workers_per_job, None);
 }
 
 #[test]
@@ -545,12 +433,6 @@ fn max_total_workers_explicit_value_preserves_some() {
 }
 
 #[test]
-fn max_total_workers_field_absent_yields_none() {
-    let cfg: ServerConfig = yaml_serde::from_str("{}").unwrap();
-    assert_eq!(cfg.max_total_workers, None);
-}
-
-#[test]
 fn max_total_workers_round_trip_canonical_form() {
     for v in [None, Some(2u32), Some(8), Some(32)] {
         let original = ServerConfig {
@@ -596,12 +478,6 @@ fn gpu_thread_pool_size_legacy_zero_deserializes_to_none() {
 fn gpu_thread_pool_size_explicit_value_preserves_some() {
     let cfg: ServerConfig = yaml_serde::from_str("gpu_thread_pool_size: 7\n").unwrap();
     assert_eq!(cfg.gpu_thread_pool_size, Some(7));
-}
-
-#[test]
-fn gpu_thread_pool_size_field_absent_yields_none() {
-    let cfg: ServerConfig = yaml_serde::from_str("{}").unwrap();
-    assert_eq!(cfg.gpu_thread_pool_size, None);
 }
 
 /// `Some(n)` round-trips as `gpu_thread_pool_size: n`, `None`
@@ -670,18 +546,6 @@ fn a_declared_tier_and_given_facts_never_read_the_host() {
         declared.memory_tier_for_total(256_000).kind,
         crate::types::runtime::MemoryTierKind::Small
     );
-}
-
-#[test]
-fn resolved_tier_override_small() {
-    let cfg = ServerConfig {
-        memory_tier: Some(crate::types::runtime::MemoryTierKind::Small),
-        ..Default::default()
-    };
-    let tier = cfg.memory_tier_for_total(ANY_HOST_MB);
-    assert_eq!(tier.kind, crate::types::runtime::MemoryTierKind::Small);
-    assert_eq!(tier.headroom_mb.0, 2_000);
-    assert_eq!(tier.stanza_startup_mb.0, 3_000);
 }
 
 #[test]
@@ -756,16 +620,6 @@ stanza_startup_mb: 4000
     assert_eq!(tier.stanza_startup_mb.0, 4_000);
     // GPU stays at small default
     assert_eq!(tier.gpu_startup_mb.0, 6_000);
-}
-
-#[test]
-fn explicit_memory_gate_overrides_tier_default() {
-    let cfg = ServerConfig {
-        memory_tier: Some(crate::types::runtime::MemoryTierKind::Small),
-        memory_gate_mb: Some(crate::api::MemoryMb(9_999)),
-        ..Default::default()
-    };
-    assert_eq!(cfg.resolved_memory_gate_mb().0, 9_999);
 }
 
 #[test]

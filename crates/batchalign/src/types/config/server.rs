@@ -24,36 +24,33 @@ use crate::types::worker_v2::TaskTimeoutOverrides;
 /// `local_lease_ttl_s`) is refused where the file is read, naming the field;
 /// nothing is corrected silently.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+// Missing fields come from `impl Default`: one table of defaults, so an
+// empty `server.yaml` and `ServerConfig::default()` cannot differ.
+#[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     /// Filesystem directories the server searches when resolving media files
     /// for transcribe/align.  Availability is checked only when media is requested,
     /// never while loading configuration.
-    #[serde(default)]
     pub media_roots: Vec<batchalign_types::paths::ServerPath>,
     /// Folders paths-mode jobs may read from and write to. Empty (the
     /// default) turns paths mode off: the server has no authentication and a
     /// paths-mode job names files on the server's own disk, so which folders
     /// a client may name is the server's explicit choice. Each must be an
     /// absolute, existing folder; the server refuses to start otherwise.
-    #[serde(default)]
     pub paths_mode_roots: Vec<std::path::PathBuf>,
     /// Named media directory mappings (e.g. `{"childes-data": "/nfs/childes"}`).
     /// Clients reference the key in `JobSubmission.media_mapping`; the server
     /// resolves it to the filesystem root.  Allows stable logical names even
     /// when mount paths change.
-    #[serde(default)]
     pub media_mappings:
         BTreeMap<batchalign_types::paths::MediaMappingKey, batchalign_types::paths::ServerPath>,
     /// Server log verbosity level: 0=warn (default), 1=info, 2=debug.
     /// Controls the tracing filter when the server starts in daemon mode.
     /// Equivalent to the number of `-v` flags on the CLI.
     /// Set to 1 in fleet server.yaml for production observability.
-    #[serde(default)]
     pub verbose: u8,
     /// 3-letter ISO language code used when the client omits `lang`.
     /// Defaults to `"eng"`.
-    #[serde(default = "default_lang")]
     pub default_lang: LanguageCode3,
     /// Operator override for the maximum number of jobs processed in
     /// parallel. `None` (the canonical post-migration form) means
@@ -64,7 +61,6 @@ pub struct ServerConfig {
     /// `None`; the field is unsigned, so the legacy sentinel has
     /// migrated to the type system.
     #[serde(
-        default,
         deserialize_with = "zero_as_none",
         skip_serializing_if = "Option::is_none"
     )]
@@ -74,13 +70,11 @@ pub struct ServerConfig {
     /// A REQUEST, not the port the server ends up on: `0` asks the OS to
     /// choose, and the granted port is published in the server handshake
     /// rather than predicted from here. Default: 8000.
-    #[serde(default)]
     pub port: super::PortRequest,
     /// Bind address for the HTTP server. Default: `"127.0.0.1"` (this machine
     /// only). The server has no authentication and accepts paths on its own
     /// filesystem, so serving other machines (`"0.0.0.0"` or an address) is an
     /// explicit choice for a trusted network.
-    #[serde(default = "default_host")]
     pub host: String,
 
     /// Operator override for the worker-side "skip GPU detection,
@@ -95,7 +89,7 @@ pub struct ServerConfig {
     /// set `force_cpu: false` in `server.yaml` to assert "use GPU
     /// even on a host where the recommendation would force CPU"
     /// (the validator may warn).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub force_cpu: Option<bool>,
 
     /// Explicit Apple-GPU opt-in. `Some(true)` lets engines use MPS
@@ -114,7 +108,6 @@ pub struct ServerConfig {
     /// pre-migration `max_workers_per_job: 0` to `None`. Phase G2 of
     /// the host-facts migration removes the shim.
     #[serde(
-        default,
         deserialize_with = "zero_as_none",
         skip_serializing_if = "Option::is_none"
     )]
@@ -122,57 +115,42 @@ pub struct ServerConfig {
     /// Number of days to retain completed/failed job metadata in SQLite
     /// before automatic purge. Must be >= 1; a smaller value is refused
     /// where `server.yaml` is read. Default: 7.
-    #[serde(default = "default_job_ttl_days")]
     pub job_ttl_days: JobTtlDays,
     /// Whether the CLI should auto-spawn a local daemon when no explicit
     /// `--server` is configured. Default: `true`.
-    #[serde(default = "default_true")]
     pub auto_daemon: bool,
     /// Operator override for the host-memory headroom (MB) the
     /// coordinator keeps free after worker-start and job-execution
     /// reservations. `None` (the canonical post-migration form) means
-    /// "let `resolved_memory_gate_mb` fall through to the fixed
-    /// OS-protection floor". The `zero_as_none` shim
+    /// "keep the fixed OS-protection floor", as
+    /// `EffectiveConfig::memory_gate_mb` resolves it. The `zero_as_none` shim
     /// collapses pre-migration `memory_gate_mb: 0` (the legacy
     /// "disable host-memory checks" sentinel and the value used by
     /// `--sequential` mode) to `None`; setting an explicit small
     /// value like `MemoryMb(1)` still expresses "effectively disabled
     /// without skipping resolution".
     #[serde(
-        default,
         deserialize_with = "zero_as_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub memory_gate_mb: Option<MemoryMb>,
     /// Seconds between worker health checks. Default: 30. Never zero; a
     /// legacy `0`, which meant the default, is read as the default.
-    #[serde(
-        default = "default_worker_health_interval_s",
-        deserialize_with = "zero_as_default::<_, DEFAULT_WORKER_HEALTH_INTERVAL_S>"
-    )]
+    #[serde(deserialize_with = "zero_as_default::<_, DEFAULT_WORKER_HEALTH_INTERVAL_S>")]
     pub worker_health_interval_s: PositiveSeconds,
 
     /// Maximum number of local worker/model startups allowed at once across all
     /// participating batchalign3 processes on the host. Default: 1.
-    #[serde(default = "default_max_concurrent_worker_startups")]
     pub max_concurrent_worker_startups: WorkerStartupLimit,
 
     /// Operator override for the maximum Python worker processes per
-    /// `(profile, lang, engine)` key. `None` (the canonical
-    /// post-migration form) means "use the built-in pool default
-    /// (`DEFAULT_MAX_WORKERS_PER_KEY` = 8)". `Some(n)` applies
-    /// uniformly across every profile (the legacy single-knob shape);
-    /// the host-facts pipeline carries this through
-    /// `ConfigOverrides::max_workers_per_key_by_profile` (each of
-    /// gpu/stanza/io receives the same `Some(n)`). The `zero_as_none`
-    /// shim collapses pre-migration `max_workers_per_key: 0` to
-    /// `None`. A future PR introducing a per-profile `ServerConfig`
-    /// shape would let operators set differentiated values; until
-    /// then, the recommendation's per-profile RAM-derived formula
-    /// (gpu = ram/16GB, stanza = ram/12GB, io = 1) lives only in
-    /// `EffectiveConfig::max_workers_per_key_by_profile`.
+    /// `(profile, lang, engine)` key. `None` takes the host-facts
+    /// recommendation, which differs by profile (gpu = ram/16GB,
+    /// stanza = ram/12GB, io = 1); `Some(n)` applies `n` to every
+    /// profile, as `EffectiveConfig::max_workers_per_key_by_profile`
+    /// resolves it. The `zero_as_none` shim collapses pre-migration
+    /// `max_workers_per_key: 0` to `None`.
     #[serde(
-        default,
         deserialize_with = "zero_as_none",
         skip_serializing_if = "Option::is_none"
     )]
@@ -190,7 +168,6 @@ pub struct ServerConfig {
     /// Phase G2 of the host-facts migration removes the shim once
     /// every fleet `server.yaml` has been re-rendered.
     #[serde(
-        default,
         deserialize_with = "zero_as_none",
         skip_serializing_if = "Option::is_none"
     )]
@@ -201,25 +178,20 @@ pub struct ServerConfig {
     /// before it is retired as stalled. A stall window, not a limit on the
     /// whole startup: a worker downloading for twenty minutes is fine while
     /// it reports growth. Default: 300. Never zero.
-    #[serde(default = "default_worker_startup_stall_s")]
     pub worker_startup_stall_s: PositiveSeconds,
 
     /// Maximum HTTP request body size in megabytes. Default: 100.
-    #[serde(default = "default_max_body_bytes_mb")]
     pub max_body_bytes_mb: MemoryMb,
 
     /// Seconds to wait for host-memory reservations to fit before rejecting or
     /// deferring a job. Default: 120. Never zero: a configured `0` is refused
     /// when the configuration is read.
-    #[serde(default = "default_memory_gate_timeout_s")]
     pub memory_gate_timeout_s: PositiveSeconds,
 
     /// Seconds between host-memory reservation polling checks. Default: 5.
-    #[serde(default = "default_memory_gate_poll_s")]
     pub memory_gate_poll_s: MemoryGatePollSeconds,
 
     /// Low-memory warning threshold in MB. Default: 4096.
-    #[serde(default = "default_memory_warning_mb")]
     pub memory_warning_mb: MemoryMb,
 
     /// Operator override for the GPU worker's in-process dispatch
@@ -233,7 +205,6 @@ pub struct ServerConfig {
     /// Phase G2 of the host-facts migration removes the shim once
     /// every fleet `server.yaml` has been re-rendered.
     #[serde(
-        default,
         deserialize_with = "zero_as_none",
         skip_serializing_if = "Option::is_none"
     )]
@@ -242,7 +213,7 @@ pub struct ServerConfig {
     /// How long a locally-dispatched lease lives without renewal before it
     /// is considered orphaned; written as `local_lease_ttl_s` (whole seconds,
     /// default 300) and refused unless longer than the lease heartbeat.
-    #[serde(default = "default_local_lease_ttl", rename = "local_lease_ttl_s")]
+    #[serde(rename = "local_lease_ttl_s")]
     pub local_lease_ttl: LeaseTtl,
 
     /// Override, in seconds, of the transport ceiling for audio-heavy worker
@@ -251,7 +222,6 @@ pub struct ServerConfig {
     /// raise it). Increase for very long recordings. A legacy `0`, which
     /// meant "absent", is read as absent.
     #[serde(
-        default,
         deserialize_with = "zero_as_no_override",
         skip_serializing_if = "Option::is_none"
     )]
@@ -261,7 +231,6 @@ pub struct ServerConfig {
     /// analysis tasks (`OpenSMILE`, AVQI). Absent: 120. A legacy `0` is read as
     /// absent.
     #[serde(
-        default,
         deserialize_with = "zero_as_no_override",
         skip_serializing_if = "Option::is_none"
     )]
@@ -272,14 +241,12 @@ pub struct ServerConfig {
     /// as stalled. A stall window, not a limit on the load: a first download
     /// takes as long as it takes while it reports growth. Default: 120. Never
     /// zero.
-    #[serde(default = "default_ensure_task_stall_s")]
     pub ensure_task_stall_s: PositiveSeconds,
 
     /// Path to the worker registry file for discovering pre-started TCP
     /// workers. Absent: `workers.json` in the state directory. A legacy empty
     /// string, which meant "absent", is read as absent.
     #[serde(
-        default,
         deserialize_with = "empty_path_as_none",
         skip_serializing_if = "Option::is_none"
     )]
@@ -289,7 +256,6 @@ pub struct ServerConfig {
     /// detected from total system RAM. This overrides all tier-derived
     /// defaults (headroom, startup reservations, idle timeout, max workers)
     /// unless those fields are also explicitly set.
-    #[serde(default)]
     pub memory_tier: Option<crate::types::runtime::MemoryTierKind>,
 
     /// Override GPU worker startup reservation (MB).
@@ -300,17 +266,17 @@ pub struct ServerConfig {
     /// have `gpu_startup_mb: 0` in `server.yaml` from before the type
     /// migration; the `0`-sentinel pattern is no longer expressible
     /// in-code (per `~/.claude/CLAUDE.md` "no sentinel values").
-    #[serde(default, deserialize_with = "zero_as_none")]
+    #[serde(deserialize_with = "zero_as_none")]
     pub gpu_startup_mb: Option<MemoryMb>,
 
     /// Override Stanza worker startup reservation (MB). See
     /// [`Self::gpu_startup_mb`] for the `None`/`Some` semantics.
-    #[serde(default, deserialize_with = "zero_as_none")]
+    #[serde(deserialize_with = "zero_as_none")]
     pub stanza_startup_mb: Option<MemoryMb>,
 
     /// Override IO worker startup reservation (MB). See
     /// [`Self::gpu_startup_mb`] for the `None`/`Some` semantics.
-    #[serde(default, deserialize_with = "zero_as_none")]
+    #[serde(deserialize_with = "zero_as_none")]
     pub io_startup_mb: Option<MemoryMb>,
 
     /// Fleet server target for automatic remote execution routing.
@@ -325,7 +291,6 @@ pub struct ServerConfig {
     /// attempts, no fleet behavior.
     ///
     /// Deployed by Ansible to fleet machines only.
-    #[serde(default)]
     pub fleet_target: Option<FleetTarget>,
 }
 
@@ -347,19 +312,11 @@ pub struct FleetTarget {
 }
 
 // ---------------------------------------------------------------------------
-// Serde default functions
+// Default values, read by `impl Default` (and so by serde for a missing field)
 // ---------------------------------------------------------------------------
-
-pub(crate) fn default_lang() -> LanguageCode3 {
-    LanguageCode3::eng()
-}
 
 pub(crate) fn default_host() -> String {
     "127.0.0.1".to_string()
-}
-
-pub(crate) const fn default_true() -> bool {
-    true
 }
 
 pub(crate) const fn default_job_ttl_days() -> JobTtlDays {

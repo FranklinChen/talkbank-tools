@@ -117,6 +117,34 @@ fn test_state_dir() -> &'static std::path::Path {
         .path()
 }
 
+/// The machine this suite is about: a Linux host with one CUDA GPU
+/// (`linux_cuda_24gb`, Large tier). On it a server forwards GPU work, serves
+/// four requests per shared worker and groups tasks by profile. The default
+/// declared test host is a CPU-only laptop that starts one worker per task,
+/// so a GPU-sharing test that inherited it would test nothing it names.
+///
+/// Every pool, worker and runner here is built from this one snapshot, so the
+/// device, the serving capacity, the bootstrap mode and the memory ledger all
+/// describe the same machine. Its ledger lives in this binary's state dir.
+fn gpu_host() -> batchalign::host_facts::HostSnapshot {
+    declared_host(batchalign::host_facts::test_helpers::linux_cuda_24gb())
+}
+
+/// `facts` as a declared host under the default configuration, with this
+/// binary's own memory ledger.
+fn declared_host(facts: batchalign::host_facts::HostFacts) -> batchalign::host_facts::HostSnapshot {
+    batchalign::host_facts::HostSnapshot::declared_in(
+        &batchalign::config::ServerConfig::default(),
+        facts,
+        test_state_dir().join("host-memory.json"),
+    )
+}
+
+/// The runtime a pool prepared on [`gpu_host`] launches workers with.
+fn gpu_host_runtime() -> WorkerRuntimeConfig {
+    WorkerRuntimeConfig::for_tests_on(&gpu_host())
+}
+
 fn test_pool(python: String) -> WorkerPool {
     WorkerPool::new(PoolConfig {
         python_path: python,
@@ -130,7 +158,7 @@ fn test_pool(python: String) -> WorkerPool {
         worker_registry_path: Some(test_state_dir().join("workers.json")),
         runtime: WorkerRuntimeConfig {
             state_dir: Some(test_state_dir().to_path_buf()),
-            ..WorkerRuntimeConfig::for_tests()
+            ..gpu_host_runtime()
         },
         ..PoolConfig::for_tests()
     })
@@ -182,6 +210,11 @@ async fn wait_for_process_exit(pid: u32) {
 /// production now does: an externally-spawned daemon stamped with this pool's
 /// instance id, adopted through `discover_from_registry`. Same subject, and it
 /// exercises the adoption path rather than a spawner only tests could reach.
+/// Guards: Dropping a pool without `shutdown()` kills the detached TCP daemons registered under its instance id.
+/// Kind: contract
+/// Not a type: The daemon is a separate OS process reached only through the on-disk registry; process liveness after `Drop` is the one observation.
+/// State: One test-echo Python daemon (no weights) registered in this binary's private state dir.
+/// Concurrency: One pool and one daemon; the test waits for the process to exit under the shared live deadline.
 #[tokio::test]
 async fn dropping_pool_reaps_owned_tcp_daemons() {
     let python = worker_python();
@@ -216,7 +249,7 @@ async fn dropping_pool_reaps_owned_tcp_daemons() {
                 state_dir: Some(test_state_dir().to_path_buf()),
                 server_instance_id: Some(pool.current_server_instance_id().to_string()),
                 server_process_id: Some(std::process::id()),
-                ..WorkerRuntimeConfig::for_tests()
+                ..gpu_host_runtime()
             },
             ..WorkerConfig::for_tests()
         };
@@ -704,7 +737,7 @@ async fn gpu_concurrent_dispatch_does_not_charge_queue_wait_against_per_request_
         verbose: 0,
         runtime: WorkerRuntimeConfig {
             gpu_thread_pool_size: 2,
-            ..WorkerRuntimeConfig::for_tests()
+            ..gpu_host_runtime()
         },
         task_timeouts: batchalign::types::worker_v2::TaskTimeoutOverrides {
             audio: Some(batchalign::api::PositiveSeconds::literal::<1>()),
@@ -809,6 +842,11 @@ const CANCEL_UNWIND_BOUND: Duration = Duration::from_secs(30);
 ///
 /// Without the fix, the dispatch would wait the full 8 seconds and
 /// the worker would survive until idle-timeout / daemon shutdown.
+/// Guards: Cancelling a job kills the worker holding its dispatch, so the dispatch errors long before the worker's 60 s reply and the process dies.
+/// Kind: contract
+/// Not a type: The kill crosses a process boundary and interrupts a blocked pipe read; only timing and process liveness observe it.
+/// State: One private test-echo worker with a 60 s reply delay, registered against a scoped job id.
+/// Concurrency: The dispatch runs in a spawned task; the test polls the job tracker, then kills from its own task.
 #[tokio::test]
 async fn cancel_kills_in_flight_worker_under_dispatch() {
     use batchalign::api::JobId;
@@ -839,7 +877,7 @@ async fn cancel_kills_in_flight_worker_under_dispatch() {
         verbose: 0,
         runtime: WorkerRuntimeConfig {
             gpu_thread_pool_size: 1,
-            ..WorkerRuntimeConfig::for_tests()
+            ..gpu_host_runtime()
         },
         task_timeouts: batchalign::types::worker_v2::TaskTimeoutOverrides {
             audio: Some(batchalign::api::PositiveSeconds::literal::<30>()),
@@ -1157,6 +1195,11 @@ fn hang_for_one_language_interpreter(
 /// **How the cold spawn is made slow.** An interpreter shim that hangs for one
 /// language, so the pool sees a worker that never becomes ready. No production
 /// knob is involved; a hung ready handshake is the real shape of a slow load.
+/// Guards: A dispatch to a warm GPU key completes while another key's worker spawn hangs.
+/// Kind: contract
+/// Not a type: Which lock is held across an await is invisible to signatures; only a concurrent dispatch under a hung spawn shows it.
+/// State: An interpreter shim that hangs for one language, over a test-echo worker; this binary's private state dir.
+/// Concurrency: Four-thread runtime; the cold dispatch is a spawned task, aborted once the warm dispatch returns.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cold_spawn_for_one_key_does_not_block_dispatch_to_a_warm_key() {
@@ -1179,7 +1222,7 @@ async fn a_cold_spawn_for_one_key_does_not_block_dispatch_to_a_warm_key() {
         worker_registry_path: Some(test_state_dir().join("workers.json")),
         runtime: WorkerRuntimeConfig {
             state_dir: Some(test_state_dir().to_path_buf()),
-            ..WorkerRuntimeConfig::for_tests()
+            ..gpu_host_runtime()
         },
         ..PoolConfig::for_tests()
     }));

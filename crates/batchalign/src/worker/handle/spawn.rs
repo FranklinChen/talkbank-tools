@@ -61,13 +61,7 @@ pub(super) fn build_worker_command(config: &WorkerConfig) -> StdCommand {
         cmd.arg("--engine-overrides").arg(&config.engine_overrides);
     }
 
-    if config.runtime.force_cpu {
-        cmd.arg("--force-cpu");
-    }
-
-    if config.runtime.allow_mps {
-        cmd.arg("--allow-mps");
-    }
+    cmd.args(config.runtime.device_args());
 
     if config.verbose > 0 {
         cmd.arg("--verbose").arg(config.verbose.to_string());
@@ -181,13 +175,7 @@ pub async fn spawn_tcp_daemon(
         cmd.arg("--engine-overrides").arg(&config.engine_overrides);
     }
 
-    if config.runtime.force_cpu {
-        cmd.arg("--force-cpu");
-    }
-
-    if config.runtime.allow_mps {
-        cmd.arg("--allow-mps");
-    }
+    cmd.args(config.runtime.device_args());
 
     if config.verbose > 0 {
         cmd.arg("--verbose").arg(config.verbose.to_string());

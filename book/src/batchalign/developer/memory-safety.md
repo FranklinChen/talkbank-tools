@@ -661,7 +661,7 @@ cargo test -p batchalign --test worker_integration_suite worker_integration:: --
 |---------|---------|--------------|
 | `memory_gate_mb` | 2048 MB | Host reserve/headroom preserved after reservations. Same constant the worker-pool admission gate enforces; operator override accepted but rarely needed. |
 | `max_concurrent_worker_startups` | `1` | Host-wide limit for simultaneous worker startups (a model load holds no slot) |
-| `gpu_thread_pool_size` | `4` | In-process GPU request concurrency, now forwarded into Python |
+| `gpu_thread_pool_size` | 4 with a working GPU, 1 otherwise | In-process GPU request concurrency, now forwarded into Python |
 
 ## How to Run Tests Safely
 
@@ -710,6 +710,36 @@ test harness may run its test functions concurrently. The shared fixtures and
 memory gates make the default suite safe without depending on a third-party
 runner. Use a focused module filter and `--test-threads=1` when diagnosing
 ordering or resource-admission behavior.
+
+## Known gaps in the ledger's types
+
+Each of these lets the ledger code hold a value whose meaning a reader or a
+test has to keep track of. They are owed type work, not settled design.
+
+- **A lease's binding depends on its kind.** `MemoryLeaseRecord` carries
+  `worker_pid: Option<WorkerPid>` beside `kind`, so what `None` means (a
+  pre-spawn intent that must expire, or no worker yet) depends on the kind.
+  A binding enum fixed by kind (bound to a worker, or a pre-spawn intent
+  with its owner and start time) would remove the `Option` handling in
+  `prune_stale_leases` and the admission and rebinding cases its test
+  walks through.
+- **The ML test lock is a zero-sized request.** `MemoryLeaseRequest` marks
+  the lock with `reserved_mb` of zero, and admission guards on
+  `reserved_mb > 0`. A request enum whose lock variant carries no size
+  would delete that guard, the separate lock check in `try_acquire_lease`,
+  and `a_request_for_no_memory_is_never_refused_as_too_large`.
+- **Job planning asks the planner twice.** `try_plan_job_execution` calls
+  `plan_job_reservation` once to decide and again to grant. One planner
+  verdict (grant, congestion, or never fits) would make the two answers
+  unable to disagree.
+- **A lease can be settled more than once.** `settler()` can be called
+  repeatedly and on any lease kind. A loading-to-resident typestate on
+  model leases would allow it once, on a model lease only.
+- **Admission is tied to the ledger file and the live process table.**
+  Admission is a locked read-prune-decide-write of the ledger file, and
+  `prune_stale_leases` reads the OS process table itself. A pure admission
+  function over a ledger value, with the process table passed in, would let
+  about six tests drop their temporary ledger files.
 
 ## Implementation Files
 

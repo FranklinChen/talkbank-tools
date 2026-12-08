@@ -96,6 +96,11 @@ async fn await_file(
     }
 }
 
+/// Guards: `POST /jobs/{id}/cancel` records the in-flight file as cancelled and writes no output, well before its dispatch could finish.
+/// Kind: journey
+/// Not a type: The job id and cancel token must survive the runner's spawned file task; only the served job state shows they did.
+/// State: A real test app over temporary jobs, database and cache dirs, a slow echo worker and a silent WAV in a temp dir.
+/// Concurrency: The axum server runs in a spawned task; the test polls `GET /jobs/{id}` under hard bounds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_over_http_stops_a_file_held_in_a_worker_dispatch() {
     let python = super::worker_python();
@@ -123,14 +128,13 @@ async fn cancel_over_http_stops_a_file_held_in_a_worker_dispatch() {
         worker_registry_path: Some(state_dir.join("workers.json")),
         runtime: WorkerRuntimeConfig {
             state_dir: Some(state_dir.clone()),
-            ..WorkerRuntimeConfig::for_tests()
+            ..gpu_host_runtime()
         },
         ..PoolConfig::for_tests()
     };
     let workers = batchalign::worker_setup::prepare_echo_workers_behind_live_runner(
-        std::sync::Arc::new(batchalign::host_facts::HostSnapshot::for_tests(
-            &ServerConfig::default(),
-        )),
+        // The runner reads the same machine its pool's workers launch on.
+        std::sync::Arc::new(super::gpu_host()),
         pool_config,
     )
     .await

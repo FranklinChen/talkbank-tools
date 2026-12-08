@@ -41,9 +41,9 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Json<HealthRes
     let live_worker_keys = state.workers.pool.worker_keys().await;
     let worker_summary = state.workers.pool.worker_summary().await;
 
-    // `resolved_memory_gate_mb` applies the tier-derived fallback
-    // when the operator has not set an explicit `Some(MemoryMb(_))`.
-    let gate_mb = state.environment.config.resolved_memory_gate_mb();
+    // The gate the pool's ledger enforces, not a second resolution of the
+    // configuration.
+    let gate_mb = state.workers.pool.memory_reserve_mb();
     let (host_memory, host_memory_error) = match state.workers.pool.memory_coordinator().snapshot()
     {
         Ok(snapshot) => (Some(snapshot), None),

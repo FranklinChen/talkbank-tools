@@ -11,13 +11,18 @@
 use super::*;
 use std::sync::Arc;
 
-/// The CPU-only host's worker runtime: forced CPU, one request per process.
+/// The CPU-only host's worker runtime: the suite's GPU machine without its
+/// GPU, so its resolution is forced CPU and one request per process, while
+/// its Large tier still groups tasks by profile.
 fn cpu_only_runtime() -> WorkerRuntimeConfig {
+    let facts = batchalign::host_facts::HostFacts {
+        gpu: batchalign::host_facts::GpuPresence::None,
+        hostname: "test-cpu-large".to_owned(),
+        ..batchalign::host_facts::test_helpers::linux_cuda_24gb()
+    };
     WorkerRuntimeConfig {
-        force_cpu: true,
-        gpu_thread_pool_size: 1,
         state_dir: Some(test_state_dir().to_path_buf()),
-        ..WorkerRuntimeConfig::for_tests()
+        ..WorkerRuntimeConfig::for_tests_on(&declared_host(facts))
     }
 }
 

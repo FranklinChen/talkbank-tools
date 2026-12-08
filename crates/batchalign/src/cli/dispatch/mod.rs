@@ -519,7 +519,12 @@ fn dispatch_direct_mode<'run>(
         let host_snapshot = std::sync::Arc::new(crate::host_facts::HostSnapshot::read(&cfg)?);
         let direct_workers = prepare_workers(
             host_snapshot.clone(),
-            build_direct_pool_config(&cfg, &host_snapshot, layout.state_dir()),
+            build_local_pool_config(
+                &cfg,
+                &host_snapshot,
+                layout.state_dir(),
+                WorkerLaunch::direct(),
+            ),
             RegistryDiscovery::Ignore,
         )
         .await
@@ -619,38 +624,63 @@ fn dispatch_direct_mode<'run>(
     })
 }
 
-/// The direct-mode pool for `cfg` (device switches already applied) on the
-/// host as read. Every field is stated: a production pool is never built on
-/// a base of defaults, so a new `PoolConfig` field breaks this literal until
-/// it is decided here, instead of silently taking a test value.
-pub(crate) fn build_direct_pool_config(
+/// What a pool's launcher chooses about its workers, apart from what the
+/// configuration and host decide: the interpreter, the test-echo stand-in,
+/// and log verbosity.
+pub(crate) struct WorkerLaunch {
+    /// Python interpreter the workers run under.
+    pub python_path: String,
+    /// Whether workers are test-echo stand-ins that load no models.
+    pub test_echo: bool,
+    /// `--verbose` level handed to each worker.
+    pub verbose: u8,
+}
+
+impl WorkerLaunch {
+    /// A direct run's workers: this process's resolved interpreter, real
+    /// models, quiet.
+    pub(crate) fn direct() -> Self {
+        Self {
+            python_path: resolve_python_executable(),
+            test_echo: false,
+            verbose: 0,
+        }
+    }
+}
+
+/// The production pool for `cfg` (device switches already applied) on the
+/// host as read, with workers launched as `launch` says: the one pool a
+/// server, a direct run, `doctor` and the eval replays all build. Every field
+/// is stated: a production pool is never built on a base of defaults, so a
+/// new `PoolConfig` field breaks this literal until it is decided here,
+/// instead of silently taking a test value.
+pub(crate) fn build_local_pool_config(
     cfg: &ServerConfig,
     host: &crate::host_facts::HostSnapshot,
     state_dir: &std::path::Path,
+    launch: WorkerLaunch,
 ) -> PoolConfig {
     let effective = host.effective();
-    let worker_runtime = WorkerRuntimeConfig {
-        force_cpu: effective.force_cpu,
-        allow_mps: effective.allow_mps,
-        gpu_thread_pool_size: effective.gpu_thread_pool_size,
-        bootstrap_mode: host.policy().bootstrap_mode,
-        ..WorkerRuntimeConfig::local(host)
-    };
     PoolConfig {
-        python_path: resolve_python_executable(),
+        python_path: launch.python_path,
         health_check_interval_s: cfg.worker_health_interval_s,
         startup_stall: cfg.worker_startup_stall(),
-        test_echo: false,
-        max_workers_per_key: match cfg.max_workers_per_key {
-            Some(n) => crate::host_facts::PerProfile::uniform(n as usize),
-            None => effective.max_workers_per_key_by_profile.map(|n| n as usize),
-        },
-        max_total_workers: effective.max_total_workers as usize,
+        test_echo: launch.test_echo,
+        // Per-profile cap, as `EffectiveConfig` resolved it: the operator's
+        // uniform `server.yaml` value on all three profiles, or each
+        // profile's host-facts recommendation.
+        max_workers_per_key: effective
+            .max_workers_per_key_by_profile
+            .value()
+            .map(|n| n as usize),
+        max_total_workers: effective.max_total_workers.value() as usize,
         checkout_wait_report_interval: None,
-        verbose: 0,
-        // See serve_cmd: the state dir comes from the resolved RuntimeLayout,
-        // never inferred from worker_registry_path.
-        runtime: worker_runtime.with_state_dir(state_dir.to_path_buf()),
+        verbose: launch.verbose,
+        // Children inherit the SAME state dir this process resolved. Do not
+        // infer it from `worker_registry_path`: that is a free-form file
+        // path, and BATCHALIGN_STATE_DIR selects the whole runtime layout
+        // (jobs/, logs/, server.yaml), not just workers.json.
+        runtime: WorkerRuntimeConfig::local(host).with_state_dir(state_dir.to_path_buf()),
         task_timeouts: cfg.task_timeouts(),
         ensure_task_stall: cfg.ensure_task_stall(),
         worker_registry_path: cfg.worker_registry_path.clone(),
@@ -751,8 +781,6 @@ pub(crate) const fn apply_sequential_config(cfg: &mut ServerConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::MemoryMb;
-    use crate::config::ServerConfig;
 
     /// Every combination of the three routing flags lands on exactly one
     /// route or one named refusal; none is silently ignored.
@@ -791,37 +819,6 @@ mod tests {
             let refused = decide(Some(url), no_server, true).unwrap_err().to_string();
             assert!(refused.contains("--sequential and --server"), "{refused}");
         }
-    }
-
-    /// `--sequential` effectively disables the memory gate (threshold = 1 MB).
-    /// `Some(MemoryMb(1))` keeps the resolved value at 1 MB; `None`
-    /// would fall through to the tier-derived headroom and so would
-    /// not effectively disable.
-    #[test]
-    fn sequential_config_disables_memory_gate() {
-        let mut cfg = ServerConfig::default();
-        // Default is `None`: resolved value comes from the tier
-        // headroom, which is a real positive number on any host that
-        // can run this test.
-        assert_eq!(
-            cfg.memory_gate_mb, None,
-            "precondition: default leaves the gate at the tier-derived value"
-        );
-        assert!(
-            cfg.resolved_memory_gate_mb().0 > 1,
-            "precondition: resolved gate is enabled by default"
-        );
-        apply_sequential_config(&mut cfg);
-        assert_eq!(cfg.memory_gate_mb, Some(MemoryMb(1)));
-    }
-
-    /// `--sequential` caps workers to 1 per key.
-    #[test]
-    fn sequential_config_caps_workers_to_one() {
-        let mut cfg = ServerConfig::default();
-        apply_sequential_config(&mut cfg);
-        assert_eq!(cfg.max_workers_per_key, Some(1));
-        assert_eq!(cfg.max_concurrent_worker_startups.get(), 1);
     }
 
     /// Answer one HTTP request on an ephemeral loopback port with a canned

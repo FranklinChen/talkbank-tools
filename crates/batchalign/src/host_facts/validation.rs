@@ -33,12 +33,8 @@
 
 use std::fmt;
 
-use super::recommendations::{
-    recommend_force_cpu, recommend_max_concurrent_jobs, recommend_max_total_workers,
-    worst_case_per_job_peak_ram_mb,
-};
-use super::{GpuPresence, TieredFacts};
-use crate::config::ServerConfig;
+use super::recommendations::worst_case_per_job_peak_ram_mb;
+use super::{EffectiveConfig, GpuPresence};
 
 /// One non-fatal finding from [`validate`].
 ///
@@ -244,34 +240,37 @@ pub enum StartupVerdict {
     Refused(ConfigError),
 }
 
-/// Inspect operator overrides in `cfg` against the host they were resolved
-/// for (`host`: its facts and the memory tier the server runs with) and
-/// report any contradictions. The server passes its snapshot's resolved
-/// host, so validation judges the tier the server actually uses.
+/// Inspect the operator overrides in `effective` against the recommendations
+/// it resolved them beside and the host it resolved them for (its facts and
+/// memory tier), and report any contradictions. Validation reads the one
+/// resolution the server runs with, so it cannot judge an override against a
+/// recommendation the server did not use.
 ///
-/// The function is pure: same `(cfg, host)` always produces the same
+/// The function is pure: the same `effective` always produces the same
 /// `ConfigValidation`. No I/O, no time-dependence, no logging. Callers
 /// are responsible for converting findings to `tracing` lines or
 /// startup errors.
 #[must_use]
-pub fn validate(cfg: &ServerConfig, host: &TieredFacts) -> ConfigValidation {
+pub fn validate(effective: &EffectiveConfig) -> ConfigValidation {
+    let host = effective.host();
     let facts = host.facts();
     let mut warnings = Vec::new();
     // Admitted unless the one fatal rule below refuses.
     let mut verdict = StartupVerdict::Admitted;
 
-    if let Some(configured) = cfg.gpu_thread_pool_size
-        && configured > 1
+    let pool = effective.gpu_thread_pool_size;
+    if let Some(configured) = pool.operator_override()
+        && configured > pool.recommended()
         && !facts.gpu.is_functional_for_batchalign()
     {
         warnings.push(ConfigWarning::GpuThreadPoolSizeAboveOneOnCpu {
             configured,
-            recommended: 1,
+            recommended: pool.recommended(),
         });
     }
 
-    if let Some(configured) = cfg.max_concurrent_jobs {
-        let recommended = recommend_max_concurrent_jobs(host);
+    if let Some(configured) = effective.max_concurrent_jobs.operator_override() {
+        let recommended = effective.max_concurrent_jobs.recommended();
         if configured > recommended {
             warnings.push(ConfigWarning::MaxConcurrentJobsAboveRamBudget {
                 configured,
@@ -295,8 +294,8 @@ pub fn validate(cfg: &ServerConfig, host: &TieredFacts) -> ConfigValidation {
         }
     }
 
-    if let Some(configured) = cfg.max_total_workers {
-        let recommended = recommend_max_total_workers(facts);
+    if let Some(configured) = effective.max_total_workers.operator_override() {
+        let recommended = effective.max_total_workers.recommended();
         if configured > recommended {
             warnings.push(ConfigWarning::MaxTotalWorkersAboveRamBudget {
                 configured,
@@ -312,7 +311,7 @@ pub fn validate(cfg: &ServerConfig, host: &TieredFacts) -> ConfigValidation {
     // which is a legitimate testing affordance, so it's silent.
     // `None` defers to the recommendation by construction; never
     // contradicts.
-    if cfg.force_cpu == Some(false) && recommend_force_cpu(facts) {
+    if effective.force_cpu.operator_override() == Some(false) && effective.force_cpu.recommended() {
         warnings.push(ConfigWarning::ForceCpuFalseOnNonFunctionalGpu {
             gpu: facts.gpu.clone(),
         });
@@ -324,7 +323,11 @@ pub fn validate(cfg: &ServerConfig, host: &TieredFacts) -> ConfigValidation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ServerConfig;
     use crate::host_facts::HostFacts;
+    use crate::host_facts::recommendations::{
+        recommend_max_concurrent_jobs, recommend_max_total_workers,
+    };
     use crate::host_facts::test_helpers::{apple_silicon_64gb, linux_cuda_24gb, undeclared};
     // Test concurrency pure-validate: None. `validate` and the `Display` impls are pure functions of in-memory values, so these tests share no resource and can run in any order or in parallel.
 
@@ -359,7 +362,7 @@ mod tests {
             ("deferred on cpu", cfg(None), apple_silicon_64gb(), vec![]),
         ];
         for (label, cfg, facts, expected) in cases {
-            let result = validate(&cfg, &TieredFacts::resolve(&cfg, facts.clone()));
+            let result = validate(&EffectiveConfig::for_config(&cfg, facts.clone()));
             assert_eq!(result.warnings, expected, "{label} warnings");
             assert!(
                 result.verdict == StartupVerdict::Admitted,
@@ -380,7 +383,7 @@ mod tests {
     #[test]
     fn max_concurrent_jobs_warning_policy_matrix() {
         let facts = apple_silicon_64gb();
-        let recommended = super::recommend_max_concurrent_jobs(&undeclared(facts.clone()));
+        let recommended = recommend_max_concurrent_jobs(&undeclared(facts.clone()));
         let cfg = |max_concurrent_jobs| ServerConfig {
             max_concurrent_jobs,
             ..Default::default()
@@ -399,7 +402,7 @@ mod tests {
             ("deferred", cfg(None), vec![]),
         ];
         for (label, cfg, expected) in cases {
-            let result = validate(&cfg, &TieredFacts::resolve(&cfg, facts.clone()));
+            let result = validate(&EffectiveConfig::for_config(&cfg, facts.clone()));
             assert_eq!(result.warnings, expected, "{label} warnings");
         }
     }
@@ -416,7 +419,7 @@ mod tests {
     #[test]
     fn max_total_workers_warning_policy_matrix() {
         let facts = apple_silicon_64gb();
-        let recommended = super::recommend_max_total_workers(&facts);
+        let recommended = recommend_max_total_workers(&facts);
         let cfg = |max_total_workers| ServerConfig {
             max_total_workers,
             ..Default::default()
@@ -435,7 +438,7 @@ mod tests {
             ("deferred", cfg(None), vec![]),
         ];
         for (label, cfg, expected) in cases {
-            let result = validate(&cfg, &TieredFacts::resolve(&cfg, facts.clone()));
+            let result = validate(&EffectiveConfig::for_config(&cfg, facts.clone()));
             assert_eq!(result.warnings, expected, "{label} warnings");
         }
     }
@@ -480,7 +483,7 @@ mod tests {
             ("deferred", cfg(None), apple_silicon_64gb(), vec![]),
         ];
         for (label, cfg, facts, expected) in cases {
-            let result = validate(&cfg, &TieredFacts::resolve(&cfg, facts.clone()));
+            let result = validate(&EffectiveConfig::for_config(&cfg, facts.clone()));
             assert_eq!(result.warnings, expected, "{label} warnings");
         }
     }
@@ -538,7 +541,7 @@ mod tests {
             ("oversubscribed eight", cfg(Some(8)), true),
         ];
         for (label, cfg, expect_error) in cases {
-            let result = validate(&cfg, &TieredFacts::resolve(&cfg, facts.clone()));
+            let result = validate(&EffectiveConfig::for_config(&cfg, facts.clone()));
             assert_eq!(
                 matches!(result.verdict, StartupVerdict::Refused(_)),
                 expect_error,
@@ -578,7 +581,7 @@ mod tests {
         // peak, also far beyond the 65,536 MB of RAM: one value trips a
         // warning rule and the fatal rule at once.
         assert_eq!(
-            validate(&cfg, &TieredFacts::resolve(&cfg, facts.clone())),
+            validate(&EffectiveConfig::for_config(&cfg, facts.clone())),
             ConfigValidation {
                 verdict: StartupVerdict::Refused(
                     ConfigError::MaxConcurrentJobsWouldDeterministicallyOom {
@@ -594,13 +597,11 @@ mod tests {
                     },
                     ConfigWarning::MaxConcurrentJobsAboveRamBudget {
                         configured: 99,
-                        recommended: super::recommend_max_concurrent_jobs(&undeclared(
-                            facts.clone()
-                        )),
+                        recommended: recommend_max_concurrent_jobs(&undeclared(facts.clone())),
                     },
                     ConfigWarning::MaxTotalWorkersAboveRamBudget {
                         configured: 64,
-                        recommended: super::recommend_max_total_workers(&facts),
+                        recommended: recommend_max_total_workers(&facts),
                     },
                 ],
             }
@@ -612,7 +613,10 @@ mod tests {
             ("16 gb laptop", laptop_16gb()),
         ] {
             assert_eq!(
-                validate(&ServerConfig::default(), &undeclared(facts.clone())),
+                validate(&EffectiveConfig::for_config(
+                    &ServerConfig::default(),
+                    facts.clone()
+                )),
                 ConfigValidation {
                     warnings: vec![],
                     verdict: StartupVerdict::Admitted,
@@ -644,7 +648,7 @@ mod tests {
                 per_job_peak_mb: 16_000,
             };
         let cuda = linux_cuda_24gb();
-        let recommended = super::recommend_max_concurrent_jobs(&undeclared(cuda.clone()));
+        let recommended = recommend_max_concurrent_jobs(&undeclared(cuda.clone()));
         let cases: Vec<(&str, ServerConfig, HostFacts, Option<ConfigError>)> = vec![
             (
                 "four jobs exactly fill 64,000 MB",
@@ -668,7 +672,7 @@ mod tests {
             ("recommended value", cfg(Some(recommended)), cuda, None),
         ];
         for (label, cfg, facts, expected) in cases {
-            let verdict = validate(&cfg, &TieredFacts::resolve(&cfg, facts.clone()));
+            let verdict = validate(&EffectiveConfig::for_config(&cfg, facts.clone()));
             assert_eq!(refusal(&verdict), expected.as_ref(), "{label}");
         }
     }

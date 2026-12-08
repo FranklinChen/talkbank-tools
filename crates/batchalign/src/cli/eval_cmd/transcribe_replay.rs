@@ -10,7 +10,7 @@ use crate::cli::args::{
     TranscribeReplayRunArgs, TranscribeReplayUtsegPasses, TranscribeReplayUtsegPolicy,
     WhisperReprojectionArgs,
 };
-use crate::cli::dispatch::build_direct_pool_config;
+use crate::cli::dispatch::{WorkerLaunch, build_local_pool_config};
 use crate::cli::error::CliError;
 use crate::config::{RuntimeLayout, load_config_from_layout};
 use crate::params::CachePolicy;
@@ -74,10 +74,11 @@ async fn reproject_whisper(args: &WhisperReprojectionArgs) -> Result<(), CliErro
     let layout = RuntimeLayout::from_env();
     let config = load_config_from_layout(&layout, None)?;
     let host = crate::host_facts::HostSnapshot::read(&config)?;
-    let pool = crate::worker::pool::WorkerPool::new(build_direct_pool_config(
+    let pool = crate::worker::pool::WorkerPool::new(build_local_pool_config(
         &config,
         &host,
         layout.state_dir(),
+        WorkerLaunch::direct(),
     ));
     let output_parent = args
         .output
@@ -164,7 +165,7 @@ async fn run_manifests(args: &TranscribeReplayRunArgs) -> Result<(), CliError> {
     let host = std::sync::Arc::new(crate::host_facts::HostSnapshot::read(&config)?);
     let workers = prepare_workers(
         host.clone(),
-        build_direct_pool_config(&config, &host, layout.state_dir()),
+        build_local_pool_config(&config, &host, layout.state_dir(), WorkerLaunch::direct()),
         RegistryDiscovery::Ignore,
     )
     .await

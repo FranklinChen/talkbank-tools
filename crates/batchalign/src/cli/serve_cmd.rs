@@ -21,8 +21,6 @@
 
 use crate::config::{self, RuntimeLayout};
 use crate::server_handshake::{HandshakeSlot, ServerHandshake};
-use crate::worker::handle::WorkerRuntimeConfig;
-use crate::worker::pool::PoolConfig;
 
 use crate::cli::args::{ServeStartArgs, ServeStatusArgs, ServeStatusFormat};
 use crate::cli::client::BatchalignClient;
@@ -83,7 +81,7 @@ pub async fn start(
         );
         eprintln!("Backend: local");
         eprintln!(
-            "Memory tier: {}{} (total: {} GB, headroom: {} GB, stanza: {} GB, gpu: {} GB, bootstrap: {:?})\n",
+            "Memory tier: {}{} (total: {} GB, stanza: {} GB, gpu: {} GB, bootstrap: {:?})\n",
             tier.kind,
             if cfg.memory_tier.is_some() {
                 " (override)"
@@ -91,52 +89,21 @@ pub async fn start(
                 ""
             },
             host.facts().ram_total_mb / 1000,
-            tier.headroom_mb.0 / 1000,
             tier.stanza_startup_mb.0 / 1000,
             tier.gpu_startup_mb.0 / 1000,
             host_policy.bootstrap_mode,
         );
 
-        // The runtime forms below remain concrete `u32` / `usize` values
-        // because every downstream consumer (worker spawn args,
-        // dispatch_semaphore permit counts, TcpWorkerInfo) already expects a
-        // single value, not an override+recommendation pair.
-        let effective = host.effective();
-        let worker_runtime = WorkerRuntimeConfig {
-            force_cpu: effective.force_cpu,
-            allow_mps: effective.allow_mps,
-            gpu_thread_pool_size: effective.gpu_thread_pool_size,
-            bootstrap_mode: host_policy.bootstrap_mode,
-            ..WorkerRuntimeConfig::local(&host)
-        };
-        let pool_config = PoolConfig {
-            python_path: worker_python.clone(),
-            test_echo: args.test_echo,
-            health_check_interval_s: cfg.worker_health_interval_s,
-            verbose,
-            // Children inherit the SAME state dir this server resolved. Do not
-            // infer it from `worker_registry_path`: that is a free-form file
-            // path, and BATCHALIGN_STATE_DIR selects the whole runtime layout
-            // (jobs/, logs/, server.yaml), not just workers.json.
-            runtime: worker_runtime.with_state_dir(layout.state_dir().to_path_buf()),
-            // Per-profile cap. `Some(n)` from server.yaml is the
-            // operator's uniform override applied to all three
-            // profiles; otherwise we use the host-facts per-profile
-            // recommendation already resolved into `EffectiveConfig`.
-            max_workers_per_key: match cfg.max_workers_per_key {
-                Some(n) => crate::host_facts::PerProfile::uniform(n as usize),
-                None => effective.max_workers_per_key_by_profile.map(|n| n as usize),
+        let pool_config = crate::cli::dispatch::build_local_pool_config(
+            &cfg,
+            &host,
+            layout.state_dir(),
+            crate::cli::dispatch::WorkerLaunch {
+                python_path: worker_python.clone(),
+                test_echo: args.test_echo,
+                verbose,
             },
-            startup_stall: cfg.worker_startup_stall(),
-            // `recommend_max_total_workers` clamps to `[2, 32]` so the
-            // `as usize` cast is always well-defined.
-            max_total_workers: effective.max_total_workers as usize,
-            checkout_wait_report_interval: None,
-            task_timeouts: cfg.task_timeouts(),
-            ensure_task_stall: cfg.ensure_task_stall(),
-            worker_registry_path: cfg.worker_registry_path.clone(),
-            test_delay_ms: 0,
-        };
+        );
         crate::serve_with_runtime(
             cfg,
             host,

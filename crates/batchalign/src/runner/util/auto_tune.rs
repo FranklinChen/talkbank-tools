@@ -28,7 +28,7 @@ pub(in crate::runner) fn compute_job_workers(
     // retains this choice alongside the file, CPU, operator and tier limits.
     let is_gpu_heavy = batchalign_types::command_spec::command_spec_for(command).profile
         == Some(batchalign_types::worker_profile::WorkerProfile::Gpu)
-        && !effective.force_cpu;
+        && !effective.force_cpu.value();
 
     let by_cpu = host.facts().cpu_logical_count as usize;
     let tier_cap = host.tier().max_suggested_workers;
@@ -39,7 +39,7 @@ pub(in crate::runner) fn compute_job_workers(
     // respect the host tier's suggested worker ceiling so
     // medium-memory machines do not request more file parallelism than
     // startup reservations can support.
-    let gpu_thread_pool_size = effective.gpu_thread_pool_size as usize;
+    let gpu_thread_pool_size = effective.gpu_thread_pool_size.value() as usize;
     let category_cap = if is_gpu_heavy {
         runtime::max_gpu_workers().min(gpu_thread_pool_size)
     } else {
@@ -48,9 +48,9 @@ pub(in crate::runner) fn compute_job_workers(
     .min(tier_cap);
 
     // The per-command resolved cap from `EffectiveConfig` already
-    // incorporates the operator's uniform override (`Some(n)` from
-    // `ConfigOverrides::max_workers_per_job`) when set, falling
-    // through to the per-command host-facts recommendation otherwise.
+    // incorporates the operator's uniform `max_workers_per_job` override
+    // when set, falling through to the per-command host-facts
+    // recommendation otherwise.
     let resolved_cap = effective.max_workers_per_job(&command) as usize;
 
     NumWorkers(

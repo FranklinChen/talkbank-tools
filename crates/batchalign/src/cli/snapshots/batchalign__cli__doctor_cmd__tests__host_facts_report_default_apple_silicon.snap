@@ -1,6 +1,5 @@
 ---
 source: crates/batchalign/src/cli/doctor_cmd.rs
-assertion_line: 1586
 expression: report
 ---
 {
@@ -56,8 +55,8 @@ expression: report
         "redundant": false
       },
       "memory_gate_mb": {
-        "effective": 8000,
-        "recommended": 8000,
+        "effective": 2048,
+        "recommended": 2048,
         "override": null,
         "redundant": false
       },

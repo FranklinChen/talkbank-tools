@@ -5,14 +5,14 @@
 //! machine-specific issues (stale models, missing processors, MWT quirks)
 //! before they become production failures.
 
-use crate::cli::args::DoctorArgs;
+use crate::cli::args::{DoctorArgs, Knob};
 use crate::cli::error::CliError;
 use crate::cli::python::resolve_python_executable;
 
 use crate::config::{self, RuntimeLayout};
 use crate::host_facts::{
-    self, EffectiveConfig, HostFacts, HostFactsSource, RealHostFactsSource, RecommendedKnobs,
-    TieredFacts, recommend,
+    self, EffectiveConfig, HostFacts, HostFactsSource, PerProfile, RealHostFactsSource, Resolved,
+    ValueSource,
 };
 
 use crate::media::tools::MediaTool;
@@ -74,16 +74,16 @@ struct HostFactsReport {
 /// per-knob `recommendation` + `operator_override` + `redundant`
 /// detail so operators can identify `server.yaml` overrides that are
 /// no-ops relative to the host-facts recommendation
-/// (`redundant: true` entries are deletion candidates). Constructing
-/// the audit requires the original [`ServerConfig`] and [`HostFacts`]
-/// in addition to the resolved [`EffectiveConfig`].
+/// (`redundant: true` entries are deletion candidates). Both are read
+/// from the one [`EffectiveConfig`], so the audit describes the
+/// resolution the server runs with.
 #[derive(Debug, serde::Serialize)]
 struct EffectiveConfigSummary {
     gpu_thread_pool_size: u32,
     force_cpu: bool,
     max_total_workers: u32,
     max_concurrent_jobs: u32,
-    memory_gate_mb: u64,
+    memory_gate_mb: crate::api::MemoryMb,
     max_workers_per_key_gpu: u32,
     max_workers_per_key_stanza: u32,
     max_workers_per_key_io: u32,
@@ -95,54 +95,61 @@ struct EffectiveConfigSummary {
 }
 
 impl EffectiveConfigSummary {
-    /// Build the summary from the resolved [`EffectiveConfig`] plus
-    /// the original [`ServerConfig`] needed to reconstruct the per-knob
-    /// audit (recommended / override / redundant flags).
-    fn from_effective(e: &EffectiveConfig, cfg: &crate::config::ServerConfig) -> Self {
+    /// Project the resolved [`EffectiveConfig`]: each knob's value in
+    /// force, and its audit.
+    fn from_effective(e: &EffectiveConfig) -> Self {
+        let per_key = e.max_workers_per_key_by_profile.value();
         Self {
-            gpu_thread_pool_size: e.gpu_thread_pool_size,
-            force_cpu: e.force_cpu,
-            max_total_workers: e.max_total_workers,
-            max_concurrent_jobs: e.max_concurrent_jobs,
-            memory_gate_mb: e.memory_gate_mb.0,
-            max_workers_per_key_gpu: e.max_workers_per_key_by_profile.gpu,
-            max_workers_per_key_stanza: e.max_workers_per_key_by_profile.stanza,
-            max_workers_per_key_io: e.max_workers_per_key_by_profile.io,
-            audit: ConfigAudit::build(cfg, e.host()),
+            gpu_thread_pool_size: e.gpu_thread_pool_size.value(),
+            force_cpu: e.force_cpu.value(),
+            max_total_workers: e.max_total_workers.value(),
+            max_concurrent_jobs: e.max_concurrent_jobs.value(),
+            memory_gate_mb: e.memory_gate_mb.value(),
+            max_workers_per_key_gpu: per_key.gpu,
+            max_workers_per_key_stanza: per_key.stanza,
+            max_workers_per_key_io: per_key.io,
+            audit: ConfigAudit::of(e),
         }
     }
 }
 
-/// Per-knob trio of (effective, recommended, `operator_override`) plus
-/// a `redundant` flag set when the override is present and equal to
-/// the recommendation. The flag is the operator's deletion signal:
-/// `redundant: true` means the override can be removed from
-/// `server.yaml` (or `fleet-inventory.yml`) without changing
-/// behavior.
+/// The wire form of one [`Resolved`] knob: the value in force, the
+/// recommendation, the override, and whether the override is redundant
+/// (equal to the recommendation, so deleting it from `server.yaml` or
+/// `fleet-inventory.yml` changes nothing). Built only from a `Resolved`,
+/// so its four fields cannot disagree with the resolution.
 #[derive(Debug, serde::Serialize)]
-struct KnobAudit<T: Clone + PartialEq + serde::Serialize> {
+struct KnobAudit<T: serde::Serialize> {
     effective: T,
     recommended: T,
     /// `None` when the operator did not override this knob.
     #[serde(rename = "override")]
     operator_override: Option<T>,
-    /// True iff `operator_override == Some(recommended)`, i.e. the
-    /// override is exactly what the recommender would produce, so
-    /// removing it is a no-op.
     redundant: bool,
 }
 
-impl<T: Clone + PartialEq + serde::Serialize> KnobAudit<T> {
-    fn new(recommended: T, operator_override: Option<T>) -> Self {
-        let effective = operator_override
-            .clone()
-            .unwrap_or_else(|| recommended.clone());
-        let redundant = matches!(&operator_override, Some(v) if *v == recommended);
+impl<T: Copy + PartialEq + serde::Serialize> KnobAudit<T> {
+    fn of(knob: Resolved<T>) -> Self {
         Self {
-            effective,
-            recommended,
-            operator_override,
-            redundant,
+            effective: knob.value(),
+            recommended: knob.recommended(),
+            operator_override: knob.operator_override(),
+            redundant: knob.redundant(),
+        }
+    }
+}
+
+impl KnobAudit<u32> {
+    /// `max_workers_per_key` resolves to one count per worker profile, but
+    /// its audit keeps the scalar wire shape: the GPU profile's count is the
+    /// comparison point, and `redundant` is the whole resolution's, true only
+    /// when the uniform override equals all three recommendations.
+    fn per_key(knob: Resolved<PerProfile<u32>>) -> Self {
+        Self {
+            effective: knob.value().gpu,
+            recommended: knob.recommended().gpu,
+            operator_override: knob.operator_override().map(|counts| counts.gpu),
+            redundant: knob.redundant(),
         }
     }
 }
@@ -157,43 +164,31 @@ struct ConfigAudit {
     force_cpu: KnobAudit<bool>,
     max_total_workers: KnobAudit<u32>,
     max_concurrent_jobs: KnobAudit<u32>,
-    memory_gate_mb: KnobAudit<u64>,
-    /// `max_workers_per_key` is the one knob where `ServerConfig`
-    /// carries a single uniform value but the recommender produces a
-    /// per-profile (gpu/stanza/io) shape. The audit reports the
-    /// uniform-override case using the gpu profile's recommended
-    /// value as the canonical comparison point; if the operator's
-    /// uniform override does not equal *all three* recommended
-    /// profile values simultaneously, `redundant` is false.
+    memory_gate_mb: KnobAudit<crate::api::MemoryMb>,
     max_workers_per_key: KnobAudit<u32>,
 }
 
 impl ConfigAudit {
-    fn build(cfg: &crate::config::ServerConfig, host: &TieredFacts) -> Self {
-        let r: RecommendedKnobs = recommend(host);
-        // `max_workers_per_key` is the uniform-override-vs-per-profile
-        // exception: the operator's single value is redundant only
-        // when all three profile recommendations coincide AND match it.
-        let mwpk_override = cfg.max_workers_per_key;
-        let mwpk_rec = &r.max_workers_per_key_by_profile;
-        let mwpk_uniform_redundant = mwpk_override
-            .is_some_and(|n| n == mwpk_rec.gpu && n == mwpk_rec.stanza && n == mwpk_rec.io);
-        let mwpk_audit = KnobAudit {
-            effective: mwpk_override.unwrap_or(mwpk_rec.gpu),
-            recommended: mwpk_rec.gpu,
-            operator_override: mwpk_override,
-            redundant: mwpk_uniform_redundant,
-        };
+    fn of(e: &EffectiveConfig) -> Self {
         Self {
-            gpu_thread_pool_size: KnobAudit::new(r.gpu_thread_pool_size, cfg.gpu_thread_pool_size),
-            force_cpu: KnobAudit::new(r.force_cpu, cfg.force_cpu),
-            max_total_workers: KnobAudit::new(r.max_total_workers, cfg.max_total_workers),
-            max_concurrent_jobs: KnobAudit::new(r.max_concurrent_jobs, cfg.max_concurrent_jobs),
-            memory_gate_mb: KnobAudit::new(
-                host.tier().headroom_mb.0,
-                cfg.memory_gate_mb.map(|m| m.0),
-            ),
-            max_workers_per_key: mwpk_audit,
+            gpu_thread_pool_size: KnobAudit::of(e.gpu_thread_pool_size),
+            force_cpu: KnobAudit::of(e.force_cpu),
+            max_total_workers: KnobAudit::of(e.max_total_workers),
+            max_concurrent_jobs: KnobAudit::of(e.max_concurrent_jobs),
+            memory_gate_mb: KnobAudit::of(e.memory_gate_mb),
+            max_workers_per_key: KnobAudit::per_key(e.max_workers_per_key_by_profile),
+        }
+    }
+
+    /// Whether the operator's override of `knob` is redundant.
+    const fn redundant(&self, knob: Knob) -> bool {
+        match knob {
+            Knob::GpuThreadPoolSize => self.gpu_thread_pool_size.redundant,
+            Knob::ForceCpu => self.force_cpu.redundant,
+            Knob::MaxTotalWorkers => self.max_total_workers.redundant,
+            Knob::MaxConcurrentJobs => self.max_concurrent_jobs.redundant,
+            Knob::MaxWorkersPerKey => self.max_workers_per_key.redundant,
+            Knob::MemoryGateMb => self.memory_gate_mb.redundant,
         }
     }
 
@@ -201,26 +196,12 @@ impl ConfigAudit {
     /// equals the recommendation and could be deleted from
     /// `server.yaml` without behavior change.
     fn redundant_knob_names(&self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if self.gpu_thread_pool_size.redundant {
-            out.push("gpu_thread_pool_size");
-        }
-        if self.force_cpu.redundant {
-            out.push("force_cpu");
-        }
-        if self.max_total_workers.redundant {
-            out.push("max_total_workers");
-        }
-        if self.max_concurrent_jobs.redundant {
-            out.push("max_concurrent_jobs");
-        }
-        if self.memory_gate_mb.redundant {
-            out.push("memory_gate_mb");
-        }
-        if self.max_workers_per_key.redundant {
-            out.push("max_workers_per_key");
-        }
-        out
+        Knob::ALL
+            .iter()
+            .copied()
+            .filter(|knob| self.redundant(*knob))
+            .map(Knob::name)
+            .collect()
     }
 }
 
@@ -331,7 +312,7 @@ pub async fn run(args: &DoctorArgs) -> Result<(), CliError> {
     // `--explain <knob>` traces why one resolved value is what it is
     // (operator override vs. recommendation rule). Implies `--check`
     //: never spawns a worker, never runs the model pipeline.
-    if let Some(knob) = &args.explain {
+    if let Some(knob) = args.explain {
         return run_explain(knob, &args.format);
     }
 
@@ -572,20 +553,13 @@ fn run_host_facts_only(
 
 /// Trace why one knob's resolved value is what it is.
 ///
-/// Builds a per-knob [`KnobExplanation`] from the deployed
-/// [`ServerConfig`] + detected [`HostFacts`], then renders in the
-/// requested format. Unknown knob names produce a usage error
-/// listing the valid choices.
-fn run_explain(knob: &str, format: &crate::cli::args::DoctorFormat) -> Result<(), CliError> {
+/// Resolves the deployed [`ServerConfig`] against the detected
+/// [`HostFacts`] once, explains one knob of that resolution, and
+/// renders it in the requested format.
+fn run_explain(knob: Knob, format: &crate::cli::args::DoctorFormat) -> Result<(), CliError> {
     let config = load_doctor_server_config()?;
-    let host = TieredFacts::resolve(&config, RealHostFactsSource.detect()?);
-    let explanation = explain_knob(knob, &config, &host).ok_or_else(|| {
-        CliError::InvalidArgument(format!(
-            "unknown knob `{knob}`; valid choices: \
-             gpu_thread_pool_size, force_cpu, max_total_workers, \
-             max_concurrent_jobs, max_workers_per_key, memory_gate_mb"
-        ))
-    })?;
+    let effective = EffectiveConfig::for_config(&config, RealHostFactsSource.detect()?);
+    let explanation = explain_knob(knob, &effective);
     match format {
         crate::cli::args::DoctorFormat::Human => print_explanation_human(&explanation),
         crate::cli::args::DoctorFormat::Json => {
@@ -598,24 +572,12 @@ fn run_explain(knob: &str, format: &crate::cli::args::DoctorFormat) -> Result<()
     Ok(())
 }
 
-/// Where a resolved value came from.
-#[derive(Debug, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ValueSource {
-    /// Operator set an explicit value in `server.yaml`. The
-    /// recommendation is shown alongside so the operator can see
-    /// what they overrode.
-    OperatorOverride,
-    /// No operator override; the host-facts recommendation prevails.
-    Recommendation,
-}
-
 /// Per-knob explanation rendered by `--explain`. The string fields
 /// (`rule`, `facts_used`) are pre-rendered narrative; JSON consumers
 /// receive the same human-readable text under stable keys.
 #[derive(Debug, serde::Serialize)]
 struct KnobExplanation {
-    knob: String,
+    knob: &'static str,
     resolved_value: String,
     source: ValueSource,
     /// Always populated. When `source = OperatorOverride`, this is
@@ -624,160 +586,89 @@ struct KnobExplanation {
     recommendation: String,
     /// Narrative description of the recommendation rule (e.g.,
     /// "1 when GPU is non-functional, 4 otherwise").
-    rule: String,
+    rule: &'static str,
     /// Narrative description of the facts that drove the
     /// recommendation (e.g., "gpu = `AppleMps` { ... }, `ram_total_mb`
     /// = 65536").
     facts_used: String,
 }
 
-/// Build an explanation for one knob; `None` if the knob name is
-/// unknown.
-fn explain_knob(
-    knob: &str,
-    cfg: &crate::config::ServerConfig,
-    host: &TieredFacts,
-) -> Option<KnobExplanation> {
+impl KnobExplanation {
+    /// Explain one scalar knob from its resolution and its narrative.
+    fn scalar<T: Copy + PartialEq + std::fmt::Display>(
+        knob: Knob,
+        resolved: Resolved<T>,
+        rule: &'static str,
+        facts_used: String,
+    ) -> Self {
+        Self {
+            knob: knob.name(),
+            resolved_value: resolved.value().to_string(),
+            source: resolved.source(),
+            recommendation: resolved.recommended().to_string(),
+            rule,
+            facts_used,
+        }
+    }
+}
+
+/// Explain one knob of the resolution `effective`: its value, where the
+/// value came from, and the recommendation rule and facts behind it.
+fn explain_knob(knob: Knob, effective: &EffectiveConfig) -> KnobExplanation {
+    let host = effective.host();
     let facts = host.facts();
-    use host_facts::{
-        recommend_force_cpu, recommend_gpu_thread_pool_size, recommend_max_concurrent_jobs,
-        recommend_max_total_workers,
-    };
     match knob {
-        "gpu_thread_pool_size" => {
-            let recommended = recommend_gpu_thread_pool_size(facts);
-            let (resolved, source) = match cfg.gpu_thread_pool_size {
-                Some(n) => (n, ValueSource::OperatorOverride),
-                None => (recommended, ValueSource::Recommendation),
-            };
-            Some(KnobExplanation {
-                knob: knob.to_owned(),
-                resolved_value: resolved.to_string(),
-                source,
-                recommendation: recommended.to_string(),
-                rule: "1 when GPU is non-functional for batchalign \
-                       (Apple Silicon MPS, no GPU, CUDA with device_count=0); \
-                       4 otherwise"
-                    .to_owned(),
-                facts_used: format!("gpu = {:?}", facts.gpu),
-            })
-        }
-        "force_cpu" => {
-            let recommended = recommend_force_cpu(facts);
-            let (resolved, source) = match cfg.force_cpu {
-                Some(b) => (b, ValueSource::OperatorOverride),
-                None => (recommended, ValueSource::Recommendation),
-            };
-            Some(KnobExplanation {
-                knob: knob.to_owned(),
-                resolved_value: resolved.to_string(),
-                source,
-                recommendation: recommended.to_string(),
-                rule: "true when GPU is non-functional for batchalign; false otherwise. \
-                       The CLI `--force-cpu` switch sets `Some(true)` at the builder \
-                       boundary; server.yaml can express either Some(true) or Some(false)."
-                    .to_owned(),
-                facts_used: format!("gpu = {:?}", facts.gpu),
-            })
-        }
-        "max_total_workers" => {
-            let recommended = recommend_max_total_workers(facts);
-            let (resolved, source) = match cfg.max_total_workers {
-                Some(n) => (n, ValueSource::OperatorOverride),
-                None => (recommended, ValueSource::Recommendation),
-            };
-            Some(KnobExplanation {
-                knob: knob.to_owned(),
-                resolved_value: resolved.to_string(),
-                source,
-                recommendation: recommended.to_string(),
-                rule: "clamp(ram_total_mb / 6 GB, 2, 32); fallback 4 when ram_total_mb = 0"
-                    .to_owned(),
-                facts_used: format!("ram_total_mb = {}", facts.ram_total_mb),
-            })
-        }
-        "max_concurrent_jobs" => {
-            let recommended = recommend_max_concurrent_jobs(host);
-            let (resolved, source) = match cfg.max_concurrent_jobs {
-                Some(n) => (n, ValueSource::OperatorOverride),
-                None => (recommended, ValueSource::Recommendation),
-            };
-            Some(KnobExplanation {
-                knob: knob.to_owned(),
-                resolved_value: resolved.to_string(),
-                source,
-                recommendation: recommended.to_string(),
-                rule: "tier-and-CPU-bounded job concurrency (see \
-                       recommend_max_concurrent_jobs in host_facts/recommendations.rs)"
-                    .to_owned(),
-                facts_used: format!(
-                    "memory tier = {:?}, ram_total_mb = {}, cpu_logical_count = {}",
-                    host.tier().kind,
-                    facts.ram_total_mb,
-                    facts.cpu_logical_count
-                ),
-            })
-        }
-        "max_workers_per_key" => {
-            // Per-profile shape; report all three. `ServerConfig`
-            // carries one operator value that fans out uniformly.
-            let recommended = host_facts::recommend_max_workers_per_key(facts);
-            let resolved_value = match cfg.max_workers_per_key {
-                Some(n) => format!("gpu={n} stanza={n} io={n} (uniform override across profiles)"),
-                None => format!(
-                    "gpu={} stanza={} io={}",
-                    recommended.gpu, recommended.stanza, recommended.io
-                ),
-            };
-            let source = if cfg.max_workers_per_key.is_some() {
-                ValueSource::OperatorOverride
-            } else {
-                ValueSource::Recommendation
-            };
-            Some(KnobExplanation {
-                knob: knob.to_owned(),
-                resolved_value,
-                source,
-                recommendation: format!(
-                    "gpu={} stanza={} io={}",
-                    recommended.gpu, recommended.stanza, recommended.io
-                ),
-                rule: "per-profile RAM-derived: gpu = ram/16GB clamped \
-                       to [1,8]; stanza = ram/12GB clamped to [1,8]; \
-                       io = 1 (flat). The legacy single ServerConfig \
-                       knob applies uniformly across profiles."
-                    .to_owned(),
-                facts_used: format!("ram_total_mb = {}", facts.ram_total_mb),
-            })
-        }
-        "memory_gate_mb" => {
-            // `memory_gate_mb` resolves to the operator's value or the
-            // fixed OS-protection floor; the recommendation shown beside
-            // it is the tier's headroom (the tier honors the operator's
-            // `memory_tier` override).
-            let resolved = cfg.resolved_memory_gate_mb();
-            let recommendation_value = host.tier().headroom_mb;
-            let source = if cfg.memory_gate_mb.is_some() {
-                ValueSource::OperatorOverride
-            } else {
-                ValueSource::Recommendation
-            };
-            Some(KnobExplanation {
-                knob: knob.to_owned(),
-                resolved_value: format!("{} MB", resolved.0),
-                source,
-                recommendation: format!("{} MB (from MemoryTier headroom)", recommendation_value.0),
-                rule: "operator override if set, otherwise the fixed \
-                       OS-protection floor; the recommendation is the \
-                       memory tier's headroom"
-                    .to_owned(),
-                facts_used: format!(
-                    "memory_tier = {:?}, ram_total_mb = {}",
-                    cfg.memory_tier, facts.ram_total_mb
-                ),
-            })
-        }
-        _ => None,
+        Knob::GpuThreadPoolSize => KnobExplanation::scalar(
+            knob,
+            effective.gpu_thread_pool_size,
+            "1 when GPU is non-functional for batchalign \
+             (Apple Silicon MPS, no GPU, CUDA with device_count=0); \
+             4 otherwise",
+            format!("gpu = {:?}", facts.gpu),
+        ),
+        Knob::ForceCpu => KnobExplanation::scalar(
+            knob,
+            effective.force_cpu,
+            "true when GPU is non-functional for batchalign; false otherwise. \
+             The CLI `--force-cpu` switch sets `Some(true)` at the builder \
+             boundary; server.yaml can express either Some(true) or Some(false).",
+            format!("gpu = {:?}", facts.gpu),
+        ),
+        Knob::MaxTotalWorkers => KnobExplanation::scalar(
+            knob,
+            effective.max_total_workers,
+            "clamp(ram_total_mb / 6 GB, 2, 32); fallback 4 when ram_total_mb = 0",
+            format!("ram_total_mb = {}", facts.ram_total_mb),
+        ),
+        Knob::MaxConcurrentJobs => KnobExplanation::scalar(
+            knob,
+            effective.max_concurrent_jobs,
+            "tier-and-CPU-bounded job concurrency (see \
+             recommend_max_concurrent_jobs in host_facts/recommendations.rs)",
+            format!(
+                "memory tier = {:?}, ram_total_mb = {}, cpu_logical_count = {}",
+                host.tier().kind,
+                facts.ram_total_mb,
+                facts.cpu_logical_count
+            ),
+        ),
+        Knob::MaxWorkersPerKey => KnobExplanation::scalar(
+            knob,
+            effective.max_workers_per_key_by_profile,
+            "per-profile RAM-derived: gpu = ram/16GB clamped \
+             to [1,8]; stanza = ram/12GB clamped to [1,8]; \
+             io = 1 (flat). The single server.yaml value applies \
+             uniformly across profiles.",
+            format!("ram_total_mb = {}", facts.ram_total_mb),
+        ),
+        Knob::MemoryGateMb => KnobExplanation::scalar(
+            knob,
+            effective.memory_gate_mb,
+            "operator override if set, otherwise the fixed OS-protection \
+             floor the worker-pool admission gate enforces; neither the \
+             host facts nor the memory tier change it",
+            "none: the floor is the same on every host".to_owned(),
+        ),
     }
 }
 
@@ -819,8 +710,8 @@ fn build_host_facts_report_from(
 ) -> Result<HostFactsReport, crate::host_memory::HostUnreadable> {
     let detected = source.detect()?;
     let effective = EffectiveConfig::for_config(config, detected.clone());
-    let validation = host_facts::validate(config, effective.host());
-    let summary = EffectiveConfigSummary::from_effective(&effective, config);
+    let validation = host_facts::validate(&effective);
+    let summary = EffectiveConfigSummary::from_effective(&effective);
     Ok(HostFactsReport {
         detected,
         effective: summary,
@@ -848,10 +739,15 @@ fn doctor_worker_pool(
     let host = crate::host_facts::HostSnapshot::read(config)
         .map_err(|e| format!("Cannot read this host's facts: {e}"))?;
     let layout = RuntimeLayout::from_env();
-    Ok(crate::worker::pool::PoolConfig {
-        python_path: python.to_owned(),
-        ..crate::cli::dispatch::build_direct_pool_config(config, &host, layout.state_dir())
-    })
+    Ok(crate::cli::dispatch::build_local_pool_config(
+        config,
+        &host,
+        layout.state_dir(),
+        crate::cli::dispatch::WorkerLaunch {
+            python_path: python.to_owned(),
+            ..crate::cli::dispatch::WorkerLaunch::direct()
+        },
+    ))
 }
 
 /// Render the host-facts section in human-readable form.
@@ -1363,48 +1259,11 @@ mod tests {
     use crate::config::ServerConfig;
     use crate::host_facts::test_helpers::apple_silicon_64gb;
 
-    /// `EffectiveConfigSummary::from_effective` projects every public
-    /// knob from `EffectiveConfig` exactly once. The schema is the
-    /// operator's contract for `--format json`; this test pins the
-    /// shape so a future field addition reminds the author to think
-    /// about backwards compatibility.
-    #[test]
-    fn effective_config_summary_includes_every_resolved_knob() {
-        let facts = apple_silicon_64gb();
-        let cfg = ServerConfig::default();
-        let effective = EffectiveConfig::for_config(&cfg, facts.clone());
-        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg);
-        // gpu_thread_pool_size: Apple Silicon recommends 1
-        assert_eq!(summary.gpu_thread_pool_size, 1);
-        // force_cpu: Apple Silicon recommends true
-        assert!(summary.force_cpu);
-        // memory_gate_mb: drawn from the recommended tier headroom
-        assert!(summary.memory_gate_mb > 0);
-        // Per-profile knobs all populated (none zero on a 64 GB host)
-        assert!(summary.max_workers_per_key_gpu >= 1);
-        assert!(summary.max_workers_per_key_stanza >= 1);
-        assert!(summary.max_workers_per_key_io >= 1);
-    }
-
-    #[test]
-    fn audit_with_no_overrides_has_empty_redundancy_list() {
-        let facts = apple_silicon_64gb();
-        let cfg = ServerConfig::default();
-        let effective = EffectiveConfig::for_config(&cfg, facts.clone());
-        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg);
-        assert!(summary.audit.redundant_knob_names().is_empty());
-        assert!(
-            summary
-                .audit
-                .gpu_thread_pool_size
-                .operator_override
-                .is_none()
-        );
-        assert!(!summary.audit.gpu_thread_pool_size.redundant);
-        assert!(summary.audit.max_total_workers.operator_override.is_none());
-        assert!(!summary.audit.max_total_workers.redundant);
-    }
-
+    /// Guards: An operator override equal to the host recommendation is marked `redundant: true` in the `effective.audit` JSON and named in doctor's printed list of redundant knobs, the operator's signal that the `server.yaml` line can be deleted without changing behaviour. The default and warning snapshots only ever show `redundant: false`.
+    /// Kind: policy
+    /// Not a type: The audit is a projection of the resolution's `Resolved` knobs, so it cannot disagree with them, but a matching and a differing override are values of one type; reading equality with the recommendation as "safe to delete" is the chosen semantics, visible only by building the audit.
+    /// State: None. One declared 64 GB Apple Silicon host and a config whose `max_total_workers` equals that host's recommendation, both in memory.
+    /// Concurrency: [pure-doctor]
     #[test]
     fn audit_flags_redundant_override_matching_recommendation() {
         use crate::host_facts::recommend_max_total_workers;
@@ -1414,46 +1273,14 @@ mod tests {
             max_total_workers: Some(recommended_total),
             ..Default::default()
         };
-        let effective = EffectiveConfig::for_config(&cfg, facts.clone());
-        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg);
+        let effective = EffectiveConfig::for_config(&cfg, facts);
+        let summary = EffectiveConfigSummary::from_effective(&effective);
         assert!(summary.audit.max_total_workers.redundant);
-        assert_eq!(
-            summary.audit.max_total_workers.operator_override,
-            Some(recommended_total)
-        );
         assert!(
             summary
                 .audit
                 .redundant_knob_names()
-                .contains(&"max_total_workers")
-        );
-    }
-
-    #[test]
-    fn audit_does_not_flag_overrides_that_differ_from_recommendation() {
-        use crate::host_facts::recommend_max_total_workers;
-        let facts = apple_silicon_64gb();
-        let recommended_total = recommend_max_total_workers(&facts);
-        let custom = recommended_total
-            .checked_add(1)
-            .expect("recommended max never saturates u32");
-        let cfg = ServerConfig {
-            max_total_workers: Some(custom),
-            ..Default::default()
-        };
-        let effective = EffectiveConfig::for_config(&cfg, facts.clone());
-        let summary = EffectiveConfigSummary::from_effective(&effective, &cfg);
-        assert!(!summary.audit.max_total_workers.redundant);
-        assert_eq!(
-            summary.audit.max_total_workers.recommended,
-            recommended_total
-        );
-        assert_eq!(summary.audit.max_total_workers.effective, custom);
-        assert!(
-            !summary
-                .audit
-                .redundant_knob_names()
-                .contains(&"max_total_workers")
+                .contains(&Knob::MaxTotalWorkers.name())
         );
     }
 
@@ -1469,8 +1296,7 @@ mod tests {
         let facts = apple_silicon_64gb();
         let wire = |cfg: &ServerConfig| {
             serde_json::to_value(ValidationReport(host_facts::validate(
-                cfg,
-                &TieredFacts::resolve(cfg, facts.clone()),
+                &EffectiveConfig::for_config(cfg, facts.clone()),
             )))
             .expect("serialize")
         };
@@ -1497,73 +1323,6 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(refused["errors"].as_array().map(Vec::len), Some(1));
-    }
-
-    // -----------------------------------------------------------------
-    // --explain <knob>
-    // -----------------------------------------------------------------
-
-    /// Unknown knob names produce `None`; the caller renders that as
-    /// a usage error listing the valid choices. Pinning here so a
-    /// future knob addition that forgets the dispatcher arm is
-    /// caught.
-    #[test]
-    fn explain_returns_none_for_unknown_knob() {
-        let cfg = ServerConfig::default();
-        let facts = apple_silicon_64gb();
-        assert!(
-            explain_knob(
-                "not_a_real_knob",
-                &cfg,
-                &TieredFacts::resolve(&cfg, facts.clone())
-            )
-            .is_none()
-        );
-    }
-
-    /// Default config -> source = Recommendation; resolved value
-    /// equals the recommendation; the rule and facts strings are
-    /// non-empty.
-    #[test]
-    fn explain_gpu_thread_pool_size_with_no_override_uses_recommendation() {
-        let cfg = ServerConfig::default();
-        let facts = apple_silicon_64gb();
-        let exp = explain_knob(
-            "gpu_thread_pool_size",
-            &cfg,
-            &TieredFacts::resolve(&cfg, facts.clone()),
-        )
-        .expect("known knob");
-        assert!(matches!(exp.source, ValueSource::Recommendation));
-        assert_eq!(exp.resolved_value, "1"); // Apple Silicon recommendation
-        assert_eq!(exp.recommendation, "1");
-        assert!(!exp.rule.is_empty());
-        assert!(
-            exp.facts_used.contains("AppleMps"),
-            "facts: {}",
-            exp.facts_used
-        );
-    }
-
-    /// `Some(4)` operator override: source = `OperatorOverride`;
-    /// resolved value = 4; recommendation field still shows what
-    /// the recommendation would have been (1 on Apple Silicon).
-    #[test]
-    fn explain_gpu_thread_pool_size_with_override_reports_both_values() {
-        let cfg = ServerConfig {
-            gpu_thread_pool_size: Some(4),
-            ..Default::default()
-        };
-        let facts = apple_silicon_64gb();
-        let exp = explain_knob(
-            "gpu_thread_pool_size",
-            &cfg,
-            &TieredFacts::resolve(&cfg, facts.clone()),
-        )
-        .expect("known knob");
-        assert!(matches!(exp.source, ValueSource::OperatorOverride));
-        assert_eq!(exp.resolved_value, "4");
-        assert_eq!(exp.recommendation, "1");
     }
 
     // -----------------------------------------------------------------
@@ -1609,27 +1368,30 @@ mod tests {
         insta::assert_json_snapshot!("host_facts_report_with_warning_apple_silicon", report);
     }
 
-    /// `--explain` payload for one knob with no operator override:
-    /// pins the recommendation-narrative shape and field names.
+    /// Guards: The `doctor --explain gpu_thread_pool_size --format json` payload with no override: its key names, `"source": "recommendation"`, a resolved value equal to the recommendation, and the exact rule and facts narrative an operator reads.
+    /// Kind: wire
+    /// Not a type: `KnobExplanation` and `ValueSource` fix which fields and variants exist, but the serialized key names, the snake_case variant spelling and the rendered narrative strings are a contract with operators' scripts that only serializing shows.
+    /// State: Reads its committed insta `.snap` file; the payload itself comes from one declared Apple Silicon host and the default config in memory.
+    /// Concurrency: [pure-doctor] Its snapshot file is read by this test alone.
     #[test]
     fn snapshot_explain_gpu_thread_pool_size_default_apple_silicon_json() {
         let cfg = ServerConfig::default();
         let facts = apple_silicon_64gb();
         let explanation = explain_knob(
-            "gpu_thread_pool_size",
-            &cfg,
-            &TieredFacts::resolve(&cfg, facts.clone()),
-        )
-        .expect("known knob");
+            Knob::GpuThreadPoolSize,
+            &EffectiveConfig::for_config(&cfg, facts),
+        );
         insta::assert_json_snapshot!(
             "explain_gpu_thread_pool_size_default_apple_silicon",
             explanation
         );
     }
 
-    /// `--explain` payload with an operator override: the snapshot
-    /// captures both the resolved value (4) and the recommendation
-    /// (1) so consumers can see the contradiction.
+    /// Guards: With `gpu_thread_pool_size: 4` overriding a recommendation of 1, the `--explain` JSON says `"source": "operator_override"` and carries both the resolved 4 and the displaced recommendation 1, so an operator can see what the override contradicts.
+    /// Kind: wire
+    /// Not a type: `explain_knob` projects the resolution's `Resolved` knob, so the two values cannot disagree with what the server runs, but the `operator_override` spelling and the pairing of both values in one payload are script-facing bytes seen only when serialized.
+    /// State: Reads its committed insta `.snap` file; the payload comes from one declared Apple Silicon host and an in-memory config overriding one knob.
+    /// Concurrency: [pure-doctor] The overridden-case `.snap` file has no other reader.
     #[test]
     fn snapshot_explain_gpu_thread_pool_size_overridden_apple_silicon_json() {
         let cfg = ServerConfig {
@@ -1638,36 +1400,13 @@ mod tests {
         };
         let facts = apple_silicon_64gb();
         let explanation = explain_knob(
-            "gpu_thread_pool_size",
-            &cfg,
-            &TieredFacts::resolve(&cfg, facts.clone()),
-        )
-        .expect("known knob");
+            Knob::GpuThreadPoolSize,
+            &EffectiveConfig::for_config(&cfg, facts),
+        );
         insta::assert_json_snapshot!(
             "explain_gpu_thread_pool_size_overridden_apple_silicon",
             explanation
         );
-    }
-
-    /// Each migrated knob has a dispatcher arm; iterate through the
-    /// canonical list to catch additions that forget the wire-up.
-    #[test]
-    fn explain_handles_every_documented_knob() {
-        let cfg = ServerConfig::default();
-        let facts = apple_silicon_64gb();
-        for knob in [
-            "gpu_thread_pool_size",
-            "force_cpu",
-            "max_total_workers",
-            "max_concurrent_jobs",
-            "max_workers_per_key",
-            "memory_gate_mb",
-        ] {
-            assert!(
-                explain_knob(knob, &cfg, &TieredFacts::resolve(&cfg, facts.clone())).is_some(),
-                "missing dispatcher arm for `{knob}`"
-            );
-        }
     }
 
     // -----------------------------------------------------------------
@@ -1738,40 +1477,6 @@ mod tests {
             let outcome = CheckOutcome::of(&validation, policy);
             assert_eq!(outcome, expected, "{validation:?} under {policy:?}");
             assert_eq!(outcome.exit().is_ok(), exits_ok, "{expected:?} exit status");
-        }
-    }
-
-    /// Guards: The `--format json` host-facts object keeps its top-level keys (`detected`, `effective`, `validation`) and a representative set of `effective` knob names, so a field rename breaks here rather than in an operator's script.
-    /// Kind: wire
-    /// Not a type: The structs serialize through derived serde, but the emitted key names are an external contract; only serializing shows them.
-    /// State: None. One declared in-memory host and the default config; no worker or daemon starts.
-    /// Concurrency: [pure-doctor]
-    #[test]
-    fn host_facts_report_serializes_to_json() {
-        let source = host_facts::MockHostFactsSource::new(apple_silicon_64gb());
-        let report =
-            build_host_facts_report_from(&ServerConfig::default(), &source).expect("mock facts");
-        let json = serde_json::to_value(&report).expect("serialize");
-        // Top-level keys are the operator's contract.
-        assert!(json.get("detected").is_some());
-        assert!(json.get("effective").is_some());
-        assert!(json.get("validation").is_some());
-        // EffectiveConfigSummary keys: pin a representative subset.
-        let eff = json.get("effective").unwrap();
-        for key in [
-            "gpu_thread_pool_size",
-            "force_cpu",
-            "max_total_workers",
-            "max_concurrent_jobs",
-            "memory_gate_mb",
-            "max_workers_per_key_gpu",
-            "max_workers_per_key_stanza",
-            "max_workers_per_key_io",
-        ] {
-            assert!(
-                eff.get(key).is_some(),
-                "missing `{key}` in effective summary: {eff:#?}"
-            );
         }
     }
 }

@@ -60,14 +60,18 @@ impl WorkerRuntimeConfig {
     /// Launch inputs for `host`, with the Rev.AI key from this process's
     /// credential sources.
     ///
-    /// The tier, readings and ledger all come from the snapshot. Taking the
-    /// tier alone let a caller pair a declared test tier with live readings
-    /// (every test pool did), or a live tier with declared ones.
+    /// The tier, readings and ledger all come from the snapshot, and so do
+    /// the device policy, the GPU pool size and the bootstrap mode, as its
+    /// `EffectiveConfig` and execution policy resolved them: every worker a
+    /// server, a direct run, `worker` or `replay` launches on this host is
+    /// sized the same way. Taking the tier alone let a caller pair a declared
+    /// test tier with live readings (every test pool did), or a live tier
+    /// with declared ones.
     #[must_use]
     pub fn local(host: &HostSnapshot) -> Self {
         let provider_accounts = crate::worker::provider_credentials::ProviderAccounts::from_env();
         log_tencent_engine(provider_accounts.tencent_engine());
-        Self::launch(host.runtime_host(), provider_accounts)
+        Self::launch(host, provider_accounts)
     }
 
     /// A test launch on the declared test host
@@ -84,32 +88,41 @@ impl WorkerRuntimeConfig {
     #[must_use]
     pub fn for_tests_on(host: &HostSnapshot) -> Self {
         Self::launch(
-            host.runtime_host(),
+            host,
             crate::worker::provider_credentials::ProviderAccounts::none(),
         )
     }
 
-    /// The shared body of [`Self::local`] and [`Self::for_tests`].
-    const fn launch(
-        host: RuntimeHost,
+    /// The shared body of [`Self::local`] and [`Self::for_tests_on`]: every
+    /// launch input the host decides is read from `host`.
+    fn launch(
+        host: &HostSnapshot,
         provider_accounts: crate::worker::provider_credentials::ProviderAccounts,
     ) -> Self {
-        // `gpu_thread_pool_size` is the in-process default for callers that
-        // have not consulted the host-facts pipeline (`EffectiveConfig`
-        // overrides it in production). `4` matches the pre-migration static
-        // default; changing it would silently shift any test relying on it.
-        const LEGACY_DEFAULT_GPU_THREAD_POOL_SIZE: u32 = 4;
+        let effective = host.effective();
         Self {
-            force_cpu: false,
-            allow_mps: false,
-            gpu_thread_pool_size: LEGACY_DEFAULT_GPU_THREAD_POOL_SIZE,
-            host,
-            bootstrap_mode: WorkerBootstrapMode::Profile,
+            force_cpu: effective.force_cpu.value(),
+            allow_mps: effective.allow_mps.value(),
+            gpu_thread_pool_size: effective.gpu_thread_pool_size.value(),
+            host: host.runtime_host(),
+            bootstrap_mode: host.policy().bootstrap_mode,
             server_instance_id: None,
             server_process_id: None,
             state_dir: None,
             provider_accounts,
         }
+    }
+
+    /// The device switches a worker is launched with: `--force-cpu` and
+    /// `--allow-mps` when set. Every launcher renders them here, so a worker
+    /// started by hand gets the flags a pool's spawn would give it.
+    pub fn device_args(&self) -> impl Iterator<Item = &'static str> {
+        [
+            self.force_cpu.then_some("--force-cpu"),
+            self.allow_mps.then_some("--allow-mps"),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     /// Override the host bootstrap mode for worker spawns built from this runtime.

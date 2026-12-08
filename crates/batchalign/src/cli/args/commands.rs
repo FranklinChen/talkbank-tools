@@ -1730,12 +1730,9 @@ pub struct DoctorArgs {
     /// resolved value, whether it came from an operator override or
     /// the host-facts recommendation, the rule that produced the
     /// recommendation, and the relevant detected facts. Implies
-    /// `--check` (skips worker pipeline). Valid knob names:
-    /// `gpu_thread_pool_size`, `force_cpu`, `max_total_workers`,
-    /// `max_concurrent_jobs`, `max_workers_per_key`,
-    /// `memory_gate_mb`.
+    /// `--check` (skips worker pipeline).
     #[arg(long, value_name = "KNOB")]
-    pub explain: Option<String>,
+    pub explain: Option<Knob>,
 
     /// Treat host-facts validation warnings as fatal: exit non-zero
     /// when any warning fires, not only when an error fires.
@@ -1745,6 +1742,61 @@ pub struct DoctorArgs {
     /// today).
     #[arg(long)]
     pub warnings_as_errors: bool,
+}
+
+/// Generates [`Knob`], its [`Knob::ALL`] and its [`Knob::name`] from one
+/// table, so a knob cannot be added without its name or be left out of the
+/// list the command line and the redundancy audit iterate.
+macro_rules! knob_table {
+    ($( $(#[$doc:meta])* $variant:ident => $name:literal ),+ $(,)?) => {
+        /// A host-facts knob `doctor --explain` can trace: the closed set of
+        /// knobs that resolve from an operator override and a host-facts
+        /// recommendation.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Knob {
+            $( $(#[$doc])* $variant, )+
+        }
+
+        impl Knob {
+            /// Every knob, in the order doctor reports them.
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+
+            /// The knob's `server.yaml` name: the one spelling, used by the
+            /// command line and by every report.
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $name, )+
+                }
+            }
+        }
+    };
+}
+
+knob_table! {
+    /// `gpu_thread_pool_size`
+    GpuThreadPoolSize => "gpu_thread_pool_size",
+    /// `force_cpu`
+    ForceCpu => "force_cpu",
+    /// `max_total_workers`
+    MaxTotalWorkers => "max_total_workers",
+    /// `max_concurrent_jobs`
+    MaxConcurrentJobs => "max_concurrent_jobs",
+    /// `max_workers_per_key`, one value per worker profile
+    MaxWorkersPerKey => "max_workers_per_key",
+    /// `memory_gate_mb`
+    MemoryGateMb => "memory_gate_mb",
+}
+
+/// Spelled by [`Knob::name`], so the parser and the reports share one table.
+impl clap::ValueEnum for Knob {
+    fn value_variants<'a>() -> &'a [Self] {
+        Self::ALL
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(clap::builder::PossibleValue::new(self.name()))
+    }
 }
 
 /// Doctor output format.

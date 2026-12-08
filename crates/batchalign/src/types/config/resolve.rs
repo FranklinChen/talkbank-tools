@@ -56,23 +56,4 @@ impl ServerConfig {
         }
         tier
     }
-
-    /// Resolve host-memory headroom (MB).
-    ///
-    /// `Some(n)` is an explicit operator override (used today by
-    /// `--sequential` mode to set `MemoryMb(1)`); `None` falls
-    /// through to the hardcoded
-    /// [`batchalign_types::memory::MIN_FREE_MEMORY_MB`]
-    /// floor, the same number the worker-pool admission gate
-    /// enforces. The previous tier-derived fallback
-    /// (the memory tier's `headroom_mb`, 2/4/8 GB by host RAM)
-    /// has been retired: it tried to encode workload sizing into a
-    /// floor that should only express OS-protection headroom.
-    #[must_use]
-    pub const fn resolved_memory_gate_mb(&self) -> crate::api::MemoryMb {
-        match self.memory_gate_mb {
-            Some(value) => value,
-            None => batchalign_types::memory::MIN_FREE_MEMORY_MB,
-        }
-    }
 }

@@ -4,11 +4,10 @@
 //!
 //! This module is the single place the formulas that previously lived
 //! "in operators' heads" or scattered across `host_policy::auto_*`,
-//! `auto_tune::compute_job_workers`, `pool::effective_max_total_workers`,
-//! and `resolve::resolved_memory_gate_mb` are codified. Each knob has
-//! its own helper (`recommend_<knob>`) so it can be unit-tested in
-//! isolation and operator tooling can ask "why this value?" per knob
-//! (the future `batchalign3 doctor --explain <knob>` surface).
+//! `auto_tune::compute_job_workers` and `pool::effective_max_total_workers`
+//! are codified. Each knob has its own helper (`recommend_<knob>`) so it
+//! can be unit-tested in isolation and `batchalign3 doctor --explain
+//! <knob>` can say why a value was chosen.
 //!
 //! Phase B1 adds `gpu_thread_pool_size`, the knob that motivated the
 //! architecture.
@@ -112,10 +111,9 @@ impl<T: Copy> PerProfile<T> {
         }
     }
 
-    /// Build a `PerProfile<T>` whose three fields share the same value.
-    /// Used at the `EffectiveConfig → PoolConfig` boundary when an
-    /// operator override carries a single value to apply to all
-    /// profiles uniformly.
+    /// Build a `PerProfile<T>` whose three fields share the same value:
+    /// how `server.yaml`'s single `max_workers_per_key` applies to every
+    /// profile.
     pub const fn uniform(value: T) -> Self {
         Self {
             gpu: value,
@@ -133,6 +131,13 @@ impl<T: Copy> PerProfile<T> {
             stanza: f(self.stanza),
             io: f(self.io),
         }
+    }
+}
+
+/// Renders as `gpu=.. stanza=.. io=..`, the form `doctor --explain` prints.
+impl<T: Copy + std::fmt::Display> std::fmt::Display for PerProfile<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "gpu={} stanza={} io={}", self.gpu, self.stanza, self.io)
     }
 }
 

@@ -54,7 +54,10 @@ fn test_pool(python: String, ledger_dir: &std::path::Path) -> WorkerPool {
         ledger_dir.join("host-memory.json"),
     );
     WorkerPool::new(PoolConfig {
-        runtime: batchalign::worker::handle::WorkerRuntimeConfig::for_tests_on(&host),
+        // The crash test reuses the task's profile worker, so it states
+        // Profile bootstrap; the declared test host would start task workers.
+        runtime: batchalign::worker::handle::WorkerRuntimeConfig::for_tests_on(&host)
+            .with_bootstrap_mode(batchalign::worker::WorkerBootstrapMode::Profile),
         worker_registry_path: Some(ledger_dir.join("workers.json")),
         health_check_interval_s: batchalign::api::PositiveSeconds::literal::<600>(), // disable periodic health checks
         startup_stall: batchalign::worker::LoadingStall::new(

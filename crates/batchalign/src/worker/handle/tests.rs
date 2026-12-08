@@ -58,21 +58,18 @@ fn worker_launch_bytes_preserve_target_device_and_serving_policy() {
                 Bootstrap::GpuProfile => None,
                 Bootstrap::MorphologyTask => Some(InferTask::Morphosyntax),
             };
-            let runtime = match device {
-                Device::Automatic => WorkerRuntimeConfig {
-                    gpu_thread_pool_size: 7,
-                    ..WorkerRuntimeConfig::for_tests()
-                },
-                Device::Cpu => WorkerRuntimeConfig {
-                    force_cpu: true,
-                    gpu_thread_pool_size: 7,
-                    ..WorkerRuntimeConfig::for_tests()
-                },
-                Device::Mps => WorkerRuntimeConfig {
-                    allow_mps: true,
-                    gpu_thread_pool_size: 7,
-                    ..WorkerRuntimeConfig::for_tests()
-                },
+            // Each device states both switches: the test host's own
+            // resolution (no GPU, so CPU) must not decide what is serialized.
+            let (force_cpu, allow_mps) = match device {
+                Device::Automatic => (false, false),
+                Device::Cpu => (true, false),
+                Device::Mps => (false, true),
+            };
+            let runtime = WorkerRuntimeConfig {
+                force_cpu,
+                allow_mps,
+                gpu_thread_pool_size: 7,
+                ..WorkerRuntimeConfig::for_tests()
             };
             let config = WorkerConfig {
                 python_path: "python3".into(),

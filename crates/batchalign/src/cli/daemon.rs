@@ -813,8 +813,8 @@ fn resolve_device_flags_for_daemon(
     Ok(DaemonDeviceFlags {
         cli_force_cpu,
         cli_allow_mps,
-        resolved_force_cpu: effective.force_cpu,
-        resolved_allow_mps: effective.allow_mps,
+        resolved_force_cpu: effective.force_cpu.value(),
+        resolved_allow_mps: effective.allow_mps.value(),
     })
 }
 

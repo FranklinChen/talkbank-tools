@@ -36,7 +36,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-pub use effective::{ConfigOverrides, EffectiveConfig, PerProfileOverrides};
+pub use effective::{EffectiveConfig, Resolved, ValueSource};
 pub use gpu::{
     GpuPresence, MpsExclusionReason, NvidiaSmiOutcome, NvidiaSmiProbe, RealNvidiaSmiProbe,
     detect_gpu_presence,
