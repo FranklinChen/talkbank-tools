@@ -5,6 +5,21 @@ use crate::cli_common::{CliHarness, MINIMAL_CHAT};
 use serde_json::json;
 use sqlx::{ConnectOptions, Connection};
 
+/// Guards: `cache inspect-rev` and `cache inspect-utr` read a cache database
+/// without writing to it. Legacy Rev.AI evidence replays as a typed
+/// projection, a cache miss exits 1, a missing database is not created, a bad
+/// language or a non-file recording path exits 2, and the database bytes are
+/// unchanged after every command.
+/// Kind: journey
+/// Not a type: The promise is about an external SQLite file's bytes and the
+/// binary's exit codes, observable only by running the command against a real
+/// file.
+/// State: One temporary directory holding a SQLite database the test writes
+/// in the legacy schema, a trace JSON and a 0.1 s silent WAV (`inspect-utr`
+/// identifies a recording by its content, so the file must be real audio);
+/// the CLI runs as a child process under `CliHarness`'s private home.
+/// Concurrency: The test's own temporary directory and harness home; no
+/// shared resource.
 #[tokio::test]
 async fn retained_cache_cli_replays_legacy_evidence_without_mutating_database() {
     let harness = CliHarness::new();
@@ -86,8 +101,8 @@ async fn retained_cache_cli_replays_legacy_evidence_without_mutating_database() 
         .assert()
         .failure();
     assert!(!absent.exists());
-    let audio = root.path().join("metadata-only.wav");
-    std::fs::write(&audio, b"not decoded or read as recording bytes").unwrap();
+    let audio = root.path().join("silent.wav");
+    crate::cli_common::write_silent_wav(&audio);
     let before = std::fs::read(&db_path).unwrap();
     harness
         .cmd()

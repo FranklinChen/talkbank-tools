@@ -3988,7 +3988,6 @@ crates/batchalign/src/ws.rs::ws_event_job_update_json	b75f2ebdc0f8c3ce
 crates/batchalign/src/ws.rs::ws_event_snapshot_json	ffea950c63af4677
 crates/batchalign/tests/cache_admission.rs::conflicting_cache_cli_policy_fails_before_server_contact	3c389861009258d6
 crates/batchalign/tests/cache_admission.rs::conflicting_cache_http_policy_is_rejected_without_creating_job	34a61769c5524b04
-crates/batchalign/tests/cache_admission.rs::retained_cache_cli_replays_legacy_evidence_without_mutating_database	06558debc0d25e57
 crates/batchalign/tests/cli.rs::bare_relative_input_does_not_fail_pathless	d203ab2245219210
 crates/batchalign/tests/cli.rs::bench_listed_in_help	550cd06cd7c91502
 crates/batchalign/tests/cli.rs::bench_runs_single_iteration	2b823d120819d8b5
