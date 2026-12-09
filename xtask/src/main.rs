@@ -110,6 +110,7 @@ mod dead_variant_audit;
 mod gen_runtime_toml;
 mod panic_audit;
 mod rust_scan;
+mod test_targets;
 mod wide_struct_audit;
 
 fn run_main() -> Result<()> {
@@ -159,6 +160,7 @@ fn run_main() -> Result<()> {
             reject_trailing_args(&mut args)?;
             audit_prose_references::run(repo_root())
         }
+        Some("test-targets") => test_targets::main(repo_root(), &mut args),
         Some("gen-runtime-toml") => {
             let check = args.any(|a| a == "--check");
             gen_runtime_toml::run(check).map_err(|e| e.to_string().into())
@@ -182,7 +184,7 @@ fn reject_trailing_args(args: &mut impl Iterator<Item = String>) -> Result<()> {
 }
 
 fn usage_error() -> DynError {
-    "usage: cargo run -q -p xtask -- {help|affected-rust {packages|check|clippy|test}|lint-wide-structs|lint-ci-hygiene|lint-core-purity|lint-dead-variants ...|panic-audit [--json] [--crate <prefix>]|audit-docs <scan|flag-staleness|status|streak|vet> [args...]|audit-prose-references|gen-runtime-toml [--check]}".into()
+    "usage: cargo run -q -p xtask -- {help|affected-rust {packages|check|clippy|test}|lint-wide-structs|lint-ci-hygiene|lint-core-purity|lint-dead-variants ...|panic-audit [--json] [--crate <prefix>]|audit-docs <scan|flag-staleness|status|streak|vet> [args...]|audit-prose-references|test-targets {check|list|run <rust|worker>}|gen-runtime-toml [--check]}".into()
 }
 
 fn print_help() {
@@ -240,6 +242,18 @@ fn print_help() {
          high-severity prose-reference patterns (deleted crates, moved book \
          paths), exit non-zero on any non-allow-listed hit. \
          Catalog-independent: does not require audit.db."
+    );
+    println!("  test-targets check");
+    println!(
+        "      Refuse a test-bearing Cargo target no CI job runs, a stale registry \
+         row, a tests/ file no target compiles, and a job its workflow never reaches."
+    );
+    println!("  test-targets list");
+    println!("      Print every test target, the CI job that runs it, and what it needs.");
+    println!("  test-targets run <rust|worker>");
+    println!(
+        "      Run every target the registry assigns to that CI job, each to the end, \
+         and print a timed summary."
     );
     println!("  gen-runtime-toml [--check]");
     println!(

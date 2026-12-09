@@ -487,6 +487,45 @@ contract: `relative_output_dir` mutates the process working directory,
 network, and `gpu_concurrent_dispatch` performs parent-process worker cleanup.
 The feature-gated `ml_golden` target remains a separate, opt-in executable.
 
+### Every test target is assigned to a CI job
+
+CI once ran a hand-written list of test commands, and every integration
+binary the list left out ran nowhere: `cli_integration_suite` was red for four
+days in December 2026 with CI green, and a host-knob change broke four
+`gpu_concurrent_dispatch` tests that only a local affected-crate run noticed.
+The list is now a table in `xtask/src/test_targets.rs` (`REGISTRY`), and CI
+runs from it:
+
+```mermaid
+flowchart LR
+    meta["cargo metadata<br/>(every target cargo test runs)"] --> check{"xtask test-targets check<br/>(make lint)"}
+    reg["REGISTRY"] --> check
+    src["tests/ sources"] --> check
+    wf["workflow job, Makefile recipes"] --> check
+    reg --> rust["test-targets run rust<br/>Batchalign Rust job"]
+    reg --> worker["test-targets run worker<br/>worker integration job"]
+```
+
+Each library, binary and integration target is assigned to the job whose
+environment it needs: the Rust job (cargo, protoc, the pinned ffmpeg,
+`PYO3_PYTHON`) or the worker job (the same, plus the development environment
+`make batchalign-develop` builds, selected through `BATCHALIGN_PYTHON`, which
+the runner refuses to start without). The `batchalign` library is split
+between the two by one substring, `worker_roundtrip_`, used for both halves
+so they cannot stop partitioning it. A target no job runs is an exclusion
+with its reason: the feature-gated `ml_golden` suite (entry point
+`make batchalign-test-ml-golden`) and the desktop shell, which needs GTK and
+WebKit. `cargo run -q -p xtask -- test-targets list` prints the table.
+
+`test-targets check` fails on a test target the table does not name, a row
+naming no target, a file under a `tests/` directory that no target's module
+tree reaches (`crates/batchalign` sets `autotests = false`, so an undeclared
+`tests/foo.rs` is never compiled), and a job its workflow job never reaches
+through `make`. Adding a test binary therefore means adding a row, and the
+row decides where it runs. The runner runs every assigned target to the end
+even after a failure and prints a timed summary, so one red binary cannot
+hide another.
+
 This layout was measured on macOS on 2026-09-05. Before consolidation, a warm
 `cargo test -p batchalign --tests -- --list` spent 15.87 seconds merely
 starting 34 executables, while a no-run build was already warm in 0.42 seconds.

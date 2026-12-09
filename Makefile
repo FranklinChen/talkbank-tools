@@ -1,4 +1,4 @@
-.PHONY: gate gate-receipts-test help hooks-check lint lint-cross-linux fmt-check lint-shell lint-actionlint test test-affected batchalign-check batchalign-test-rust batchalign-test-integration batchalign-test-worker-integration batchalign-test-ml-golden batchalign-test-python-golden batchalign-build-pyo3 batchalign-build-wheel batchalign-build-ci-wheel batchalign-python-prepare batchalign-test-python batchalign-typecheck-python batchalign-typecheck-python-source batchalign-stubtest batchalign-ci-python batchalign-runtime-check batchalign-dashboard-api-check batchalign-dashboard-schema-check batchalign-dashboard-build batchalign-dashboard-e2e batchalign-dashboard-e2e-real batchalign-server-smoke batchalign-ci-rust build clean check check-affected lint-affected verify book-check book book-serve smoke ci-local ci-full install-hooks _batchalign-test-python _batchalign-typecheck-python audit-status audit-streak audit-scan audit-flag-staleness audit-prose-references
+.PHONY: gate gate-receipts-test help hooks-check lint lint-cross-linux fmt-check lint-shell lint-actionlint test test-affected batchalign-check batchalign-test-rust batchalign-test-worker-integration batchalign-test-ml-golden batchalign-test-python-golden batchalign-build-pyo3 batchalign-build-wheel batchalign-build-ci-wheel batchalign-python-prepare batchalign-test-python batchalign-typecheck-python batchalign-typecheck-python-source batchalign-stubtest batchalign-ci-python batchalign-runtime-check batchalign-dashboard-api-check batchalign-dashboard-schema-check batchalign-dashboard-build batchalign-dashboard-e2e batchalign-dashboard-e2e-real batchalign-server-smoke batchalign-ci-rust build clean check check-affected lint-affected verify book-check book book-serve smoke ci-local ci-full install-hooks _batchalign-test-python _batchalign-typecheck-python audit-status audit-streak audit-scan audit-flag-staleness audit-prose-references
 
 help:
 	@echo "talkbank-tools task index (batchalign3 workspace)"
@@ -14,9 +14,8 @@ help:
 	@echo ""
 	@echo "Batchalign workflow:"
 	@echo "  make batchalign-check              Imported Batchalign compile checks"
-	@echo "  make batchalign-test-rust          Imported Batchalign Rust library suites"
-	@echo "  make batchalign-test-integration   Imported Batchalign focused integration gates"
-	@echo "  make batchalign-test-worker-integration  Worker suite with real Python workers (after batchalign-develop)"
+	@echo "  make batchalign-test-rust          Test targets the registry assigns to CI's Rust job"
+	@echo "  make batchalign-test-worker-integration  Test targets needing real Python workers (after batchalign-develop)"
 	@echo "  make batchalign-build-pyo3         Imported standalone PyO3 crate"
 	@echo "  make batchalign-develop            Locked editable Python development install"
 	@echo "  make batchalign-test-python-dev    Focused tests against the development install"
@@ -84,17 +83,14 @@ batchalign-check:
 	cargo check -p batchalign-types -p batchalign-core -p batchalign-fa-core -p batchalign -p batchalign-transform -p batchalign-pyo3 --all-targets
 
 batchalign-test-rust:
-	@echo "==> Testing imported batchalign-types..."
-	cargo test -p batchalign-types --lib -q
-	@echo "==> Testing batchalign-fa-core (forced-alignment core)..."
-	cargo test -p batchalign-fa-core --lib -q
-	@echo "==> Testing batchalign-transform (ML over chatter's generic transform)..."
-	cargo test -p batchalign-transform --lib -q
-	@echo "==> Testing imported batchalign..."
-	# Cross-language worker controls run below with the admitted worker environment.
-	cargo test -p batchalign --lib -q -- --skip worker_roundtrip_
-	@echo "==> Testing xtask (the audits and lint gates themselves)..."
-	cargo test -p xtask -q
+	@# Every test target the registry in xtask/src/test_targets.rs assigns to
+	@# the Rust job: library, binary and integration targets alike. This used
+	@# to be a hand-written list of five commands, and every integration binary
+	@# it left out ran nowhere in CI (cli_integration_suite was red for four
+	@# days in 2026-12 with CI green). `xtask test-targets check`, in `lint`,
+	@# refuses a test target the registry does not assign.
+	@echo "==> Test targets assigned to the Rust job (xtask test-targets list)..."
+	cargo run -q -p xtask -- test-targets run rust
 	@$(MAKE) batchalign-test-doc
 
 # Doctests, which the CI chain did not run. `make test` does (see `test:`), but
@@ -158,16 +154,12 @@ batchalign-test-python-golden:
 # compiled extension to be this checkout's build. Run `make batchalign-develop`
 # first; CI's `batchalign-worker-integration` job does both.
 batchalign-test-worker-integration:
-	@echo "==> Worker integration suite (real test-echo workers)..."
-	cargo test -p batchalign --test worker_integration_suite --locked
-	@echo "==> Library worker roundtrips (same qualified Python environment)..."
-	worker_test_python="$$(uv run --no-sync python -c 'import batchalign.worker, sys; print(sys.executable)')" && BATCHALIGN_PYTHON="$$worker_test_python" cargo test -p batchalign --lib --locked worker_roundtrip_
-
-batchalign-test-integration:
-	@echo "==> Running imported Batchalign CI hygiene..."
-	cargo run -q -p xtask -- lint-ci-hygiene
-	@echo "==> Testing imported batchalign focused integration gates..."
-	cargo test -p batchalign --test contract_suite --locked -q
+	@# The registry's worker job: every target that spawns real Python workers,
+	@# and the library's worker_roundtrip_ half. The runner refuses to start
+	@# without BATCHALIGN_PYTHON, so no test can fall back to another
+	@# interpreter.
+	@echo "==> Test targets assigned to the worker job (real test-echo workers)..."
+	worker_test_python="$$(uv run --no-sync python -c 'import batchalign.worker, sys; print(sys.executable)')" && BATCHALIGN_PYTHON="$$worker_test_python" cargo run -q -p xtask -- test-targets run worker
 
 batchalign-build-pyo3:
 	@echo "==> Building imported standalone PyO3 crate..."
@@ -451,6 +443,10 @@ lint:
 	@cargo run -q -p xtask -- lint-wide-structs
 	@echo "==> prose references"
 	@cargo run -q -p xtask -- audit-prose-references
+	@echo "==> CI hygiene"
+	@cargo run -q -p xtask -- lint-ci-hygiene
+	@echo "==> every test target assigned to a CI job"
+	@cargo run -q -p xtask -- test-targets check
 
 # Lints run FIRST: they are the cheapest gates here.
 batchalign-ci-rust:
@@ -468,7 +464,6 @@ batchalign-ci-rust:
 	@$(MAKE) lint
 	@$(MAKE) batchalign-check
 	@$(MAKE) batchalign-test-rust
-	@$(MAKE) batchalign-test-integration
 	@$(MAKE) batchalign-build-pyo3
 
 # Build all components

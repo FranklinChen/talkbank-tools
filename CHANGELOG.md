@@ -5,6 +5,20 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- CI now runs every Rust test target in the workspace, not a hand-written
+  list. Before this, only four crates' library tests, `contract_suite` and the
+  worker suite ran in CI; `cli_integration_suite`, `stress`, `turmoil_net`,
+  `gpu_concurrent_dispatch`, `relative_output_dir`, the `batchalign-types` and
+  `batchalign-transform` integration tests and the `batchalign-pyo3` library
+  tests ran only when someone typed their names. A table in
+  `xtask/src/test_targets.rs` assigns each target to the CI job whose
+  environment it needs, `make batchalign-test-rust` and
+  `make batchalign-test-worker-integration` run from it, and
+  `xtask test-targets check` (in `make lint`) refuses a target the table does
+  not assign. `make batchalign-test-integration` is gone: `contract_suite`
+  runs in the Rust job from the table, and its CI hygiene check moved into
+  `make lint`.
+
 - `align` with the default `wav2vec` engine now reads each non-Latin word
   into the aligner's letters before aligning it, instead of sending every
   character it cannot spell as a wildcard. Before this, a Mandarin,

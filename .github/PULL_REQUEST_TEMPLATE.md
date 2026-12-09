@@ -43,7 +43,7 @@ If maintainer follow-up is needed, explain why:
 - [ ] `make verify`
 - [ ] `make batchalign-check`
 - [ ] `make batchalign-test-rust`
-- [ ] `make batchalign-test-integration`
+- [ ] `make batchalign-test-worker-integration` (after `make batchalign-develop`)
 - [ ] `make batchalign-ci-python`
 - [ ] other (describe below)
 

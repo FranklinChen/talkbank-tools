@@ -109,6 +109,11 @@ async fn start_health_server_of_build(capabilities: &[&str], build_hash: &str) -
                     "workers_available": 1,
                     "job_slots_available": 1,
                     "build_hash": build_hash,
+                    // This build's own /health always sends its body limit,
+                    // and the CLI refuses a same-build server without it
+                    // (SameBuildServer::admit), so a stand-in for this build
+                    // must send it too.
+                    "max_request_body_mb": 64,
                 }))
             }
         }),

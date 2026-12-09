@@ -28,7 +28,7 @@ make test
 make verify
 make batchalign-check
 make batchalign-test-rust
-make batchalign-test-integration
+make batchalign-test-worker-integration
 make batchalign-test-python
 make batchalign-typecheck-python
 make batchalign-ci-python
