@@ -418,12 +418,19 @@ text is fed through as a "forced" transcription target.
 **Input (Wave2Vec FA):** Audio chunk (tensor) + word list. Wave2Vec
 operates at the character level:
 
-`MmsTargetSequence.from_words` (`batchalign/inference/fa_ctc_resources.py`)
-looks each lowercased character up in the MMS alphabet and uses the `*`
-wildcard for any character the alphabet lacks, `_` included.
+First each word is READ (`MmsReader`, `batchalign/inference/mms_reading.py`):
+a word with no letter outside the Latin script passes through as written; a
+Han word becomes pinyin (`zho`, `cmn`) or jyutping (`yue`), or is left
+unheard for any other worker language; kana, Hangul and other scripts are
+romanized with uroman. See
+[What the MMS aligners hear](forced-alignment.md#what-the-mms-aligners-hear).
 
-Each word is lowercased and decomposed into individual characters for CTC
-forced alignment. Unknown characters map to the `*` wildcard token.
+The reading is turned into labels by the model's alphabet
+(`MmsAlphabet`, `batchalign/inference/fa_ctc_resources.py`), the only
+code that mints a reading: each lowercased character is looked up, and a
+character the alphabet lacks is the `*` wildcard in text read as written
+(`_` included) and dropped from a romanizer's output. A word left with no
+real letter is unheard: it keeps one wildcard slot and gets no timing.
 
 **Preprocessing by Rust:** Words are extracted from the CHAT AST using
 `TierDomain::Wor` (the %wor alignment domain). `cleaned_text()` is used.
@@ -448,14 +455,16 @@ Rust groups words by audio time windows before sending to Python.
 
 **Input:** Audio chunk + word list. Before alignment, hanzi characters are
 converted to Jyutping romanization (tone-stripped, syllables joined with
-apostrophes) via PyCantonese's `characters_to_jyutping()`. Non-Cantonese
-words pass through unchanged.
+apostrophes) via PyCantonese's `characters_to_jyutping()`, by the `yue`
+worker's MMS reader; other words are read as for any MMS worker (Latin as
+written, other scripts through uroman).
 
 **Preprocessing:** Same Rust extraction as standard FA (`TierDomain::Wor`,
 `cleaned_text()`), then Python-side jyutping conversion.
 
 **Source files:**
-- `batchalign/inference/languages/cantonese/_cantonese_fa.py` (Python)
+- `batchalign/inference/languages/cantonese/_cantonese_fa.py` (Python: jyutping)
+- `batchalign/inference/mms_reading.py` (Python: the reader that calls it)
 
 ---
 

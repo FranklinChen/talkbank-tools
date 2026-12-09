@@ -19,6 +19,7 @@ use super::{HostFacts, TieredFacts};
 use crate::api::ReleasedCommand;
 use crate::types::runtime;
 use batchalign_types::domain::MemoryMb;
+use std::num::{NonZeroU32, NonZeroU64};
 
 /// Bundle of recommended values produced by [`recommend`].
 ///
@@ -290,7 +291,7 @@ pub fn recommend_max_total_workers(facts: &HostFacts) -> u32 {
 pub(super) fn recommend_max_workers_per_job(host: &TieredFacts, command: &ReleasedCommand) -> u32 {
     let facts = host.facts();
     let tier = host.tier();
-    let by_cpu: usize = usize::try_from(facts.cpu_logical_count.max(1)).unwrap_or(usize::MAX);
+    let by_cpu: usize = usize::try_from(facts.cpu_logical_count.get()).unwrap_or(usize::MAX);
     let is_gpu_heavy = batchalign_types::command_spec::command_spec_for(*command).profile
         == Some(batchalign_types::worker_profile::WorkerProfile::Gpu);
     let recommended_thread_pool: usize =
@@ -306,21 +307,84 @@ pub(super) fn recommend_max_workers_per_job(host: &TieredFacts, command: &Releas
     u32::try_from(raw).unwrap_or(u32::MAX)
 }
 
-// Peak RAM estimates per worker process, by profile. These are the
-// memory costs the recommendation function uses to compute "how many
-// of this worker class fit in physical RAM?", distinct from the
-// `MemoryTier::*_startup_mb` reservation values, which describe the
-// reservation strategy (eager vs lazy) at worker startup.
-//
-// Sources:
-// - GPU: Whisper Large-v2 + Wave2Vec FA + speaker pipeline ≈ 10-15 GB
-//   resident at peak; 16 GB is a conservative midpoint that matches
-//   the `MemoryTier::gpu_startup_mb` for Profile-mode tiers.
-// - Stanza: per-language Stanza pipeline + 8 KB chunk batches ≈
-//   6-10 GB at peak for English/Spanish/Chinese; smaller for others.
-//   12 GB matches `MemoryTier::stanza_startup_mb` for Profile-mode.
-const PEAK_RAM_PER_GPU_WORKER_MB: u64 = 16_000;
-const PEAK_RAM_PER_STANZA_WORKER_MB: u64 = 12_000;
+/// What one worker process of a profile occupies on the host, on both axes
+/// the per-key recommendation divides by. The recommendation is how many
+/// such workers fit at once, so a profile cannot be costed on RAM alone:
+/// its core demand is stated too, as a measurement or as explicitly not
+/// measured.
+///
+/// The RAM figure is the peak the recommendation plans for, distinct from
+/// the `MemoryTier::*_startup_mb` reservation values, which describe the
+/// reservation strategy (eager vs lazy) at worker startup.
+#[derive(Debug, Clone, Copy)]
+struct WorkerFootprint {
+    /// Peak resident RAM of one worker, in MB.
+    peak_ram_mb: NonZeroU64,
+    /// Logical cores one worker keeps busy.
+    cores: CoreDemand,
+}
+
+/// How many logical cores one worker of a profile keeps busy.
+#[derive(Debug, Clone, Copy)]
+enum CoreDemand {
+    /// Measured: a lone worker keeps this many logical cores busy, so a host
+    /// with fewer than this many cores per worker only adds contention by
+    /// running more workers.
+    Measured(NonZeroU32),
+    /// Not measured for this profile. The core axis does not limit it and
+    /// its recommendation stays RAM-derived until a sweep measures it.
+    NotMeasured,
+}
+
+impl WorkerFootprint {
+    /// How many workers of this footprint to run on `facts`' host: the
+    /// smallest of what its RAM allows, what its cores allow (where
+    /// measured) and the runtime's `ceiling` for the profile, and never
+    /// fewer than one, the least a key can run with. That floor is the
+    /// answer when even one worker does not fit, or the host reported no
+    /// RAM or no cores: the live admission gates decide whether that one
+    /// worker may start. A quotient beyond `u32` saturates.
+    fn workers_to_run(self, facts: &HostFacts, ceiling: u32) -> NonZeroU32 {
+        let by_ram = u32::try_from(facts.ram_total_mb / self.peak_ram_mb).unwrap_or(u32::MAX);
+        let fit = match self.cores {
+            CoreDemand::Measured(per_worker) => {
+                by_ram.min(facts.cpu_logical_count.get() / per_worker)
+            }
+            CoreDemand::NotMeasured => by_ram,
+        };
+        NonZeroU32::new(fit.min(ceiling)).unwrap_or(NonZeroU32::MIN)
+    }
+}
+
+/// GPU profile: Whisper Large-v2 + Wave2Vec FA + speaker pipeline is about
+/// 10-15 GB resident at peak; 16 GB is a conservative midpoint matching
+/// `MemoryTier::gpu_startup_mb` for Profile-mode tiers. Core demand is not
+/// measured: the 2026-05-08 align sweep on a 28-core host was flat from one
+/// to four workers on five small files, which bounds nothing.
+// The footprint literals below are compile-time positive constants: a zero
+// fails compilation, and no runtime input can reach these unwraps.
+#[allow(clippy::unwrap_used)]
+const GPU_WORKER: WorkerFootprint = WorkerFootprint {
+    peak_ram_mb: NonZeroU64::new(16_000).unwrap(),
+    cores: CoreDemand::NotMeasured,
+};
+
+/// Stanza profile: a per-language Stanza pipeline with 8 KB chunk batches is
+/// about 6-10 GB at peak for English, Spanish and Chinese, smaller for
+/// others; 12 GB matches `MemoryTier::stanza_startup_mb` for Profile-mode.
+///
+/// Cores: on a 28-core Apple Silicon host, one English morphotag worker
+/// alone held the load average at about 6.5 (43 files/min); two to four
+/// workers plateaued near 50 files/min at load 20-28; five to eight fell
+/// steadily to 34 files/min. Each worker sizes its inference thread pool to
+/// the whole machine, so workers beyond cores / 7 only contend. Seven is
+/// that lone-worker demand rounded up. Measured on one host, so a host with
+/// far fewer cores may run a lone worker on fewer than seven.
+#[allow(clippy::unwrap_used)]
+const STANZA_WORKER: WorkerFootprint = WorkerFootprint {
+    peak_ram_mb: NonZeroU64::new(12_000).unwrap(),
+    cores: CoreDemand::Measured(NonZeroU32::new(7).unwrap()),
+};
 
 /// Worst-case startup reservation in MB any single concurrent job
 /// might claim, given the host's memory tier. Used by `validate()`
@@ -355,13 +419,13 @@ pub fn worst_case_per_job_peak_ram_mb(tier: &runtime::MemoryTier) -> u64 {
 
 /// Recommend per-profile worker-process counts for `max_workers_per_key`.
 ///
-/// Replaces the flat `DEFAULT_MAX_WORKERS_PER_KEY = 4` with a
-/// per-profile, RAM-derived cap:
+/// Each profile's cap is how many of its [`WorkerFootprint`]s fit on the
+/// host on RAM and, where measured, on cores:
 ///
 /// - **GPU**: `(ram_total_mb / 16 GB).clamp(1, max_gpu_workers)` where
-///   `max_gpu_workers = 8` from runtime constants.
-/// - **Stanza**: `(ram_total_mb / 12 GB).clamp(1, max_thread_workers)` where
-///   `max_thread_workers = 8`.
+///   `max_gpu_workers = 8` from runtime constants. Core demand not measured.
+/// - **Stanza**: `min(ram_total_mb / 12 GB, cpu_logical_count / 7)
+///   .clamp(1, max_thread_workers)` where `max_thread_workers = 8`.
 /// - **IO**: flat 1. opensmile/avqi are lightweight (~1-2 GB) and
 ///   per-key parallelism gives no meaningful throughput benefit at
 ///   their typical job sizes.
@@ -374,15 +438,15 @@ pub fn worst_case_per_job_peak_ram_mb(tier: &runtime::MemoryTier) -> u64 {
 /// - On large hosts (256 GB Fleet), the flat 4 left capacity unused.
 ///   The recommendation rises to 8 (the runtime hard cap).
 ///
-/// On a typical Large-tier host (64 GB), the recommendation is 4 for
-/// GPU and 5 for Stanza, close to today's flat 4, no surprises.
+/// On a 256 GB, 28-core host the Stanza cap is 4 (cores bind; RAM would
+/// allow 8, which measured a third slower); on a 64 GB, 12-core host it
+/// is 1 (cores bind; RAM would allow 5).
 #[must_use]
 pub fn recommend_max_workers_per_key(facts: &HostFacts) -> PerProfile<u32> {
     let max_gpu = u32::try_from(crate::runtime::max_gpu_workers()).unwrap_or(u32::MAX);
     let max_thread = u32::try_from(crate::runtime::max_thread_workers()).unwrap_or(u32::MAX);
-    let gpu = ram_divided(facts.ram_total_mb, PEAK_RAM_PER_GPU_WORKER_MB).clamp(1, max_gpu);
-    let stanza =
-        ram_divided(facts.ram_total_mb, PEAK_RAM_PER_STANZA_WORKER_MB).clamp(1, max_thread);
+    let gpu = GPU_WORKER.workers_to_run(facts, max_gpu).get();
+    let stanza = STANZA_WORKER.workers_to_run(facts, max_thread).get();
     PerProfile {
         gpu,
         stanza,
@@ -393,17 +457,6 @@ pub fn recommend_max_workers_per_key(facts: &HostFacts) -> PerProfile<u32> {
         // flat value in the migration plan.
         io: 1,
     }
-}
-
-/// Integer divide `ram_total_mb / divisor`, returning `1` when the
-/// dividend is zero (sysinfo failure case) or the quotient overflows
-/// `u32`. Centralized so the per-profile helpers share one safe path.
-fn ram_divided(ram_total_mb: u64, divisor_mb: u64) -> u32 {
-    if ram_total_mb == 0 || divisor_mb == 0 {
-        return 1;
-    }
-    let q = ram_total_mb / divisor_mb;
-    u32::try_from(q).unwrap_or(u32::MAX)
 }
 
 /// Hard upper bound on recommended concurrent job slots.
@@ -433,7 +486,8 @@ pub fn recommend_max_concurrent_jobs(host: &TieredFacts) -> u32 {
     let by_cpu = host
         .facts()
         .cpu_logical_count
-        .clamp(1, MAX_CONCURRENT_JOB_SLOTS);
+        .get()
+        .min(MAX_CONCURRENT_JOB_SLOTS);
     let by_tier = u32::try_from(host.tier().max_suggested_workers.max(1)).unwrap_or(u32::MAX);
     by_cpu.min(by_tier)
 }
@@ -459,7 +513,7 @@ pub const fn recommend_force_cpu(facts: &HostFacts) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        CpuArch, DetectionWarning, GpuPresence, MpsExclusionReason, OperatingSystem,
+        CpuArch, DetectionWarning, GpuPresence, LogicalCpus, MpsExclusionReason, OperatingSystem,
     };
     use super::*;
     use crate::host_facts::test_helpers::undeclared;
@@ -474,7 +528,7 @@ mod tests {
         HostFacts {
             os,
             arch,
-            cpu_logical_count: 12,
+            cpu_logical_count: LogicalCpus::literal::<12>(),
             cpu_physical_count: 8,
             ram_total_mb: ram_gb * 1024,
             ram_available_mb: ram_gb * 1024 / 2,
@@ -699,14 +753,14 @@ mod tests {
         assert_eq!(recommend_max_total_workers(&win), expected);
     }
 
-    /// Guards: Concurrent job slots follow the RAM tier ceiling and CPU count together across Small, Medium, Large and Fleet tiers, their shared boundary, zero CPU and the high-CPU clamp.
+    /// Guards: Concurrent job slots follow the RAM tier ceiling and CPU count together across Small, Medium, Large and Fleet tiers, their shared boundary and the high-CPU clamp.
     /// Kind: measurement
     /// Not a type: `max_concurrent_jobs` is a u32 clamped by two independent axes (CPU and tier ceiling) and an off-by-one RAM boundary at 48 GB; the compiler cannot pin either the boundary or which axis binds, so each original probe remains a row.
     /// State: None. Declared in-memory shapes; CPU count and RAM bytes are overridden per row without touching the host.
     /// Concurrency: [pure-recommendation]
     #[test]
     fn max_concurrent_jobs_follows_tier_and_cpu() {
-        let shaped = |ram: u64, cpu| {
+        let shaped = |ram: u64, cpu: LogicalCpus| {
             let mut shape = apple_silicon(16);
             shape.ram_total_mb = ram;
             shape.cpu_logical_count = cpu;
@@ -714,21 +768,76 @@ mod tests {
         };
         // 47 GB * 1024 = 48128, so the exact boundary is expressed in MB.
         let cases: Vec<(&str, HostFacts, u32)> = vec![
-            ("small tier 1 cpu", shaped(16 * 1024, 1), 1),
-            ("small tier 4 cpu", shaped(16 * 1024, 4), 1),
-            ("small tier 8 cpu", shaped(16 * 1024, 8), 1),
-            ("small tier 16 cpu", shaped(16 * 1024, 16), 1),
-            ("medium tier 1 cpu", shaped(32 * 1024, 1), 1),
-            ("medium tier 8 cpu", shaped(32 * 1024, 8), 1),
-            ("medium tier 16 cpu", shaped(32 * 1024, 16), 1),
-            ("large tier memory bound", shaped(64 * 1024, 12), 4),
-            ("large tier cpu bound", shaped(64 * 1024, 2), 2),
-            ("fleet tier memory bound", shaped(256 * 1024, 24), 8),
-            ("fleet tier cpu bound", shaped(256 * 1024, 4), 4),
-            ("just below large boundary", shaped(47_999, 12), 1),
-            ("at large boundary", shaped(48_000, 12), 4),
-            ("zero cpu", shaped(64 * 1024, 0), 1),
-            ("high cpu fleet clamps at eight", shaped(256 * 1024, 32), 8),
+            (
+                "small tier 1 cpu",
+                shaped(16 * 1024, LogicalCpus::literal::<1>()),
+                1,
+            ),
+            (
+                "small tier 4 cpu",
+                shaped(16 * 1024, LogicalCpus::literal::<4>()),
+                1,
+            ),
+            (
+                "small tier 8 cpu",
+                shaped(16 * 1024, LogicalCpus::literal::<8>()),
+                1,
+            ),
+            (
+                "small tier 16 cpu",
+                shaped(16 * 1024, LogicalCpus::literal::<16>()),
+                1,
+            ),
+            (
+                "medium tier 1 cpu",
+                shaped(32 * 1024, LogicalCpus::literal::<1>()),
+                1,
+            ),
+            (
+                "medium tier 8 cpu",
+                shaped(32 * 1024, LogicalCpus::literal::<8>()),
+                1,
+            ),
+            (
+                "medium tier 16 cpu",
+                shaped(32 * 1024, LogicalCpus::literal::<16>()),
+                1,
+            ),
+            (
+                "large tier memory bound",
+                shaped(64 * 1024, LogicalCpus::literal::<12>()),
+                4,
+            ),
+            (
+                "large tier cpu bound",
+                shaped(64 * 1024, LogicalCpus::literal::<2>()),
+                2,
+            ),
+            (
+                "fleet tier memory bound",
+                shaped(256 * 1024, LogicalCpus::literal::<24>()),
+                8,
+            ),
+            (
+                "fleet tier cpu bound",
+                shaped(256 * 1024, LogicalCpus::literal::<4>()),
+                4,
+            ),
+            (
+                "just below large boundary",
+                shaped(47_999, LogicalCpus::literal::<12>()),
+                1,
+            ),
+            (
+                "at large boundary",
+                shaped(48_000, LogicalCpus::literal::<12>()),
+                4,
+            ),
+            (
+                "high cpu fleet clamps at eight",
+                shaped(256 * 1024, LogicalCpus::literal::<32>()),
+                8,
+            ),
         ];
         for (label, shape, expected) in cases {
             assert_eq!(
@@ -748,7 +857,7 @@ mod tests {
     fn max_concurrent_jobs_independent_of_gpu_presence() {
         let make = |gpu: GpuPresence| {
             let mut shape = facts(OperatingSystem::Linux, CpuArch::X86_64, gpu, 64);
-            shape.cpu_logical_count = 12;
+            shape.cpu_logical_count = LogicalCpus::literal::<12>();
             shape
         };
         let with_cuda = make(GpuPresence::NvidiaCuda {
@@ -763,7 +872,7 @@ mod tests {
         );
     }
 
-    /// Guards: The per-job cap matches the CPU-vs-GPU formula at each host class: GPU-heavy on excluded GPUs stays 1, on CUDA reaches the thread-pool and tier caps, CPU-only commands use the thread cap, and small tier or zero CPU clamp to 1.
+    /// Guards: The per-job cap matches the CPU-vs-GPU formula at each host class: GPU-heavy on excluded GPUs stays 1, on CUDA reaches the thread-pool and tier caps, CPU-only commands use the thread cap, and the small tier clamps to 1.
     /// Kind: measurement
     /// Not a type: `recommend_max_workers_per_job` combines command classification, functional-GPU state, CPU count and tier ceiling; no type pins which branch binds, so every original host/command pair is a row.
     /// State: None. Declared in-memory shapes; CPU count is overridden per row. No command is dispatched.
@@ -778,69 +887,63 @@ mod tests {
         let cases: Vec<(&str, HostFacts, &str, u32)> = vec![
             (
                 "apple transcribe",
-                shaped(apple_silicon(64), 12),
+                shaped(apple_silicon(64), LogicalCpus::literal::<12>()),
                 "transcribe",
                 1,
             ),
             (
                 "cuda transcribe",
-                shaped(linux_cuda(64, 1, 24_000), 12),
+                shaped(linux_cuda(64, 1, 24_000), LogicalCpus::literal::<12>()),
                 "transcribe",
                 4,
             ),
             (
                 "apple morphotag",
-                shaped(apple_silicon(64), 12),
+                shaped(apple_silicon(64), LogicalCpus::literal::<12>()),
                 "morphotag",
                 4,
             ),
             (
                 "small tier transcribe",
-                shaped(apple_silicon(16), 12),
+                shaped(apple_silicon(16), LogicalCpus::literal::<12>()),
                 "transcribe",
                 1,
             ),
             (
                 "small tier align",
-                shaped(apple_silicon(16), 12),
+                shaped(apple_silicon(16), LogicalCpus::literal::<12>()),
                 "align",
                 1,
             ),
             (
                 "small tier morphotag",
-                shaped(apple_silicon(16), 12),
+                shaped(apple_silicon(16), LogicalCpus::literal::<12>()),
                 "morphotag",
                 1,
             ),
             (
                 "small tier utseg",
-                shaped(apple_silicon(16), 12),
+                shaped(apple_silicon(16), LogicalCpus::literal::<12>()),
                 "utseg",
                 1,
             ),
             (
                 "fleet apple transcribe",
-                shaped(apple_silicon(256), 24),
+                shaped(apple_silicon(256), LogicalCpus::literal::<24>()),
                 "transcribe",
                 1,
             ),
             (
                 "fleet apple morphotag",
-                shaped(apple_silicon(256), 24),
+                shaped(apple_silicon(256), LogicalCpus::literal::<24>()),
                 "morphotag",
                 8,
             ),
             (
                 "cuda cpu bound",
-                shaped(linux_cuda(64, 1, 24_000), 2),
+                shaped(linux_cuda(64, 1, 24_000), LogicalCpus::literal::<2>()),
                 "transcribe",
                 2,
-            ),
-            (
-                "cuda zero cpu",
-                shaped(linux_cuda(64, 1, 24_000), 0),
-                "transcribe",
-                1,
             ),
         ];
         for (label, shape, command, expected) in cases {
@@ -865,11 +968,11 @@ mod tests {
         // Apple Silicon: the GPU is excluded, so the recommended thread
         // pool is 1 and GPU-profile commands are capped at 1.
         let mut apple = apple_silicon(64);
-        apple.cpu_logical_count = 12;
+        apple.cpu_logical_count = LogicalCpus::literal::<12>();
         // CUDA: the thread pool is 4, so GPU-profile commands get 4 while
         // thread-profile commands may use more.
         let mut cuda = linux_cuda(128, 1, 24_000);
-        cuda.cpu_logical_count = 12;
+        cuda.cpu_logical_count = LogicalCpus::literal::<12>();
 
         for (label, shape, gpu_cap, thread_cap) in
             [("apple silicon", &apple, 1, 4), ("cuda", &cuda, 4, 8)]
@@ -886,27 +989,62 @@ mod tests {
         }
     }
 
-    /// Guards: Per-profile per-key caps follow RAM and clamp to [1, 8] with IO flat at 1, across every fleet size, sub-one RAM, zero-RAM sysinfo failure and u64 overflow.
-    /// Kind: measurement
-    /// Not a type: `PerProfile`<u32> holds three counts whose divisors (16 GB GPU, 12 GB Stanza), clamps and flat-IO rule are policy the type cannot carry; each original RAM case stays a row and IO keeps its own wide sweep.
-    /// State: None. Declared in-memory shapes; zero and `u64::MAX` RAM override one reading. No workers are spawned.
+    /// Guards: Per-profile per-key caps are the workers that fit on both RAM and (Stanza only) cores, clamped to [1, 8], with IO flat at 1: each axis binds in some row, and zero RAM and u64 overflow stay in range.
+    /// Kind: policy
+    /// Not a type: `WorkerFootprint` makes a RAM-only profile unwritable without an explicit `NotMeasured` and `LogicalCpus` makes a zero-core host unrepresentable, but the divisors (16 GB, 12 GB, 7 cores) and the clamps are measured policy values no type can check; each row pins one RAM and core pairing.
+    /// State: None. Declared in-memory shapes; each row overrides only RAM and logical core count. No workers are spawned.
     /// Concurrency: [pure-recommendation]
     #[test]
-    fn max_workers_per_key_follows_ram_by_profile() {
-        let ram = |mb| {
+    fn max_workers_per_key_follows_ram_and_cores_by_profile() {
+        let host = |ram_mb: u64, cores: LogicalCpus| {
             let mut shape = apple_silicon(8);
-            shape.ram_total_mb = mb;
+            shape.ram_total_mb = ram_mb;
+            shape.cpu_logical_count = cores;
             shape
         };
+        let gb = |n: u64| n * 1024;
         let cases: Vec<(&str, HostFacts, (u32, u32, u32))> = vec![
-            ("8gb", apple_silicon(8), (1, 1, 1)),
-            ("16gb", apple_silicon(16), (1, 1, 1)),
-            ("32gb", apple_silicon(32), (2, 2, 1)),
-            ("64gb", apple_silicon(64), (4, 5, 1)),
-            ("96gb", apple_silicon(96), (6, 8, 1)),
-            ("256gb clamps", apple_silicon(256), (8, 8, 1)),
-            ("zero ram", ram(0), (1, 1, 1)),
-            ("u64 overflow", ram(u64::MAX), (8, 8, 1)),
+            (
+                "8gb 8 cores: RAM floors at one",
+                host(gb(8), LogicalCpus::literal::<8>()),
+                (1, 1, 1),
+            ),
+            (
+                "32gb 64 cores: RAM binds",
+                host(gb(32), LogicalCpus::literal::<64>()),
+                (2, 2, 1),
+            ),
+            (
+                "64gb 64 cores: RAM binds",
+                host(gb(64), LogicalCpus::literal::<64>()),
+                (4, 5, 1),
+            ),
+            (
+                "64gb 12 cores: cores bind stanza",
+                host(gb(64), LogicalCpus::literal::<12>()),
+                (4, 1, 1),
+            ),
+            (
+                "64gb 14 cores: two stanza",
+                host(gb(64), LogicalCpus::literal::<14>()),
+                (4, 2, 1),
+            ),
+            (
+                "256gb 28 cores: cores bind stanza",
+                host(gb(256), LogicalCpus::literal::<28>()),
+                (8, 4, 1),
+            ),
+            (
+                "256gb 128 cores: both clamp",
+                host(gb(256), LogicalCpus::literal::<128>()),
+                (8, 8, 1),
+            ),
+            ("zero ram", host(0, LogicalCpus::literal::<28>()), (1, 1, 1)),
+            (
+                "u64 overflow",
+                host(u64::MAX, LogicalCpus::literal::<{ u32::MAX }>()),
+                (8, 8, 1),
+            ),
         ];
         for (label, shape, (gpu, stanza, io)) in cases {
             let p = recommend_max_workers_per_key(&shape);

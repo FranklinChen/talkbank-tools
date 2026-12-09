@@ -22,6 +22,7 @@
 //! - `mod.rs` (this file), `HostFacts`, `HostFactsSource` trait,
 //!   `RealHostFactsSource` and `MockHostFactsSource` impls.
 
+mod cpus;
 pub mod effective;
 pub mod gpu;
 pub mod os;
@@ -36,6 +37,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+pub use cpus::LogicalCpus;
 pub use effective::{EffectiveConfig, Resolved, ValueSource};
 pub use gpu::{
     GpuPresence, MpsExclusionReason, NvidiaSmiOutcome, NvidiaSmiProbe, RealNvidiaSmiProbe,
@@ -77,7 +79,7 @@ pub struct HostFacts {
     /// The host CPU architecture.
     pub arch: CpuArch,
     /// Logical CPU count (includes SMT siblings).
-    pub cpu_logical_count: u32,
+    pub cpu_logical_count: LogicalCpus,
     /// Physical CPU core count (excludes SMT siblings, where detectable).
     pub cpu_physical_count: u32,
     /// Total physical RAM in MB.
@@ -164,16 +166,14 @@ impl HostFactsSource for RealHostFactsSource {
         let ram_total_mb = memory.total_mb.0;
         let ram_available_mb = memory.available_mb.0;
 
-        let cpu_logical_count = std::thread::available_parallelism()
-            .map(|p| u32::try_from(p.get()).unwrap_or(u32::MAX))
-            .unwrap_or(1);
+        let cpu_logical_count = LogicalCpus::detect();
         // Until physical-vs-logical separation is wired in, treat
         // physical as logical. SMT siblings on x86_64 may double-count
         // here; on Apple Silicon arm64 the values agree natively. The
         // downstream recommendation function clamps based on logical
         // count regardless, so the worst case today is a slight
         // over-estimate of headroom on hosts with SMT enabled.
-        let cpu_physical_count = cpu_logical_count;
+        let cpu_physical_count = cpu_logical_count.get();
 
         let os = OperatingSystem::from_consts(std::env::consts::OS);
         let arch = CpuArch::from_consts(std::env::consts::ARCH);

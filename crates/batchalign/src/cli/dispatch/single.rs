@@ -7,6 +7,7 @@ use crate::command_model::{CommandIoProfile, command_spec};
 use crate::options::CommandOptions;
 
 use crate::cli::client::{BatchalignClient, server_label};
+use crate::cli::dispatch::ContentPart;
 use crate::cli::error::CliError;
 use crate::cli::progress::{BatchProgress, ProgressDisplay};
 use crate::cli::tui::TuiProgress;
@@ -150,13 +151,18 @@ fn build_tui_cancel_provenance(
     }
 }
 
+use super::content_parts::ContentParts;
 use super::display::{DashboardLaunch, Session, open_dashboard};
 use super::helpers::poll_and_write_incrementally;
 use super::paths::{prepare_content_submission, prepare_paths_submission};
-use super::{refuse_foreign_server_build, server_supports_command};
+use super::{SameBuildServer, server_supports_command};
+use crate::api::{JobInfo, JobStatus};
 use crate::cli::args::InputKind;
 use crate::cli::args::Progress;
 use crate::cli::discover::PassthroughMode;
+use crate::cli::error::{DiagnosedJob, DiagnosedParts, FailedJob, FailedParts};
+use crate::cli::output::ResultDestinations;
+use talkbank_model::model::NonEmptyVec;
 
 /// Submit files to a single server, poll for completion, write results.
 ///
@@ -183,16 +189,10 @@ pub(super) async fn dispatch_single_server(
 ) -> Result<(), CliError> {
     let command = options.command();
     let server_url = target.url();
-    // Health check
-    let health = match client.health_check(server_url).await {
-        Ok(h) => h,
-        Err(e) => {
-            return Err(e);
-        }
-    };
     // Before anything is submitted: a server of another build would produce
     // results this CLI then writes as its own.
-    refuse_foreign_server_build(server_url, &health)?;
+    let server = SameBuildServer::admit(server_url, client.health_check(server_url).await?)?;
+    let health = server.health();
 
     // Check capabilities
     if !server_supports_command(&health.capabilities, command) {
@@ -202,10 +202,19 @@ pub(super) async fn dispatch_single_server(
         });
     }
 
+    let follow = JobFollow {
+        client,
+        server_url,
+        command,
+        progress,
+        session,
+        launch,
+    };
+
     // The transport was decided when the origin was parsed and alone decides
     // path versus content submission. Producer selection was already resolved
     // by dispatch.
-    let (submission, destinations, own_server) = match target.transport {
+    match target.transport {
         ServerTransport::SharedFilesystem => {
             let Some(prepared) = prepare_paths_submission(
                 options,
@@ -246,8 +255,22 @@ pub(super) async fn dispatch_single_server(
                     None
                 }
             };
-
-            (prepared.submission, prepared.destinations, own)
+            let info = match &own {
+                Some(own) => {
+                    client
+                        .submit_paths_as_own(own, &prepared.submission)
+                        .await?
+                }
+                None => {
+                    client
+                        .submit_paths(server_url, &prepared.submission)
+                        .await?
+                }
+            };
+            // Boxed: the follow future (polling, and the TUI's select) is
+            // large, and inline it pushes every caller of dispatch past
+            // Clippy's `large_futures` threshold.
+            Box::pin(follow.follow(info, &prepared.destinations)).await
         }
         ServerTransport::Content | ServerTransport::ContentResolvingAudio => {
             let Some(prepared) = prepare_content_submission(
@@ -266,6 +289,9 @@ pub(super) async fn dispatch_single_server(
                 return Ok(());
             };
             crate::cli::discover::print_passthrough_skips(&prepared.passthrough);
+            // Split before anything is sent: an input too large for the
+            // server's limit refuses the run while nothing has gone out.
+            let parts = prepared.submission.split(server.body_limit())?;
 
             eprintln!("Found {} file(s) to submit.\n", prepared.total_files);
             eprintln!("Submitting to {server_url}...");
@@ -276,26 +302,200 @@ pub(super) async fn dispatch_single_server(
                      not be found there.\n"
                 );
             }
-
-            (prepared.submission, prepared.destinations, None)
+            // Boxed for the same reason as `follow` above.
+            Box::pin(follow.follow_parts(parts, &prepared.destinations, prepared.total_files)).await
         }
-    };
+    }
+}
 
-    let info = match &own_server {
-        Some(own) => client.submit_job_as_own(own, &submission).await?,
-        None => client.submit_job(server_url, &submission).await?,
-    };
-    let job_id = &info.job_id;
-    let total_files = info.total_files;
-    eprintln!("Job {job_id} submitted ({total_files} file(s))");
+/// What following a submitted job needs that is the same for every job of
+/// one run: where it runs and how progress is shown.
+#[derive(Clone, Copy)]
+struct JobFollow<'a> {
+    client: &'a BatchalignClient,
+    server_url: &'a str,
+    command: ReleasedCommand,
+    progress: Progress,
+    session: Session,
+    launch: DashboardLaunch,
+}
 
-    let dashboard_url = format!("{server_url}/dashboard/jobs/{job_id}");
-    eprintln!("Dashboard: {dashboard_url}\n");
+/// How one part of a split submission ended, as far as the parts after it
+/// are concerned.
+enum PartEnd {
+    /// Every file written and certified.
+    Clean,
+    /// Every file written; some with diagnostics.
+    Diagnosed(DiagnosedJob),
+    /// The job ran to its end and some files failed. Its other files, and
+    /// the later parts, are as independent of that as files of one job are.
+    Failed(FailedJob),
+    /// The job did not run to its end (cancelled, interrupted), or the part
+    /// could not be sent or followed: nothing after it is sent.
+    Stop(CliError),
+}
 
-    open_dashboard(&dashboard_url, launch);
+impl PartEnd {
+    fn of(outcome: Result<(), CliError>) -> Self {
+        match outcome {
+            Ok(()) => Self::Clean,
+            Err(CliError::WrittenWithDiagnostics {
+                job_id, diagnosed, ..
+            }) => Self::Diagnosed(DiagnosedJob {
+                job_id,
+                files: diagnosed,
+            }),
+            Err(CliError::JobFailed {
+                job_id,
+                status,
+                detail,
+            }) => match status {
+                JobStatus::Completed | JobStatus::Failed | JobStatus::WritebackFailed => {
+                    Self::Failed(FailedJob {
+                        job_id,
+                        status,
+                        detail,
+                    })
+                }
+                // Cancelled is the user asking the run to stop; interrupted
+                // is the server stopping it. Queued and running are not
+                // terminal and should not reach here; if one does, stop.
+                JobStatus::Cancelled
+                | JobStatus::Interrupted
+                | JobStatus::Queued
+                | JobStatus::Running => Self::Stop(CliError::JobFailed {
+                    job_id,
+                    status,
+                    detail,
+                }),
+            },
+            Err(error) => Self::Stop(error),
+        }
+    }
+}
 
-    // Poll and write incrementally
-    if !info.status.is_terminal() {
+impl JobFollow<'_> {
+    /// Send a content submission's requests: one job each, in order.
+    ///
+    /// One request is one job, followed exactly as an unsplit submission.
+    /// With several, each job runs to its end as one job would: files that
+    /// fail or are diagnosed in one do not hold back the next. Only a job
+    /// that did not run to its end (the user cancelled it, the server
+    /// interrupted it) or a part that could not be sent stops the run, and
+    /// the files not sent are counted. The outcome is reported once, at the
+    /// end, over every job.
+    async fn follow_parts(
+        self,
+        parts: ContentParts,
+        destinations: &ResultDestinations,
+        total_files: usize,
+    ) -> Result<(), CliError> {
+        let (parts, limit) = match parts {
+            ContentParts::One(part) => {
+                let info = self
+                    .client
+                    .submit_content_part(self.server_url, part)
+                    .await?;
+                return self.follow(info, destinations).await;
+            }
+            ContentParts::Split { parts, limit } => (parts, limit),
+        };
+        let jobs = parts.len();
+        eprintln!(
+            "The server accepts requests of at most {limit} MiB, so this submission goes as \
+             {jobs} jobs, one after another.\n"
+        );
+        let mut diagnosed = Vec::new();
+        let mut failed = Vec::new();
+        let mut remaining = parts.into_iter().enumerate();
+        while let Some((index, part)) = remaining.next() {
+            let number = index + 1;
+            eprintln!("Part {number} of {jobs}: {} file(s)", part.files());
+            // The browser opens once, for the first job; the rest print
+            // their page.
+            let follow = match index {
+                0 => self,
+                _ => JobFollow {
+                    launch: DashboardLaunch::Skip,
+                    ..self
+                },
+            };
+            match PartEnd::of(follow.send(part, destinations).await) {
+                PartEnd::Clean => {}
+                PartEnd::Diagnosed(job) => diagnosed.push(job),
+                PartEnd::Failed(job) => failed.push(job),
+                PartEnd::Stop(error) => {
+                    let unsent: usize = remaining.by_ref().map(|(_, part)| part.files()).sum();
+                    if unsent > 0 {
+                        eprintln!(
+                            "note: stopped at part {number} of {jobs}; the {unsent} file(s) of \
+                             the later parts were not submitted."
+                        );
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let server = self.server_url.to_owned();
+        // A failed file outranks a diagnosed one, as in one job's exit code.
+        match NonEmptyVec::try_from(failed) {
+            Ok(failed) => Err(CliError::FailedParts(FailedParts {
+                server,
+                failed,
+                diagnosed,
+                jobs,
+            })),
+            Err(_) => match NonEmptyVec::try_from(diagnosed) {
+                Ok(jobs) => Err(CliError::DiagnosedParts(DiagnosedParts {
+                    server,
+                    jobs,
+                    total: total_files,
+                })),
+                Err(_) => Ok(()),
+            },
+        }
+    }
+
+    /// Submit one part and follow its job.
+    async fn send(
+        self,
+        part: ContentPart,
+        destinations: &ResultDestinations,
+    ) -> Result<(), CliError> {
+        let info = self
+            .client
+            .submit_content_part(self.server_url, part)
+            .await?;
+        self.follow(info, destinations).await
+    }
+
+    /// Follow one submitted job to its end, writing each result as it
+    /// arrives.
+    async fn follow(
+        self,
+        info: JobInfo,
+        destinations: &ResultDestinations,
+    ) -> Result<(), CliError> {
+        let Self {
+            client,
+            server_url,
+            command,
+            progress,
+            session,
+            launch,
+        } = self;
+        let job_id = &info.job_id;
+        let total_files = info.total_files;
+        eprintln!("Job {job_id} submitted ({total_files} file(s))");
+
+        let dashboard_url = format!("{server_url}/dashboard/jobs/{job_id}");
+        eprintln!("Dashboard: {dashboard_url}\n");
+
+        open_dashboard(&dashboard_url, launch);
+
+        if info.status.is_terminal() {
+            return Ok(());
+        }
         // The TUI needs a terminal to draw on; a plain session gets bars.
         if matches!((progress, session), (Progress::Tui, Session::Interactive)) {
             let (tui_progress, tui_runtime) =
@@ -329,7 +529,7 @@ pub(super) async fn dispatch_single_server(
                 server_url,
                 job_id,
                 total_files as u64,
-                &destinations,
+                destinations,
                 command.as_wire_name(),
                 &tui_progress,
             );
@@ -347,12 +547,12 @@ pub(super) async fn dispatch_single_server(
                     // its final summary.
                     tui_progress.finish();
                     let _ = tui_handle.await;
-                    result?;
+                    result
                 }
                 _ = &mut tui_handle => {
                     // User closed TUI: continue writing results to disk
                     eprintln!("\nDashboard closed: still writing results...");
-                    poll_fut.await?;
+                    poll_fut.await
                 }
             }
         } else {
@@ -362,15 +562,13 @@ pub(super) async fn dispatch_single_server(
                 server_url,
                 job_id,
                 total_files as u64,
-                &destinations,
+                destinations,
                 command.as_wire_name(),
                 &progress,
             )
-            .await?;
+            .await
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]

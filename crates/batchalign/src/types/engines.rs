@@ -480,6 +480,17 @@ pub enum LanguageSupport {
     /// The engine aligns against its own label set and never sees the
     /// `@Languages:` header, so no declared code can make it wrong.
     Any,
+    /// The engine admits every language but READS the worker's language to
+    /// decide how a script is heard: the MMS aligners romanize Han as
+    /// jyutping for `yue` and as pinyin for `zho`/`cmn`, and refuse it for
+    /// others. Every language is admitted, yet the same words can be timed
+    /// differently under two languages, so the cache key carries it.
+    ///
+    /// Until 2026-12-09 these engines were `Any`, which claimed "no declared
+    /// code can make it wrong" while every non-Latin word reached the MMS
+    /// aligner as wildcards: the script of the words, which nothing here
+    /// carried, made it wrong.
+    ReadsLanguage,
     /// The engine is handed ONE language label for a whole group, so every
     /// language whose words can appear in a group must be one of these
     /// ISO-639-3 codes.
@@ -491,21 +502,28 @@ impl LanguageSupport {
     #[must_use]
     pub fn covers(self, code: &str) -> bool {
         match self {
-            Self::Any => true,
+            Self::Any | Self::ReadsLanguage => true,
             Self::Only(codes) => codes.contains(&code),
         }
     }
 
-    /// Whether the engine reads the language declaration at all.
+    /// Whether every declared language is admitted.
     ///
-    /// The question admission asks first: a general engine can skip the whole
-    /// per-entry walk, including entries that do not parse.
+    /// The question admission asks first: such an engine can skip the whole
+    /// per-entry walk, including entries that do not parse. It is also what
+    /// lets a fallback re-dispatch without a second admission. It is NOT
+    /// "the language cannot change the output": a [`Self::ReadsLanguage`]
+    /// engine admits everything and still depends on it, which is the
+    /// cache key's question (`FaKeyLanguage::for_engine`).
     ///
     /// `const` so the fallback-target check below can run at compile time
     /// rather than as a test nobody would write.
     #[must_use]
-    pub const fn is_language_general(self) -> bool {
-        matches!(self, Self::Any)
+    pub const fn admits_every_language(self) -> bool {
+        match self {
+            Self::Any | Self::ReadsLanguage => true,
+            Self::Only(_) => false,
+        }
     }
 }
 
@@ -528,7 +546,7 @@ pub enum FaFallbackPolicy {
     /// the target here makes that engine a value the compiler can check, and
     /// the check is the `const` block beside [`FA_ENGINES`], which refuses a
     /// target that is the failing engine itself, one that is not
-    /// [`LanguageSupport::Any`], and one whose
+    /// language-general ([`LanguageSupport::admits_every_language`]), and one whose
     /// [`FaTimingResolution`] the evidence admission cannot read as a
     /// fallback. Each refusal and why it exists is written out there.
     ///
@@ -688,8 +706,9 @@ const WAVE2VEC_FA_SPEC: FaEngineSpec = FaEngineSpec {
     aggregation_target: LEGACY_WORD_INTERVAL_AGGREGATION,
     // MMS / torchaudio Wave2Vec FA models: ~1.2 GB + runtime margin.
     resident_memory_mb: WAVE2VEC_FA_RSS_MB,
-    // Aligns against its own label set and never sees the declaration.
-    language_support: LanguageSupport::Any,
+    // Reads each word by its script, Han by the worker's language, before
+    // targeting it (batchalign/inference/mms_reading.py).
+    language_support: LanguageSupport::ReadsLanguage,
     fallback: FaFallbackPolicy::RetryGroupOn(FaEngineName::Whisper),
     worker_backend: FaBackendV2::Wave2vec,
 };
@@ -713,7 +732,10 @@ const WHISPER_FA_SPEC: FaEngineSpec = FaEngineSpec {
     worker_backend: FaBackendV2::Whisper,
 };
 
-/// The Cantonese `Wave2Vec` aligner.
+/// The Cantonese `Wave2Vec` selection. Since 2026-12-09 its worker loads the
+/// same MMS model and reader as [`WAVE2VEC_FA_SPEC`] (the reader reads `yue`
+/// Han as jyutping); the selection and its spellings stay so existing
+/// commands and stored options keep working.
 const WAV2VEC_CANTO_FA_SPEC: FaEngineSpec = FaEngineSpec {
     engine: FaEngineName::Wav2vecCanto,
     wire_name: "cantonese_fa",
@@ -726,8 +748,9 @@ const WAV2VEC_CANTO_FA_SPEC: FaEngineSpec = FaEngineSpec {
     aggregation_target: LEGACY_WORD_INTERVAL_AGGREGATION,
     // Same model shape as the general wave2vec aligner.
     resident_memory_mb: WAVE2VEC_FA_RSS_MB,
-    // It only adds a romanization step, which is itself gated on `yue`.
-    language_support: LanguageSupport::Any,
+    // The same reader as the general aligner: its timings depend on the
+    // worker's language.
+    language_support: LanguageSupport::ReadsLanguage,
     fallback: FaFallbackPolicy::RetryGroupOn(FaEngineName::Whisper),
     worker_backend: FaBackendV2::Wav2vecCanto,
 };
@@ -973,6 +996,8 @@ const fn str_eq(a: &str, b: &str) -> bool {
 ///    align a file with an engine nobody admitted for its language. Today that
 ///    holds by accident, because the only target is Whisper and Whisper is
 ///    [`LanguageSupport::Any`]; here it holds because it is checked.
+///    ([`LanguageSupport::ReadsLanguage`] admits every language too, so such
+///    a target would also be sound for admission.)
 /// 5. **Every fallback target reports TOKEN ONSETS.** The policy generalised
 ///    to "retry on the engine this row names" while the evidence admission it
 ///    feeds stayed specific to one response SHAPE, and this is where the two
@@ -999,7 +1024,7 @@ const _: () = {
                      an ineffective fallback",
                 );
                 assert!(
-                    target.spec().language_support.is_language_general(),
+                    target.spec().language_support.admits_every_language(),
                     "an FA fallback target must be language-general: the retry does not \
                      re-run language admission, so a restricted target would align a file \
                      with an engine nobody admitted for its language",

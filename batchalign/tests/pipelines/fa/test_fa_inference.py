@@ -667,8 +667,22 @@ def test_whisper_fa_refuses_dtw_indices_outside_observed_audio(monkeypatch) -> N
         infer_whisper_fa(handle, torch.zeros(640), "ab")
 
 
+def _written(alphabet: Any, *words: str) -> list[Any]:
+    """Latin words read as the worker reads them: as written."""
+    return [alphabet.hear_written(word, word) for word in words]
+
+
 def test_infer_wave2vec_fa_converts_spans_to_milliseconds(monkeypatch) -> None:
-    """Wave2Vec FA should retain timings and duration-weighted model scores."""
+    """Guards: native spans in frames become milliseconds at the handle's
+    sample rate, and a word's score is its spans' scores weighted by their
+    durations.
+    Kind: measurement
+    Not a type: the unit conversion and the weighting are arithmetic over
+    the native response; a type can carry milliseconds but not compute them.
+    State: monkeypatched torchaudio helpers return authored spans; a fake
+    encoder.
+    Concurrency: none.
+    """
 
     alphabet = _install_torchaudio_alignment_helpers(
         monkeypatch,
@@ -686,46 +700,26 @@ def test_infer_wave2vec_fa_converts_spans_to_milliseconds(monkeypatch) -> None:
     result = infer_wave2vec_fa(
         handle,
         torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=torch.float32),
-        ["hi", "a"],
+        _written(alphabet, "hi", "a"),
     )
 
     assert result == [("hi", (10, 30), 0.7), ("a", (30, 40), 0.8)]
 
 
-def test_infer_wave2vec_fa_strips_blank_mapped_chars_from_targets(monkeypatch) -> None:
-    """Wave2Vec FA must remove chars whose MMS dictionary maps to CTC blank."""
-
-    captured: dict[str, Any] = {}
-    alphabet = _install_torchaudio_alignment_helpers(
-        monkeypatch,
-        dictionary={"a": 1, "b": 2, "h": 3, "i": 4, "-": 0, "*": 28},
-        spans=[
-            _Span(10, 20),
-            _Span(20, 30),
-            _Span(30, 40),
-            _Span(40, 50),
-        ],
-        capture=captured,
-    )
-
-    handle = SimpleNamespace(
-        model=_FakeWave2VecModel(), sample_rate=1000, alphabet=alphabet
-    )
-
-    result = infer_wave2vec_fa(
-        handle,
-        torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=torch.float32),
-        ["a-b", "hi"],
-    )
-
-    assert captured["transcript"].tolist() == [[1, 2, 3, 4]]
-    assert result == [("a-b", (10, 30), 1.0), ("hi", (30, 50), 1.0)]
-
-
-def test_infer_wave2vec_fa_uses_wildcard_when_blank_sanitization_empties_word(
+def test_a_word_with_no_dictionary_letter_keeps_its_slot_but_no_timing(
     monkeypatch,
 ) -> None:
-    """Wave2Vec FA should keep word slots even if blank-sanitization removes all chars."""
+    """Guards: an unheard word keeps its one wildcard label in the transcript
+    sent to CTC, so its audio is absorbed, and comes back on the wire with
+    no interval and no score; it used to be timed like any other word.
+    Kind: wire
+    Not a type: Unheard carries no spans, so no interval can come from CTC;
+    this pins the row the worker emits for it (None, None) at the boundary
+    Rust reads.
+    State: monkeypatched torchaudio helpers capture the transcript and
+    return authored spans.
+    Concurrency: none.
+    """
 
     captured: dict[str, Any] = {}
     alphabet = _install_torchaudio_alignment_helpers(
@@ -745,18 +739,26 @@ def test_infer_wave2vec_fa_uses_wildcard_when_blank_sanitization_empties_word(
     result = infer_wave2vec_fa(
         handle,
         torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=torch.float32),
-        ["-", "a"],
+        _written(alphabet, "-", "a"),
     )
 
     assert captured["transcript"].tolist() == [[28, 1]]
-    assert result == [("-", (10, 20), 1.0), ("a", (20, 30), 1.0)]
+    assert result == [("-", None, None), ("a", (20, 30), 1.0)]
 
 
 @pytest.mark.parametrize("span_count", [1, 3])
 def test_wave2vec_refuses_a_native_path_with_missing_or_extra_labels(
     monkeypatch, span_count: int
 ) -> None:
-    """A native response must account for every prepared label exactly once."""
+    """Guards: a native path that misses or repeats a prepared label is refused
+    as invalid model output rather than bound to words.
+    Kind: boundary
+    Not a type: the native path is foreign output; MmsAlignedWords admits it
+    only by counting, which this pins for one short and one long path.
+    State: monkeypatched torchaudio helpers return 1 or 3 spans for a
+    2-label word.
+    Concurrency: none.
+    """
     from batchalign.worker._model_errors import ModelOutputInvalidError
 
     alphabet = _install_torchaudio_alignment_helpers(
@@ -767,12 +769,21 @@ def test_wave2vec_refuses_a_native_path_with_missing_or_extra_labels(
         model=_FakeWave2VecModel(), sample_rate=1000, alphabet=alphabet
     )
     with pytest.raises(ModelOutputInvalidError, match="label population"):
-        infer_wave2vec_fa(handle, torch.zeros(4), ["hi"])
+        infer_wave2vec_fa(handle, torch.zeros(4), _written(alphabet, "hi"))
 
 
 def test_wave2vec_encoder_runs_in_the_inference_mode_used_by_its_resource_plan(
     monkeypatch,
 ) -> None:
+    """Guards: the encoder runs under torch inference mode, as the resource
+    plan that admitted the request assumed (no autograd graph).
+    Kind: contract
+    Not a type: inference mode is torch's thread-local state at call time;
+    the encoder observes it, so the test does.
+    State: a fake encoder that asserts inference mode; monkeypatched
+    torchaudio helpers.
+    Concurrency: none; inference mode is thread-local to the test thread.
+    """
     alphabet = _install_torchaudio_alignment_helpers(monkeypatch)
 
     class InferenceOnlyEncoder(_FakeWave2VecModel):
@@ -785,5 +796,5 @@ def test_wave2vec_encoder_runs_in_the_inference_mode_used_by_its_resource_plan(
     handle = SimpleNamespace(
         model=InferenceOnlyEncoder(), sample_rate=1000, alphabet=alphabet
     )
-    result = infer_wave2vec_fa(handle, torch.zeros(4), ["hi", "a"])
+    result = infer_wave2vec_fa(handle, torch.zeros(4), _written(alphabet, "hi", "a"))
     assert len(result) == 2

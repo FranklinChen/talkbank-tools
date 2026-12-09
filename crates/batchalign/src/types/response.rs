@@ -2461,6 +2461,13 @@ pub struct HealthResponse {
     /// detection during development.  Empty string from older servers.
     #[serde(default)]
     pub build_hash: String,
+    /// The largest request body this server accepts (`server.yaml`
+    /// `max_body_bytes_mb`). A client sending transcripts as content splits
+    /// its submission so every request fits. Absent only from a server that
+    /// predates the field, which a client refuses anyway as another build;
+    /// see `SameBuildServer` in the CLI's dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_body_mb: Option<crate::api::RequestBodyLimitMb>,
     // ── System memory snapshot ──────────────────────────────────────────
     /// The host's memory, absent when the operating system would not report
     /// it (the reason is in `host_memory_error`).

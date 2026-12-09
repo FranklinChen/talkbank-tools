@@ -464,8 +464,12 @@ purpose and load-bearing for fleet-scale runs:
   payload too large, 400 validation failure, 409 conflict, 5xx panic-catch)
   is surfaced immediately as `CliError::ServerHttp { status, detail }`.
   Re-sending the same payload cannot fix it, and retrying would hide real
-  configuration bugs (e.g. a payload that genuinely exceeds
-  `max_body_bytes_mb`).
+  configuration bugs. A content submission is split to the server's
+  reported `max_body_bytes_mb` before sending
+  ([HTTP body limits](../developer/http-body-limits.md#the-client-splits-to-fit)),
+  so a 413 means the limit changed after the health check.
+- **One serialization.** A request body is a `JsonBody`, serialized once;
+  each attempt sends the same bytes.
 - **Attempts and backoff:** `RETRY_ATTEMPTS = 3` total, exponential backoff
   starting at `RETRY_BACKOFF = 2.0 s` with `0.5×, 1.5×` multiplicative jitter.
 - **Per-attempt timeout:** submission passes 120 s (large request bodies);

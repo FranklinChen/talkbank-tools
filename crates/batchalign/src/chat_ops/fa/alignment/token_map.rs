@@ -353,13 +353,15 @@ impl LabelTrack {
 pub enum UntimedReason {
     /// The HOST returned no timing for this word at all.
     ///
-    /// Not a refusal of ours: an indexed-word-level response carries one
-    /// `Option` per input word, and a Qwen3 group answers `None` for a word
-    /// whose characters its tokenizer keeps none of. Distinct from every
-    /// reason below, which are all timings the engine DID return and we then
-    /// found unusable, and the distinction is the operator's next action:
-    /// this one is a question for the engine, the others are questions about
-    /// its answer.
+    /// An indexed-word-level response carries one `Option` per input word.
+    /// A Qwen3 group answers `None` for a word whose characters its tokenizer
+    /// keeps none of; the MMS worker answers `None` for a word it could not
+    /// READ (Japanese kanji, Han under a language with no Han reading, a word
+    /// with no letter in its alphabet), which is the worker's refusal, not
+    /// the model's. The wire does not yet say which (owed: a typed reason on
+    /// the indexed row), so the operator's next action is a question for the
+    /// host either way. Distinct from every reason below, which are all
+    /// timings the engine DID return and we then found unusable.
     NoTimingFromHost,
     /// The engine reported this word's extent outside the audio it was handed.
     ///

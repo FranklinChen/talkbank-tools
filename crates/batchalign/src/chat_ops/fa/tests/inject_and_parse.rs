@@ -34,9 +34,10 @@ fn fa_test_engine() -> EngineId {
     EngineId::new("test-fa")
 }
 
-/// Guards: A language-dependent engine's key carries the language, and every
-/// other engine's key is byte-identical whatever the language, so its
-/// existing cache entries stay reachable.
+/// Guards: A language-dependent engine's key carries the language (Qwen3,
+/// which is handed one label, and the MMS aligners, which read Han by the
+/// worker's language), and Whisper's key is byte-identical whatever the
+/// language, so its existing cache entries stay reachable.
 /// Kind: policy
 /// Not a type: Which engines measure differently per language is a fact
 /// about the models; `FaKeyLanguage::for_engine` encodes it, and this pins
@@ -62,18 +63,21 @@ fn only_a_language_dependent_engine_keys_by_language() {
             &crate::chat_ops::fa::FaKeyLanguage::for_engine(engine, &language),
         )
     };
-    assert_ne!(
-        key(FaEngineName::Qwen3, "eng"),
-        key(FaEngineName::Qwen3, "yue"),
-        "Qwen3 timings depend on the language they were measured in"
-    );
     for engine in [
+        FaEngineName::Qwen3,
         FaEngineName::Wave2Vec,
-        FaEngineName::Whisper,
         FaEngineName::Wav2vecCanto,
     ] {
-        assert_eq!(key(engine, "eng"), key(engine, "yue"), "{engine:?}");
+        assert_ne!(
+            key(engine, "eng"),
+            key(engine, "yue"),
+            "{engine:?} timings depend on the language they were measured in"
+        );
     }
+    assert_eq!(
+        key(FaEngineName::Whisper, "eng"),
+        key(FaEngineName::Whisper, "yue")
+    );
 }
 
 /// Guards: An interval-model key retires the scoreless spelling while a

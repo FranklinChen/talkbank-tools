@@ -11,6 +11,7 @@ from batchalign.worker._model_loading.pinned_hub import (
     unpinned,
 )
 from batchalign.worker._types import FaEngine, WorkerBootstrapRuntime
+from batchalign.worker._types_v2 import FaBackendV2
 
 
 def load_fa_engine(bootstrap: WorkerBootstrapRuntime) -> FaLoad:
@@ -28,14 +29,9 @@ def load_fa_engine(bootstrap: WorkerBootstrapRuntime) -> FaLoad:
     backend = resolve_fa_engine(engine_overrides)
 
     if backend is FaEngine.WAV2VEC_CANTO:
-        from batchalign.inference.languages.cantonese._cantonese_fa import (
-            load_cantonese_fa,
-        )
-
-        host = load_cantonese_fa(
-            lang, engine_overrides, device_policy=bootstrap.device_policy
-        )
-        return LoadedWordFa.from_cantonese(host)
+        return _load_mms(bootstrap, FaBackendV2.WAV2VEC_CANTO)
+    elif backend is FaEngine.WAVE2VEC:
+        return _load_mms(bootstrap, FaBackendV2.WAVE2VEC)
     elif backend is FaEngine.QWEN3:
         from batchalign.inference.qwen_forced_alignment import (
             QWEN_FORCED_ALIGNER_MODEL_ID,
@@ -68,15 +64,25 @@ def load_fa_engine(bootstrap: WorkerBootstrapRuntime) -> FaLoad:
             device_policy=bootstrap.device_policy,
         )
         return LoadedWhisperFa.from_model(whisper_handle)
-    elif backend is FaEngine.WAVE2VEC:
-        from batchalign.inference.fa import load_wave2vec_fa
-
-        model = load_wave2vec_fa(device_policy=bootstrap.device_policy)
-        return LoadedWordFa.from_wave2vec(model)
     else:
         # Exhaustive match: see the equivalent comment in
         # ``_model_loading.asr.load_asr_engine``.
         typing.assert_never(backend)
+
+
+def _load_mms(
+    bootstrap: WorkerBootstrapRuntime,
+    backend: typing.Literal[FaBackendV2.WAVE2VEC, FaBackendV2.WAV2VEC_CANTO],
+) -> LoadedWordFa:
+    """One MMS load for both selections (``wav2vec`` and ``cantonese``): the
+    reader decides each word's reading from the worker's language."""
+    from batchalign.inference.fa import load_wave2vec_fa
+    from batchalign.inference.mms_reading import MmsReader
+
+    model = load_wave2vec_fa(device_policy=bootstrap.device_policy)
+    return LoadedWordFa.from_mms(
+        model, MmsReader.load(bootstrap.lang, model.alphabet), backend
+    )
 
 
 # Legacy persistence wire names from the Rust control plane. Builds

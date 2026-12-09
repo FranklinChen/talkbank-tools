@@ -25,12 +25,40 @@ use batchalign::api::{FilePayload, JobInfo, JobSubmission, NumSpeakers, Released
 use batchalign::api::{LanguageCode3, LanguageSpec};
 use batchalign::cli::args::{JobsArgs, ServeStatusArgs};
 use batchalign::cli::client::BatchalignClient;
+use batchalign::cli::dispatch::{ContentParts, ContentSubmission};
 use batchalign::cli::{jobs_cmd, serve_cmd};
 use batchalign::options::{CommandOptions, CommonOptions, TranscribeOptions};
 
 use batchalign::cli::args::InputKind;
 use cli_common::poll_job_done;
 use common::test_server_fixture::acquire_test_server_session;
+
+/// Submit `submission` as content, the way the CLI does: split against the
+/// limit the server reports on `/health`, which a small test submission fits
+/// in one request.
+async fn submit_content(
+    client: &BatchalignClient,
+    base_url: &str,
+    submission: JobSubmission,
+) -> JobInfo {
+    let limit = client
+        .health_check(base_url)
+        .await
+        .expect("health")
+        .max_request_body_mb
+        .expect("this build's server reports its body limit");
+    let parts = ContentSubmission::try_from(submission)
+        .expect("a content submission")
+        .split(limit)
+        .expect("a small submission fits");
+    let ContentParts::One(part) = parts else {
+        panic!("a small submission is one request");
+    };
+    client
+        .submit_content_part(base_url, part)
+        .await
+        .expect("submit should succeed")
+}
 
 fn test_submission(files: Vec<FilePayload>) -> JobSubmission {
     JobSubmission {
@@ -234,35 +262,17 @@ fn serve_status_json_distinguishes_absent_service_from_explicit_refusal() {
 // Client submit + poll + result fetch (end-to-end via CLI client)
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn client_submit_poll_fetch() {
-    let session = acquire_test_server_session().await;
-    let base_url = session.base_url();
-
-    let client = BatchalignClient::new().expect("HTTP client build should not fail in tests");
-    let submission = test_submission(vec![FilePayload {
-        filename: "e2e.cha".into(),
-        content: "@UTF8\n@Begin\n*CHI:\thello .\n@End\n".into(),
-    }]);
-
-    let info = client
-        .submit_job(base_url, &submission)
-        .await
-        .expect("submit should succeed");
-    assert_eq!(info.total_files, 1);
-
-    let http = reqwest::Client::new();
-    let final_info = poll_job_done(&http, base_url, &info.job_id).await;
-    assert_eq!(final_info.status, batchalign::api::JobStatus::Completed);
-
-    let result = client
-        .get_file_result(base_url, &info.job_id, &"e2e.cha".into())
-        .await
-        .expect("get_file_result should succeed");
-    assert!(result.error.is_none());
-    assert!(!result.content.is_empty());
-}
-
+/// Guards: the CLI client's whole journey against a real server: a content
+/// submission split against the limit the server reports on `/health` goes
+/// as one request, the job completes every file, and the results come back
+/// both all at once and one file at a time.
+/// Kind: journey
+/// Not a type: that the server accepts, runs and returns what the client
+/// sends is behaviour across HTTP between two processes' code paths.
+/// State: the shared test-echo server session (one per test binary, held by
+/// the fixture) and the job this test submits to it.
+/// Concurrency: the fixture serializes sessions; this test's job is its own,
+/// named by the id the server returns.
 #[tokio::test]
 async fn client_submit_multiple_files() {
     let session = acquire_test_server_session().await;
@@ -277,10 +287,7 @@ async fn client_submit_multiple_files() {
         .collect();
     let submission = test_submission(files);
 
-    let info = client
-        .submit_job(base_url, &submission)
-        .await
-        .expect("submit should succeed");
+    let info = submit_content(&client, base_url, submission).await;
     assert_eq!(info.total_files, 3);
 
     let http = reqwest::Client::new();
@@ -292,6 +299,13 @@ async fn client_submit_multiple_files() {
         .await
         .expect("get_all_results should succeed");
     assert_eq!(results.files.len(), 3);
+
+    let one = client
+        .get_file_result(base_url, &info.job_id, &"multi_1.cha".into())
+        .await
+        .expect("get_file_result should succeed");
+    assert!(one.error.is_none());
+    assert!(!one.content.is_empty());
 }
 
 #[tokio::test]

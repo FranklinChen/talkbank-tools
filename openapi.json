@@ -1397,6 +1397,17 @@
             },
             "type": "array"
           },
+          "max_request_body_mb": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestBodyLimitMb",
+                "description": "The largest request body this server accepts (`server.yaml`\n`max_body_bytes_mb`). A client sending transcripts as content splits\nits submission so every request fits. Absent only from a server that\npredates the field, which a client refuses anyway as another build;\nsee `SameBuildServer` in the CLI's dispatch."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "media_mapping_keys": {
             "description": "Named keys from `server.yaml` `media_mappings`, each mapping a\nlogical name (e.g. \"childes-data\") to a filesystem root.",
             "items": {
@@ -3809,6 +3820,12 @@
       "RepoRelativePath": {
         "description": "A path relative to a data repo root (e.g. `\"French/Newcastle/Photos/13\"`):\nplain folder names only, so it stays under whatever root it is joined to.\n\nBuilt only by [`RepoRelativePath::new`] (the wire too, through\n`try_from`), which refuses an absolute path, a drive prefix, a leading\n`.` and any `..`, and keeps the normalized form: joined to a root, an\nabsolute path replaces the root and `..` climbs out of it. Empty is the root itself. Valid on any machine that has the repo\ncloned, but must be combined with a server root path to produce a\n[`ServerPath`] for I/O.",
         "type": "string"
+      },
+      "RequestBodyLimitMb": {
+        "description": "The largest HTTP request body a server accepts, in whole mebibytes: the\nunit `server.yaml`'s `max_body_bytes_mb` is written in. Never zero.\n\nIts own type, not a `MemoryMb`: it is a size of request, not an amount of\nmemory, and it was a `MemoryMb` until 2026-12-08, which admitted a limit\nof zero (every request refused) and let it be read as a memory figure.\nThe server enforces it and reports it on `/health`, and a client that\nsends transcripts as content splits its submission so each request body\nfits (a submission over the limit used to be refused whole).",
+        "format": "int32",
+        "minimum": 1,
+        "type": "integer"
       },
       "ResultContent": {
         "description": "Content on the result wire: inline text or a streamed artifact descriptor.\nUntagged serialization retains the existing JSON string for text results.",

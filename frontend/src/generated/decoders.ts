@@ -2384,6 +2384,15 @@ export const MemoryMb = Schema.Number.annotate({
   "expected": "a value greater than or equal to 0",
   "identifier": "MemoryMb"
 }));
+export type RequestBodyLimitMb = number;
+export const RequestBodyLimitMb = Schema.Number.annotate({
+  "format": "int32"
+}).check(Schema.isInt().annotate({
+  "expected": "an integer"
+})).check(Schema.isGreaterThanOrEqualTo(1).annotate({
+  "expected": "a value greater than or equal to 1",
+  "identifier": "RequestBodyLimitMb"
+}));
 export type RegistryWorkerRefusal = {
   readonly "kind": "foreign_build";
   readonly "reported_build": string;
@@ -2583,6 +2592,7 @@ export type HealthResponse = {
   readonly "live_worker_keys"?: globalThis.ReadonlyArray<string>;
   readonly "live_workers"?: number;
   readonly "loaded_pipelines"?: globalThis.ReadonlyArray<string>;
+  readonly "max_request_body_mb"?: RequestBodyLimitMb | null;
   readonly "media_mapping_keys"?: globalThis.ReadonlyArray<string>;
   readonly "media_roots"?: globalThis.ReadonlyArray<string>;
   readonly "memory_gate_aborts"?: number;
@@ -2660,6 +2670,9 @@ export const HealthResponse = Schema.StructWithRest(Schema.Struct({
     "expected": "an integer"
   }))),
   "loaded_pipelines": Schema.optionalKey(Schema.Array(Schema.String)),
+  "max_request_body_mb": Schema.optionalKey(Schema.Union([RequestBodyLimitMb, Schema.Null], {
+    mode: "oneOf"
+  })),
   "media_mapping_keys": Schema.optionalKey(Schema.Array(Schema.String)),
   "media_roots": Schema.optionalKey(Schema.Array(Schema.String)),
   "memory_gate_aborts": Schema.optionalKey(Schema.Number.annotate({
@@ -2784,6 +2797,7 @@ JobInfo satisfies Schema.Codec<JobInfo>;
 JobListItem satisfies Schema.Codec<JobListItem>;
 HostMemoryPressureLevel satisfies Schema.Codec<HostMemoryPressureLevel>;
 MemoryMb satisfies Schema.Codec<MemoryMb>;
+RequestBodyLimitMb satisfies Schema.Codec<RequestBodyLimitMb>;
 RegistryWorkerRefusal satisfies Schema.Codec<RegistryWorkerRefusal>;
 RefusedRegistryWorker satisfies Schema.Codec<RefusedRegistryWorker>;
 HealthStatus satisfies Schema.Codec<HealthStatus>;

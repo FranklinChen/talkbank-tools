@@ -318,6 +318,9 @@ attribution is needed with those engines.
 - Strips tones from jyutping (Wave2Vec MMS expects toneless input)
 - Runs Wave2Vec forced alignment on the romanized text
 - Maps word-level timings back to original Chinese characters
+- The default `wav2vec` engine does the same for a `yue` file; the
+  `cantonese` selection is kept for existing commands and loads the same
+  aligner
 
 ## See Also
 

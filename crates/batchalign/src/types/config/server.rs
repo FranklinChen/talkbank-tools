@@ -12,7 +12,7 @@ use super::serde_helpers::{
     empty_path_as_none, zero_as_default, zero_as_no_override, zero_as_none,
 };
 use super::{JobTtlDays, LeaseTtl, MemoryGatePollSeconds, WorkerStartupLimit};
-use crate::api::{LanguageCode3, MemoryMb, PositiveSeconds};
+use crate::api::{LanguageCode3, MemoryMb, PositiveSeconds, RequestBodyLimitMb};
 use crate::types::worker_v2::TaskTimeoutOverrides;
 
 /// Configuration for the Batchalign processing server.
@@ -146,7 +146,7 @@ pub struct ServerConfig {
     /// Operator override for the maximum Python worker processes per
     /// `(profile, lang, engine)` key. `None` takes the host-facts
     /// recommendation, which differs by profile (gpu = ram/16GB,
-    /// stanza = ram/12GB, io = 1); `Some(n)` applies `n` to every
+    /// stanza = min(ram/12GB, logical cores/7), io = 1); `Some(n)` applies `n` to every
     /// profile, as `EffectiveConfig::max_workers_per_key_by_profile`
     /// resolves it. The `zero_as_none` shim collapses pre-migration
     /// `max_workers_per_key: 0` to `None`.
@@ -180,8 +180,11 @@ pub struct ServerConfig {
     /// it reports growth. Default: 300. Never zero.
     pub worker_startup_stall_s: PositiveSeconds,
 
-    /// Maximum HTTP request body size in megabytes. Default: 100.
-    pub max_body_bytes_mb: MemoryMb,
+    /// Largest HTTP request body this server accepts, in mebibytes; reported
+    /// on `/health` so a content client can split its submission to fit.
+    /// Default: 512. Never zero: a configured `0` is refused when the
+    /// configuration is read.
+    pub max_body_bytes_mb: RequestBodyLimitMb,
 
     /// Seconds to wait for host-memory reservations to fit before rejecting or
     /// deferring a job. Default: 120. Never zero: a configured `0` is refused
@@ -348,13 +351,13 @@ pub(crate) const fn default_ensure_task_stall_s() -> PositiveSeconds {
     PositiveSeconds::literal::<DEFAULT_ENSURE_TASK_STALL_S>()
 }
 
-pub(crate) const fn default_max_body_bytes_mb() -> MemoryMb {
+pub(crate) const fn default_max_body_bytes_mb() -> RequestBodyLimitMb {
     // 500 files of CHAT text from large corpora (e.g. childes-eng-uk,
     // childes-other) routinely exceed 100 MB when the CLI ships content
     // (`paths_mode=false`). 512 MB is the observed ceiling for a
     // 500-file chunk plus headroom; `server.yaml`'s `max_body_bytes_mb`
     // still overrides if a deployment needs a different ceiling.
-    MemoryMb(512)
+    RequestBodyLimitMb::literal::<512>()
 }
 
 pub(crate) const fn default_memory_gate_timeout_s() -> PositiveSeconds {

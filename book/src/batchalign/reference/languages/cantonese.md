@@ -145,10 +145,11 @@ return_time_stamps=True)` whenever the aligner was not supplied at
 downstream `%wor` tier and is therefore not a permitted shortcut;
 the only correct configuration is the aligner-paired one.
 
-**Cantonese forced alignment.** Converts Chinese characters to jyutping
-romanization (via PyCantonese), strips tone numbers for Wave2Vec
-compatibility, runs Wave2Vec FA on romanized text, maps word-level
-timings back to original characters.
+**Cantonese forced alignment.** A `yue` worker reads each Han word as
+jyutping (via PyCantonese, tone numbers stripped) before Wave2Vec MMS
+aligns it, and reports the timing on the original word. Both the default
+`wav2vec` engine and the `cantonese` selection do this, with one reader;
+see [What the MMS aligners hear](../forced-alignment.md#what-the-mms-aligners-hear).
 
 ## Text Normalization
 

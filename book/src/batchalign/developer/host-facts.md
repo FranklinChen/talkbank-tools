@@ -74,7 +74,36 @@ disagree with the server about a declared one. The others take
 | `recommend_max_total_workers` | `clamp(ram_total_mb / 6 GB, 2, 32)`; fallback 4 when ram = 0 |
 | `recommend_max_concurrent_jobs` | tier-and-CPU bounded (the facts' CPU count clamped to `[1, 8]` against the resolved tier's `max_suggested_workers`) |
 | `recommend_max_workers_per_job` | per-command formula honoring `gpu_thread_pool_size` cap and the resolved tier |
-| `recommend_max_workers_per_key` | per-profile RAM-derived (gpu = ram/16GB clamped to `[1,8]`, stanza = ram/12GB clamped to `[1,8]`, io = 1) |
+| `recommend_max_workers_per_key` | per-profile workers that fit (gpu = ram/16GB clamped to `[1,8]`, stanza = min(ram/12GB, logical cores/7) clamped to `[1,8]`, io = 1); see the note below |
+
+**Why Stanza workers are bounded by cores.** Each profile's cost is a
+`WorkerFootprint` carrying both peak RAM and core demand, so a profile
+cannot be costed on RAM alone; one whose core demand has not been
+measured says so (`CoreDemand::NotMeasured`, today the GPU profile) and
+stays RAM-bound. Stanza's seven cores come from a morphotag sweep over
+1 to 8 workers on a 28-core, 256 GB Apple Silicon host with generated
+English transcripts: one worker ran 43 files/min at a load average of
+about 6.5; two to four plateaued near 50 files/min; five to eight fell
+steadily to 34 files/min. Each worker sizes its inference thread pool to
+the whole machine, so workers beyond cores / 7 only contend. RAM alone
+recommended 8 there, a third slower than 4.
+
+The core count every recommender and the CPU spawn gate read is one typed
+fact, `LogicalCpus` (a nonzero count). It is observed in one place,
+`LogicalCpus::detect`, which both host-facts detection and the live CPU
+gate call; declared shapes use the checked `LogicalCpus::literal::<N>()`,
+and deserialized facts refuse a zero. No reader guards against zero cores,
+because no value can hold it.
+
+```mermaid
+flowchart LR
+    F[HostFacts: RAM, logical cores] --> W{WorkerFootprint}
+    W -->|ram / peak_ram| R[by RAM]
+    W -->|cores / per-worker cores, if Measured| C[by cores]
+    R --> M[min, clamped to 1..8]
+    C --> M
+    M --> P[PerProfile max_workers_per_key]
+```
 
 `recommend_memory_gate_mb` was retired on 2026-05-08 alongside the
 `EMPIRICAL_MAX_CONCURRENT_JOBS_CAP = 4` clamp on

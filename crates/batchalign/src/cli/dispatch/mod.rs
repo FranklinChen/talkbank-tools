@@ -6,10 +6,12 @@
 //! target, local processing commands can auto-spawn a daemon or execute inline
 //! through the shared direct host.
 
+mod content_parts;
 mod display;
 mod helpers;
 mod paths;
 mod plan;
+mod same_build;
 mod single;
 
 use std::time::Duration;
@@ -31,10 +33,13 @@ use crate::cli::python::resolve_python_executable;
 
 use crate::cli::args::{Dashboard, InputKind, Progress};
 use crate::cli::daemon::ServerOrigin;
+pub use content_parts::{ContentPart, ContentParts, ContentSubmission, Layout};
 use display::{BrowserEnv, Session, dashboard_launch};
 use helpers::{DirectProgressTracker, file_error_details, finish_terminal_job};
+pub use paths::PathsSubmission;
 use paths::prepare_paths_submission;
 pub use plan::Execution;
+use same_build::SameBuildServer;
 use single::{ServerTarget, dispatch_single_server};
 
 // ---------------------------------------------------------------------------
@@ -540,7 +545,7 @@ fn dispatch_direct_mode<'run>(
         .await
         .map_err(CliError::from)?;
         let job_id = host
-            .submit_submission(prepared.submission)
+            .submit_submission(prepared.submission.into_submission())
             .await
             .map_err(CliError::from)?;
         let submitted_debug = host
@@ -693,34 +698,6 @@ pub(crate) fn build_local_pool_config(
 /// not a name of its own), so the command's own name is the only match.
 fn server_supports_command(capabilities: &[String], command: ReleasedCommand) -> bool {
     capabilities.is_empty() || capabilities.iter().any(|c| c == command.as_str())
-}
-
-/// Refuse a server whose build identity is not this CLI's, before any job is
-/// submitted and so before any compute runs.
-///
-/// A server left running across an upgrade produces results with the older
-/// build's engines and fixes, and the CLI writes them as if the current build
-/// ran. That used to be a warning printed above output that was produced
-/// anyway. A server that reports no build identity is refused too: nothing
-/// then shows it is this build. The remedy is in the error: restart the
-/// server with this build.
-fn refuse_foreign_server_build(
-    server_url: &str,
-    health: &crate::api::HealthResponse,
-) -> Result<(), CliError> {
-    let client_build = crate::build_hash();
-    let server_build = match health.build_hash.as_str() {
-        "" => crate::cli::error::ServerBuild::Unreported,
-        reported if reported == client_build => return Ok(()),
-        reported => crate::cli::error::ServerBuild::Reported(reported.to_owned()),
-    };
-    Err(CliError::ServerBuildMismatch {
-        // The full URL, not the short label: the operator has to find and
-        // restart exactly this server.
-        server: server_url.to_owned(),
-        server_build,
-        client_build: client_build.to_owned(),
-    })
 }
 
 /// Probe the local server with a short timeout.

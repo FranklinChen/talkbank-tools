@@ -366,7 +366,7 @@ everywhere.
 | `tests/languages/cantonese/test_common.py` | Normalization, config, timestamps, language codes |
 | `tests/languages/cantonese/test_funaudio.py` | Text cleaning, tokenization, timed word sorting |
 | `tests/languages/cantonese/test_tencent_api.py` | Model selection, monologues, timed words, normalization |
-| `tests/languages/cantonese/test_cantonese_fa.py` | Jyutping conversion, romanization, batch FA inference |
+| `tests/languages/cantonese/test_cantonese_fa.py` | Jyutping conversion and its dependency (the reading itself: `tests/test_mms_reading.py`) |
 | `tests/languages/cantonese/test_aliyun.py` | Sentence parsing, word extraction, error handling |
 | `tests/languages/cantonese/test_helpers.py` | Cross-engine smoke tests |
 | `tests/languages/cantonese/test_integration.py` | End-to-end with real models (auto-skips) |

@@ -12,16 +12,39 @@ use crate::cli::discover::{
 use crate::cli::error::CliError;
 use crate::cli::output::{Overwrite, ResultDestinations};
 
+use super::content_parts::ContentSubmission;
 use super::helpers::{
     classify_files, filter_files_for_command, inject_lexicon, order_files_for_command,
 };
 use crate::cli::args::InputKind;
 
-pub(super) struct PreparedSubmission {
-    pub submission: JobSubmission,
+/// A discovered, planned submission of either kind, `S`: a
+/// [`PathsSubmission`] or a [`ContentSubmission`], each minted only by its
+/// own `prepare_*` function here, so the kind is the transport it was
+/// prepared for and the client sends each by its own route.
+pub(super) struct PreparedSubmission<S> {
+    pub submission: S,
     pub destinations: ResultDestinations,
     pub total_files: usize,
     pub passthrough: PassthroughReport,
+}
+
+/// A submission naming its inputs by path for a server on this machine to
+/// read: no content in the body. Minted only by [`prepare_paths_submission`].
+#[derive(Debug)]
+pub struct PathsSubmission(JobSubmission);
+
+impl PathsSubmission {
+    /// The submission as sent.
+    pub fn as_submission(&self) -> &JobSubmission {
+        &self.0
+    }
+
+    /// The submission, for a host in this process that reads the paths
+    /// itself (`--no-server`).
+    pub(super) fn into_submission(self) -> JobSubmission {
+        self.0
+    }
 }
 
 /// Where the inputs' non-input neighbours would be copied, and the report of
@@ -66,7 +89,7 @@ pub(super) fn prepare_content_submission(
     lexicon: Option<&str>,
     overwrite: Option<Overwrite>,
     mode: PassthroughMode,
-) -> Result<Option<PreparedSubmission>, CliError> {
+) -> Result<Option<PreparedSubmission<ContentSubmission>>, CliError> {
     let command = options.command();
     let (files, outputs) =
         crate::cli::discover::discover_server_inputs(inputs, out_dir, input_kind)?;
@@ -97,7 +120,7 @@ pub(super) fn prepare_content_submission(
     let debug_traces = opts.common().debug_dir.is_some();
 
     Ok(Some(PreparedSubmission {
-        submission: JobSubmission {
+        submission: ContentSubmission::try_from(JobSubmission {
             command,
             lang: lang.clone(),
             num_speakers: num_speakers.into(),
@@ -113,7 +136,7 @@ pub(super) fn prepare_content_submission(
             display_names: vec![],
             debug_traces,
             before_paths: vec![],
-        },
+        })?,
         destinations: plan.into_destinations(),
         total_files,
         passthrough,
@@ -138,7 +161,7 @@ pub(super) fn prepare_paths_submission(
     media_mapping_keys: &[String],
     overwrite: Option<Overwrite>,
     mode: PassthroughMode,
-) -> Result<Option<PreparedSubmission>, CliError> {
+) -> Result<Option<PreparedSubmission<PathsSubmission>>, CliError> {
     let command = options.command();
     let (files, outputs) =
         crate::cli::discover::discover_server_inputs(inputs, out_dir, input_kind)?;
@@ -212,7 +235,7 @@ pub(super) fn prepare_paths_submission(
     };
 
     Ok(Some(PreparedSubmission {
-        submission: JobSubmission {
+        submission: PathsSubmission(JobSubmission {
             command,
             lang: lang.clone(),
             num_speakers: num_speakers.into(),
@@ -231,7 +254,7 @@ pub(super) fn prepare_paths_submission(
                 .into_iter()
                 .map(|path| path.map(Into::into))
                 .collect(),
-        },
+        }),
         destinations: plan.into_destinations(),
         total_files: files.len(),
         passthrough,
@@ -286,6 +309,15 @@ mod tests {
 
     const CHAT: &str = "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tPAR Participant\n@ID:\teng|test|PAR|||||Participant|||\n*PAR:\thello .\n@End\n";
 
+    /// Guards: `--before DIR` pairs each input with its own earlier version
+    /// by name, one slot per source path, for no, some and every input
+    /// having one; the submission passes request validation either way.
+    /// Kind: boundary
+    /// Not a type: which earlier versions exist is a fact of the directory
+    /// on disk at preparation time.
+    /// State: a temporary directory per command, holding the inputs and a
+    /// growing set of earlier versions; removed when the test ends.
+    /// Concurrency: none; each test owns its temporary directory.
     #[test]
     fn partial_before_directory_preserves_every_source_slot() {
         for options in [morphotag(), align()] {
@@ -320,7 +352,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-                let request = prepared.submission;
+                let request = prepared.submission.into_submission();
                 request.validate().unwrap();
                 assert_eq!(request.before_paths.len(), request.source_paths.len());
                 for (source, prior) in request.source_paths.iter().zip(&request.before_paths) {
@@ -342,6 +374,16 @@ mod tests {
         }
     }
 
+    /// Guards: inputs given as a directory and as single files (one nested)
+    /// are each written to exactly the destination the submission names, a
+    /// flat file in the output directory, with no input folder recreated.
+    /// Kind: boundary
+    /// Not a type: the destinations are paths computed from the inputs'
+    /// places on disk, and the write lands on the real filesystem.
+    /// State: a temporary directory with the inputs and the output folder;
+    /// removed when the test ends.
+    /// Concurrency: none; one thread prepares and writes into a temporary
+    /// directory no other test names.
     #[test]
     fn shared_submission_and_copy_back_share_exact_mixed_root_destinations() {
         let root = tempfile::tempdir().unwrap();
@@ -372,11 +414,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(prepared.total_files, 3);
-        for (name, destination) in prepared
-            .submission
+        let submission = prepared.submission.as_submission();
+        for (name, destination) in submission
             .display_names
             .iter()
-            .zip(&prepared.submission.output_paths)
+            .zip(&submission.output_paths)
         {
             let result = FileResult {
                 filename: name.as_str().into(),
@@ -444,6 +486,15 @@ mod tests {
         assert_eq!(subdir.as_str(), "French/Newcastle/Discussion/12");
     }
 
+    /// Guards: a transcript under a configured media-mapping key goes to the
+    /// server with that key and its subdirectory, so the server finds the
+    /// recording under its own copy of the mapping.
+    /// Kind: boundary
+    /// Not a type: the key is found from where the input sits on disk.
+    /// State: a temporary directory shaped like a mapped corpus folder, one
+    /// transcript and an output folder; removed when the test ends.
+    /// Concurrency: none; preparation reads only this test's temporary
+    /// folder, on the test thread.
     #[test]
     fn paths_submission_carries_detected_media_mapping() {
         let root = tempfile::tempdir().unwrap();
@@ -471,9 +522,12 @@ mod tests {
         .unwrap()
         .expect("expected one prepared submission");
 
-        assert_eq!(prepared.submission.media_mapping.as_str(), "slabank-data");
         assert_eq!(
-            prepared.submission.media_subdir.as_str(),
+            prepared.submission.as_submission().media_mapping.as_str(),
+            "slabank-data"
+        );
+        assert_eq!(
+            prepared.submission.as_submission().media_subdir.as_str(),
             "French/Newcastle/Discussion/12"
         );
     }
@@ -481,6 +535,16 @@ mod tests {
     /// An existing `<media>.cha` beside the recording refuses the whole
     /// preparation: no `JobSubmission` is built, so nothing can be submitted,
     /// started or paid for. `--overwrite` lets the same preparation through.
+    ///
+    /// Guards: transcribe refuses an existing transcript beside the recording
+    /// before any submission exists, and with `--overwrite` sends its output
+    /// path as the canonical place beside the recording.
+    /// Kind: policy
+    /// Not a type: whether the transcript exists is a fact of the disk.
+    /// State: a temporary directory with one recording and one transcript;
+    /// removed when the test ends.
+    /// Concurrency: none; both preparations run in turn on the test thread
+    /// over this test's own folder.
     #[test]
     fn transcribe_preparation_refuses_an_existing_cha_before_any_submission_exists() {
         let root = tempfile::tempdir().unwrap();
@@ -515,7 +579,7 @@ mod tests {
         // The anchor is canonical (on macOS, under `/private`), beside the
         // recording: the daemon writes `session.cha` next to it.
         assert_eq!(
-            prepared.submission.output_paths[0].as_str(),
+            prepared.submission.as_submission().output_paths[0].as_str(),
             input_dir
                 .join("session.wav")
                 .canonicalize()

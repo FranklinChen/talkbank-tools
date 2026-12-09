@@ -27,7 +27,7 @@ expression: report
     "max_concurrent_jobs": 8,
     "memory_gate_mb": 2048,
     "max_workers_per_key_gpu": 4,
-    "max_workers_per_key_stanza": 5,
+    "max_workers_per_key_stanza": 1,
     "max_workers_per_key_io": 1,
     "audit": {
       "gpu_thread_pool_size": {

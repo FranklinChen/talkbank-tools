@@ -426,6 +426,7 @@ dependencies = [
  "batchalign-transform",
  "batchalign-types",
  "blake3",
+ "bytes",
  "clap",
  "console-subscriber",
  "crossterm 0.29.0",

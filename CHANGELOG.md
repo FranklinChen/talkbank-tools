@@ -5,6 +5,69 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- `align` with the default `wav2vec` engine now reads each non-Latin word
+  into the aligner's letters before aligning it, instead of sending every
+  character it cannot spell as a wildcard. Before this, a Mandarin,
+  Japanese, Korean, Greek or Georgian word was placed by wildcards alone, so
+  its `%wor` timing was not a measurement of the word. Now Mandarin (`zho`,
+  `cmn`) Han is read as pinyin, Cantonese (`yue`) Han as jyutping, and kana,
+  Hangul and other scripts are romanized with uroman, as the MMS model's
+  training text was. A word the aligner cannot hear (Japanese kanji, whose
+  readings uroman cannot give; Han under any other language; a word of
+  digits only) now keeps its text in `%wor` with **no bullet**, where before
+  it got a wildcard placement. So `%wor` tiers for those languages will have
+  some untimed words they did not have before; each such word was never
+  really timed. Latin-script words are aligned exactly as before, except
+  that a word with no letter at all (only digits, say) is now untimed. The
+  `cantonese` engine now loads the same aligner and reader as `wav2vec`
+  (which reads `yue` Han as jyutping itself), so on a `yue` file the two
+  give the same timings; before, `cantonese` sent kana, Hangul and other
+  non-Han words raw, and in a non-`yue` file sent Han raw too. Both
+  selections report the new identity `wave2vec-fa-mms-v3-script-read` with
+  the uroman version, and their cache keys now include the worker's
+  language, so the alignment cache is recomputed for them on first use.
+  How close the romanized timings are to human timing has not been
+  measured yet. New dependencies: `uroman` and `regex`. For library users,
+  `LanguageSupport` gains `ReadsLanguage` (admits every language; output
+  depends on it), and `is_language_general` is renamed
+  `admits_every_language`.
+
+- The recommended number of Stanza workers per key (morphotag, utseg,
+  translate, coref) now counts cores as well as memory: at most one worker
+  per seven logical cores, where it was memory alone. Hosts with no
+  `max_workers_per_key` in `server.yaml` run fewer such workers: a 28-core,
+  256 GB host now runs 4 where it ran 8, and a 12-core laptop runs 1. On
+  the 28-core host, 4 workers morphotagged about 50 files a minute and 8
+  about 34, because each worker already uses several cores and extra
+  workers only contend for them. Hosts that set `max_workers_per_key`
+  keep their value. GPU-profile workers (ASR, alignment, speaker) and IO
+  workers are unchanged. `batchalign3 doctor --explain max_workers_per_key`
+  shows the core count it used. For library users,
+  `HostFacts::cpu_logical_count` is now a `LogicalCpus` (never zero; `get()`
+  gives the number), and a stored host-facts record with a zero core count
+  is refused when read.
+
+- A submission to a server on another host (`--server` with a
+  non-loopback URL) that is larger than the server's request limit is now
+  split into several jobs, sent one after another, instead of being refused
+  whole. The server reports its limit (`max_body_bytes_mb`, default 512 MiB)
+  on `/health`, and the CLI measures every request before sending it, so
+  no request goes over. A single transcript too large to send even alone is
+  refused before anything is submitted, naming the file and the limit.
+  Each job runs to its end as one job would: files that fail or are written
+  with diagnostics in one job do not stop the later jobs, and the jobs with
+  failed files (exit 5) or diagnosed files (exit 7) are listed once at the
+  end. Cancelling a job, or the server interrupting it, stops the run and
+  says how many files were not sent. The dashboard opens for the first job
+  only. `--dry-run` shows how many jobs the run would submit. A
+  `max_body_bytes_mb` of `0` in `server.yaml` is now refused when the
+  configuration is read. Submissions to this machine's own server send
+  paths, not content, and are unchanged. For library users,
+  `BatchalignClient::submit_job` is replaced by `submit_paths` (a
+  `PathsSubmission`) and `submit_content_part` (a part of
+  `ContentSubmission::split`), so content reaches a server only split to its
+  limit.
+
 - `batchalign3 replay` and `batchalign3 worker` start workers the way a
   server on the same host would. `replay` launched every worker on the GPU
   with a pool of 4 even on a host the server runs on the CPU (Apple

@@ -184,7 +184,8 @@ class Wave2VecWordAlignment(NamedTuple):
     """One indexed word interval and its optional model alignment score."""
 
     word: str
-    interval_ms: tuple[int, int]
+    #: ``None`` for a word the aligner could not hear (``mms_reading``).
+    interval_ms: tuple[int, int] | None
     model_score: float | None
 
 

@@ -24,11 +24,14 @@ use crate::cli::output::Overwrite;
 use crate::config::{RuntimeLayout, ServerConfig, load_config_from_layout};
 use crate::options::CommandOptions;
 
-use super::paths::{PreparedSubmission, prepare_content_submission, prepare_paths_submission};
+use super::content_parts::{ContentSubmission, Layout};
+use super::paths::{
+    PathsSubmission, PreparedSubmission, prepare_content_submission, prepare_paths_submission,
+};
 use super::single::{ServerTarget, ServerTransport};
 use super::{
-    DirectPace, LocalRoute, ServerRequest, health_label, probe_local_server,
-    refuse_foreign_server_build, server_supports_command,
+    DirectPace, LocalRoute, SameBuildServer, ServerRequest, health_label, probe_local_server,
+    server_supports_command,
 };
 
 /// Whether this invocation submits its job or only plans and prints it.
@@ -77,6 +80,8 @@ enum ExecutionTarget {
         url: String,
         transport: ServerTransport,
         label: String,
+        /// The largest request body the server accepts.
+        body_limit: crate::api::RequestBodyLimitMb,
     },
     /// A local daemon or server already answering on the configured port.
     RunningLocalServer { url: String, label: String },
@@ -90,20 +95,6 @@ enum ExecutionTarget {
     Direct(DirectPace),
 }
 
-impl ExecutionTarget {
-    /// How the submission would travel: by path on a shared filesystem, or
-    /// as content to another host.
-    const fn transport(&self) -> ServerTransport {
-        match self {
-            Self::ExplicitServer { transport, .. } => *transport,
-            Self::RunningLocalServer { .. }
-            | Self::DaemonWouldStart
-            | Self::NoServer
-            | Self::Direct(_) => ServerTransport::SharedFilesystem,
-        }
-    }
-}
-
 impl fmt::Display for ExecutionTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -111,6 +102,7 @@ impl fmt::Display for ExecutionTarget {
                 url,
                 transport,
                 label,
+                body_limit: _,
             } => {
                 let how = match transport {
                     ServerTransport::SharedFilesystem => "loopback; inputs read by path",
@@ -181,8 +173,22 @@ pub(super) struct SubmissionPlan {
     target: ExecutionTarget,
     places: MediaPlaces,
     out_dir: Option<PathBuf>,
-    prepared: Option<PreparedSubmission>,
+    /// The submission the run would send and how it would be sent; `None`
+    /// when no inputs were found.
+    prepared: Option<Planned>,
     unresolved_inputs: Vec<CliError>,
+}
+
+/// The submission a run would send, by the transport it would go by.
+enum Planned {
+    /// Named by path: one job.
+    Paths(PreparedSubmission<PathsSubmission>),
+    /// Sent as content, in the jobs its layout against the server's limit
+    /// gives: the layout the run itself would split by.
+    Content {
+        prepared: PreparedSubmission<ContentSubmission>,
+        layout: Layout,
+    },
 }
 
 /// Build the plan. Nothing here submits, starts a daemon or calls a provider;
@@ -193,8 +199,38 @@ pub(super) async fn build_plan(
     layout: &RuntimeLayout,
 ) -> Result<SubmissionPlan, CliError> {
     let (target, places) = resolve_target(&request, layout).await?;
-    let prepared = match target.transport() {
-        ServerTransport::SharedFilesystem => prepare_paths_submission(
+    let prepared = match &target {
+        ExecutionTarget::ExplicitServer {
+            transport: ServerTransport::Content | ServerTransport::ContentResolvingAudio,
+            body_limit,
+            ..
+        } => match prepare_content_submission(
+            request.options,
+            request.lang,
+            request.num_speakers,
+            request.input_kind,
+            request.inputs,
+            request.out_dir,
+            request.lexicon,
+            request.overwrite,
+            PassthroughMode::Plan,
+        )? {
+            None => None,
+            Some(prepared) => {
+                // The run's own split, so an input too large for the server
+                // is refused here as it would be there.
+                let layout = prepared.submission.layout(*body_limit)?;
+                Some(Planned::Content { prepared, layout })
+            }
+        },
+        ExecutionTarget::ExplicitServer {
+            transport: ServerTransport::SharedFilesystem,
+            ..
+        }
+        | ExecutionTarget::RunningLocalServer { .. }
+        | ExecutionTarget::DaemonWouldStart
+        | ExecutionTarget::NoServer
+        | ExecutionTarget::Direct(_) => prepare_paths_submission(
             request.options,
             request.lang,
             request.num_speakers,
@@ -206,20 +242,8 @@ pub(super) async fn build_plan(
             &places.mapping_keys,
             request.overwrite,
             PassthroughMode::Plan,
-        )?,
-        ServerTransport::Content | ServerTransport::ContentResolvingAudio => {
-            prepare_content_submission(
-                request.options,
-                request.lang,
-                request.num_speakers,
-                request.input_kind,
-                request.inputs,
-                request.out_dir,
-                request.lexicon,
-                request.overwrite,
-                PassthroughMode::Plan,
-            )?
-        }
+        )?
+        .map(Planned::Paths),
     };
     Ok(SubmissionPlan {
         command: request.options.command(),
@@ -255,20 +279,21 @@ async fn resolve_target(
             RuntimeRefusal::admit_unrecorded(request.runtime, url)?;
             let target = ServerTarget::parse_explicit(url, command)?;
             let client = BatchalignClient::new()?;
-            let health = client.health_check(url).await?;
-            refuse_foreign_server_build(url, &health)?;
+            let server = SameBuildServer::admit(url, client.health_check(url).await?)?;
+            let health = server.health();
             if !server_supports_command(&health.capabilities, command) {
                 return Err(CliError::UnsupportedCommand {
                     server: client::server_label(url).to_string(),
                     command,
                 });
             }
-            let places = MediaPlaces::from_health(&health);
+            let places = MediaPlaces::from_health(health);
             return Ok((
                 ExecutionTarget::ExplicitServer {
                     url: url.clone(),
                     transport: target.transport(),
-                    label: health_label(&health),
+                    label: health_label(health),
+                    body_limit: server.body_limit(),
                 },
                 places,
             ));
@@ -344,8 +369,33 @@ impl fmt::Display for SubmissionPlan {
             None => {
                 writeln!(f, "inputs:     none found; the run would submit nothing")?;
             }
-            Some(prepared) => {
-                let submission = &prepared.submission;
+            Some(planned) => {
+                // What the two kinds share, read off whichever this is.
+                let (submission, destinations, total_files, passthrough) = match planned {
+                    Planned::Paths(prepared) => (
+                        prepared.submission.as_submission(),
+                        &prepared.destinations,
+                        prepared.total_files,
+                        &prepared.passthrough,
+                    ),
+                    Planned::Content { prepared, layout } => {
+                        match layout.jobs() {
+                            1 => {}
+                            jobs => writeln!(
+                                f,
+                                "requests:   {jobs} jobs, one after another: the server \
+                                 accepts at most {} MiB per request",
+                                layout.limit()
+                            )?,
+                        }
+                        (
+                            prepared.submission.as_submission(),
+                            &prepared.destinations,
+                            prepared.total_files,
+                            &prepared.passthrough,
+                        )
+                    }
+                };
                 writeln!(f, "language:   {}", submission.lang)?;
                 writeln!(f, "speakers:   {}", submission.num_speakers.0)?;
                 if !submission.media_mapping.as_str().is_empty() {
@@ -366,9 +416,9 @@ impl fmt::Display for SubmissionPlan {
                     Err(error) => writeln!(f, "options:    not serializable: {error}")?,
                 }
                 writeln!(f)?;
-                writeln!(f, "inputs ({}):", prepared.total_files)?;
+                writeln!(f, "inputs ({total_files}):")?;
                 let mut current_source: Option<&Path> = None;
-                for destination in prepared.destinations.planned() {
+                for destination in destinations.planned() {
                     if current_source != Some(destination.source) {
                         current_source = Some(destination.source);
                         writeln!(f, "  {}", destination.source.display())?;
@@ -381,8 +431,8 @@ impl fmt::Display for SubmissionPlan {
                         destination.decision
                     )?;
                 }
-                let would_copy = prepared.passthrough.copied().count();
-                let withheld = prepared.passthrough.skipped().count();
+                let would_copy = passthrough.copied().count();
+                let withheld = passthrough.skipped().count();
                 if would_copy > 0 || withheld > 0 {
                     writeln!(
                         f,

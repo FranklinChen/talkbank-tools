@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::api::{
     CancellationRecord, CancellationRequest, DisplayPath, FileResult, HealthResponse, JobId,
-    JobInfo, JobListItem, JobResultResponse, JobSubmission,
+    JobInfo, JobListItem, JobResultResponse,
 };
 use reqwest::Client;
 use tracing::debug;
@@ -33,6 +33,43 @@ pub const MAX_POLL_FAILURES: u32 = 10;
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
+
+/// A JSON request body, serialized once. A retry sends the same bytes (the
+/// clone shares them), and a body measured against a server's limit is sent
+/// exactly as measured.
+#[derive(Debug, Clone)]
+pub struct JsonBody(bytes::Bytes);
+
+impl JsonBody {
+    /// Serialize `value` as compact JSON, the form sent on the wire.
+    pub fn encode(value: &impl serde::Serialize) -> Result<Self, CliError> {
+        Ok(Self(bytes::Bytes::from(serde_json::to_vec(value)?)))
+    }
+
+    /// Serialize `value` into a buffer of `expected` bytes, its measured
+    /// size: one allocation, with no spare capacity kept for the life of the
+    /// body.
+    pub(crate) fn encode_sized(
+        value: &impl serde::Serialize,
+        expected: u64,
+    ) -> Result<Self, CliError> {
+        let mut buffer = Vec::with_capacity(usize::try_from(expected).unwrap_or(0));
+        serde_json::to_writer(&mut buffer, value)?;
+        Ok(Self(bytes::Bytes::from(buffer)))
+    }
+
+    /// The bytes as sent.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The body's length in bytes: what a server's body limit counts.
+    #[must_use]
+    pub fn byte_len(&self) -> u64 {
+        self.0.len() as u64
+    }
+}
 
 /// HTTP client for a batchalign server.
 #[derive(Clone)]
@@ -66,7 +103,7 @@ impl BatchalignClient {
             .request_with_retry(
                 reqwest::Method::GET,
                 &format!("{url}/health"),
-                None::<&()>,
+                None,
                 Duration::from_secs(30),
             )
             .await?;
@@ -74,19 +111,41 @@ impl BatchalignClient {
         Ok(health)
     }
 
-    /// `POST /jobs`: submit a new job.
+    /// `POST /jobs` with a paths-mode submission: the inputs are named by
+    /// path for the server to read, so the body carries no content.
+    pub async fn submit_paths(
+        &self,
+        url: &str,
+        sub: &crate::cli::dispatch::PathsSubmission,
+    ) -> Result<JobInfo, CliError> {
+        self.post_job(url, JsonBody::encode(sub.as_submission())?)
+            .await
+    }
+
+    /// `POST /jobs` with one part of a content submission: the exact bytes
+    /// sealed within the server's body limit when the part was made. Content
+    /// reaches a server only this way.
+    pub async fn submit_content_part(
+        &self,
+        url: &str,
+        part: crate::cli::dispatch::ContentPart,
+    ) -> Result<JobInfo, CliError> {
+        self.post_job(url, part.into_body()).await
+    }
+
+    /// `POST /jobs` with `body`.
     ///
     /// Retries transient connect/timeout errors via `request_with_retry`.
     /// Does not retry 4xx/5xx HTTP rejections: the server's refusal is
     /// deterministic and re-sending the same payload will not fix it.
-    pub async fn submit_job(&self, url: &str, sub: &JobSubmission) -> Result<JobInfo, CliError> {
+    async fn post_job(&self, url: &str, body: JsonBody) -> Result<JobInfo, CliError> {
         // 120s per attempt preserves the original single-attempt budget; the
         // retry wrapper multiplies total wallclock by up to RETRY_ATTEMPTS.
         let resp = self
             .request_with_retry(
                 reqwest::Method::POST,
                 &format!("{url}/jobs"),
-                Some(sub),
+                Some(body),
                 Duration::from_secs(120),
             )
             .await?;
@@ -94,24 +153,23 @@ impl BatchalignClient {
         Ok(info)
     }
 
-    /// `POST /jobs` to this account's own server, proved as this account
-    /// (see [`crate::same_user_key`]): the job may use any path the account
-    /// can. Sent only to the server's own address from its handshake, never
-    /// to a URL the caller supplies, so the proof cannot reach another
-    /// listener. The key itself is never sent.
-    pub async fn submit_job_as_own(
+    /// `POST /jobs` with a paths-mode submission to this account's own
+    /// server, proved as this account (see [`crate::same_user_key`]): the
+    /// job may use any path the account can. Sent only to the server's own
+    /// address from its handshake, never to a URL the caller supplies, so
+    /// the proof cannot reach another listener. The key itself is never
+    /// sent.
+    pub async fn submit_paths_as_own(
         &self,
         own: &crate::same_user_key::OwnServer,
-        sub: &JobSubmission,
+        sub: &crate::cli::dispatch::PathsSubmission,
     ) -> Result<JobInfo, CliError> {
-        let body = serde_json::to_vec(sub)
-            .map_err(|error| CliError::InvalidArgument(format!("encoding the job: {error}")))?;
         let resp = self
             .signed_request_with_retry(
                 own,
                 reqwest::Method::POST,
                 "/jobs",
-                body,
+                JsonBody::encode(sub.as_submission())?,
                 Duration::from_secs(120),
             )
             .await?;
@@ -158,20 +216,22 @@ impl BatchalignClient {
         own: &crate::same_user_key::OwnServer,
         method: reqwest::Method,
         path: &str,
-        body: Vec<u8>,
+        body: JsonBody,
         per_attempt_timeout: Duration,
     ) -> Result<reqwest::Response, CliError> {
         let mut delay = RETRY_BACKOFF;
         let mut last_err: Option<reqwest::Error> = None;
         for attempt in 0..RETRY_ATTEMPTS {
-            let proof = self.sign_for_own(own, method.as_str(), path, &body).await;
+            let proof = self
+                .sign_for_own(own, method.as_str(), path, body.as_bytes())
+                .await;
             let sent = match proof {
                 Ok(proof) => {
                     self.keyed
                         .request(method.clone(), format!("{}{path}", own.url()))
                         .header(crate::same_user_key::HEADER, proof)
                         .header(reqwest::header::CONTENT_TYPE, "application/json")
-                        .body(body.clone())
+                        .body(body.0.clone())
                         .timeout(per_attempt_timeout)
                         .send()
                         .await
@@ -245,7 +305,7 @@ impl BatchalignClient {
             .request_with_retry(
                 reqwest::Method::GET,
                 &result_endpoint_url(url, job_id, filename, "results")?,
-                None::<&()>,
+                None,
                 Duration::from_secs(30),
             )
             .await?;
@@ -264,7 +324,7 @@ impl BatchalignClient {
         self.request_with_retry(
             reqwest::Method::GET,
             &result_endpoint_url(url, job_id, filename, "artifacts")?,
-            None::<&()>,
+            None,
             Duration::from_secs(3600),
         )
         .await
@@ -280,7 +340,7 @@ impl BatchalignClient {
             .request_with_retry(
                 reqwest::Method::GET,
                 &format!("{url}/jobs/{job_id}/results"),
-                None::<&()>,
+                None,
                 Duration::from_secs(30),
             )
             .await?;
@@ -327,7 +387,7 @@ impl BatchalignClient {
             .request_with_retry(
                 reqwest::Method::GET,
                 &format!("{url}/jobs/{job_id}/cancellations"),
-                None::<&()>,
+                None,
                 Duration::from_secs(10),
             )
             .await?;
@@ -357,7 +417,7 @@ impl BatchalignClient {
             .request_with_retry(
                 reqwest::Method::POST,
                 &format!("{url}/jobs/{job_id}/cancel"),
-                Some(&provenance),
+                Some(JsonBody::encode(&provenance)?),
                 Duration::from_secs(10),
             )
             .await?;
@@ -378,11 +438,11 @@ impl BatchalignClient {
     /// Retries on `ConnectionError`/`Timeout`, NOT on 4xx/5xx HTTP errors.
     /// Per-attempt timeout is configurable so callers with large request
     /// bodies (e.g. `POST /jobs`) can allot more than the default 30s.
-    async fn request_with_retry<B: serde::Serialize>(
+    async fn request_with_retry(
         &self,
         method: reqwest::Method,
         url: &str,
-        body: Option<&B>,
+        body: Option<JsonBody>,
         per_attempt_timeout: Duration,
     ) -> Result<reqwest::Response, CliError> {
         let mut delay = RETRY_BACKOFF;
@@ -390,8 +450,10 @@ impl BatchalignClient {
 
         for attempt in 0..RETRY_ATTEMPTS {
             let mut builder = self.http.request(method.clone(), url);
-            if let Some(b) = body {
-                builder = builder.json(b);
+            if let Some(JsonBody(bytes)) = &body {
+                builder = builder
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(bytes.clone());
             }
             builder = builder.timeout(per_attempt_timeout);
 
@@ -604,13 +666,25 @@ mod tests {
     // daemon (e.g. while it finalized a previous job) surfaced to the caller
     // as an immediate error and the caller's script silently skipped the
     // chunk, losing work.  The tests below pin the invariant that
-    // `submit_job` retries transient connect errors and does NOT retry 4xx
+    // `post_job` retries transient connect errors and does NOT retry 4xx
     // HTTP rejections.
     // -----------------------------------------------------------------------
 
-    /// Minimal valid `JobSubmission` for HTTP-level tests. The server-side
-    /// validation is bypassed here, we only care that the request
-    /// actually reaches whatever endpoint the test is pointing at.
+    /// A one-request content part for HTTP-level tests: server-side
+    /// validation is beside the point here, only that the request reaches
+    /// whatever endpoint the test points at.
+    fn minimal_part() -> crate::cli::dispatch::ContentPart {
+        use crate::cli::dispatch::{ContentParts, ContentSubmission};
+        let parts = ContentSubmission::try_from(minimal_submission())
+            .expect("a content submission")
+            .split(crate::api::RequestBodyLimitMb::literal::<1>())
+            .expect("a minimal submission fits");
+        let ContentParts::One(part) = parts else {
+            panic!("a minimal submission is one request");
+        };
+        part
+    }
+
     fn minimal_submission() -> crate::api::JobSubmission {
         use crate::api::{
             JobSubmission, LanguageCode3, LanguageSpec, NumSpeakers, ReleasedCommand,
@@ -630,7 +704,7 @@ mod tests {
 
                 ..Default::default()
             }),
-            paths_mode: true,
+            paths_mode: false,
             source_paths: Vec::new(),
             output_paths: Vec::new(),
             display_names: Vec::new(),
@@ -639,43 +713,63 @@ mod tests {
         }
     }
 
-    /// `submit_job` must retry transient connect errors. Port 1 is reserved
+    /// `post_job` must retry transient connect errors. Port 1 is reserved
     /// and the OS consistently rejects connects with ECONNREFUSED, which is
     /// the exact `reqwest::Error::is_connect()` class we want the retry
     /// wrapper to handle.
     ///
-    /// Before the fix: `submit_job` never retries, returns an error in
+    /// Before the fix: job submission never retries, returns an error in
     /// well under one second.
     ///
-    /// After the fix: `submit_job` retries `RETRY_ATTEMPTS=3` times with
+    /// After the fix: `post_job` retries `RETRY_ATTEMPTS=3` times with
     /// exponential backoff starting at `RETRY_BACKOFF=2.0s`, so the total
     /// elapsed time must be at least one backoff interval's worth of
     /// sleep (subject to jitter `0.5-1.5x`). We assert a lower bound of
     /// `RETRY_BACKOFF * 0.5` seconds, which is the smallest delay jitter
     /// can produce after exactly one retry.
+    ///
+    /// Guards: a job submission that cannot connect is retried with backoff
+    /// before the error is returned.
+    /// Kind: policy
+    /// Not a type: which transport errors count as transient is a judgment
+    /// on what the network returns at run time.
+    /// State: a connection to the reserved port 1 on loopback, refused by
+    /// the OS; nothing listens.
+    /// Concurrency: one request, retried in sequence; the multi-thread
+    /// runtime only hosts the sleeps.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_job_retries_transient_connect_errors() {
         let client = BatchalignClient::new().expect("HTTP client build should not fail in tests");
-        let sub = minimal_submission();
         let start = std::time::Instant::now();
-        let result = client.submit_job("http://127.0.0.1:1", &sub).await;
+        let result = client
+            .submit_content_part("http://127.0.0.1:1", minimal_part())
+            .await;
         let elapsed = start.elapsed();
         assert!(result.is_err(), "expected submission to port 1 to fail");
         let min_elapsed = Duration::from_secs_f64(RETRY_BACKOFF * 0.5);
         assert!(
             elapsed >= min_elapsed,
-            "submit_job must retry on transient connect errors; elapsed {:?}, \
+            "job submission must retry on transient connect errors; elapsed {:?}, \
              expected at least {:?} (one retry × backoff × min-jitter)",
             elapsed,
             min_elapsed
         );
     }
 
-    /// `submit_job` must NOT retry HTTP 4xx responses (e.g. 413 payload
+    /// `post_job` must NOT retry HTTP 4xx responses (e.g. 413 payload
     /// too large). Those are rejections the server deliberately issued; a
     /// retry wastes work and cannot succeed. This test spins a minimal
     /// TCP mock that answers one 413 per connection and counts the total
     /// connections accepted.
+    ///
+    /// Guards: a job submission the server refuses with 413 is returned as
+    /// `ServerHttp` after one attempt, never retried.
+    /// Kind: policy
+    /// Not a type: the status is what a server answers at run time.
+    /// State: a TCP listener on an ephemeral loopback port, owned by the
+    /// test, counting connections in an atomic.
+    /// Concurrency: the listener runs as a spawned task; the count is an
+    /// atomic read after a short settle.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_job_does_not_retry_413_length_limit_exceeded() {
         use std::sync::Arc;
@@ -716,9 +810,8 @@ mod tests {
         });
 
         let client = BatchalignClient::new().expect("HTTP client build should not fail in tests");
-        let sub = minimal_submission();
         let result = client
-            .submit_job(&format!("http://127.0.0.1:{port}"), &sub)
+            .submit_content_part(&format!("http://127.0.0.1:{port}"), minimal_part())
             .await;
         assert!(result.is_err(), "expected 413 to surface as an error");
         match result.unwrap_err() {
@@ -730,7 +823,7 @@ mod tests {
         let attempts = connection_count.load(Ordering::SeqCst);
         assert_eq!(
             attempts, 1,
-            "submit_job must NOT retry 4xx HTTP rejections; got {attempts} attempts"
+            "job submission must NOT retry 4xx HTTP rejections; got {attempts} attempts"
         );
     }
 }

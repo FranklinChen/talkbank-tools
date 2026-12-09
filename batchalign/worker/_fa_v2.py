@@ -44,7 +44,7 @@ from batchalign.worker._types_v2 import (
 if TYPE_CHECKING:
     import torch
 
-    from batchalign.inference.languages.cantonese._cantonese_fa import CantoneseFaHost
+    from batchalign.inference.mms_reading import MmsReader
     from batchalign.inference.qwen_forced_alignment import (
         IndexedWordTimingRow,
         QwenFaHost,
@@ -95,29 +95,14 @@ def whisper_fa_runner(model: WhisperFAHandle) -> WhisperFaRunner:
     return _run_whisper
 
 
-def wave2vec_fa_runner(model: Wave2VecFAHandle) -> WordFaRunner:
-    """The Wave2Vec FA runner over the model its load built."""
+def wave2vec_fa_runner(model: Wave2VecFAHandle, reader: MmsReader) -> WordFaRunner:
+    """The Wave2Vec FA runner over the model and reader its load built."""
     from batchalign.inference.fa import infer_wave2vec_fa
 
     def _run_wave2vec(audio: np.ndarray, words: list[str]) -> Wave2VecFAResult:
-        return infer_wave2vec_fa(model, _as_tensor(audio), words)
+        return infer_wave2vec_fa(model, _as_tensor(audio), reader.read_all(words))
 
     return _run_wave2vec
-
-
-def cantonese_fa_runner(host: CantoneseFaHost) -> WordFaRunner:
-    """The Cantonese FA runner over the host its load built.
-
-    The same call shape as Wave2Vec's: the host romanizes the words itself, so
-    nothing about the request beyond the words reaches it. It used to receive
-    the prepared payload and the whole request as JSON, and read only the
-    words.
-    """
-
-    def _run_canto(audio: np.ndarray, words: list[str]) -> Wave2VecFAResult:
-        return host.align_words(_as_tensor(audio), words)
-
-    return _run_canto
 
 
 def qwen_fa_runner(host: QwenFaHost) -> WordFaRunner:
@@ -180,7 +165,6 @@ def execute_forced_alignment_request_v2(
 
 
 __all__ = [
-    "cantonese_fa_runner",
     "execute_forced_alignment_request_v2",
     "qwen_fa_runner",
     "wave2vec_fa_runner",

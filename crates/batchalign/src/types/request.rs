@@ -1109,13 +1109,11 @@ impl DeclaredLanguages {
 /// recoverable constraint is re-dispatched on that engine's declared fallback
 /// target (`FaFallbackPolicy::RetryGroupOn`), and that re-dispatch does not
 /// come back through this validator. It is sound because every fallback target
-/// is checked at COMPILE TIME to be [`LanguageSupport::Any`], in the `const`
+/// is checked at COMPILE TIME to admit every language, in the `const`
 /// block beside `FA_ENGINES`, so no declared language can make it wrong. Until
 /// 2026-09-07 it was sound only by accident: the target was the literal
 /// `Whisper` at the call site, and nothing said a language-restricted engine
 /// could not be named there.
-///
-/// [`LanguageSupport::Any`]: crate::types::engines::LanguageSupport::Any
 #[derive(Debug)]
 pub(crate) struct AdmittedFaParams {
     params: FaParams,
@@ -1152,9 +1150,11 @@ pub(crate) fn validate_fa_language_support(
     params: FaParams,
 ) -> Result<AdmittedFaParams, ValidationError> {
     let engine = params.engine;
-    // A language-general engine never reads the declaration, so nothing in it
-    // can make the engine wrong, including an entry we cannot parse.
-    if engine.language_support().is_language_general() {
+    // An engine that admits every language has nothing to refuse, so the
+    // per-entry walk is skipped, including an entry we cannot parse. (A
+    // `ReadsLanguage` engine still depends on the worker's language; that is
+    // the cache key's concern, not admission's.)
+    if engine.language_support().admits_every_language() {
         return Ok(AdmittedFaParams { params, declared });
     }
 
@@ -1191,7 +1191,7 @@ const SECONDARY_NOTE: &str = " It is a secondary language in `@Languages:`, and 
 fn language_general_engine_names() -> Vec<&'static str> {
     FaEngineName::ALL
         .iter()
-        .filter(|candidate| candidate.language_support().is_language_general())
+        .filter(|candidate| candidate.language_support().admits_every_language())
         .map(FaEngineName::selection_name)
         .collect()
 }
@@ -2400,16 +2400,21 @@ mod fa_language_support_tests {
 
     /// Every language the Python label map knows is admitted here.
     ///
-    /// The two lists live in different languages and cannot be one value, so
-    /// this pins our half; the Python half raises loudly on anything it cannot
-    /// map, which is what catches a drift in the other direction.
+    /// Guards: Every code the Qwen3 row lists is admitted for Qwen3, and the
+    /// row is not a language-general one that would admit vacuously.
+    /// Kind: policy
+    /// Not a type: The two lists live in different languages and cannot be one
+    /// value, so this pins our half; the Python half raises loudly on anything
+    /// it cannot map, which catches a drift in the other direction.
+    /// State: Authored one-language declarations pass through admission.
+    /// Concurrency: The engine table is a constant read only.
     #[test]
     fn qwen3_fa_admits_every_language_its_label_map_covers() {
         let codes = match FaEngineName::Qwen3.language_support() {
             LanguageSupport::Only(codes) => codes,
             // A language-general aligner admits everything, so the loop below
             // would pass vacuously rather than pinning the label map.
-            LanguageSupport::Any => &[][..],
+            LanguageSupport::Any | LanguageSupport::ReadsLanguage => &[][..],
         };
         assert!(
             !codes.is_empty(),

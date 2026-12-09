@@ -474,8 +474,14 @@ return as queued/running after restart rather than disappearing permanently.
 `server returned 413: length limit exceeded` (or the JSON `detail`
 contains that phrase).
 
-**Cause:** The chunk's total serialized CHAT content exceeded the server's
-`max_body_bytes_mb`. This only happens on **remote** submissions
+**Cause:** A request's serialized CHAT content exceeded the server's
+`max_body_bytes_mb`. The CLI reads that limit from the server's `/health`
+and splits a submission into jobs that each fit, so a 413 now means the
+limit changed between the health check and the submission (the server
+was reconfigured mid-run). A single transcript too large to send even
+alone is refused before submission with `needs a N-byte request, over
+the server's limit`, not with a 413. Either way this only happens on
+**remote** submissions
 (explicit `--server http://host:port` with a non-loopback host), where the
 request body carries every selected file's CHAT text. Local submissions
 (the auto-daemon path or a loopback-addressed server) use
@@ -497,10 +503,8 @@ for the selection rule.
    The default is 512 MB; raise it only if your payloads genuinely
    exceed that.
 
-2. **Submit smaller batches.** Split the input set so each submission
-   stays under the current limit. `--file-list` makes chunking trivial:
-   write the filenames for each chunk to a separate list and submit in
-   sequence.
+2. **Run the command again.** If the server's limit changed during the
+   run, a new run reads the new limit and splits to fit it.
 
 3. **Use a local daemon instead of remote `--server`.** If the CLI and
    the server share a filesystem, dropping `--server` lets the CLI use

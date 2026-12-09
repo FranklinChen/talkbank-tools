@@ -1,84 +1,37 @@
-"""Cantonese FA inference provider for built-in HK/Cantonese engines.
+"""Cantonese readings for MMS forced alignment: hanzi to jyutping.
 
-The FA load builds a :class:`CantoneseFaHost` (``load_cantonese_fa``) and the
-worker's load registry records it; a request aligns through that host's
-``align_words``. Nothing is held at module level.
-
-Wraps the standard Wave2Vec MMS forced alignment model with a Cantonese
-preprocessing step: hanzi characters are converted to jyutping romanization
-(tone-stripped, syllables joined with apostrophes) before alignment.  For
-non-``yue`` languages, words pass through unchanged.
+A ``yue`` worker's MMS reader (``batchalign.inference.mms_reading``) reads
+each Han word through :func:`_hanzi_to_jyutping`: tone-stripped jyutping,
+syllables joined with apostrophes. Both the default ``wav2vec`` engine and
+the ``cantonese`` engine use that one reader; until 2026-12-09 the
+``cantonese`` engine had its own host here, which romanized only Han and only
+for ``yue``, and sent every other non-Latin word raw.
 """
 
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, assert_never
+from typing import Protocol, assert_never
 
 from batchalign.inference._admission import _FactoryAdmission
-from batchalign.inference._domain_types import LanguageCode
 from batchalign.worker._model_errors import ModelOutputInvalidError
-
-from ._common import EngineOverrides
-
-if TYPE_CHECKING:
-    from batchalign.inference.types import Wave2VecFAHandle, Wave2VecFAResult
-
-L = logging.getLogger("batchalign.hk.fa")
-
-CANTONESE_FA_ENGINE_ID = "wav2vec-canto-v2-source-complete"
-"""Romanization preserves every source span; old v1 results are not reused."""
-
-
-# ---------------------------------------------------------------------------
-# Protocol for pycantonese (avoids importing the heavy module at type level)
-# ---------------------------------------------------------------------------
 
 
 class _PyCantonese(Protocol):
     def characters_to_jyutping(self, text: str) -> list[tuple[str, str | None]]: ...
 
 
-class _Wave2VecFaRunner(Protocol):
-    """Callable signature for running Wave2Vec FA over one audio chunk."""
-
-    def __call__(
-        self,
-        model: object,
-        audio: object,
-        words: list[str],
-    ) -> Wave2VecFAResult: ...
-
-
-@dataclass(frozen=True, slots=True)
-class CantoneseFaHost:
-    """What the Cantonese FA load built: the aligner and the romanizer.
-
-    ``load_cantonese_fa`` builds it; tests build one around fakes. ``lang`` is
-    the worker's language, fixed at load: words are romanized only for
-    Cantonese.
-    """
-
-    model: Wave2VecFAHandle
-    romanizer: _PyCantonese
-    infer_wave2vec_fa: _Wave2VecFaRunner
-    lang: LanguageCode
-
-    def romanize_words(self, words: list[str]) -> list[str]:
-        """The single shaping verb both preparation and execution consume."""
-        return [_maybe_romanize(self.romanizer, word, self.lang) for word in words]
-
-    def align_words(self, audio: object, words: list[str]) -> Wave2VecFAResult:
-        """Romanize, then align, on audio the caller has already decoded.
-
-        Owning the verb here stops each caller reassembling it out of this
-        host's fields, which is how two callers once came to romanize by
-        different rules.
-        """
-        romanized = self.romanize_words(words)
-        return self.infer_wave2vec_fa(self.model, audio, romanized)
+def load_pycantonese() -> _PyCantonese:
+    """PyCantonese, or an error that says how to get it."""
+    try:
+        import pycantonese
+    except ImportError as exc:
+        raise ImportError(
+            "Cantonese FA dependency 'pycantonese' is missing from this "
+            "environment. Reinstall batchalign3 or install pycantonese."
+        ) from exc
+    return pycantonese
 
 
 # ---------------------------------------------------------------------------
@@ -196,57 +149,7 @@ def _hanzi_to_jyutping(pc: _PyCantonese, text: str) -> str:
     return _CoveredRomanization.admit(text, pc.characters_to_jyutping(text)).render()
 
 
-def _maybe_romanize(pc: _PyCantonese, word: str, lang: LanguageCode) -> str:
-    """Romanize *word* only when *lang* is Cantonese (``"yue"``)."""
-    if lang == "yue":
-        return _hanzi_to_jyutping(pc, word)
-    return word
-
-
-# ---------------------------------------------------------------------------
-# Load
-# ---------------------------------------------------------------------------
-
-
-def load_cantonese_fa(
-    lang: LanguageCode,
-    engine_overrides: EngineOverrides | None,
-    *,
-    device_policy=None,
-) -> CantoneseFaHost:
-    """Load the Wave2Vec FA model and pycantonese converter for one FA load.
-
-    Parameters
-    ----------
-    lang : str
-        ISO 639-3 language code (e.g. ``"yue"``), fixed on the host.
-    engine_overrides : EngineOverrides or None
-        Engine overrides (currently unused, reserved for future
-        model selection).
-    """
-    try:
-        import pycantonese as pc
-    except ImportError as exc:
-        raise ImportError(
-            "Cantonese FA dependency 'pycantonese' is missing from this "
-            "environment. Reinstall batchalign3 or install pycantonese."
-        ) from exc
-
-    from batchalign.inference.fa import infer_wave2vec_fa, load_wave2vec_fa
-
-    model = load_wave2vec_fa(device_policy=device_policy)
-    L.info("Cantonese FA model loaded: lang=%s", lang)
-    return CantoneseFaHost(
-        model=model,
-        romanizer=pc,
-        infer_wave2vec_fa=infer_wave2vec_fa,
-        lang=lang,
-    )
-
-
 __all__ = [
-    "CantoneseFaHost",
     "_hanzi_to_jyutping",
-    "_maybe_romanize",
-    "load_cantonese_fa",
+    "load_pycantonese",
 ]

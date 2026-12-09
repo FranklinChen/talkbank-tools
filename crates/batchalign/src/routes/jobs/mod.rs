@@ -58,7 +58,7 @@ use crate::submission::{SubmissionContext, materialize_submission_job};
 /// The POST `/jobs` route disables axum's built-in 2 MB `Json` extractor
 /// limit so that large batch submissions (hundreds of CHAT files) are
 /// governed solely by the outer `RequestBodyLimitLayer` configured via
-/// `max_body_bytes_mb` in `server.yaml` (default 100 MB).
+/// `max_body_bytes_mb` in `server.yaml` (default 512 MiB).
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/jobs", post(submit_job))
@@ -79,7 +79,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/jobs/{job_id}/stream", get(stream_job))
         // Disable axum's built-in 2 MB `Json` extractor limit on all job
         // routes.  The outer `RequestBodyLimitLayer` (configured via
-        // `max_body_bytes_mb`, default 100 MB) remains the sole body-size
+        // `max_body_bytes_mb`, default 512 MiB) remains the sole body-size
         // guard.  Without this, large batch submissions (hundreds of CHAT
         // files in one POST /jobs) hit the 2 MB default before reaching
         // our configurable limit.

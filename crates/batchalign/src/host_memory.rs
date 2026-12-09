@@ -143,13 +143,9 @@ impl HostReadings {
 
     /// Logical CPUs: the CPU gate's saturation threshold.
     #[must_use]
-    pub fn logical_cpus(&self) -> u32 {
+    pub fn logical_cpus(&self) -> crate::host_facts::LogicalCpus {
         match self {
-            // One CPU when the count is unreadable: a daemon that cannot
-            // read it has larger problems, and one keeps the gate meaningful.
-            Self::Live => std::thread::available_parallelism()
-                .map(|count| u32::try_from(count.get()).unwrap_or(u32::MAX))
-                .unwrap_or(1),
+            Self::Live => crate::host_facts::LogicalCpus::detect(),
             Self::Declared(host) => host.logical_cpus,
         }
     }
@@ -162,7 +158,7 @@ impl HostReadings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeclaredHost {
     memory: SystemMemory,
-    logical_cpus: u32,
+    logical_cpus: crate::host_facts::LogicalCpus,
 }
 
 impl DeclaredHost {

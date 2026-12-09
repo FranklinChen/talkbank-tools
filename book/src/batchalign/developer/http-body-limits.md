@@ -1,7 +1,7 @@
 # HTTP Request Body Limits
 
 **Status:** Current
-**Last updated:** 2026-04-29 17:05 EDT
+**Last updated:** 2026-12-08
 
 ## The Problem
 
@@ -62,6 +62,67 @@ This removes the 2 MB `Json` extractor limit entirely.  The outer
 `RequestBodyLimitLayer` remains as the sole body-size guard, governed by the
 `max_body_bytes_mb` config value.
 
+## The Client Splits to Fit
+
+The limit is a `RequestBodyLimitMb` (whole mebibytes, never zero), not a
+`MemoryMb`: a configured `0` is refused when `server.yaml` is read. The
+server reports it on `/health` as `max_request_body_mb`.
+
+A content submission (an explicit `--server` on another host, where the
+body carries every transcript's text) is split by
+`crates/batchalign/src/cli/dispatch/content_parts.rs` into parts whose
+bodies each fit, submitted one after another as separate jobs:
+
+```mermaid
+flowchart LR
+    health[/health/] --> admit[SameBuildServer::admit]
+    prep[prepare_content_submission] --> sub[ContentSubmission]
+    admit -->|body_limit| layout{ContentSubmission::layout}
+    sub --> layout
+    layout -->|one input over the limit alone| refuse[refused, nothing sent]
+    layout -->|--dry-run| count[job count in the plan]
+    layout -->|run| split[ContentSubmission::split]
+    split --> parts[ContentParts: bodies sealed within the limit]
+    parts --> post[POST /jobs per part, in order]
+```
+
+The types make the split the only way content reaches a server:
+`prepare_content_submission` mints a `ContentSubmission` and
+`prepare_paths_submission` a `PathsSubmission`; the client's routes are
+`submit_paths(&PathsSubmission)` and `submit_content_part(ContentPart)`, and
+a `ContentPart` comes only from `ContentSubmission::split`. There is no
+route that posts an arbitrary `JobSubmission`.
+
+- **Where the limit becomes required.** `/health` carries it as optional,
+  because an older server omits it and its response must still parse (the
+  stale-daemon probe reads it). The CLI submits only to a server of its own
+  build, and `SameBuildServer::admit` is that check, so admission is where
+  the optional field becomes a plain value. A response naming this build
+  without the limit is refused as `ServerHealthIncomplete`.
+- **Measured, not estimated.** Compact JSON is deterministic, so a part's
+  size is the envelope (the submission with both input lists empty) plus
+  each element's size plus one comma between neighbours. The grouping is
+  decided with that arithmetic, by one function (`layout`) that the dry
+  run and the run share. Each size is taken by serializing into a byte
+  counter, so measuring allocates nothing; the envelope is the whole
+  submission's size less its elements and commas. Each part is then
+  serialized once into a buffer of its predicted size and sealed only if
+  those bytes are within the limit: the proof rests on the bytes sent.
+  They are a `JsonBody`; a retry clones the handle, not the body.
+- **Order and failure.** Parts are contiguous runs of the inputs in
+  submitted order, each as full as fits. Each job runs to its end as one
+  job would: failed or diagnosed files in one do not stop the next. A job
+  that does not run to its end (cancelled by the user, interrupted by the
+  server) or a part that cannot be sent stops the run, which names how many
+  files were not sent. The jobs with failed files (`FailedParts`, exit 5)
+  or diagnosed files (`DiagnosedParts`, exit 7) are reported once at the
+  end. The dashboard opens for the first job only.
+- **Not done here.** The jobs are independent on the server: the dashboard
+  and `batchalign3 jobs` show each on its own, and a cancel in the TUI
+  cancels the current job. An upload step (files sent to a draft job, then
+  one commit) would remove the ceiling and keep one job, at the cost of a
+  new server API; the split needs none.
+
 ## Practical Sizing
 
 CHAT files average ~120 KB.  JSON serialization adds minimal overhead (CHAT
@@ -80,8 +141,9 @@ sizes for batch submissions:
 The default 512 MB limit comfortably handles the largest batches the CLI
 ships today (CHILDES-eng-uk, CHILDES-other), where 500-file chunks plus
 headroom were the empirical ceiling that motivated the raise from the
-historical 100 MB. Operators who need larger batches can raise
-`max_body_bytes_mb` in `server.yaml`.
+historical 100 MB. A batch over the limit is no longer refused: the client
+splits it (above). Raising `max_body_bytes_mb` only matters for a single
+transcript larger than the limit, or to send fewer, larger jobs.
 
 ## Operational Knobs
 
@@ -134,5 +196,9 @@ outer layer firing.
 |------|------|
 | `crates/batchalign/src/routes/mod.rs` | Outer `RequestBodyLimitLayer` |
 | `crates/batchalign/src/routes/jobs/mod.rs` | Inner limit disabled via `DefaultBodyLimit::disable()` |
-| `crates/batchalign/src/types/config/server.rs` | `max_body_bytes_mb` field and 512 MB default |
+| `crates/batchalign/src/types/config/server.rs` | `max_body_bytes_mb` field and 512 MiB default |
+| `crates/batchalign-types/src/domain.rs` | `RequestBodyLimitMb` |
+| `crates/batchalign/src/cli/dispatch/content_parts.rs` | Client-side split into parts that fit |
+| `crates/batchalign/src/cli/dispatch/same_build.rs` | `SameBuildServer`: build check, and the limit made required |
+| `crates/batchalign/src/cli/dispatch/single.rs` | `follow_parts`: the jobs of a split, in order, and their outcome |
 | `crates/batchalign/src/types/request.rs` | `JobSubmission` and `FilePayload` structs |

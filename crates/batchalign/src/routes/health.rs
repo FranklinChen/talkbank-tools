@@ -97,6 +97,7 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Json<HealthRes
         forced_terminal_errors: control_plane.forced_terminal_errors,
         memory_gate_aborts: control_plane.memory_gate_aborts,
         build_hash: state.build.build_hash.clone(),
+        max_request_body_mb: Some(state.environment.config.max_body_bytes_mb),
         system_memory,
         memory_gate_threshold_mb: gate_mb,
         host_memory_pressure: host_memory

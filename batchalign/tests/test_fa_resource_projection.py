@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import copy
+from typing import Any
 
 import pytest
 import torch
@@ -12,9 +13,12 @@ from torch._subclasses.fake_tensor import FakeTensor
 from batchalign.inference._admission import _FactoryAdmission
 from batchalign.inference.fa_ctc_resources import (
     AdmittedCtcShape,
+    Heard,
+    HeardSpans,
     MmsAlignedWords,
     MmsAlphabet,
     MmsTargetSequence,
+    Unheard,
 )
 from batchalign.inference.fa_native_resources import NativeCpuConvolutionWorkspace
 from batchalign.inference.fa_resources import (
@@ -28,6 +32,7 @@ from batchalign.inference.fa_virtual_resources import (
     ProjectedModelWorkspace,
     project_model_workspace,
 )
+from batchalign.inference.mms_reading import MmsReader
 from batchalign.inference.types import Wave2VecFAHandle
 
 
@@ -36,6 +41,12 @@ def mms_handle(model: nn.Module) -> Wave2VecFAHandle:
     from torchaudio.pipelines import MMS_FA
 
     return Wave2VecFAHandle(model, 16000, MmsAlphabet.admit(MMS_FA.get_dict()))
+
+
+def _english_preparer(handle: Any) -> Any:
+    """The preparer an English worker builds: its reader over the model's
+    own alphabet."""
+    return mms_request_preparer(handle, MmsReader.load("eng", handle.alphabet).read_all)
 
 
 class QuadraticEncoder(nn.Module):
@@ -57,6 +68,10 @@ class QuadraticEncoder(nn.Module):
         MmsTargetSequence,
         AdmittedCtcShape,
         MmsAlignedWords,
+        Heard,
+        Unheard,
+        HeardSpans,
+        MmsReader,
         ProjectedEncoderWorkspace,
         ProjectedModelWorkspace,
     ],
@@ -207,6 +222,16 @@ def test_complete_mms_bundle_architecture_projects_without_checkpoint_or_wavefor
 
     Meta construction creates tensor metadata only. There is no checkpoint
     download, weight allocation or acoustic inference in this qualification.
+
+    Guards: the installed torchaudio MMS_FA architecture, built on meta
+    tensors, yields a prepared plan whose workspace grows with audio
+    length and whose model bytes do not.
+    Kind: contract
+    Not a type: the projection runs the installed library's real module
+    graph; its shapes are a property of that version, observed here.
+    State: torchaudio's packaged MMS_FA definition on the meta device; no
+    checkpoint, no waveform.
+    Concurrency: none.
     """
     import torchaudio
     from torchaudio.pipelines._wav2vec2 import utils
@@ -225,7 +250,7 @@ def test_complete_mms_bundle_architecture_projects_without_checkpoint_or_wavefor
             append_star=True,
         ).eval()
     assert all(parameter.device.type == "meta" for parameter in model.parameters())
-    prepare = mms_request_preparer(mms_handle(model), lambda words: words)
+    prepare = _english_preparer(mms_handle(model))
     short = prepare(_binding(20 * 16000), ["hi", "there"], "hi there")
     long = prepare(_binding(180 * 16000), ["hi", "there"], "hi there")
     assert isinstance(short, FaPreparedV2), short
@@ -257,10 +282,20 @@ def _binding(samples: int, sample_rate: int = 16000) -> str:
 
 
 def test_loaded_preparer_binds_real_shapes_labels_and_native_workspace() -> None:
+    """Guards: preparation binds the request's sample count, projects
+    workspace that grows with it, and counts model bytes as the loaded
+    parameters' storage.
+    Kind: measurement
+    Not a type: byte counts are computed from the loaded module; the plan
+    types carry them but cannot derive them.
+    State: a small authored encoder on real tensors; the English reader
+    over the installed MMS alphabet.
+    Concurrency: none.
+    """
     from batchalign.worker._types_v2 import FaPreparedV2, FaProjectedMemoryV2
 
     model = MetadataEncoder()
-    prepare = mms_request_preparer(mms_handle(model), lambda words: words)
+    prepare = _english_preparer(mms_handle(model))
     small = prepare(_binding(32), ["hi"], "hi")
     large = prepare(_binding(128), ["hi"], "hi")
     assert isinstance(small, FaPreparedV2)
@@ -277,9 +312,20 @@ def test_loaded_preparer_binds_real_shapes_labels_and_native_workspace() -> None
 
 
 def test_preparation_reports_a_real_ctc_label_constraint_before_execution() -> None:
+    """Guards: a word too long for the projected frames is refused at
+    preparation with the real label requirement and frame maximum, before
+    any forward pass.
+    Kind: policy
+    Not a type: the frame maximum depends on the audio length and the
+    encoder's stride, known only at preparation; the refusal is typed, its
+    numbers are pinned here.
+    State: a small authored encoder given one 20-letter word in 32 samples;
+    the English reader over the installed MMS alphabet.
+    Concurrency: none.
+    """
     from batchalign.worker._types_v2 import FaModelConstraintV2, FaRefusedV2
 
-    prepare = mms_request_preparer(mms_handle(MetadataEncoder()), lambda words: words)
+    prepare = _english_preparer(mms_handle(MetadataEncoder()))
     result = prepare(_binding(32), ["a" * 20], "a" * 20)
     assert isinstance(result, FaRefusedV2)
     assert isinstance(result.cause, FaModelConstraintV2)
@@ -288,12 +334,20 @@ def test_preparation_reports_a_real_ctc_label_constraint_before_execution() -> N
 
 
 def test_unqualified_native_layout_cannot_supply_an_execution_plan(monkeypatch) -> None:
+    """Guards: a torchaudio build whose native layout was never qualified
+    yields a typed refusal naming it, not a plan.
+    Kind: policy
+    Not a type: the installed build identity is read from the library at
+    run time.
+    State: torchaudio's version string is monkeypatched for the test.
+    Concurrency: none.
+    """
     import torchaudio.version
 
     from batchalign.worker._types_v2 import FaProjectionUnavailableV2, FaRefusedV2
 
     monkeypatch.setattr(torchaudio.version, "git_version", "unqualified-layout")
-    prepare = mms_request_preparer(mms_handle(MetadataEncoder()), lambda words: words)
+    prepare = _english_preparer(mms_handle(MetadataEncoder()))
     result = prepare(_binding(32), ["hi"], "hi")
     assert isinstance(result, FaRefusedV2)
     assert isinstance(result.cause, FaProjectionUnavailableV2)
@@ -301,9 +355,18 @@ def test_unqualified_native_layout_cannot_supply_an_execution_plan(monkeypatch) 
 
 
 def test_loaded_mms_minimum_input_extent_is_a_typed_constraint_before_forward() -> None:
+    """Guards: audio shorter than the encoder's minimum extent is refused at
+    preparation with the provided and minimum sample counts.
+    Kind: boundary
+    Not a type: the minimum comes from the encoder's convolution stack,
+    measured on the loaded module.
+    State: a small authored encoder given a single sample; the English
+    reader over the installed MMS alphabet.
+    Concurrency: none.
+    """
     from batchalign.worker._types_v2 import FaInsufficientInputV2, FaRefusedV2
 
-    prepare = mms_request_preparer(mms_handle(MetadataEncoder()), lambda words: words)
+    prepare = _english_preparer(mms_handle(MetadataEncoder()))
     result = prepare(_binding(1), ["hi"], "hi")
     assert isinstance(result, FaRefusedV2)
     assert isinstance(result.cause, FaInsufficientInputV2)

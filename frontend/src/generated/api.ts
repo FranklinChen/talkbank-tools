@@ -1011,6 +1011,7 @@ export interface components {
              *     `capabilities`, only commands whose workers have been spawned.
              */
             loaded_pipelines?: string[];
+            max_request_body_mb?: components["schemas"]["RequestBodyLimitMb"] | null;
             /**
              * @description Named keys from `server.yaml` `media_mappings`, each mapping a
              *     logical name (e.g. "childes-data") to a filesystem root.
@@ -2201,6 +2202,19 @@ export interface components {
          *     [`ServerPath`] for I/O.
          */
         RepoRelativePath: string;
+        /**
+         * Format: int32
+         * @description The largest HTTP request body a server accepts, in whole mebibytes: the
+         *     unit `server.yaml`'s `max_body_bytes_mb` is written in. Never zero.
+         *
+         *     Its own type, not a `MemoryMb`: it is a size of request, not an amount of
+         *     memory, and it was a `MemoryMb` until 2026-12-08, which admitted a limit
+         *     of zero (every request refused) and let it be read as a memory figure.
+         *     The server enforces it and reports it on `/health`, and a client that
+         *     sends transcripts as content splits its submission so each request body
+         *     fits (a submission over the limit used to be refused whole).
+         */
+        RequestBodyLimitMb: number;
         /**
          * @description Content on the result wire: inline text or a streamed artifact descriptor.
          *     Untagged serialization retains the existing JSON string for text results.

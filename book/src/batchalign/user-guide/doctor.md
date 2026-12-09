@@ -52,7 +52,7 @@ Effective config (after operator-override + recommendation merge):
   max_total_workers:   10
   max_concurrent_jobs: 4
   memory_gate_mb:      2048
-  max_workers_per_key: gpu=4 stanza=5 io=1
+  max_workers_per_key: gpu=4 stanza=1 io=1
 
 Validation:           OK (no override contradicts detected facts)
 

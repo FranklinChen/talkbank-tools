@@ -54,6 +54,7 @@ async-trait = "0.1"
 assert_cmd = "2.2"
 axum = { version = "0.8", features = ["ws"] }
 blake3 = "1.8"
+bytes = "1.12"
 jiff = "1.1"
 # Mandarin dictionary words for utterance segmentation (BUG-031): jieba's
 # embedded dictionary, used without its HMM. MIT.

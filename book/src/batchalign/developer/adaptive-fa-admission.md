@@ -590,7 +590,7 @@ merged candidate whose trailing padding extends beyond both supplied bullets.
 
 | Backend | Intrinsic constraints and allocation basis |
 | --- | --- |
-| MMS and Cantonese MMS | Minimum waveform extent from the loaded convolution chain; actual source-complete model labels; encoded frames and repeated-label CTC feasibility; virtual encoder tensor lifetimes plus source-qualified native CPU CTC workspace. Cantonese preparation and execution share the same romanization verb. |
+| MMS and Cantonese MMS | Minimum waveform extent from the loaded convolution chain; actual source-complete model labels; encoded frames and repeated-label CTC feasibility; virtual encoder tensor lifetimes plus source-qualified native CPU CTC workspace. Preparation and execution share one reading verb (`MmsReader.read_all` for MMS, jyutping for Cantonese MMS), so the labels sized are the labels aligned. |
 | Whisper | Actual extractor/encoder input extent, tokenizer labels and decoder positions; virtual encoder, decoder and cross-attention lifetimes; frontend arrays and native DTW workspace. A maximum comes from the loaded configuration, not a universal duration constant. |
 | Qwen | Actual processor chunk geometry, convolution output lengths, audio-token population and native text tokenization; virtual CNN, attention, projector, language model and classifier. A RoPE configuration's nominal position count is not treated as a fixed learned-position-table limit. |
 

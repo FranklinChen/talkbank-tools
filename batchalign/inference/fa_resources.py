@@ -24,6 +24,7 @@ from batchalign.inference.fa_virtual_resources import (
 )
 
 if TYPE_CHECKING:
+    from batchalign.inference.fa_ctc_resources import MmsReading
     from batchalign.inference.types import Wave2VecFAHandle
     from batchalign.worker._loads import FaPreparer
     from batchalign.worker._types_v2 import FaMmsCpuBasisV2, FaPreparationOutcomeV2
@@ -167,13 +168,13 @@ class _LoadedMmsMetadata(_FactoryAdmission):
 
 
 def mms_request_preparer(
-    handle: Wave2VecFAHandle, shape_words: Callable[[list[str]], list[str]]
+    handle: Wave2VecFAHandle, read_words: Callable[[list[str]], list[MmsReading]]
 ) -> FaPreparer:
     """Prepare labels and allocation evidence over this loaded MMS model.
 
-    The source-shaping verb is shared with execution (identity for MMS,
-    source-complete romanization for Cantonese). There is no waveform argument
-    and no path from this callback to real encoder execution.
+    The reading verb is shared with execution (``MmsReader.read_all``), so
+    the labels sized here are the labels aligned there. There is no waveform argument and no path
+    from this callback to real encoder execution.
     """
     from batchalign.inference.fa_ctc_resources import (
         AdmittedCtcShape,
@@ -203,10 +204,7 @@ def mms_request_preparer(
         binding_json: str, words: list[str], text: str
     ) -> FaPreparationOutcomeV2:
         binding = FaPreparationBindingV2.model_validate_json(binding_json)
-        targets = MmsTargetSequence.from_words(
-            words=shape_words(words),
-            alphabet=loaded.handle.alphabet,
-        )
+        targets = MmsTargetSequence.from_words(read_words(words))
         try:
             if binding.sample_rate_hz != loaded.handle.sample_rate:
                 raise FaResourceProjectionError(

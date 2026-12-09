@@ -82,47 +82,59 @@ def test_stanza_version_reads_the_installed_package() -> None:
     assert _state.stanza_engine() == f"stanza-{stanza.__version__}"
 
 
-def test_source_preserving_cantonese_load_reports_a_new_cache_namespace(
-    monkeypatch,
+@pytest.mark.parametrize(
+    ("lang", "selection", "backend"),
+    [
+        ("eng", "wave2vec", "wave2vec"),
+        ("yue", "cantonese_fa", "wav2vec_canto"),
+    ],
+)
+def test_both_mms_selections_load_one_reader_and_report_its_identity(
+    monkeypatch, lang: str, selection: str, backend: str
 ) -> None:
-    """Guards: Cantonese FA reports its source-preserving cache identity only after the host loads.
+    """Guards: the ``wav2vec`` and ``cantonese`` selections both load the MMS
+    model with the worker's reader, report the backend the control plane
+    asked for, and publish an identity naming the reading (uroman's version)
+    only after the load is recorded; neither reuses a pre-reading namespace.
     Kind: contract
-    Not a type: The reported engine marker can still collide with older Cantonese cache entries.
-    State: A fake Cantonese host and the real load registry and reporting path.
-    Concurrency: A privately substituted registry prevents one case observing another's loaded host.
+    Not a type: the identity is a string Rust stores as a cache namespace and
+    a stamp; which string a load reports is decided at run time from
+    installed package versions.
+    State: a metadata-only MMS handle in place of the downloaded model, the
+    real reader (real pycantonese for ``yue``), and the real load registry
+    and report path.
+    Concurrency: a privately substituted registry prevents one case observing
+    another's loaded host.
     """
-    from batchalign.inference.fa import infer_wave2vec_fa
-    from batchalign.inference.languages.cantonese._cantonese_fa import (
-        CANTONESE_FA_ENGINE_ID,
-        CantoneseFaHost,
-    )
-    from batchalign.tests.languages.cantonese.conftest import PyCantoneseFake
+    from importlib.metadata import version
+
+    from batchalign.inference.fa import MMS_FA_ALGORITHM_ID
     from batchalign.tests.test_fa_resource_projection import MetadataEncoder, mms_handle
+    from batchalign.worker._loads import LoadedWordFa
     from batchalign.worker._model_loading.forced_alignment import load_fa_engine
     from batchalign.worker._types import WorkerBootstrapRuntime
 
     registry = TaskLoadRegistry()
     monkeypatch.setattr(_state, "loads", registry)
     monkeypatch.setattr(
-        "batchalign.inference.languages.cantonese._cantonese_fa.load_cantonese_fa",
-        lambda *_args, **_kwargs: CantoneseFaHost(
-            model=mms_handle(MetadataEncoder()),
-            romanizer=PyCantoneseFake(),
-            infer_wave2vec_fa=infer_wave2vec_fa,
-            lang="yue",
-        ),
+        "batchalign.inference.fa.load_wave2vec_fa",
+        lambda *_args, **_kwargs: mms_handle(MetadataEncoder()),
     )
     host = load_fa_engine(
         WorkerBootstrapRuntime(
-            lang="yue",
-            num_speakers=1,
-            engine_overrides={"fa": "cantonese_fa"},
+            lang=lang, num_speakers=1, engine_overrides={"fa": selection}
         )
     )
-    assert host.engine != "wav2vec-canto-v1", "old results used different model input"
+    assert isinstance(host, LoadedWordFa)
+    assert host.backend.value == backend
+    expected = (
+        f"{MMS_FA_ALGORITHM_ID}-uroman{version('uroman')}-{version('torchaudio')}"
+    )
+    assert host.engine == expected
+    assert "v2-label-complete" not in host.engine
     assert _reported_engine(InferTask.FA) is None
     registry.record(FA_LOAD, host)
-    assert _reported_engine(InferTask.FA) == CANTONESE_FA_ENGINE_ID
+    assert _reported_engine(InferTask.FA) == expected
 
 
 def test_coref_engine_names_the_coref_model_that_runs(

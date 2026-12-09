@@ -354,25 +354,40 @@ class TestAliyunASR:
 class TestCantoneseFAProvider:
     @pytest.fixture(autouse=True)
     def _load_engine(self) -> None:
-        from batchalign.inference.languages.cantonese._cantonese_fa import (
-            load_cantonese_fa,
-        )
+        from batchalign.worker._model_loading.forced_alignment import load_fa_engine
+        from batchalign.worker._types import WorkerBootstrapRuntime
 
-        self._host = load_cantonese_fa("yue", None)
+        self._host = load_fa_engine(
+            WorkerBootstrapRuntime(
+                lang="yue", num_speakers=1, engine_overrides={"fa": "cantonese_fa"}
+            )
+        )
 
     def _window(self, start_ms: int, end_ms: int) -> object:
         from batchalign.inference.audio import load_audio_file
 
         return load_audio_file(str(CLIP_MP3)).chunk(start_ms, end_ms)
 
-    def test_empty_words_returns_empty_timings(self) -> None:
-        assert self._host.align_words(self._window(0, 1000), []) == []
-
     def test_cantonese_words_produce_timings(self) -> None:
-        rows = self._host.align_words(self._window(350, 1375), ["咁", "搞", "笑", "嘅"])
+        """Guards: the cantonese selection, loaded as a yue worker loads it,
+        times every word of a real Cantonese clip with an ordered interval.
+        Kind: journey
+        Not a type: the timing comes from the real MMS model on real audio
+        through the real jyutping reading; only running them shows they
+        connect.
+        State: the cached MMS_FA checkpoint and a bundled clip, read only.
+        Concurrency: none; one worker load per test class.
+        """
+        import numpy as np
+
+        audio = np.asarray(self._window(350, 1375), dtype=np.float32)
+        rows = self._host.runner(audio, ["咁", "搞", "笑", "嘅"])
 
         assert len(rows) == 4
-        assert all(end >= start for _word, (start, end), _score in rows)
+        assert all(
+            interval is not None and interval[1] >= interval[0]
+            for _word, interval, _score in rows
+        )
 
 
 # Cantonese normalization has no Python surface to integrate against any more:

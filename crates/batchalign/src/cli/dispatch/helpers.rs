@@ -403,7 +403,7 @@ pub(super) fn finish_terminal_job(
     }
     Err(CliError::JobFailed {
         job_id: info.job_id.clone(),
-        status: info.status.to_string(),
+        status: info.status,
         detail,
     })
 }
@@ -1147,53 +1147,6 @@ mod tests {
         assert_eq!(mwt["gonna"], vec!["going", "to"]);
     }
 
-    /// A server of another build, or one reporting no build, is refused with
-    /// a typed error naming both builds and the restart remedy; this build's
-    /// own server is accepted.
-    #[test]
-    fn a_server_of_another_build_is_refused_before_submission() {
-        use crate::cli::error::{CliError, ServerBuild};
-
-        let health = |build: &str| {
-            serde_json::from_value::<crate::api::HealthResponse>(serde_json::json!({
-                "status": "ok",
-                "version": "test-server",
-                "node_id": "test-node",
-                "capabilities": ["morphotag"],
-                "workers_available": 1,
-                "job_slots_available": 1,
-                "build_hash": build,
-            }))
-            .expect("health fixture")
-        };
-        let url = "http://127.0.0.1:8001";
-
-        super::super::refuse_foreign_server_build(url, &health(crate::build_hash()))
-            .expect("this build's server is accepted");
-
-        for (reported, expected) in [
-            (
-                "0.0.1-other-1",
-                ServerBuild::Reported("0.0.1-other-1".to_owned()),
-            ),
-            ("", ServerBuild::Unreported),
-        ] {
-            let error = super::super::refuse_foreign_server_build(url, &health(reported))
-                .expect_err("another build is refused");
-            let message = error.to_string();
-            assert!(
-                matches!(
-                    &error,
-                    CliError::ServerBuildMismatch { server_build, client_build, .. }
-                        if *server_build == expected && client_build == crate::build_hash()
-                ),
-                "{error:?}"
-            );
-            assert_eq!(error.exit_code(), CliError::EXIT_SERVER);
-            assert!(message.contains("serve stop"), "{message}");
-        }
-    }
-
     #[test]
     fn capability_check_accepts_only_the_command_name() {
         use crate::ReleasedCommand;
@@ -1304,53 +1257,54 @@ mod tests {
         insta::assert_snapshot!(error, @"job job123 completed, but 1 of 1 file(s) need review before use: what to check in each is listed above; to list it again: batchalign3 jobs --server http://localhost:8001 job123");
     }
 
+    /// Guards: a terminal job is an error unless it completed with nothing
+    /// failed: a failed job, and a completed job with a failed file, both end
+    /// as `JobFailed` (exit 5) carrying the job's status and the first cause
+    /// (the job's error, or the first line of the first file's).
+    /// Kind: policy
+    /// Not a type: the status and the per-file errors arrive from the server
+    /// as data; which combinations count as success is this function's
+    /// choice, not a shape a type can hold.
+    /// State: a `JobInfo` and error list built in memory, and a temporary
+    /// output directory the failure summary names; nothing is written to it.
+    /// Concurrency: none; each case runs on the test thread.
     #[test]
-    fn finish_terminal_job_rejects_failed_job_status() {
-        let info = test_job_info(JobStatus::Failed, Some("worker pool exploded"));
-        let out_dir = tempfile::tempdir().unwrap();
-
-        let result =
-            finish_terminal_job(&info, &[], 1, out_dir.path(), DiagnosedRelist::ThisRunOnly);
-
-        match result {
-            Err(CliError::JobFailed {
+    fn a_terminal_job_with_a_failure_is_an_error_naming_its_first_cause() {
+        for (status, job_error, file_errors, cause) in [
+            (
+                JobStatus::Failed,
+                Some("worker pool exploded"),
+                vec![],
+                "worker pool exploded",
+            ),
+            (
+                JobStatus::Completed,
+                None,
+                vec![FileErrorDetail::new("clip.cha", "decoder failed\ntrace")],
+                "clip.cha: decoder failed",
+            ),
+        ] {
+            let info = test_job_info(status, job_error);
+            let out_dir = tempfile::tempdir().unwrap();
+            let result = finish_terminal_job(
+                &info,
+                &file_errors,
+                1,
+                out_dir.path(),
+                DiagnosedRelist::ThisRunOnly,
+            );
+            let Err(CliError::JobFailed {
                 job_id,
-                status,
+                status: reported,
                 detail,
-            }) => {
-                assert_eq!(job_id, "job123");
-                assert_eq!(status, "failed");
-                assert_eq!(detail, "worker pool exploded");
-            }
-            other => panic!("expected JobFailed, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn finish_terminal_job_rejects_completed_job_with_file_errors() {
-        let info = test_job_info(JobStatus::Completed, None);
-        let out_dir = tempfile::tempdir().unwrap();
-        let errors = vec![FileErrorDetail::new("clip.cha", "decoder failed\ntrace")];
-
-        let result = finish_terminal_job(
-            &info,
-            &errors,
-            1,
-            out_dir.path(),
-            DiagnosedRelist::ThisRunOnly,
-        );
-
-        match result {
-            Err(CliError::JobFailed {
-                job_id,
-                status,
-                detail,
-            }) => {
-                assert_eq!(job_id, "job123");
-                assert_eq!(status, "completed");
-                assert_eq!(detail, "clip.cha: decoder failed");
-            }
-            other => panic!("expected JobFailed, got {other:?}"),
+            }) = result
+            else {
+                panic!("expected JobFailed for {status}, got {result:?}");
+            };
+            assert_eq!(
+                (job_id.to_string(), reported, detail),
+                ("job123".to_owned(), status, cause.to_owned())
+            );
         }
     }
 

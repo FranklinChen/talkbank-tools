@@ -655,11 +655,14 @@ fn explain_knob(knob: Knob, effective: &EffectiveConfig) -> KnobExplanation {
         Knob::MaxWorkersPerKey => KnobExplanation::scalar(
             knob,
             effective.max_workers_per_key_by_profile,
-            "per-profile RAM-derived: gpu = ram/16GB clamped \
-             to [1,8]; stanza = ram/12GB clamped to [1,8]; \
-             io = 1 (flat). The single server.yaml value applies \
-             uniformly across profiles.",
-            format!("ram_total_mb = {}", facts.ram_total_mb),
+            "per-profile workers that fit: gpu = ram/16GB clamped \
+             to [1,8]; stanza = min(ram/12GB, logical cores/7) \
+             clamped to [1,8]; io = 1 (flat). The single \
+             server.yaml value applies uniformly across profiles.",
+            format!(
+                "ram_total_mb = {}, cpu_logical_count = {}",
+                facts.ram_total_mb, facts.cpu_logical_count
+            ),
         ),
         Knob::MemoryGateMb => KnobExplanation::scalar(
             knob,

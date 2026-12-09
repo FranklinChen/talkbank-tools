@@ -1386,6 +1386,65 @@ impl std::fmt::Display for PositiveSeconds {
     }
 }
 
+/// The largest HTTP request body a server accepts, in whole mebibytes: the
+/// unit `server.yaml`'s `max_body_bytes_mb` is written in. Never zero.
+///
+/// Its own type, not a `MemoryMb`: it is a size of request, not an amount of
+/// memory, and it was a `MemoryMb` until 2026-12-08, which admitted a limit
+/// of zero (every request refused) and let it be read as a memory figure.
+/// The server enforces it and reports it on `/health`, and a client that
+/// sends transcripts as content splits its submission so each request body
+/// fits (a submission over the limit used to be refused whole).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    ToSchema,
+)]
+#[serde(transparent)]
+#[schema(value_type = u32, minimum = 1)]
+pub struct RequestBodyLimitMb(std::num::NonZeroU32);
+
+impl RequestBodyLimitMb {
+    /// A literal count, checked non-zero when the constant is evaluated.
+    #[must_use]
+    pub const fn literal<const MEBIBYTES: u32>() -> Self {
+        const {
+            assert!(
+                MEBIBYTES > 0,
+                "RequestBodyLimitMb::literal needs a non-zero count"
+            )
+        };
+        Self(std::num::NonZeroU32::MIN.saturating_add(MEBIBYTES - 1))
+    }
+
+    /// The count of mebibytes.
+    #[must_use]
+    pub const fn mebibytes(self) -> u32 {
+        self.0.get()
+    }
+
+    /// The limit in bytes: what a request body is measured against.
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
+        self.0.get() as u64 * 1024 * 1024
+    }
+}
+
+/// The bare count, as `server.yaml` writes it.
+impl std::fmt::Display for RequestBodyLimitMb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// A per-job worker cap an operator sets (`--workers N`), never zero.
 ///
 /// "Auto-tune" is `Option<WorkerCap>::None`, never a zero. The flag used to be

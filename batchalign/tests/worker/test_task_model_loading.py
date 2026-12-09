@@ -103,10 +103,24 @@ def test_two_speaker_models_are_two_loads() -> None:
 
 
 def test_a_load_records_one_entry_and_refuses_a_second() -> None:
+    """Guards: the registry records one load per task key and refuses a
+    second record of the same key, keeping the first.
+    Kind: policy
+    Not a type: the task key arrives from the server as data, so a
+    repeated load is a runtime event; a one-shot load token per key is a
+    possible type, not built.
+    State: a fresh registry; an MMS host over a small authored encoder.
+    Concurrency: none.
+    """
     registry = TaskLoadRegistry()
+    from batchalign.inference.mms_reading import MmsReader
     from batchalign.tests.test_fa_resource_projection import MetadataEncoder, mms_handle
+    from batchalign.worker._types_v2 import FaBackendV2
 
-    host = LoadedWordFa.from_wave2vec(mms_handle(MetadataEncoder()))
+    handle = mms_handle(MetadataEncoder())
+    host = LoadedWordFa.from_mms(
+        handle, MmsReader.load("eng", handle.alphabet), FaBackendV2.WAVE2VEC
+    )
 
     registry.record(FA_LOAD, host)
 

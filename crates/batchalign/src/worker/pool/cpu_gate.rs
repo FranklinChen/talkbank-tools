@@ -48,7 +48,7 @@ pub(super) struct CpuSaturated {
 /// A completed CPU observation retains the load and the count it came from.
 struct CpuObservation {
     loadavg_1m: f64,
-    logical_cpus: u32,
+    logical_cpus: crate::host_facts::LogicalCpus,
 }
 impl CpuObservation {
     fn read(readings: &HostReadings) -> Result<Self, sysinfo::Error> {
@@ -58,7 +58,7 @@ impl CpuObservation {
         })
     }
     fn admit(self) -> Result<(), CpuSaturated> {
-        let threshold = f64::from(self.logical_cpus);
+        let threshold = f64::from(self.logical_cpus.get());
         if self.loadavg_1m >= threshold {
             Err(CpuSaturated {
                 loadavg_1m: self.loadavg_1m,
@@ -100,7 +100,7 @@ mod tests {
     fn cpu_pressure_uses_its_observed_host_count() {
         for (loadavg_1m, refused) in [(3.5, false), (4.0, true), (4.5, true)] {
             let result = CpuObservation {
-                logical_cpus: 4,
+                logical_cpus: crate::host_facts::LogicalCpus::literal::<4>(),
                 loadavg_1m,
             }
             .admit();

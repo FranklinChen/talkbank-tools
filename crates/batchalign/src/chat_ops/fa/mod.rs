@@ -1198,7 +1198,10 @@ impl FaKeyLanguage {
         use crate::types::engines::LanguageSupport;
         Self(match engine.language_support() {
             LanguageSupport::Any => KeyScope::Independent,
-            LanguageSupport::Only(_) => KeyScope::Scoped(language.as_ref().to_owned()),
+            // Both read the language, so a timing is reusable only under it.
+            LanguageSupport::ReadsLanguage | LanguageSupport::Only(_) => {
+                KeyScope::Scoped(language.as_ref().to_owned())
+            }
         })
     }
 }

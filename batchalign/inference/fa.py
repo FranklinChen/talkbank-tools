@@ -6,7 +6,8 @@ Pure inference, no CHAT, no caching, no pipeline.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, assert_never
 
 import numpy as np
 import torch
@@ -23,6 +24,7 @@ from batchalign.inference.types import Wave2VecWordAlignment, WhisperModelIdenti
 if TYPE_CHECKING:
     from transformers import WhisperProcessor
 
+    from batchalign.inference.fa_ctc_resources import MmsReading
     from batchalign.inference.types import (
         Wave2VecFAHandle,
         Wave2VecFAResult,
@@ -34,7 +36,11 @@ if TYPE_CHECKING:
 
 L = logging.getLogger("batchalign.worker")
 
-MMS_FA_ALGORITHM_ID = "wave2vec-fa-mms-v2-label-complete"
+# v3 (2026-12-09): words are read by script before targeting (see
+# ``mms_reading``), and a word the aligner cannot hear is left untimed instead
+# of being placed by wildcards. Every v2 timing of a non-Latin word was a
+# wildcard placement, so v2 cache entries must not be reused.
+MMS_FA_ALGORITHM_ID = "wave2vec-fa-mms-v3-script-read"
 
 
 # ---------------------------------------------------------------------------
@@ -358,20 +364,28 @@ def mms_fa_model(*, purpose: str) -> torch.nn.Module:
 def infer_wave2vec_fa(
     handle: Wave2VecFAHandle,
     audio_chunk: torch.Tensor,
-    words: list[str],
+    words: Sequence[MmsReading],
 ) -> Wave2VecFAResult:
     """Run Wave2Vec FA, retaining indexed intervals and CTC path scores.
 
     The score is the duration-weighted mean of the merged token scores for one
     word, matching TorchAudio's multilingual forced-alignment tutorial. It is
     model evidence, not a calibrated probability that the boundary is right.
+
+    An :class:`Unheard` word keeps its row (one row per requested word) with
+    no interval and no score: its one label is the wildcard, so its place in
+    the CTC path is not a measurement of it.
     """
     import torch
     import torchaudio.functional as AF
 
-    from batchalign.inference.fa_ctc_resources import MmsTargetSequence
+    from batchalign.inference.fa_ctc_resources import (
+        HeardSpans,
+        MmsTargetSequence,
+        Unheard,
+    )
 
-    targets = MmsTargetSequence.from_words(words, handle.alphabet)
+    targets = MmsTargetSequence.from_words(words)
     device = next(handle.model.parameters()).device
 
     audio = audio_chunk.to(device)
@@ -388,18 +402,29 @@ def infer_wave2vec_fa(
 
     aligned = targets.bind_spans(merged_path)
     ratio = audio.size(0) / emission.size(1)
-    result: Wave2VecFAResult = [
-        Wave2VecWordAlignment(
-            word=word.source,
-            interval_ms=(
-                int(((word.spans[0].start * ratio) / handle.sample_rate) * 1000),
-                int(((word.spans[-1].end * ratio) / handle.sample_rate) * 1000),
-            ),
-            model_score=(
-                sum(span.score * (span.end - span.start) for span in word.spans)
-                / sum(span.end - span.start for span in word.spans)
-            ),
-        )
-        for word in aligned.words
-    ]
+    result: Wave2VecFAResult = []
+    for word in aligned.words:
+        match word:
+            case HeardSpans(word=heard, spans=spans):
+                result.append(
+                    Wave2VecWordAlignment(
+                        word=heard.source,
+                        interval_ms=(
+                            int(((spans[0].start * ratio) / handle.sample_rate) * 1000),
+                            int(((spans[-1].end * ratio) / handle.sample_rate) * 1000),
+                        ),
+                        model_score=(
+                            sum(span.score * (span.end - span.start) for span in spans)
+                            / sum(span.end - span.start for span in spans)
+                        ),
+                    )
+                )
+            case Unheard(source=source):
+                result.append(
+                    Wave2VecWordAlignment(
+                        word=source, interval_ms=None, model_score=None
+                    )
+                )
+            case _:
+                assert_never(word)
     return result

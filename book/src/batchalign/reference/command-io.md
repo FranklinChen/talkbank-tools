@@ -574,8 +574,10 @@ HTTP 413 Payload Too Large.
 Extending paths-mode eligibility to the text commands (the `Text` profile)
 is the **structural
 fix**: on the local path, the request body no longer contains file
-contents, so a 413 from a local submission is now unreachable. The 512 MB
-default remains as a guard for remote submissions; see the troubleshooting
+contents, so a 413 from a local submission is now unreachable. A remote
+submission is split into jobs that each fit the server's limit (512 MiB by
+default, reported on `/health`); see
+[HTTP body limits](../developer/http-body-limits.md#the-client-splits-to-fit) and the troubleshooting
 entry [`server returned 413: length limit exceeded`](../user-guide/troubleshooting.md#server-returned-413-length-limit-exceeded).
 
 ### Mode-by-mode detail
@@ -600,7 +602,7 @@ destination contract, not a substitute for command-specific CHAT admission.
 | **Admission** | Every `source_paths`, `output_paths` and `before_paths` entry, and `source_dir`, must be absolute and inside a folder of the server's `paths_mode_roots`; with none configured the job is refused at submission ([path provenance](../architecture/path-provenance.md#paths-mode-admission-by-configured-folders)) | File names must be plain relative names; no server-side paths are named |
 | **Server read** | Runner opens each file's admitted source directly via `tokio::fs::read_to_string` (see `crates/batchalign/src/execution/text_io.rs`) | Runner reads the staged copy from `staging_dir/input/<filename>` that the POST handler wrote before returning 202 |
 | **Server write** | Runner writes command-named artifacts under the admitted `output_paths[i]` parent; CLI copy-back uses those same destinations | Runner writes to `staging_dir/output/`; CLI copy-back uses the source-bound destination plan |
-| **Body limit (`max_body_bytes_mb`)** | Not a factor, body is a path list | Structural ceiling; operators raise `max_body_bytes_mb` for large remote payloads |
+| **Body limit (`max_body_bytes_mb`)** | Not a factor, body is a path list | The CLI splits the submission into jobs that each fit; only a single transcript larger than the limit is refused |
 | **Where `DirectHost` fits in** | `DirectHost` is a further optimization used when the CLI falls back to inline in-process execution (no HTTP). It uses the same `source_paths` / `output_paths` convention the local daemon uses, just without the HTTP hop, and admits any absolute path as the user's own process (`AllowedRoots::same_user`), with no folder list | n/a |
 
 ### Request/response sequence

@@ -135,6 +135,9 @@ crossterm = { workspace = true }
 
 # ── Staged remote execution (rsync orchestrator polls via HTTP) ──────
 reqwest = { workspace = true }
+# A request body measured once and sent as those exact bytes; a retry
+# clones the handle, not the body (`cli::client::JsonBody`).
+bytes = { workspace = true }
 
 # ── Binary entry (optional, behind "binary-entry") ───────────────────
 tracing-opentelemetry = { workspace = true, optional = true }

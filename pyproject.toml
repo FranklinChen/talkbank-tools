@@ -82,6 +82,16 @@ dependencies = [
     # transitive Rust dependencies) are deliberate decisions, not
     # accidental upgrades.
     "pycantonese>=5.0.0,<6",
+    # MMS forced alignment reads non-Latin words through uroman before
+    # targeting them, as the MMS paper (arXiv 2305.13516, 3.1.4) and
+    # TorchAudio's multilingual alignment tutorial do. MIT-style licence; its
+    # acknowledgement clause is met in the book's forced-alignment page.
+    # Bounded so a major version, which may change readings and so timings,
+    # is a deliberate decision (the version is part of the FA engine id).
+    "uroman>=1.3.1.1,<2",
+    # Unicode script properties (\p{Han}, \p{Latin}) for the MMS reader;
+    # also uroman's own dependency.
+    "regex>=2024.5.15",
     # Taiwanese (`nan`) word segmentation during transcription. The code is
     # MIT; the lexicon it ships is CC BY-SA 4.0 (Taiwanese-Chinese Online
     # Dictionary and iTaigi via ChhoeTaigi). BA3 depends on the package and

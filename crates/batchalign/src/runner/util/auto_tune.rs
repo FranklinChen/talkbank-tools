@@ -30,7 +30,7 @@ pub(in crate::runner) fn compute_job_workers(
         == Some(batchalign_types::worker_profile::WorkerProfile::Gpu)
         && !effective.force_cpu.value();
 
-    let by_cpu = host.facts().cpu_logical_count as usize;
+    let by_cpu = host.facts().cpu_logical_count.get() as usize;
     let tier_cap = host.tier().max_suggested_workers;
 
     // Apply per-category cap. GPU commands share one model process and

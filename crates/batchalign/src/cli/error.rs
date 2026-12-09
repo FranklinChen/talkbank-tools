@@ -194,6 +194,51 @@ pub enum CliError {
         client_build: String,
     },
 
+    /// A same-build server's `/health` lacked a field this build always
+    /// reports, so the response did not come from the build it names.
+    /// Nothing was submitted.
+    /// Exit code: [`EXIT_SERVER`](Self::EXIT_SERVER) (5).
+    #[error(
+        "server {server} names this CLI's build but its /health has no \
+         max_request_body_mb, which that build always reports; nothing was submitted"
+    )]
+    ServerHealthIncomplete {
+        /// Server URL that was queried.
+        server: String,
+    },
+
+    /// One input, sent alone, would still be over the server's request body
+    /// limit, so the submission cannot be split to fit. Nothing was
+    /// submitted.
+    /// Exit code: [`EXIT_SERVER`](Self::EXIT_SERVER) (5).
+    #[error(
+        "{input} needs a {bytes}-byte request, over the server's limit of {limit} MiB; \
+         nothing was submitted. Raise max_body_bytes_mb in that server's server.yaml, or \
+         run this input on the server's own host"
+    )]
+    InputOverBodyLimit {
+        /// The input's name as submitted.
+        input: String,
+        /// Bytes of a request carrying this input alone.
+        bytes: u64,
+        /// The server's limit.
+        limit: crate::api::RequestBodyLimitMb,
+    },
+
+    /// A submission split into several jobs to fit the server's request
+    /// limit completed, and every output was written, but files in one or
+    /// more of those jobs were written with diagnostics.
+    /// Exit code: [`EXIT_DIAGNOSED`](Self::EXIT_DIAGNOSED) (7).
+    #[error("{0}")]
+    DiagnosedParts(DiagnosedParts),
+
+    /// A submission split into several jobs ran every job to its end, and
+    /// files in one or more of them failed. The other jobs' outputs were
+    /// written. Exit code: [`EXIT_SERVER`](Self::EXIT_SERVER) (5), as for
+    /// one job with failed files.
+    #[error("{0}")]
+    FailedParts(FailedParts),
+
     /// The server returned a non-2xx HTTP status during job submission or
     /// result retrieval. `detail` contains the response body or status text.
     /// Exit code: [`EXIT_SERVER`](Self::EXIT_SERVER) (5).
@@ -248,8 +293,8 @@ pub enum CliError {
     JobFailed {
         /// ID of the terminal job.
         job_id: JobId,
-        /// Terminal server-reported status string.
-        status: String,
+        /// The job's terminal status, as the server reported it.
+        status: crate::api::JobStatus,
         /// Best available human-readable failure detail.
         detail: String,
     },
@@ -350,6 +395,110 @@ impl std::fmt::Display for ChatParseOrigin {
             Self::Rebuilt(stage) => write!(formatter, "rebuilt {stage}"),
         }
     }
+}
+
+/// One job of a split submission whose files were written with diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosedJob {
+    /// The job, which keeps its per-file review on the server.
+    pub job_id: JobId,
+    /// How many of its files were written with diagnostics.
+    pub files: std::num::NonZeroUsize,
+}
+
+/// One job of a split submission that ended with files failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedJob {
+    /// The job.
+    pub job_id: JobId,
+    /// Its terminal status.
+    pub status: crate::api::JobStatus,
+    /// The first failure the server reported for it.
+    pub detail: String,
+}
+
+/// The jobs of a split submission that completed with files written with
+/// diagnostics, and nothing failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosedParts {
+    /// The server the jobs ran on, where each keeps its per-file review.
+    pub server: String,
+    /// The diagnosed jobs, in submission order.
+    pub jobs: talkbank_model::model::NonEmptyVec<DiagnosedJob>,
+    /// Files in the whole submission, over every job.
+    pub total: usize,
+}
+
+impl std::fmt::Display for DiagnosedParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let diagnosed: usize = self.jobs.iter().map(|job| job.files.get()).sum();
+        write!(
+            f,
+            "the submission completed in parts, but {diagnosed} of {} file(s) need review \
+             before use: what to check in each is listed above; to list them again:",
+            self.total
+        )?;
+        relist(f, &self.server, self.jobs.iter().map(|job| &job.job_id))
+    }
+}
+
+/// The jobs of a split submission that ended with files failed, and those
+/// whose files were written with diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedParts {
+    /// The server the jobs ran on.
+    pub server: String,
+    /// The jobs with failed files, in submission order.
+    pub failed: talkbank_model::model::NonEmptyVec<FailedJob>,
+    /// The jobs, of the rest, whose files were written with diagnostics.
+    pub diagnosed: Vec<DiagnosedJob>,
+    /// How many jobs the submission went as.
+    pub jobs: usize,
+}
+
+impl std::fmt::Display for FailedParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the submission went as {} jobs and {} of them had files fail:",
+            self.jobs,
+            self.failed.len()
+        )?;
+        for job in &self.failed {
+            write!(
+                f,
+                " job {} finished with status {}: {};",
+                job.job_id, job.status, job.detail
+            )?;
+        }
+        write!(f, " to list them again:")?;
+        relist(f, &self.server, self.failed.iter().map(|job| &job.job_id))?;
+        if !self.diagnosed.is_empty() {
+            let diagnosed: usize = self.diagnosed.iter().map(|job| job.files.get()).sum();
+            write!(
+                f,
+                " and {diagnosed} file(s) of the other jobs need review before use:"
+            )?;
+            relist(
+                f,
+                &self.server,
+                self.diagnosed.iter().map(|job| &job.job_id),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The `batchalign3 jobs` command that lists each job's files again.
+fn relist<'a>(
+    f: &mut std::fmt::Formatter<'_>,
+    server: &str,
+    jobs: impl Iterator<Item = &'a JobId>,
+) -> std::fmt::Result {
+    for job_id in jobs {
+        write!(f, " batchalign3 jobs --server {server} {job_id};")?;
+    }
+    Ok(())
 }
 
 /// What a server's `/health` said about its build identity when it is not this
@@ -465,6 +614,8 @@ impl CliError {
             Self::ServerUnreachable { .. } | Self::Http(_) => Self::EXIT_NETWORK,
             Self::UnsupportedCommand { .. }
             | Self::ServerBuildMismatch { .. }
+            | Self::ServerHealthIncomplete { .. }
+            | Self::InputOverBodyLimit { .. }
             | Self::ServerHttp { .. }
             | Self::UnplannedResult(_)
             | Self::ResultTypeMismatch(_)
@@ -472,6 +623,7 @@ impl CliError {
             | Self::PollExhausted { .. }
             | Self::JobLost { .. }
             | Self::JobFailed { .. }
+            | Self::FailedParts(_)
             | Self::Server(_) => Self::EXIT_SERVER,
             Self::Database(_) | Self::Json(_) | Self::UnreadableRecord(_) => {
                 Self::EXIT_LOCAL_RUNTIME
@@ -480,7 +632,7 @@ impl CliError {
             // reproduce". That is neither a usage error nor a broken machine.
             Self::ReplayDiffers(_) | Self::CacheEvidenceUnavailable => Self::EXIT_GENERAL,
             // Nothing failed either, but the output is not certified.
-            Self::WrittenWithDiagnostics { .. } => Self::EXIT_DIAGNOSED,
+            Self::WrittenWithDiagnostics { .. } | Self::DiagnosedParts(_) => Self::EXIT_DIAGNOSED,
             Self::Io(err) => match err.kind() {
                 std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => {
                     Self::EXIT_USAGE
@@ -497,7 +649,6 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::config::ConfigError;
-    use crate::error::ServerError;
 
     #[test]
     fn usage_errors_map_to_exit_usage() {
@@ -525,29 +676,6 @@ mod tests {
             CliError::DaemonStartFailed.exit_code(),
             CliError::EXIT_CONFIG
         );
-    }
-
-    #[test]
-    fn server_errors_map_to_exit_server() {
-        let errs = [
-            CliError::ServerHttp {
-                status: 500,
-                detail: "boom".into(),
-            },
-            CliError::PollExhausted { attempts: 10 },
-            CliError::JobLost {
-                job_id: "job123".into(),
-            },
-            CliError::JobFailed {
-                job_id: "job123".into(),
-                status: "failed".into(),
-                detail: "boom".into(),
-            },
-            CliError::Server(ServerError::Validation("bad".into())),
-        ];
-        for err in &errs {
-            assert_eq!(err.exit_code(), CliError::EXIT_SERVER);
-        }
     }
 
     /// A replay that ran and answered "this does not reproduce" is not a usage

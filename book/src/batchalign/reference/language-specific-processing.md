@@ -161,13 +161,13 @@ Cross-language infrastructure:
 
 | Engine | Languages | Method |
 |--------|-----------|--------|
-| `wav2vec_fa` | All (default) | MMS FA CTC alignment; reports word start and end |
+| `wav2vec_fa` | All (default) | MMS FA CTC alignment over each word's romanized reading (Han read only for `zho`, `cmn`, `yue`); reports word start and end |
 | `whisper_fa` | All | Whisper large-v2 cross-attention DTW; reports token onsets only |
-| `wav2vec_canto` | Cantonese only | Hanzi→jyutping romanization + Wave2Vec MMS |
+| `wav2vec_canto` | All (as `wav2vec_fa`) | The same aligner and reader as `wav2vec_fa`; kept for existing commands |
 
-The Cantonese FA engine converts Chinese characters to tone-stripped jyutping
+A `yue` worker converts Chinese characters to tone-stripped jyutping
 romanization before alignment, because Wave2Vec MMS was trained on romanized
-text. See [Cantonese Processing](languages/cantonese.md).
+text; both selections do this. See [Cantonese Processing](languages/cantonese.md).
 
 ## Language Code Flow
 

@@ -9,10 +9,12 @@ layout to the installed native backend before it can authorize a lease.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from itertools import pairwise
 from types import MappingProxyType
+from typing import assert_never
 
 import torch
 
@@ -32,9 +34,56 @@ class CtcFrameCapacityError(ValueError):
         )
 
 
+class UnreadableReason(StrEnum):
+    """Why a word reaches the aligner with nothing it can match."""
+
+    #: Japanese kanji: no reading library is wired, and uroman's readings
+    #: are Chinese ones.
+    KANJI_READING_UNAVAILABLE = "kanji_reading_unavailable"
+    #: Han characters in a file whose language names no Han reading.
+    HAN_READING_UNKNOWN = "han_reading_unknown"
+    #: The reading has no character in the aligner's dictionary (digits,
+    #: symbols, a romanizer that returned nothing alignable).
+    NO_DICTIONARY_LETTER = "no_dictionary_letter"
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class Heard(_FactoryAdmission):
+    """A word the aligner can hear: its labels hold at least one real letter.
+
+    Minted only by :class:`MmsAlphabet`, which is the only code that knows
+    which labels are letters, so an all-wildcard word cannot be heard.
+    ``source`` is the requested (CHAT) word, never its romanization.
+    """
+
+    source: str
+    labels: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class Unheard(_FactoryAdmission):
+    """A word the aligner cannot hear: one wildcard slot, never a timing.
+
+    The slot gives its audio somewhere to go, so its neighbours are not
+    stretched over it; where CTC puts the wildcard is not a measurement of
+    the word, so it is never reported as one.
+    """
+
+    source: str
+    reason: UnreadableReason
+    labels: tuple[int, ...]
+
+
+type MmsReading = Heard | Unheard
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class MmsAlphabet(_FactoryAdmission):
-    """One admitted immutable model alphabet, shared by planning and execution."""
+    """One admitted immutable model alphabet, shared by planning and execution.
+
+    It is also the only mint of :data:`MmsReading`: whether a word is heard
+    is a property of its labels in this alphabet.
+    """
 
     labels: Mapping[str, int]
     wildcard: int
@@ -51,66 +100,53 @@ class MmsAlphabet(_FactoryAdmission):
         object.__setattr__(value, "wildcard", labels["*"])
         return value
 
+    def hear_written(self, source: str, text: str) -> MmsReading:
+        """``text`` as written: a character outside the dictionary is the
+        wildcard (the aligner hears "some sound here"), as it always was for
+        Latin-script words such as ``niño``."""
+        return self._hear(
+            source, (self.labels.get(c, self.wildcard) for c in text.lower())
+        )
 
-@dataclass(frozen=True, slots=True)
-class WildcardSymbol:
-    """An input symbol represented by the model's explicit wildcard label."""
+    def hear_romanized(self, source: str, text: str) -> MmsReading:
+        """A romanizer's output: a character outside the dictionary is
+        dropped, as the MMS training text was filtered (arXiv 2305.13516,
+        3.1.4: lowercase, "retain only a to z characters as well as the
+        apostrophe")."""
+        return self._hear(
+            source, (self.labels[c] for c in text.lower() if c in self.labels)
+        )
 
-    word: int
-    symbol: str
+    def unheard(self, source: str, reason: UnreadableReason) -> Unheard:
+        value = object.__new__(Unheard)
+        object.__setattr__(value, "source", source)
+        object.__setattr__(value, "reason", reason)
+        object.__setattr__(value, "labels", (self.wildcard,))
+        return value
 
-
-@dataclass(frozen=True, slots=True, init=False)
-class _MmsTargetWord(_FactoryAdmission):
-    """A source word owns the exact nonempty native labels assigned to it."""
-
-    source: str
-    labels: tuple[int, ...]
+    def _hear(self, source: str, labels: Iterable[int]) -> MmsReading:
+        # CTC's blank (0) is never a target label.
+        kept = tuple(label for label in labels if label != 0)
+        if all(label == self.wildcard for label in kept):
+            return self.unheard(source, UnreadableReason.NO_DICTIONARY_LETTER)
+        value = object.__new__(Heard)
+        object.__setattr__(value, "source", source)
+        object.__setattr__(value, "labels", kept)
+        return value
 
 
 @dataclass(frozen=True, slots=True, init=False)
 class MmsTargetSequence(_FactoryAdmission):
-    """One ordered label sequence owning its partition into source words."""
+    """One ordered label sequence owning its partition into requested words."""
 
-    words: tuple[_MmsTargetWord, ...]
-    wildcard_symbols: tuple[WildcardSymbol, ...]
-    blank_only_words: tuple[int, ...]
+    words: tuple[MmsReading, ...]
 
     @classmethod
-    def from_words(
-        cls, words: Sequence[str], alphabet: MmsAlphabet
-    ) -> MmsTargetSequence:
-        if not words or any(not word for word in words):
-            raise ValueError("MMS targets require nonempty requested words")
-        dictionary = alphabet.labels
-        wildcard = alphabet.wildcard
-        target_words: list[_MmsTargetWord] = []
-        substitutions: list[WildcardSymbol] = []
-        blank_only: list[int] = []
-        for ordinal, word in enumerate(words):
-            labels: list[int] = []
-            for symbol in word.lower():
-                if symbol in dictionary:
-                    label = dictionary[symbol]
-                else:
-                    label = wildcard
-                    substitutions.append(WildcardSymbol(word=ordinal, symbol=symbol))
-                # CTC's blank is not a target label. A source word remains
-                # present even when all its symbols map to blank; record that
-                # shape and use the model's wildcard, as the runner does.
-                if label != 0:
-                    labels.append(label)
-            if not labels:
-                labels.append(wildcard)
-                blank_only.append(ordinal)
-            target = object.__new__(_MmsTargetWord)
-            object.__setattr__(target, "source", word)
-            object.__setattr__(target, "labels", tuple(labels))
-            target_words.append(target)
+    def from_words(cls, words: Sequence[MmsReading]) -> MmsTargetSequence:
+        if not words:
+            raise ValueError("MMS targets require requested words")
         value = object.__new__(cls)
-        object.__setattr__(value, "words", tuple(target_words))
-        object.__setattr__(value, "wildcard_symbols", tuple(substitutions))
-        object.__setattr__(value, "blank_only_words", tuple(blank_only))
+        object.__setattr__(value, "words", tuple(words))
         return value
 
     @property
@@ -133,18 +169,22 @@ class MmsTargetSequence(_FactoryAdmission):
 
 
 @dataclass(frozen=True, slots=True, init=False)
-class _MmsAlignedWord[Span](_FactoryAdmission):
-    """A source word paired with all and only its native label spans."""
+class HeardSpans[Span](_FactoryAdmission):
+    """A heard word paired with all and only its native label spans."""
 
-    source: str
+    word: Heard
     spans: tuple[Span, ...]
 
 
 @dataclass(frozen=True, slots=True, init=False)
 class MmsAlignedWords[Span](_FactoryAdmission):
-    """The complete native population, partitioned by the prepared targets."""
+    """The complete native population, partitioned by the prepared targets.
 
-    words: tuple[_MmsAlignedWord[Span], ...]
+    An unheard word's spans are consumed (they are part of the population)
+    and discarded: they place a wildcard, not the word.
+    """
+
+    words: tuple[HeardSpans[Span] | Unheard, ...]
 
     @classmethod
     def _admit(
@@ -155,14 +195,20 @@ class MmsAlignedWords[Span](_FactoryAdmission):
                 "CTC label population mismatch: "
                 f"requested {len(targets.ids)}, received {len(spans)}"
             )
-        words: list[_MmsAlignedWord[Span]] = []
+        words: list[HeardSpans[Span] | Unheard] = []
         start = 0
         for word in targets.words:
             end = start + len(word.labels)
-            aligned = object.__new__(_MmsAlignedWord)
-            object.__setattr__(aligned, "source", word.source)
-            object.__setattr__(aligned, "spans", tuple(spans[start:end]))
-            words.append(aligned)
+            match word:
+                case Heard():
+                    aligned = object.__new__(HeardSpans)
+                    object.__setattr__(aligned, "word", word)
+                    object.__setattr__(aligned, "spans", tuple(spans[start:end]))
+                    words.append(aligned)
+                case Unheard():
+                    words.append(word)
+                case _:
+                    assert_never(word)
             start = end
         value = object.__new__(cls)
         object.__setattr__(value, "words", tuple(words))

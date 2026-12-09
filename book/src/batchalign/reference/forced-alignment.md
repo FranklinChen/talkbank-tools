@@ -2408,9 +2408,9 @@ at the output gate with a generic E544 reported as an internal fault. See
 
 | Engine | Model | Response format | Languages | Default? |
 |--------|-------|-----------------|-----------|----------|
-| `wav2vec` | MMS_FA CTC forced alignment | `WordLevel` (word text + start/end ms) | any | Yes |
+| `wav2vec` | MMS_FA CTC forced alignment over each word's reading ([below](#what-the-mms-aligners-hear)) | `WordLevel` (word text + start/end ms) | any; Han is read only for `zho`, `cmn` and `yue` | Yes |
 | `whisper` | Whisper large-v2 cross-attention DTW | `TokenLevel` (token text + onset seconds) | any | No |
-| `cantonese` | MMS_FA CTC forced alignment over jyutping | `WordLevel` | any (romanizes only for `yue`) | No |
+| `cantonese` | the same aligner and reader as `wav2vec` (kept for existing commands) | `WordLevel` | any; as `wav2vec` | No |
 | `qwen3_fa` | `Qwen/Qwen3-ForcedAligner-0.6B-hf` | `WordLevel` | `yue`, `zho`, `cmn`, `eng` | No |
 
 ### Who chooses the engine, and how
@@ -2446,8 +2446,8 @@ evidence.
   is a fixed single-utterance duration limit. Choose it when
   measurement on your material shows it locates more words; on the one
   measurement recorded below it located fewer.
-- **`cantonese`**: the Wave2Vec aligner over jyutping, for Cantonese (`yue`)
-  material.
+- **`cantonese`**: since 2026-12-09, the same as `wav2vec`, which itself
+  reads `yue` Han as jyutping. Kept so existing commands keep working.
 - **`qwen3_fa`**: for `yue`, `zho`, `cmn` and `eng` only; measures start and
   end.
 
@@ -2461,6 +2461,52 @@ evidence.
 So a `%wor` tier from `whisper` carries real word starts and derived ends: a
 word's span runs to its successor's start and includes any pause after it. See
 [Word end times for an onset-only engine](#word-end-times-for-an-onset-only-engine).
+
+### What the MMS aligners hear
+
+The MMS_FA model has a 28-symbol dictionary: the blank, `a` to `z`, the
+apostrophe and a wildcard `*`. It was trained on text romanized by uroman,
+lowercased, keeping only those letters (Pratap et al. 2023, "Scaling Speech
+Technology to 1,000+ Languages", arXiv 2305.13516, section 3.1.4), and
+TorchAudio's multilingual alignment tutorial romanizes with uroman before
+aligning. So `wav2vec` reads every word into those letters before aligning
+it (`batchalign/inference/mms_reading.py`):
+
+| Word | Reading |
+|---|---|
+| Latin script, any language | the word as written, as before; the model's dictionary already covers it |
+| Han, worker language `zho` or `cmn` | toneless pinyin through uroman (`想要` is `xiangyao`) |
+| Han, worker language `yue` | jyutping through PyCantonese (characters it cannot map stay, as wildcards) |
+| Han, worker language `jpn` | **no reading**: uroman reads kanji with Chinese readings (its own documented limitation), so the word is not aligned |
+| Han, any other worker language | **no reading** |
+| Kana, Hangul, Greek, Georgian, Cyrillic and other scripts | romanized through uroman (`クッキー` is `kukkii`) |
+
+Whether a reading is heard is decided by the loaded model's alphabet
+(`MmsAlphabet` in `batchalign/inference/fa_ctc_resources.py`), the only code
+that mints one. A word with no reading, or whose reading leaves no dictionary letter (a word
+of only digits, say), still occupies one wildcard slot, whatever its length, so its audio has
+somewhere to go, but **it gets no timing**: where a wildcard falls in the CTC
+path is not a measurement of the word. Its text stays in `%wor` without a
+bullet, like any other word the aligner could not place (below).
+
+Until 2026-12-09, every character outside the dictionary was sent as the
+wildcard and the word was timed like any other, so a Mandarin, Japanese or
+Korean word timed by `wav2vec` was placed by wildcards alone. Those timings
+are not measurements. The engine identity changed with this
+(`wave2vec-fa-mms-v3-script-read`, which also names the uroman version) and
+is now reported by both the `wav2vec` and `cantonese` selections, and both
+selections' cache keys now include the worker's language, so no earlier
+entry is reused.
+
+Not measured: no human-timed transcripts in these languages have yet been
+used to say how close the romanized timings are. Romanization makes the
+aligner able to hear the word; it does not show that the timing is right.
+
+This project uses the universal romanizer software 'uroman' written by Ulf
+Hermjakob, USC Information Sciences Institute (2015-2020). (Ulf Hermjakob,
+Jonathan May and Kevin Knight. 2018. Out-of-the-box universal romanization
+tool uroman. In Proceedings of the 56th Annual Meeting of the Association
+for Computational Linguistics, Demo Track.)
 
 ### A word with no positive timing
 

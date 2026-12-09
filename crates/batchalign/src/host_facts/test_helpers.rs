@@ -20,7 +20,7 @@ fn detected_at() -> MachineTime {
     MachineTime::from_timestamp(jiff::Timestamp::constant(1_700_000_000, 0))
 }
 
-use super::{CpuArch, GpuPresence, HostFacts, MpsExclusionReason, OperatingSystem};
+use super::{CpuArch, GpuPresence, HostFacts, LogicalCpus, MpsExclusionReason, OperatingSystem};
 
 /// Canonical "Apple Silicon dev/fleet machine" fact set.
 ///
@@ -34,7 +34,7 @@ pub fn apple_silicon_64gb() -> HostFacts {
     HostFacts {
         os: OperatingSystem::MacOs,
         arch: CpuArch::Arm64,
-        cpu_logical_count: 12,
+        cpu_logical_count: LogicalCpus::literal::<12>(),
         cpu_physical_count: 8,
         ram_total_mb: 64 * 1024,
         ram_available_mb: 32 * 1024,
@@ -65,7 +65,7 @@ pub fn laptop_16gb() -> HostFacts {
     HostFacts {
         os: OperatingSystem::Linux,
         arch: CpuArch::X86_64,
-        cpu_logical_count: 4,
+        cpu_logical_count: LogicalCpus::literal::<4>(),
         cpu_physical_count: 2,
         // GHA ubuntu-latest reports `MemTotal: 16370072 kB` ≈ 15_988 MB.
         // We use the round 15_989 to mirror the value Dashboard E2E
@@ -89,7 +89,7 @@ pub fn linux_cuda_24gb() -> HostFacts {
     HostFacts {
         os: OperatingSystem::Linux,
         arch: CpuArch::X86_64,
-        cpu_logical_count: 16,
+        cpu_logical_count: LogicalCpus::literal::<16>(),
         cpu_physical_count: 8,
         ram_total_mb: 128 * 1024,
         ram_available_mb: 64 * 1024,

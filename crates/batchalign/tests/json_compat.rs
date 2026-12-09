@@ -294,6 +294,16 @@ fn snapshot_job_list_item() {
     insta::assert_json_snapshot!("job_list_item", item);
 }
 
+/// Guards: the JSON `/health` is sent as, the shape the dashboard's generated
+/// decoders, the CLI's build check and older clients read, including the
+/// request body limit a content client splits its submission to.
+/// Kind: wire
+/// Not a type: field names, optional keys and their omission are what serde
+/// writes, which the Rust types do not fix; the snapshot is the record a
+/// reader on the other side of the wire is built against.
+/// State: a `HealthResponse` literal with every field set, compared with
+/// the committed `health_response` snapshot file.
+/// Concurrency: none; one synchronous serialization, no server running.
 #[test]
 fn snapshot_health_response() {
     let health = HealthResponse {
@@ -335,6 +345,7 @@ fn snapshot_health_response() {
         forced_terminal_errors: 0,
         memory_gate_aborts: 0,
         build_hash: "0.10.0-abc1234-1700000000".into(),
+        max_request_body_mb: Some(RequestBodyLimitMb::literal::<512>()),
         node_id: NodeId::default(),
         system_memory: Some(batchalign::api::SystemMemoryReading {
             total_mb: MemoryMb(65536),

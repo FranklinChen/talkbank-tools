@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from batchalign.inference._domain_types import LanguageCode
     from batchalign.inference.asr import AsrBatchItem, MonologueAsrResponse
     from batchalign.inference.avqi import AvqiResponse
-    from batchalign.inference.languages.cantonese._cantonese_fa import CantoneseFaHost
+    from batchalign.inference.mms_reading import MmsReader
     from batchalign.inference.opensmile import OpenSmileResponse
     from batchalign.inference.qwen_forced_alignment import (
         IndexedWordTimingRow,
@@ -216,7 +216,7 @@ class LoadedWhisperFa(_FactoryAdmission):
 
 @dataclass(frozen=True, slots=True, init=False)
 class LoadedWordFa(_FactoryAdmission):
-    """A word-list forced aligner (Wave2Vec, Cantonese Wave2Vec, Qwen3).
+    """A word-list forced aligner (MMS, under either selection, or Qwen3).
 
     All three take the requested words and answer one row per word, so they
     share one call shape; ``backend`` says which loaded, and the Rust executor
@@ -230,7 +230,20 @@ class LoadedWordFa(_FactoryAdmission):
     engine: str
 
     @classmethod
-    def from_wave2vec(cls, handle: Wave2VecFAHandle) -> LoadedWordFa:
+    def from_mms(
+        cls,
+        handle: Wave2VecFAHandle,
+        reader: MmsReader,
+        backend: Literal[FaBackendV2.WAVE2VEC, FaBackendV2.WAV2VEC_CANTO],
+    ) -> LoadedWordFa:
+        """MMS over the worker's reader: one reading verb for both sides.
+
+        The ``wav2vec`` and ``cantonese`` selections load the same thing
+        (since 2026-12-09); ``backend`` is the one the control plane asked
+        for, which the Rust executor checks. The identity names the reading as
+        well as the model: a different romanizer version can hear a word
+        differently, so its timings are a different cache namespace.
+        """
         from importlib.metadata import version
 
         from batchalign.inference.fa import MMS_FA_ALGORITHM_ID
@@ -238,31 +251,16 @@ class LoadedWordFa(_FactoryAdmission):
         from batchalign.worker._fa_v2 import wave2vec_fa_runner
 
         value = object.__new__(cls)
-        object.__setattr__(value, "backend", FaBackendV2.WAVE2VEC)
-        object.__setattr__(value, "runner", wave2vec_fa_runner(handle))
+        object.__setattr__(value, "backend", backend)
+        object.__setattr__(value, "runner", wave2vec_fa_runner(handle, reader))
         object.__setattr__(
-            value, "prepare", mms_request_preparer(handle, lambda words: words)
+            value, "prepare", mms_request_preparer(handle, reader.read_all)
         )
         object.__setattr__(
-            value, "engine", f"{MMS_FA_ALGORITHM_ID}-{version('torchaudio')}"
+            value,
+            "engine",
+            f"{MMS_FA_ALGORITHM_ID}-{reader.identity}-{version('torchaudio')}",
         )
-        return value
-
-    @classmethod
-    def from_cantonese(cls, host: CantoneseFaHost) -> LoadedWordFa:
-        from batchalign.inference.fa_resources import mms_request_preparer
-        from batchalign.inference.languages.cantonese._cantonese_fa import (
-            CANTONESE_FA_ENGINE_ID,
-        )
-        from batchalign.worker._fa_v2 import cantonese_fa_runner
-
-        value = object.__new__(cls)
-        object.__setattr__(value, "backend", FaBackendV2.WAV2VEC_CANTO)
-        object.__setattr__(value, "runner", cantonese_fa_runner(host))
-        object.__setattr__(
-            value, "prepare", mms_request_preparer(host.model, host.romanize_words)
-        )
-        object.__setattr__(value, "engine", CANTONESE_FA_ENGINE_ID)
         return value
 
     @classmethod
