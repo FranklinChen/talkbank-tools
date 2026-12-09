@@ -56,16 +56,16 @@ const CLI_BINARY_NAME: &str = "batchalign3";
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
-struct Workflow {
+pub(crate) struct Workflow {
     #[serde(default)]
-    jobs: BTreeMap<String, Job>,
+    pub(crate) jobs: BTreeMap<String, Job>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Job {
+pub(crate) struct Job {
     /// Absent on a job that calls a reusable workflow rather than running steps.
     #[serde(default)]
-    steps: Vec<Step>,
+    pub(crate) steps: Vec<Step>,
 }
 
 /// One composite action definition, read for the same fields as a step.
@@ -81,13 +81,13 @@ struct ActionRuns {
 }
 
 #[derive(Debug, Deserialize)]
-struct Step {
+pub(crate) struct Step {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     uses: Option<String>,
     #[serde(default)]
-    run: Option<String>,
+    pub(crate) run: Option<String>,
     #[serde(default)]
     with: BTreeMap<String, yaml_serde::Value>,
 }
@@ -273,7 +273,7 @@ impl Bypass {
 // ---------------------------------------------------------------------------
 
 /// Parse one workflow, or say why it could not be read.
-fn parse_workflow(text: &str) -> std::result::Result<Workflow, String> {
+pub(crate) fn parse_workflow(text: &str) -> std::result::Result<Workflow, String> {
     yaml_serde::from_str(text).map_err(|err| format!("cannot parse as a workflow: {err}"))
 }
 

@@ -69,6 +69,7 @@ impl AffectedMode {
     }
 }
 
+/// `cargo metadata --no-deps`, as much of it as xtask reads.
 #[derive(Debug, Deserialize)]
 struct Metadata {
     packages: Vec<MetadataPackage>,
@@ -80,6 +81,21 @@ struct MetadataPackage {
     manifest_path: PathBuf,
     #[serde(default)]
     dependencies: Vec<MetadataDependency>,
+    /// The package's targets; `test-targets check` compares them with its
+    /// registry.
+    #[serde(default)]
+    targets: Vec<MetadataTarget>,
+}
+
+/// One Cargo target of a workspace package.
+#[derive(Debug, Deserialize)]
+struct MetadataTarget {
+    name: String,
+    /// `lib`, `bin`, `test`, ...; a library may list several crate types.
+    kind: Vec<String>,
+    src_path: PathBuf,
+    /// Whether `cargo test` runs this target by default.
+    test: bool,
 }
 
 #[derive(Debug, Deserialize)]

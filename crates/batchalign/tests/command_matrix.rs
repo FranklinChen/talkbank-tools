@@ -16,6 +16,8 @@ use crate::cli_common;
 use std::path::{Path, PathBuf};
 
 use axum::{Json, Router, routing::get};
+use batchalign::api::{HealthResponse, HealthStatus, MemoryMb, NodeId, RequestBodyLimitMb};
+use batchalign::types::response::HostMemoryPressureLevel;
 use cli_common::{CliHarness, MINIMAL_CHAT};
 
 fn offline_harness() -> CliHarness {
@@ -88,34 +90,62 @@ async fn start_health_only_server(capabilities: &[&str]) -> String {
     start_health_server_of_build(capabilities, batchalign::build_hash()).await
 }
 
+/// The `/health` a stand-in server of `build_hash` answers with.
+///
+/// A typed literal naming every field, never hand-built JSON: the JSON this
+/// replaced omitted `max_request_body_mb`, which this build always sends and
+/// `SameBuildServer::admit` requires, and the test went red unseen because no
+/// CI job ran it. A field added to `HealthResponse` now fails to compile here
+/// until this stand-in decides what it sends.
+fn stand_in_health(capabilities: &[&str], build_hash: &str) -> HealthResponse {
+    HealthResponse {
+        status: HealthStatus::Ok,
+        version: "test-server".into(),
+        node_id: NodeId::default(),
+        free_threaded: false,
+        capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+        loaded_pipelines: Vec::new(),
+        worker_runtime_identities: Vec::new(),
+        worker_capability_admissions: Vec::new(),
+        refused_registry_workers: Vec::new(),
+        media_roots: Vec::new(),
+        media_mapping_keys: Vec::new(),
+        workers_available: 1,
+        job_slots_available: 1,
+        live_workers: 0,
+        live_worker_keys: Vec::new(),
+        active_jobs: 0,
+        cache_backend: "sqlite".into(),
+        worker_crashes: 0,
+        attempts_started: 0,
+        attempts_retried: 0,
+        deferred_work_units: 0,
+        forced_terminal_errors: 0,
+        memory_gate_aborts: 0,
+        build_hash: build_hash.to_owned(),
+        max_request_body_mb: Some(RequestBodyLimitMb::literal::<64>()),
+        system_memory: None,
+        memory_gate_threshold_mb: MemoryMb(0),
+        host_memory_pressure: HostMemoryPressureLevel::Healthy,
+        host_memory_reserved_mb: MemoryMb(0),
+        host_memory_startup_leases: 0,
+        host_memory_job_leases: 0,
+        host_memory_ml_test_locks: 0,
+        host_memory_active_leases: Vec::new(),
+        host_memory_error: None,
+    }
+}
+
 /// A server that answers only `/health`, reporting `build_hash` as its build.
 /// It has no `/jobs` route, so a CLI that got past its pre-submission checks
 /// would fail with a different error than the one a test expects.
 async fn start_health_server_of_build(capabilities: &[&str], build_hash: &str) -> String {
-    let capabilities: Vec<String> = capabilities.iter().map(|cap| (*cap).to_string()).collect();
-    let build_hash = build_hash.to_string();
-
+    let health = stand_in_health(capabilities, build_hash);
     let router = Router::new().route(
         "/health",
         get(move || {
-            let capabilities = capabilities.clone();
-            let build_hash = build_hash.clone();
-            async move {
-                Json(serde_json::json!({
-                    "status": "ok",
-                    "version": "test-server",
-                    "node_id": "test-node",
-                    "capabilities": capabilities,
-                    "workers_available": 1,
-                    "job_slots_available": 1,
-                    "build_hash": build_hash,
-                    // This build's own /health always sends its body limit,
-                    // and the CLI refuses a same-build server without it
-                    // (SameBuildServer::admit), so a stand-in for this build
-                    // must send it too.
-                    "max_request_body_mb": 64,
-                }))
-            }
+            let health = health.clone();
+            async move { Json(health) }
         }),
     );
 

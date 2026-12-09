@@ -18,8 +18,9 @@
 //! - a [`CiJob`], named by the environment it provides, whose make target runs
 //!   `xtask test-targets run <job>`; the runner derives its `cargo test`
 //!   invocations from this table, so the Makefile carries no list of its own;
-//! - a [`Split`] of one target between two jobs by a test-name substring,
-//!   where one substring decides both halves, so they partition the target;
+//! - a [`Split`] of one target between the two jobs by a test-name substring:
+//!   the named job runs the tests whose names contain it and the other job the
+//!   rest, so the halves partition the target and cannot name one job twice;
 //! - an [`Exclusion`], which carries the reason and, for an opt-in suite, the
 //!   make target that does run it.
 //!
@@ -27,14 +28,15 @@
 //! then refuses, against `cargo metadata` and the sources:
 //!
 //! 1. a test-bearing target the registry does not name (the drift above);
-//! 2. a registry entry naming no target (a stale row hides nothing, but lies);
+//! 2. a registry entry naming no target, or one target named twice;
 //! 3. a `.rs` file under a package's `tests/` directory that no test target's
 //!    module tree reaches. `crates/batchalign` sets `autotests = false`, so a
 //!    new `tests/foo.rs` is never compiled unless a suite declares it, and a
 //!    test in it would never run anywhere;
 //! 4. a job the registry assigns work to that its CI workflow job does not run,
-//!    followed from the workflow's `make` steps through the Makefile's recipes,
-//!    so deleting the runner line from a recipe cannot leave the table a label;
+//!    followed from the workflow's `make` steps through the Makefile's rules
+//!    (prerequisites and recipe calls, never comment lines), so deleting the
+//!    runner line from a recipe cannot leave the table a label;
 //! 5. an opt-in exclusion whose make target does not exist.
 //!
 //! ```mermaid
@@ -42,15 +44,23 @@
 //!     M[cargo metadata] --> C{check}
 //!     R[REGISTRY] --> C
 //!     S[tests/ sources] --> C
-//!     W[workflows + Makefile] --> C
+//!     W[workflow + Makefile] --> C
 //!     R --> X[run job] --> T[cargo test per target]
 //! ```
+//!
+//! # Why a table, and not `cargo test --workspace`
+//!
+//! `--workspace` would include every target automatically, but the targets
+//! need two different environments, and Cargo has no way to leave one
+//! integration target out of a `--workspace` run except `required-features`,
+//! which skips a target without a word: the very silence this module exists
+//! to end. The table makes the partition explicit and the check keeps it
+//! total.
 //!
 //! # What it does not prove
 //!
 //! That a test passes, or that it is not `#[ignore]`d. An ignored test is
-//! reported as ignored by the harness, and each one in this workspace carries
-//! its reason in the attribute.
+//! reported as ignored by the harness, never as a pass.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -60,7 +70,6 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
-use serde::Deserialize;
 
 use crate::Result;
 use crate::rust_scan::brace_delta;
@@ -69,8 +78,11 @@ use crate::rust_scan::brace_delta;
 // The registry's vocabulary
 // ---------------------------------------------------------------------------
 
+/// The workflow whose jobs provide both test environments.
+const WORKFLOW: &str = ".github/workflows/batchalign-rust.yml";
+
 /// A CI job that runs Rust tests, named by the environment it provides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CiJob {
     /// The `Batchalign Rust` job (`make batchalign-ci-rust`): cargo, protoc,
     /// ripgrep, the pinned ffmpeg, and `PYO3_PYTHON` for linking. No Python
@@ -98,14 +110,20 @@ impl CiJob {
         Self::ALL.into_iter().find(|job| job.word() == word)
     }
 
-    /// The workflow file and job id that provide this environment.
-    fn workflow_job(self) -> (&'static str, &'static str) {
+    /// The other job: where the non-matching half of a [`Split`] runs. A third
+    /// job fails to compile here until splits say where their rest goes.
+    fn other(self) -> Self {
         match self {
-            Self::Rust => (".github/workflows/batchalign-rust.yml", "batchalign-rust"),
-            Self::Worker => (
-                ".github/workflows/batchalign-rust.yml",
-                "batchalign-worker-integration",
-            ),
+            Self::Rust => Self::Worker,
+            Self::Worker => Self::Rust,
+        }
+    }
+
+    /// The id of the job in [`WORKFLOW`] that provides this environment.
+    fn workflow_job_id(self) -> &'static str {
+        match self {
+            Self::Rust => "batchalign-rust",
+            Self::Worker => "batchalign-worker-integration",
         }
     }
 
@@ -165,31 +183,30 @@ impl TargetKind {
     }
 }
 
-/// One test-bearing target: package, kind and target name as Cargo names them.
+/// One test-bearing target: package, kind and target name as Cargo names
+/// them. Borrowed, so registry rows and `cargo metadata` targets compare in
+/// one set without copying.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TargetId {
-    package: &'static str,
+pub struct TargetId<'a> {
+    package: &'a str,
     kind: TargetKind,
-    name: &'static str,
+    name: &'a str,
 }
 
-impl fmt::Display for TargetId {
+impl fmt::Display for TargetId<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {} {}", self.package, self.kind.word(), self.name)
     }
 }
 
-/// One target split between two jobs by a test-name substring.
+/// One target split between the two jobs by a test-name substring.
 ///
 /// `cargo test` selects by substring and `--skip` deselects by the same rule,
-/// so one substring used for both halves partitions the target: every test
-/// runs in exactly one of the two jobs, and neither half can be edited apart.
+/// so one substring partitions the target: `with` runs the tests whose names
+/// contain it, and `with.other()` runs the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Split {
     substring: &'static str,
-    /// Runs the tests whose names do not contain `substring`.
-    without: CiJob,
-    /// Runs the tests whose names do contain it.
     with: CiJob,
 }
 
@@ -214,13 +231,33 @@ pub enum Assignment {
     Excluded(Exclusion),
 }
 
+/// Which of one target's tests an invocation runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    All,
+    /// Every test whose name does not contain the substring.
+    Skip(&'static str),
+    /// Only the tests whose names contain it.
+    Only(&'static str),
+}
+
+impl Assignment {
+    /// What `job` runs of this target, or `None` when it runs none of it.
+    fn filter_for(self, job: CiJob) -> Option<Filter> {
+        match self {
+            Self::Run(assigned) => (assigned == job).then_some(Filter::All),
+            Self::Split(Split { substring, with }) if with == job => Some(Filter::Only(substring)),
+            Self::Split(Split { substring, .. }) => Some(Filter::Skip(substring)),
+            Self::Excluded(_) => None,
+        }
+    }
+}
+
 /// One row of the registry.
 #[derive(Debug, Clone, Copy)]
 pub struct Entry {
-    target: TargetId,
+    target: TargetId<'static>,
     assignment: Assignment,
-    /// What the target needs from its machine, for the reader of `list`.
-    needs: &'static str,
 }
 
 const fn entry(
@@ -228,7 +265,6 @@ const fn entry(
     kind: TargetKind,
     name: &'static str,
     assignment: Assignment,
-    needs: &'static str,
 ) -> Entry {
     Entry {
         target: TargetId {
@@ -237,7 +273,6 @@ const fn entry(
             name,
         },
         assignment,
-        needs,
     }
 }
 
@@ -245,135 +280,48 @@ use Assignment::{Excluded, Run};
 use CiJob::{Rust, Worker};
 use TargetKind::{Bin, Lib, Test};
 
-/// The substring naming the `batchalign` library tests that spawn a real
-/// Python worker (`worker_roundtrip_*`).
-const WORKER_ROUNDTRIP: &str = "worker_roundtrip_";
-
 /// Every test-bearing target in the workspace. `check` keeps it complete.
+/// The job a target is assigned to is the environment it needs (see
+/// [`CiJob`]); `test-targets list` prints the table.
 pub const REGISTRY: &[Entry] = &[
-    // -- batchalign-types ---------------------------------------------------
-    entry(
-        "batchalign-types",
-        Lib,
-        "batchalign_types",
-        Run(Rust),
-        "nothing",
-    ),
-    entry(
-        "batchalign-types",
-        Test,
-        "envelope_null_extras",
-        Run(Rust),
-        "nothing",
-    ),
-    entry(
-        "batchalign-types",
-        Test,
-        "rev_ai_job_id",
-        Run(Rust),
-        "nothing",
-    ),
-    // -- batchalign-core ----------------------------------------------------
-    entry(
-        "batchalign-core",
-        Lib,
-        "batchalign_core",
-        Run(Rust),
-        "nothing",
-    ),
-    // -- batchalign-fa-core -------------------------------------------------
-    entry(
-        "batchalign-fa-core",
-        Lib,
-        "batchalign_fa_core",
-        Run(Rust),
-        "nothing",
-    ),
-    // -- batchalign-transform -----------------------------------------------
+    entry("batchalign-types", Lib, "batchalign_types", Run(Rust)),
+    entry("batchalign-types", Test, "envelope_null_extras", Run(Rust)),
+    entry("batchalign-types", Test, "rev_ai_job_id", Run(Rust)),
+    entry("batchalign-core", Lib, "batchalign_core", Run(Rust)),
+    entry("batchalign-fa-core", Lib, "batchalign_fa_core", Run(Rust)),
     entry(
         "batchalign-transform",
         Lib,
         "batchalign_transform",
         Run(Rust),
-        "nothing",
     ),
     entry(
         "batchalign-transform",
         Test,
         "morphotag_bug_red_tests",
         Run(Rust),
-        "nothing",
     ),
-    // -- batchalign-pyo3 ----------------------------------------------------
-    entry(
-        "batchalign-pyo3",
-        Lib,
-        "batchalign_core",
-        Run(Rust),
-        "libpython to link (PYO3_PYTHON)",
-    ),
-    // -- batchalign ---------------------------------------------------------
+    // Links libpython; the Rust job provides it through PYO3_PYTHON.
+    entry("batchalign-pyo3", Lib, "batchalign_core", Run(Rust)),
+    // The library tests named `worker_roundtrip_*` spawn a real Python worker.
     entry(
         "batchalign",
         Lib,
         "batchalign",
         Assignment::Split(Split {
-            substring: WORKER_ROUNDTRIP,
-            without: Rust,
+            substring: "worker_roundtrip_",
             with: Worker,
         }),
-        "pinned ffmpeg; the worker_roundtrip_ tests also the Python worker environment",
     ),
-    entry("batchalign", Bin, "batchalign3", Run(Rust), "nothing"),
-    entry(
-        "batchalign",
-        Test,
-        "contract_suite",
-        Run(Rust),
-        "the batchalign3 binary; pinned ffmpeg",
-    ),
-    entry(
-        "batchalign",
-        Test,
-        "relative_output_dir",
-        Run(Rust),
-        "nothing",
-    ),
-    entry(
-        "batchalign",
-        Test,
-        "cli_integration_suite",
-        Run(Worker),
-        "Python worker environment; the batchalign3 binary; pinned ffmpeg",
-    ),
-    entry(
-        "batchalign",
-        Test,
-        "worker_integration_suite",
-        Run(Worker),
-        "Python worker environment; pinned ffmpeg",
-    ),
-    entry(
-        "batchalign",
-        Test,
-        "stress",
-        Run(Worker),
-        "Python worker environment",
-    ),
-    entry(
-        "batchalign",
-        Test,
-        "turmoil_net",
-        Run(Worker),
-        "Python worker environment",
-    ),
-    entry(
-        "batchalign",
-        Test,
-        "gpu_concurrent_dispatch",
-        Run(Worker),
-        "Python worker environment",
-    ),
+    entry("batchalign", Bin, "batchalign3", Run(Rust)),
+    entry("batchalign", Test, "contract_suite", Run(Rust)),
+    entry("batchalign", Test, "relative_output_dir", Run(Rust)),
+    // These spawn real test-echo Python workers through the shared fixtures.
+    entry("batchalign", Test, "cli_integration_suite", Run(Worker)),
+    entry("batchalign", Test, "worker_integration_suite", Run(Worker)),
+    entry("batchalign", Test, "stress", Run(Worker)),
+    entry("batchalign", Test, "turmoil_net", Run(Worker)),
+    entry("batchalign", Test, "gpu_concurrent_dispatch", Run(Worker)),
     entry(
         "batchalign",
         Test,
@@ -383,11 +331,8 @@ pub const REGISTRY: &[Entry] = &[
             reason: "real engines, multi-GB model weights and hosted-ASR credentials; \
                      behind the ml-golden feature",
         }),
-        "model weights; credentials; network",
     ),
-    // -- xtask --------------------------------------------------------------
-    entry("xtask", Bin, "xtask", Run(Rust), "nothing"),
-    // -- batchalign-dashboard-desktop ---------------------------------------
+    entry("xtask", Bin, "xtask", Run(Rust)),
     entry(
         "batchalign-dashboard-desktop",
         Bin,
@@ -396,7 +341,6 @@ pub const REGISTRY: &[Entry] = &[
             reason: "the experimental Tauri shell links GTK and WebKit, which the \
                      ubuntu runner does not provide; outside CI's supported package set",
         }),
-        "GTK and WebKit system libraries",
     ),
 ];
 
@@ -404,61 +348,37 @@ pub const REGISTRY: &[Entry] = &[
 // Running a job
 // ---------------------------------------------------------------------------
 
-/// One `cargo test` invocation derived from the registry.
-struct Invocation {
-    target: TargetId,
-    harness_args: Vec<&'static str>,
+/// The targets one job runs, with what it runs of each, in registry order.
+fn assigned(job: CiJob) -> impl Iterator<Item = (TargetId<'static>, Filter)> {
+    REGISTRY.iter().filter_map(move |entry| {
+        entry
+            .assignment
+            .filter_for(job)
+            .map(|filter| (entry.target, filter))
+    })
 }
 
-impl Invocation {
-    fn cargo_args(&self) -> Vec<String> {
-        let mut args = vec![
-            "test".to_owned(),
-            "--locked".to_owned(),
-            "-q".to_owned(),
-            "-p".to_owned(),
-            self.target.package.to_owned(),
-        ];
-        match self.target.kind {
-            TargetKind::Lib => args.push("--lib".to_owned()),
-            TargetKind::Bin => {
-                args.push("--bin".to_owned());
-                args.push(self.target.name.to_owned());
-            }
-            TargetKind::Test => {
-                args.push("--test".to_owned());
-                args.push(self.target.name.to_owned());
-            }
+/// The `cargo test` command for one target and filter.
+fn cargo_test(root: &Path, target: TargetId<'_>, filter: Filter) -> Command {
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(root)
+        .args(["test", "--locked", "-q", "-p", target.package]);
+    match target.kind {
+        TargetKind::Lib => command.arg("--lib"),
+        TargetKind::Bin => command.args(["--bin", target.name]),
+        TargetKind::Test => command.args(["--test", target.name]),
+    };
+    match filter {
+        Filter::All => {}
+        Filter::Skip(substring) => {
+            command.args(["--", "--skip", substring]);
         }
-        if !self.harness_args.is_empty() {
-            args.push("--".to_owned());
-            args.extend(self.harness_args.iter().map(|arg| (*arg).to_owned()));
+        Filter::Only(substring) => {
+            command.args(["--", substring]);
         }
-        args
     }
-}
-
-/// The invocations one job runs, in registry order.
-fn invocations(job: CiJob) -> Vec<Invocation> {
-    REGISTRY
-        .iter()
-        .filter_map(|entry| {
-            let harness_args = match entry.assignment {
-                Assignment::Run(assigned) if assigned == job => Vec::new(),
-                Assignment::Split(split) if split.without == job => {
-                    vec!["--skip", split.substring]
-                }
-                Assignment::Split(split) if split.with == job => vec![split.substring],
-                Assignment::Run(..) | Assignment::Split(_) | Assignment::Excluded(_) => {
-                    return None;
-                }
-            };
-            Some(Invocation {
-                target: entry.target,
-                harness_args,
-            })
-        })
-        .collect()
+    command
 }
 
 /// Run every target assigned to `job`, each to completion, and fail at the end
@@ -480,20 +400,17 @@ fn run_job(root: &Path, job: CiJob) -> Result<()> {
         .into());
     }
 
-    let mut results: Vec<(TargetId, Duration, bool)> = Vec::new();
-    for invocation in invocations(job) {
-        let args = invocation.cargo_args();
-        println!(
-            "==> [{job}] {}: cargo {}",
-            invocation.target,
-            args.join(" ")
-        );
+    let mut results: Vec<(TargetId<'static>, Duration, bool)> = Vec::new();
+    for (target, filter) in assigned(job) {
+        let mut command = cargo_test(root, target, filter);
+        let shown: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        println!("==> [{job}] {target}: cargo {}", shown.join(" "));
         let started = Instant::now();
-        let status = Command::new("cargo")
-            .args(&args)
-            .current_dir(root)
-            .status()?;
-        results.push((invocation.target, started.elapsed(), status.success()));
+        let status = command.status()?;
+        results.push((target, started.elapsed(), status.success()));
     }
 
     println!("==> test-targets run {job}: summary");
@@ -513,14 +430,14 @@ fn run_job(root: &Path, job: CiJob) -> Result<()> {
     }
 }
 
-/// Print the registry as a table: target, assignment, needs.
+/// Print the registry as a table: target, then where it runs.
 fn list() {
     for entry in REGISTRY {
         let assignment = match entry.assignment {
             Assignment::Run(job) => format!("job {job}"),
-            Assignment::Split(split) => format!(
-                "jobs {} (without `{}`) and {} (with it)",
-                split.without, split.substring, split.with
+            Assignment::Split(Split { substring, with }) => format!(
+                "job {with} (names containing `{substring}`), job {} (the rest)",
+                with.other()
             ),
             Assignment::Excluded(Exclusion::OptIn {
                 make_target,
@@ -530,7 +447,7 @@ fn list() {
                 format!("not in CI ({reason})")
             }
         };
-        println!("{}\t{assignment}\tneeds: {}", entry.target, entry.needs);
+        println!("{}\t{assignment}", entry.target);
     }
 }
 
@@ -538,72 +455,31 @@ fn list() {
 // The check
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct Metadata {
-    packages: Vec<MetadataPackage>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MetadataPackage {
-    name: String,
-    manifest_path: PathBuf,
-    targets: Vec<MetadataTarget>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MetadataTarget {
-    name: String,
-    kind: Vec<String>,
-    src_path: PathBuf,
-    /// Whether `cargo test` runs this target by default. Examples and benches
-    /// say false unless their manifest opts in.
-    test: bool,
-}
-
-fn load_metadata(root: &Path) -> Result<Metadata> {
-    let output = Command::new("cargo")
-        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
-        .current_dir(root)
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
-    }
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
-
 /// A finding of the check, printed one per line.
 type Findings = Vec<String>;
 
 /// Rules 1 and 2: the registry and the workspace name the same targets.
-fn check_registry_matches_metadata(metadata: &Metadata, findings: &mut Findings) {
-    let mut registry: BTreeMap<(String, TargetKind, String), usize> = BTreeMap::new();
+fn check_registry_matches_metadata(metadata: &crate::Metadata, findings: &mut Findings) {
+    let mut registry: BTreeSet<TargetId<'_>> = BTreeSet::new();
     for entry in REGISTRY {
-        let key = (
-            entry.target.package.to_owned(),
-            entry.target.kind,
-            entry.target.name.to_owned(),
-        );
-        *registry.entry(key).or_default() += 1;
-    }
-    for ((package, kind, name), count) in &registry {
-        if *count > 1 {
+        if !registry.insert(entry.target) {
             findings.push(format!(
-                "{package} {} {name}: listed {count} times in the registry; one row per target",
-                kind.word()
+                "{}: listed twice in REGISTRY; one row per target",
+                entry.target
             ));
         }
     }
 
-    let mut workspace: BTreeSet<(String, TargetKind, String)> = BTreeSet::new();
+    let mut workspace: BTreeSet<TargetId<'_>> = BTreeSet::new();
     for package in &metadata.packages {
         for target in package.targets.iter().filter(|target| target.test) {
             match TargetKind::from_metadata(&target.kind) {
                 Some(kind) => {
-                    workspace.insert((package.name.clone(), kind, target.name.clone()));
+                    workspace.insert(TargetId {
+                        package: &package.name,
+                        kind,
+                        name: &target.name,
+                    });
                 }
                 None => findings.push(format!(
                     "{} target {} (kind {:?}) runs under `cargo test`, and the registry \
@@ -614,30 +490,22 @@ fn check_registry_matches_metadata(metadata: &Metadata, findings: &mut Findings)
         }
     }
 
-    for (package, kind, name) in &workspace {
-        if !registry.contains_key(&(package.clone(), *kind, name.clone())) {
-            findings.push(format!(
-                "{package} {} {name}: a test target no CI job runs; add it to REGISTRY in \
-                 xtask/src/test_targets.rs with the job whose environment it needs",
-                kind.word()
-            ));
-        }
+    for target in workspace.difference(&registry) {
+        findings.push(format!(
+            "{target}: a test target no CI job runs; add it to REGISTRY in \
+             xtask/src/test_targets.rs with the job whose environment it needs"
+        ));
     }
-    for key in registry.keys() {
-        if !workspace.contains(key) {
-            findings.push(format!(
-                "{} {} {}: in REGISTRY but not a test target of the workspace; remove the row",
-                key.0,
-                key.1.word(),
-                key.2
-            ));
-        }
+    for target in registry.difference(&workspace) {
+        findings.push(format!(
+            "{target}: in REGISTRY but not a test target of the workspace; remove the row"
+        ));
     }
 }
 
 /// Rule 3: every `.rs` file under a package's `tests/` is compiled by a test
 /// target.
-fn check_no_orphan_test_sources(root: &Path, metadata: &Metadata, findings: &mut Findings) {
+fn check_no_orphan_test_sources(root: &Path, metadata: &crate::Metadata, findings: &mut Findings) {
     for package in &metadata.packages {
         let Some(package_dir) = package.manifest_path.parent() else {
             continue;
@@ -690,43 +558,47 @@ static PATH_ATTR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^\s*#\[path\s*=\s*"([^"]+)"\s*\]\s*$"#).expect("valid path-attribute pattern")
 });
 
+/// Where a source file puts the files of its `mod x;` children, by the
+/// reference's two kinds of module file.
+#[derive(Debug, Clone, Copy)]
+enum ModuleFile {
+    /// A crate root or a `mod.rs`: children beside it.
+    OwnsDir,
+    /// Any other `foo.rs`: children in `foo/`.
+    Nested,
+}
+
 /// The source files reached from `roots` (crate root files) by following
 /// out-of-line module declarations, by the reference's rules for module
 /// source paths:
 ///
-/// - a crate root or `mod.rs` file owns its directory: `mod x;` is `x.rs` or
-///   `x/mod.rs` beside it; any other file `foo.rs` places its children in
-///   `foo/`;
+/// - `mod x;` is `x.rs` or `x/mod.rs` in the directory [`ModuleFile`] names;
 /// - `#[path = "p"]` outside an inline module is relative to the declaring
-///   file's directory; inside inline modules it is relative to that directory
-///   (plus the file's stem for a non-`mod.rs` file) and the inline modules'
-///   names.
+///   file's directory; inside inline modules it is relative to the children's
+///   directory and the inline modules' names.
 ///
-/// Line-based, like the other xtask scans: a declaration must start its line.
-/// A declaration whose file does not exist is an error, never a silent skip.
+/// Line-based, like the other xtask scans (`rust_scan` records why xtask does
+/// not take `syn`): a declaration must start its line. A declaration whose
+/// file does not exist is an error, never a silent skip.
 fn module_tree(
     roots: &[PathBuf],
     read: &dyn Fn(&Path) -> Option<String>,
 ) -> std::result::Result<BTreeSet<PathBuf>, String> {
     let mut reached: BTreeSet<PathBuf> = BTreeSet::new();
-    // (file, owns its directory)
-    let mut queue: VecDeque<(PathBuf, bool)> =
-        roots.iter().map(|root| (root.clone(), true)).collect();
-    while let Some((file, owns_dir)) = queue.pop_front() {
+    let mut queue: VecDeque<(PathBuf, ModuleFile)> = roots
+        .iter()
+        .map(|root| (root.clone(), ModuleFile::OwnsDir))
+        .collect();
+    while let Some((file, kind)) = queue.pop_front() {
         if !reached.insert(file.clone()) {
             continue;
         }
         let text = read(&file).ok_or_else(|| format!("cannot read {}", file.display()))?;
         let file_dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
         // Where `mod x;` children of this file live, before inline modules.
-        let child_base = if owns_dir {
-            file_dir.clone()
-        } else {
-            let stem = file
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            file_dir.join(stem)
+        let child_base = match kind {
+            ModuleFile::OwnsDir => file_dir.clone(),
+            ModuleFile::Nested => file_dir.join(file.file_stem().unwrap_or_default()),
         };
 
         let mut depth: isize = 0;
@@ -742,28 +614,20 @@ fn module_tree(
                 pending_path = captures.get(1).map(|m| m.as_str().to_owned());
             } else if let Some(captures) = MOD_DECL.captures(line) {
                 let name = captures.get(1).map_or("", |m| m.as_str()).to_owned();
-                let opens_inline = captures.get(2).is_some_and(|m| m.as_str() == "{");
-                let inline_dirs: PathBuf = inline.iter().map(|(name, _)| name.as_str()).collect();
-                if opens_inline {
+                if captures.get(2).is_some_and(|m| m.as_str() == "{") {
                     // An inline module's body is in this file; only its
                     // name matters, for the declarations inside it.
                     pending_path = None;
                     inline.push((name, depth + 1));
                 } else {
-                    let child = match pending_path.take() {
-                        Some(path) if inline.is_empty() => file_dir.join(path),
-                        Some(path) => child_base.join(&inline_dirs).join(path),
-                        None => {
-                            let dir = child_base.join(&inline_dirs);
-                            let flat = dir.join(format!("{name}.rs"));
-                            if read(&flat).is_some() {
-                                flat
-                            } else {
-                                dir.join(&name).join("mod.rs")
-                            }
-                        }
-                    };
-                    let child = normalize(&child);
+                    let child = resolve_child(
+                        &file_dir,
+                        &child_base,
+                        &inline,
+                        &name,
+                        pending_path.take(),
+                        read,
+                    );
                     if read(&child).is_none() {
                         return Err(format!(
                             "{} declares `mod {name};`, and {} does not exist",
@@ -771,8 +635,12 @@ fn module_tree(
                             child.display()
                         ));
                     }
-                    let child_owns_dir = child.file_name().is_some_and(|name| name == "mod.rs");
-                    queue.push_back((child, child_owns_dir));
+                    let child_kind = if child.file_name().is_some_and(|name| name == "mod.rs") {
+                        ModuleFile::OwnsDir
+                    } else {
+                        ModuleFile::Nested
+                    };
+                    queue.push_back((child, child_kind));
                 }
             } else if !trimmed.starts_with("#[") {
                 pending_path = None;
@@ -784,6 +652,36 @@ fn module_tree(
         }
     }
     Ok(reached)
+}
+
+/// The file one `mod name;` declaration names.
+fn resolve_child(
+    file_dir: &Path,
+    child_base: &Path,
+    inline: &[(String, isize)],
+    name: &str,
+    path_attr: Option<String>,
+    read: &dyn Fn(&Path) -> Option<String>,
+) -> PathBuf {
+    let dir: PathBuf = child_base.join(
+        inline
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<PathBuf>(),
+    );
+    let child = match path_attr {
+        Some(path) if inline.is_empty() => file_dir.join(path),
+        Some(path) => dir.join(path),
+        None => {
+            let flat = dir.join(format!("{name}.rs"));
+            if read(&flat).is_some() {
+                flat
+            } else {
+                dir.join(name).join("mod.rs")
+            }
+        }
+    };
+    normalize(&child)
 }
 
 /// Fold `.` and `..` components without touching the filesystem, so the same
@@ -803,20 +701,22 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 /// Rule 4: each job the registry gives work to is run by its workflow job.
-fn check_jobs_reach_ci(root: &Path, findings: &mut Findings) -> Result<()> {
-    let makefile = std::fs::read_to_string(root.join("Makefile"))?;
-    let rules = make_rules(&makefile);
+fn check_jobs_reach_ci(
+    root: &Path,
+    rules: &BTreeMap<String, Rule>,
+    findings: &mut Findings,
+) -> Result<()> {
+    let text = std::fs::read_to_string(root.join(WORKFLOW))?;
+    let workflow = crate::ci_artifact_flow::parse_workflow(&text)
+        .map_err(|error| format!("{WORKFLOW}: {error}"))?;
     for job in CiJob::ALL {
-        if invocations(job).is_empty() {
+        if assigned(job).next().is_none() {
             continue;
         }
-        let (workflow_file, job_id) = job.workflow_job();
-        let text = std::fs::read_to_string(root.join(workflow_file))?;
-        let workflow: Workflow = yaml_serde::from_str(&text)
-            .map_err(|error| format!("{workflow_file}: cannot parse: {error}"))?;
+        let job_id = job.workflow_job_id();
         let Some(workflow_job) = workflow.jobs.get(job_id) else {
             findings.push(format!(
-                "{workflow_file}: has no job `{job_id}`, which runs the `{job}` test targets"
+                "{WORKFLOW}: has no job `{job_id}`, which runs the `{job}` test targets"
             ));
             continue;
         };
@@ -826,7 +726,6 @@ fn check_jobs_reach_ci(root: &Path, findings: &mut Findings) -> Result<()> {
             .filter_map(|step| step.run.as_deref())
             .flat_map(make_targets_named)
             .collect();
-        let needle = format!("test-targets run {job}");
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut found = false;
         while let Some(target) = queue.pop_front() {
@@ -836,23 +735,47 @@ fn check_jobs_reach_ci(root: &Path, findings: &mut Findings) -> Result<()> {
             let Some(rule) = rules.get(&target) else {
                 continue;
             };
-            found |= rule.recipe.iter().any(|line| line.contains(&needle));
+            found |= rule.recipe.iter().any(|line| runs_job(line, job));
             queue.extend(rule.reaches());
         }
         if !found {
             findings.push(format!(
-                "{workflow_file} job `{job_id}` never reaches `{needle}` through its make \
-                 steps, so the targets REGISTRY assigns to `{job}` run in no CI job"
+                "{WORKFLOW} job `{job_id}` never reaches `xtask -- test-targets run {job}` \
+                 through its make steps, so the targets REGISTRY assigns to `{job}` run in \
+                 no CI job"
             ));
         }
     }
     Ok(())
 }
 
+/// A recipe command that runs `job`'s targets: a `cargo run` of xtask with
+/// `test-targets run <job>`, never an `echo` that merely mentions it.
+fn runs_job(command: &str, job: CiJob) -> bool {
+    static RUNNER: LazyLock<Regex> = LazyLock::new(|| {
+        #[expect(
+            clippy::expect_used,
+            reason = "a literal pattern, checked by the tests"
+        )]
+        // `cargo` must be in command position: the start of the line (after
+        // make's `@`, `-`, `+`) or after a shell separator, optionally behind
+        // `NAME=value` environment assignments. Inside an `echo` argument it
+        // is not, so a line that only mentions the runner does not match.
+        // `[^;&|]*` keeps the match inside that one command.
+        Regex::new(
+            r#"(?:^|&&|\|\||[;|])\s*[@+-]*\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*cargo\s+run\b[^;&|]*\bxtask\s+--\s+test-targets\s+run\s+([a-z]+)\b"#,
+        )
+        .expect("valid runner pattern")
+    });
+    RUNNER.captures_iter(command).any(|captures| {
+        captures
+            .get(1)
+            .is_some_and(|word| word.as_str() == job.word())
+    })
+}
+
 /// Rule 5: an opt-in exclusion names a make target that exists.
-fn check_opt_in_targets_exist(root: &Path, findings: &mut Findings) -> Result<()> {
-    let makefile = std::fs::read_to_string(root.join("Makefile"))?;
-    let rules = make_rules(&makefile);
+fn check_opt_in_targets_exist(rules: &BTreeMap<String, Rule>, findings: &mut Findings) {
     for entry in REGISTRY {
         if let Assignment::Excluded(Exclusion::OptIn { make_target, .. }) = entry.assignment
             && !rules.contains_key(make_target)
@@ -863,25 +786,6 @@ fn check_opt_in_targets_exist(root: &Path, findings: &mut Findings) -> Result<()
             ));
         }
     }
-    Ok(())
-}
-
-#[derive(Debug, Deserialize)]
-struct Workflow {
-    #[serde(default)]
-    jobs: BTreeMap<String, WorkflowJob>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WorkflowJob {
-    #[serde(default)]
-    steps: Vec<WorkflowStep>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WorkflowStep {
-    #[serde(default)]
-    run: Option<String>,
 }
 
 /// `make <target>` and `$(MAKE) <target>` references in a command line.
@@ -908,7 +812,9 @@ fn make_targets_named(command: &str) -> Vec<String> {
 struct Rule {
     /// Targets named after the colon, which make runs first.
     prerequisites: Vec<String>,
-    /// The recipe's command lines, without their leading tab.
+    /// The recipe's commands, without their leading tab. Comment lines
+    /// (`#`, `@#`) are not commands and are left out, so a commented-out
+    /// runner line does not count as run.
     recipe: Vec<String>,
 }
 
@@ -924,12 +830,19 @@ impl Rule {
 }
 
 /// A Makefile's rules by target name. Assignments (`X := ...`, `X ?= ...`)
-/// and special targets (`.PHONY`) are not rules.
+/// and special targets (`.PHONY`) are not rules; a trailing `# comment` on a
+/// rule line is not a prerequisite.
 fn make_rules(makefile: &str) -> BTreeMap<String, Rule> {
     let mut rules: BTreeMap<String, Rule> = BTreeMap::new();
     let mut current: Vec<String> = Vec::new();
     for line in makefile.lines() {
         if let Some(command) = line.strip_prefix('\t') {
+            if command
+                .trim_start_matches(['@', '-', '+', ' '])
+                .starts_with('#')
+            {
+                continue;
+            }
             for target in &current {
                 rules
                     .entry(target.clone())
@@ -943,6 +856,7 @@ fn make_rules(makefile: &str) -> BTreeMap<String, Rule> {
             continue;
         }
         current = Vec::new();
+        let line = line.split_once('#').map_or(line, |(code, _)| code);
         if let Some((head, rest)) = line.split_once(':')
             && !rest.starts_with('=')
             && !head.contains('=')
@@ -961,15 +875,18 @@ fn make_rules(makefile: &str) -> BTreeMap<String, Rule> {
 }
 
 fn check(root: &Path) -> Result<()> {
-    let metadata = load_metadata(root)?;
+    let metadata = crate::load_workspace_metadata()?;
+    let rules = make_rules(&std::fs::read_to_string(root.join("Makefile"))?);
     let mut findings = Findings::new();
     check_registry_matches_metadata(&metadata, &mut findings);
     check_no_orphan_test_sources(root, &metadata, &mut findings);
-    check_jobs_reach_ci(root, &mut findings)?;
-    check_opt_in_targets_exist(root, &mut findings)?;
+    check_jobs_reach_ci(root, &rules, &mut findings)?;
+    check_opt_in_targets_exist(&rules, &mut findings);
     if findings.is_empty() {
-        let counted = REGISTRY.len();
-        println!("test-targets: all {counted} test-bearing targets are assigned and reached");
+        println!(
+            "test-targets: all {} test-bearing targets are assigned and reached",
+            REGISTRY.len()
+        );
         Ok(())
     } else {
         Err(format!("test-targets check failed:\n  {}", findings.join("\n  ")).into())
@@ -1070,10 +987,10 @@ mod tests {
     }
 
     /// Guards: the Makefile reading that rule 4 walks: variable assignments
-    ///   and `.PHONY` are not taken for rules, and a target reaches both its
+    ///   and `.PHONY` are not taken for rules, a target reaches both its
     ///   prerequisites and the `make x` and `$(MAKE) x` calls in its recipe,
-    ///   so the walk from a workflow step finds the runner line however the
-    ///   targets are nested.
+    ///   and only a real `cargo run` of the runner counts as running a job, so
+    ///   a commented-out runner line or an `echo` naming it does not.
     /// Kind: policy
     /// Not a type: the Makefile is text another tool interprets; no type in
     ///   xtask constrains what it contains, so the reading is shown on a
@@ -1081,10 +998,14 @@ mod tests {
     /// State: none
     /// Concurrency: none
     #[test]
-    fn make_rules_reach_prerequisites_and_recipe_calls() {
+    fn make_rules_reach_prerequisites_and_only_real_runner_lines_count() {
         let rules = make_rules(
-            ".PHONY: outer\nFLAGS := -D warnings\nouter: first\n\t@$(MAKE) inner\n\
-             inner:\n\tcargo run -p xtask -- test-targets run rust\n",
+            ".PHONY: outer\nFLAGS := -D warnings\nouter: first # why first\n\t@$(MAKE) inner\n\
+             inner:\n\t@# cargo run -q -p xtask -- test-targets run worker\n\
+             \t@echo \"cargo run -q -p xtask -- test-targets run worker\"\n\
+             \tcargo run -q -p xtask -- test-targets run rust\n\
+             envd:\n\tpy=\"$$(uv run python -c 'import x; print(1)')\" && \
+             V=\"$$py\" cargo run -q -p xtask -- test-targets run worker\n",
         );
         assert!(!rules.contains_key("FLAGS"));
         assert!(!rules.contains_key(".PHONY"));
@@ -1093,6 +1014,16 @@ mod tests {
             vec!["first", "inner"]
         );
         assert_eq!(make_targets_named("cd x && make outer"), vec!["outer"]);
-        assert!(rules["inner"].recipe[0].contains("test-targets run rust"));
+        let inner = &rules["inner"].recipe;
+        assert!(inner.iter().any(|line| runs_job(line, CiJob::Rust)));
+        assert!(!inner.iter().any(|line| runs_job(line, CiJob::Worker)));
+        // The worker job's real shape: assignments before `cargo`, and a `;`
+        // inside a quoted subshell earlier on the line.
+        assert!(
+            rules["envd"]
+                .recipe
+                .iter()
+                .any(|line| runs_job(line, CiJob::Worker))
+        );
     }
 }
