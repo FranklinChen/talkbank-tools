@@ -806,10 +806,18 @@ mod tests {
             speaker_segment("SPEAKER_00", 0, 500),
         ];
         let outcome = dumper
-            .dump_speaker_turns("sample.wav", SpeakerBackendV2::PyannoteAi, &segments)
+            .dump_speaker_turns(
+                "sample.wav",
+                SpeakerBackendV2::PyannoteAiPrecision2,
+                &segments,
+            )
             .expect("valid speaker turns should be written");
         let disabled = DebugDumper::disabled()
-            .dump_speaker_turns("sample.wav", SpeakerBackendV2::PyannoteAi, &segments)
+            .dump_speaker_turns(
+                "sample.wav",
+                SpeakerBackendV2::PyannoteAiPrecision2,
+                &segments,
+            )
             .expect("a disabled writer reports its disposition");
         assert_eq!(disabled, SpeakerTurnsDumpOutcome::Disabled);
 

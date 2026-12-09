@@ -17,7 +17,7 @@ import logging
 from functools import partial
 
 from batchalign.worker._loads import LoadedDiarization, LoadedSpeakerEmbedding
-from batchalign.worker._types_v2 import SpeakerBackendV2, SpeakerEmbeddingBackendV2
+from batchalign.worker._types_v2 import SpeakerEmbeddingBackendV2, SpeakerRuntimeV2
 
 L = logging.getLogger("batchalign.worker")
 
@@ -28,7 +28,7 @@ def load_local_pyannote_task() -> LoadedDiarization:
     from batchalign.inference.speaker import infer_local_pyannote_prepared_audio
 
     host = LoadedDiarization(
-        backend=SpeakerBackendV2.PYANNOTE,
+        backend=SpeakerRuntimeV2.PYANNOTE,
         runner=partial(
             infer_local_pyannote_prepared_audio,
             pipeline=load_local_pyannote_pipeline(),
@@ -44,7 +44,7 @@ def hosted_speaker_task() -> LoadedDiarization:
 
     L.info("No speaker model to load: the plan's engine is hosted")
     return LoadedDiarization(
-        backend=SpeakerBackendV2.PYANNOTE_AI,
+        backend=SpeakerRuntimeV2.PYANNOTE_AI,
         runner=infer_pyannote_ai_prepared_audio,
     )
 

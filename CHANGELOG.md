@@ -5,6 +5,26 @@ design; this file records how it changed.
 
 ## Unreleased
 
+- pyannoteAI diarization now defaults to Precision-3, the model pyannoteAI
+  released on 2026-09-17 at the same price; `--speaker-engine
+  pyannote-ai-precision-2` keeps Precision-2. BA3 had sent `precision-2` since
+  the hosted engine was added. Neither model has been measured on TalkBank
+  recordings. A Precision-3 request also asks for turn-level confidence, kept
+  in the raw speaker evidence; a Precision-2 request is byte-identical to
+  before, so Precision-2 evidence already in the cache is still reused, while
+  Precision-3 evidence is a new cache entry and is paid for again. The
+  speaker backend is written `pyannote_ai_precision_3` or
+  `pyannote_ai_precision_2` in traces and turn files (`source`
+  `batchalign3:pyannote_ai:precision-3`); a trace written earlier as
+  `pyannote_ai` still reads, as Precision-2.
+- `transcribe --speaker-roster FILE` takes a speaker count for each recording
+  from a tab-separated file (`path`, `speakers`), each row saying `exactly N`
+  or `at least N`. Every input must have a row and every row must match an
+  input, or the job is refused before it starts: no recording falls back to a
+  count of two. A lower bound reaches pyannoteAI as `minSpeakers` and local
+  pyannote as `min_speakers`; Rev.AI and Tencent take only exact counts, so a
+  lower bound with no dedicated diarizer is refused rather than dropped.
+
 - CI now runs every Rust test target in the workspace, not a hand-written
   list. Before this, only four crates' library tests, `contract_suite` and the
   worker suite ran in CI; `cli_integration_suite`, `stress`, `turmoil_net`,

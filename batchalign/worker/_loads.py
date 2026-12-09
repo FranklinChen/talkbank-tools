@@ -45,6 +45,7 @@ from batchalign.worker._types_v2 import (
     SpeakerBackendV2,
     SpeakerCountV2,
     SpeakerEmbeddingBackendV2,
+    SpeakerRuntimeV2,
 )
 
 if TYPE_CHECKING:
@@ -94,9 +95,12 @@ if TYPE_CHECKING:
     """Wave2Vec, Cantonese and Qwen3 FA: audio and the requested words, to one
     timing row per word."""
 
-    DiarizationRunner = Callable[[np.ndarray, int, SpeakerCountV2], SpeakerResponse]
-    """Prepared audio, its sample rate and how many speakers to find (an
-    estimate, an exact count or a lower bound), to the diarization
+    DiarizationRunner = Callable[
+        [np.ndarray, int, SpeakerCountV2, SpeakerBackendV2], SpeakerResponse
+    ]
+    """Prepared audio, its sample rate, how many speakers to find (an
+    estimate, an exact count or a lower bound) and the request's backend
+    (which, for the hosted host, names the model), to the diarization
     evidence."""
 
     ProgressCallback = Callable[[int, int], None]
@@ -294,7 +298,9 @@ class LoadedDiarization:
     API). ``backend`` is checked against the request's by the Rust executor.
     """
 
-    backend: SpeakerBackendV2
+    # The runtime this host serves, read by the Rust executor under the
+    # attribute name every loaded host uses for what it serves.
+    backend: SpeakerRuntimeV2
     runner: DiarizationRunner
 
 
@@ -411,7 +417,10 @@ def diarization_load(backend: SpeakerBackendV2) -> LoadKey[LoadedDiarization]:
     match backend:
         case SpeakerBackendV2.PYANNOTE:
             return SPEAKER_LOCAL_PYANNOTE_LOAD
-        case SpeakerBackendV2.PYANNOTE_AI:
+        case (
+            SpeakerBackendV2.PYANNOTE_AI_PRECISION_3
+            | SpeakerBackendV2.PYANNOTE_AI_PRECISION_2
+        ):
             return SPEAKER_HOSTED_LOAD
 
 

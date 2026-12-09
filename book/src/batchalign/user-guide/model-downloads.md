@@ -49,7 +49,7 @@ local cache and the same command runs without any download.
 | `align --fa-engine qwen3` | `Qwen/Qwen3-ForcedAligner-0.6B-hf` | ~1.8 GB | 2-8 min |
 | `align --lang yue` (Cantonese FA) | Nothing extra: the Cantonese aligner reuses the default Wave2Vec MMS_FA bundle | Not applicable | Instant once the default aligner is cached |
 | `transcribe --diarization enabled --speaker-engine pyannote` or standalone `diarize` (local default) | Pyannote `talkbank/dia-fork` and its pinned dependencies (public, ungated) PLUS an unpinned PLDA artifact currently gated behind accepted terms + a Hugging Face token | ~500 MB | 1-3 min once authorized |
-| `transcribe --diarization enabled` (default speaker backend) or `diarize --speaker-engine pyannote-ai` | No local speaker model; uses paid pyannoteAI Precision-2 | N/A | Provider latency only |
+| `transcribe --diarization enabled` (default speaker backend) or `diarize --speaker-engine pyannote-ai` | No local speaker model; uses paid pyannoteAI Precision-3 | N/A | Provider latency only |
 | `translate --translate-engine nllb` | `facebook/nllb-200-distilled-1.3B` from Hugging Face | ~5.5 GB | 5-15 min |
 | `translate --translate-engine seamless` | `facebook/hf-seamless-m4t-medium` from Hugging Face | ~4.8 GB | 5-15 min |
 | `translate` (default `google` engine), `--translate-engine tencent` or `aliyun` | Nothing; these are cloud services, and the text is sent to them | N/A | Provider latency only |

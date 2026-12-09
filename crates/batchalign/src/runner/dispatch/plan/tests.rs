@@ -194,7 +194,7 @@ fn transcribe_plan_reads_runtime_flags_and_speaker_override() {
     ));
     assert_eq!(
         plan.recordings.job_wide_options().speakers.dedicated(),
-        Some(SpeakerBackendV2::PyannoteAi)
+        Some(SpeakerBackendV2::PyannoteAiPrecision3)
     );
     assert_eq!(
         plan.recordings.job_wide_options().language(),
@@ -215,13 +215,13 @@ fn transcribe_plan_reads_runtime_flags_and_speaker_override() {
         crate::params::MergeAbbrevPolicy::Merge
     );
 }
-/// Guards: The `transcribe_s` request retains Rev and the default dedicated Precision-2 speaker backend.
+/// Guards: The `transcribe_s` request retains Rev and the default dedicated Precision-3 speaker backend.
 /// Kind: policy
 /// Not a type: A selected transcription family cannot establish the default speaker backend, segmentation choice and cache policies assigned to the `transcribe_s` command.
 /// State: none
 /// Concurrency: none
 #[test]
-fn transcribe_s_plan_defaults_to_pyannote_ai_precision_2() {
+fn transcribe_s_plan_defaults_to_pyannote_ai_precision_3() {
     let snapshot = make_request(
         CommandOptions::TranscribeS(transcribe_options(
             CommonOptions::default(),
@@ -245,7 +245,7 @@ fn transcribe_s_plan_defaults_to_pyannote_ai_precision_2() {
     ));
     assert_eq!(
         plan.recordings.job_wide_options().speakers.dedicated(),
-        Some(SpeakerBackendV2::PyannoteAi)
+        Some(SpeakerBackendV2::PyannoteAiPrecision3)
     );
     assert_eq!(
         plan.recordings.job_wide_options().language(),
@@ -654,7 +654,7 @@ fn standalone_diarize_plan_carries_backend_and_required_cache_policy() {
                 require_media_cache: true,
                 ..Default::default()
             },
-            speaker_engine: SpeakerEngineName::PyannoteAi,
+            speaker_engine: SpeakerEngineName::PyannoteAiPrecision3,
             expected_speakers: None,
             output_mode: crate::options::DiarizeOutputMode::TurnsJson,
         }),
@@ -673,7 +673,7 @@ fn standalone_diarize_plan_carries_backend_and_required_cache_policy() {
         panic!("expected standalone diarize plan");
     };
 
-    assert_eq!(backend, SpeakerBackendV2::PyannoteAi);
+    assert_eq!(backend, SpeakerBackendV2::PyannoteAiPrecision3);
     assert_eq!(speakers, crate::types::worker_v2::SpeakerCountV2::Estimate);
     assert_eq!(cache_policy, crate::params::CachePolicy::RequireCache);
 }

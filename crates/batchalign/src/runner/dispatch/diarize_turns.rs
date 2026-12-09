@@ -22,10 +22,14 @@ use crate::types::worker_v2::{SpeakerBackendV2, SpeakerSegmentV2};
 ///
 /// The worker backend is a closed enum, and the artifact source is derived
 /// from that enum rather than supplied as a free-form string. This prevents a
-/// cloud Precision-2 result from being mislabeled as local pyannote output.
+/// hosted result from being mislabeled as local pyannote output, or one
+/// pyannoteAI model's turns as another's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SpeakerTurnsSource {
-    /// pyannoteAI cloud diarization using the Precision-2 model.
+    /// pyannoteAI hosted diarization using the Precision-3 model.
+    #[serde(rename = "batchalign3:pyannote_ai:precision-3")]
+    PyannoteAiPrecision3,
+    /// pyannoteAI hosted diarization using the Precision-2 model.
     #[serde(rename = "batchalign3:pyannote_ai:precision-2")]
     PyannoteAiPrecision2,
     /// Local pyannote diarization.
@@ -37,7 +41,8 @@ impl SpeakerTurnsSource {
     /// Derive artifact provenance from the backend that produced the turns.
     pub(crate) const fn from_backend(backend: SpeakerBackendV2) -> Self {
         match backend {
-            SpeakerBackendV2::PyannoteAi => Self::PyannoteAiPrecision2,
+            SpeakerBackendV2::PyannoteAiPrecision3 => Self::PyannoteAiPrecision3,
+            SpeakerBackendV2::PyannoteAiPrecision2 => Self::PyannoteAiPrecision2,
             SpeakerBackendV2::Pyannote => Self::Pyannote,
         }
     }
@@ -135,7 +140,7 @@ mod tests {
         for (backend, expected_source) in [
             (SpeakerBackendV2::Pyannote, "batchalign3:pyannote"),
             (
-                SpeakerBackendV2::PyannoteAi,
+                SpeakerBackendV2::PyannoteAiPrecision2,
                 "batchalign3:pyannote_ai:precision-2",
             ),
         ] {

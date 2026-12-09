@@ -33,6 +33,7 @@ from batchalign.worker._types_v2 import (
     SpeakerPreparedAudioInputV2,
     SpeakerRequestV2,
     SpeakerResultV2,
+    SpeakerRuntimeV2,
 )
 
 
@@ -62,6 +63,12 @@ def _pyannote_ai_response() -> SpeakerResponse:
         )
     )
 
+
+# Test state speaker-attachment: one prepared-audio attachment written by
+# `_make_request` under the test's temporary directory, because the native
+# executor decodes a speaker request's audio from a file reference.
+# Test concurrency private-tmp: each test writes only under its own pytest
+# `tmp_path`, so parallel tests share no file.
 
 # The count a request carries when a test is not about the count.
 _TWO_SPEAKERS = ExactlySpeakersV2(count=2)
@@ -137,7 +144,7 @@ def test_execute_speaker_request_v2_returns_typed_segments(tmp_path: Path) -> No
     response = execute_speaker_request_v2(
         _make_request(tmp_path),
         diarization(
-            lambda audio, sample_rate_hz, speakers: _pyannote_response(
+            lambda audio, sample_rate_hz, speakers, _backend: _pyannote_response(
                 [
                     SpeakerSegment(
                         start_ms=10,
@@ -181,7 +188,7 @@ def test_execute_speaker_request_v2_delivers_each_count_kind_as_itself(
 
     captured: list[SpeakerCountV2] = []
 
-    def runner(audio, sample_rate_hz, received):
+    def runner(audio, sample_rate_hz, received, backend):
         captured.append(received)
         return _pyannote_response()
 
@@ -197,17 +204,19 @@ def test_execute_speaker_request_v2_delivers_each_count_kind_as_itself(
 def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -> None:
     """A pyannoteAI request runs on the hosted diarization host its load built.
 
-    Guards: A pyannoteAI speaker request runs on the hosted runner with the decoded audio, its sample rate and the count, and its evidence keeps the provider's job id.
+    Guards: A pyannoteAI speaker request runs on the hosted runner with the decoded audio, its sample rate, the count and the backend naming its model, and its evidence keeps the provider's job id.
     Kind: contract
     Not a type: The backend selects a host at run time from the loads the worker built; that routing and the decoded attachment are only seen by executing a request.
-    State: One prepared-audio attachment written to the test's temporary directory, because the executor decodes audio from a file reference.
-    Concurrency: The temporary directory is the test's own.
+    State: [speaker-attachment] The hosted runner is a double that records its arguments.
+    Concurrency: [private-tmp]
     """
 
     called: list[str] = []
 
-    def cloud_runner(audio, sample_rate_hz, speakers):
-        called.append(f"cloud:{audio.shape[0]}:{sample_rate_hz}:{speakers.count}")
+    def cloud_runner(audio, sample_rate_hz, speakers, backend):
+        called.append(
+            f"cloud:{audio.shape[0]}:{sample_rate_hz}:{speakers.count}:{backend.value}"
+        )
         return SpeakerResponse(
             evidence=PyannoteAISpeakerEvidence(
                 job_id="job-paid-1",
@@ -220,12 +229,12 @@ def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -
         )
 
     response = execute_speaker_request_v2(
-        _make_request(tmp_path, backend=SpeakerBackendV2.PYANNOTE_AI),
-        diarization(cloud_runner, SpeakerBackendV2.PYANNOTE_AI),
+        _make_request(tmp_path, backend=SpeakerBackendV2.PYANNOTE_AI_PRECISION_2),
+        diarization(cloud_runner, SpeakerRuntimeV2.PYANNOTE_AI),
     )
 
     assert isinstance(response.outcome, ExecuteSuccessV2)
-    assert called == ["cloud:4:16000:2"]
+    assert called == ["cloud:4:16000:2:pyannote_ai_precision_2"]
     assert response.result is not None
     assert response.result.evidence.kind == "pyannote_ai"
     assert response.result.evidence.job_id == "job-paid-1"
@@ -234,7 +243,14 @@ def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -
 def test_execute_speaker_request_v2_rejects_backend_evidence_mismatch(
     tmp_path: Path,
 ) -> None:
-    """A local pyannote request cannot be satisfied by pyannoteAI provenance."""
+    """A local pyannote request cannot be satisfied by pyannoteAI provenance.
+
+    Guards: A host that answers a local pyannote request with pyannoteAI evidence is refused as a runtime failure naming the runtime mismatch, so hosted output is never admitted as local.
+    Kind: boundary
+    Not a type: The host is a Python callable whose return value is only typed after the native executor parses it; which evidence kind came back is seen only at that parse.
+    State: [speaker-attachment] The host is a double that returns hosted evidence.
+    Concurrency: [private-tmp]
+    """
 
     response = execute_speaker_request_v2(
         _make_request(tmp_path, backend=SpeakerBackendV2.PYANNOTE),
@@ -244,7 +260,7 @@ def test_execute_speaker_request_v2_rejects_backend_evidence_mismatch(
     _assert_error_response(
         response,
         ProtocolErrorCodeV2.RUNTIME_FAILURE,
-        "evidence does not match requested backend",
+        "evidence does not match requested runtime",
     )
 
 
@@ -304,20 +320,6 @@ def test_speaker_provider_media_requests_fail_schema_validation() -> None:
         )
 
 
-def test_the_hosted_speaker_load_builds_the_pyannote_ai_host_and_loads_nothing() -> (
-    None
-):
-    """pyannoteAI is hosted: its load returns the host that calls the API,
-    named by its backend, and builds no local model."""
-
-    from batchalign.inference.speaker import infer_pyannote_ai_prepared_audio
-    from batchalign.worker._model_loading.speaker import hosted_speaker_task
-
-    host = hosted_speaker_task()
-    assert host.backend is SpeakerBackendV2.PYANNOTE_AI
-    assert host.runner is infer_pyannote_ai_prepared_audio
-
-
 def test_missing_speaker_attachment_returns_typed_error(tmp_path: Path) -> None:
     """Missing prepared audio should become a typed protocol error."""
 
@@ -369,14 +371,21 @@ def test_a_request_for_another_backend_than_the_loaded_one_is_refused(
 ) -> None:
     """The executor reads the backend from the host it is handed: a pyannoteAI
     request handed the local pyannote host is refused by name, and the local
-    runner never runs (a paid call is not silently replaced by a local one)."""
+    runner never runs (a paid call is not silently replaced by a local one).
+
+    Guards: A Precision-3 request given the local pyannote host is refused as MODEL_UNAVAILABLE, naming both runtimes, before the host's runner is called.
+    Kind: boundary
+    Not a type: Which host a worker loaded is Python state read by the native executor at call time; the mismatch exists only between a live request and a loaded object.
+    State: [speaker-attachment] The runner is a double that fails the test if called.
+    Concurrency: [private-tmp]
+    """
 
     def must_not_run(*_args):
         raise AssertionError("the loaded runner serves a different backend")
 
     response = execute_speaker_request_v2(
-        _make_request(tmp_path, backend=SpeakerBackendV2.PYANNOTE_AI),
-        diarization(must_not_run, SpeakerBackendV2.PYANNOTE),
+        _make_request(tmp_path, backend=SpeakerBackendV2.PYANNOTE_AI_PRECISION_3),
+        diarization(must_not_run, SpeakerRuntimeV2.PYANNOTE),
     )
 
     _assert_error_response(

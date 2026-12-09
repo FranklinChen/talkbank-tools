@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::worker_v2::{
     ExecuteResponseV2, SpeakerBackendV2, SpeakerInferenceEvidenceV2, SpeakerLoadedModelGraphV2,
-    SpeakerProviderJobIdV2, WorkerRequestIdV2,
+    SpeakerProviderJobIdV2, SpeakerRuntimeV2, WorkerRequestIdV2,
 };
 use crate::worker::speaker_result_v2::{SpeakerResultParseError, parse_speaker_result_v2};
 
@@ -77,10 +77,13 @@ impl ObservedSpeakerModel {
         }
     }
 
-    const fn backend(&self) -> SpeakerBackendV2 {
+    /// The runtime that produced the evidence. A hosted job's output does not
+    /// name its model; the request did, and the cache namespace derived from
+    /// that request is what keeps two models' evidence apart.
+    const fn runtime(&self) -> SpeakerRuntimeV2 {
         match self {
-            Self::HostedJob { .. } => SpeakerBackendV2::PyannoteAi,
-            Self::LocalGraph { .. } | Self::LocalGraphUnreported => SpeakerBackendV2::Pyannote,
+            Self::HostedJob { .. } => SpeakerRuntimeV2::PyannoteAi,
+            Self::LocalGraph { .. } | Self::LocalGraphUnreported => SpeakerRuntimeV2::Pyannote,
         }
     }
 }
@@ -115,7 +118,7 @@ impl SpeakerEvidenceProducer {
     pub(super) fn matches_backend(&self, backend: SpeakerBackendV2) -> bool {
         match self {
             Self::WorkerReply { model, .. } | Self::RawWithoutInvocation { model } => {
-                model.backend() == backend
+                model.runtime() == backend.runtime()
             }
             Self::Unrecorded => true,
         }

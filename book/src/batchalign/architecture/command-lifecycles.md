@@ -452,7 +452,7 @@ sequenceDiagram
    not the use of ASR-provided labels.
 2c. **Dedicated diarization** (optional): If `--diarization enabled` is set, the
    server dispatches `execute_v2(task="speaker")`. The typed backend is
-   pyannoteAI Precision-2 by default, with a local Pyannote alternative.
+   pyannoteAI Precision-3 by default, with a local Pyannote alternative.
    ASR-provided labels are read first, but the explicit dedicated result is
    authoritative.
 2d. **Same-job turn retention** (optional): If `--debug-dir` is configured,

@@ -116,7 +116,9 @@ impl PlannedSpeaker {
                 speaker: Some(SpeakerEngineName::Pyannote),
                 ..EngineOverrides::default()
             },
-            Self::Diarization(SpeakerBackendV2::PyannoteAi) => EngineOverrides::default(),
+            Self::Diarization(
+                SpeakerBackendV2::PyannoteAiPrecision3 | SpeakerBackendV2::PyannoteAiPrecision2,
+            ) => EngineOverrides::default(),
             Self::Embedding(backend) => EngineOverrides {
                 speaker_embedding: Some(backend),
                 ..EngineOverrides::default()

@@ -42,7 +42,7 @@ batchalign3 align corpus/ -o aligned/ --utr-engine rev
 - If you pass `--diarize` (or `--diarization enabled`), BA3 runs the separate
   speaker stage even on top of Rev output. Dedicated labels replace Rev's
   speaker projection, are applied to timed ASR words, and split chunks before
-  utterance segmentation. pyannoteAI Precision-2 is the default;
+  utterance segmentation. pyannoteAI Precision-3 is the default;
   `--speaker-engine pyannote` selects the local alternative.
 
 ## Provider-visible audio format matters

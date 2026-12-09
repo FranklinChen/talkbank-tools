@@ -391,7 +391,10 @@ def _echo_placeholder_result(request: ExecuteRequestV2) -> TaskResultV2:
                     assert_never(payload.phase)
         case SpeakerRequestV2(backend=backend):
             match backend:
-                case SpeakerBackendV2.PYANNOTE_AI:
+                case (
+                    SpeakerBackendV2.PYANNOTE_AI_PRECISION_3
+                    | SpeakerBackendV2.PYANNOTE_AI_PRECISION_2
+                ):
                     return SpeakerResultPayloadV2(
                         evidence=PyannoteAISpeakerEvidenceV2(
                             job_id="echo-job",

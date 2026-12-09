@@ -44,8 +44,8 @@ from batchalign.worker._types_v2 import (
     FaPrepareV2,
     FaProjectedMemoryV2,
     ForcedAlignmentRequestV2,
-    SpeakerBackendV2,
     SpeakerEmbeddingBackendV2,
+    SpeakerRuntimeV2,
 )
 
 # One immutable local-graph observation for the typed worker doubles.
@@ -198,7 +198,7 @@ def fa_loads(host: object) -> TaskLoadRegistry:
 
 def diarization(
     runner: Callable[..., Any],
-    backend: SpeakerBackendV2 = SpeakerBackendV2.PYANNOTE,
+    backend: SpeakerRuntimeV2 = SpeakerRuntimeV2.PYANNOTE,
 ) -> LoadedDiarization:
     """A diarization host (local pyannote by default) over ``runner``."""
     return LoadedDiarization(backend=backend, runner=runner)

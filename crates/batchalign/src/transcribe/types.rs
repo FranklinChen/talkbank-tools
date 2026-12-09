@@ -501,7 +501,7 @@ pub(crate) enum SpeakerSeparation {
 
 impl SpeakerSeparation {
     /// From the request: `diarize` selects a dedicated engine, the override
-    /// names it, and pyannoteAI Precision-2 is the default.
+    /// names it, and the speaker engine default (pyannoteAI Precision-3) otherwise.
     pub(crate) fn from_request(
         diarize: bool,
         engine: Option<crate::types::engines::SpeakerEngineName>,
@@ -509,7 +509,7 @@ impl SpeakerSeparation {
         if diarize {
             Self::Dedicated(
                 engine
-                    .unwrap_or(crate::types::engines::SpeakerEngineName::PyannoteAi)
+                    .unwrap_or(<crate::types::engines::SpeakerEngineName as crate::types::engines::SelectableEngine>::DEFAULT)
                     .worker_backend(),
             )
         } else {
@@ -1577,7 +1577,7 @@ mod speaker_plan_tests {
         assert_eq!(
             SpeakerPlan::admit(
                 one,
-                SpeakerSeparation::Dedicated(SpeakerBackendV2::PyannoteAi),
+                SpeakerSeparation::Dedicated(SpeakerBackendV2::PyannoteAiPrecision3),
                 Some(Recognizer::submitted(AsrBackend::RustRevAi))
             ),
             Err(SpeakerPlanError::SeparatingOneSpeaker)
@@ -1590,7 +1590,7 @@ mod speaker_plan_tests {
         }
         assert_eq!(
             SpeakerSeparation::from_request(true, None),
-            SpeakerSeparation::Dedicated(SpeakerBackendV2::PyannoteAi)
+            SpeakerSeparation::Dedicated(SpeakerBackendV2::PyannoteAiPrecision3)
         );
         assert_eq!(
             SpeakerSeparation::from_request(

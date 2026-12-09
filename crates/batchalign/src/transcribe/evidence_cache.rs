@@ -171,7 +171,14 @@ pub struct SpeakerEvidenceModelRevision(BuildOwnedNamespace);
 impl SpeakerEvidenceModelRevision {
     pub(crate) fn for_backend(backend: SpeakerBackendV2) -> Self {
         Self(match backend {
-            SpeakerBackendV2::PyannoteAi => BuildOwnedNamespace::literal("pyannote-ai:precision-2"),
+            // Precision-2 keeps the namespace its paid evidence was stored
+            // under; its request is unchanged, so that evidence still answers.
+            SpeakerBackendV2::PyannoteAiPrecision3 => {
+                BuildOwnedNamespace::literal("pyannote-ai:precision-3+turn-confidence")
+            }
+            SpeakerBackendV2::PyannoteAiPrecision2 => {
+                BuildOwnedNamespace::literal("pyannote-ai:precision-2")
+            }
             SpeakerBackendV2::Pyannote => BuildOwnedNamespace::derived(format!(
                 "pyannote-local-graph:{}",
                 blake3::hash(LOCAL_PYANNOTE_MODEL_MANIFEST.as_bytes()).to_hex()
@@ -258,7 +265,7 @@ impl SpeakerEvidenceRequest {
         inference_digest: String,
         speakers: SpeakerCountV2,
     ) -> Result<Self, SpeakerEvidenceCacheError> {
-        let backend = SpeakerBackendV2::PyannoteAi;
+        let backend = SpeakerBackendV2::PyannoteAiPrecision2;
         Self::for_media(
             PreparedSpeakerProviderMedia {
                 source_path: inference_path.to_owned(),

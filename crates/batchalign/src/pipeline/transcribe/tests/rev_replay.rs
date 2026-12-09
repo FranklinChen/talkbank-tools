@@ -600,7 +600,7 @@ async fn legacy_replay_runs_current_speaker_projection_without_live_inference() 
         .expect("cache");
     let pool = WorkerPool::new(PoolConfig::for_tests());
     let opts = test_transcribe_options_in(
-        Some(SpeakerBackendV2::PyannoteAi),
+        Some(SpeakerBackendV2::PyannoteAiPrecision2),
         LanguageCode3::fra().into(),
     );
     let opts = TranscribeOptions {

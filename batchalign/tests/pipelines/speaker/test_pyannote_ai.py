@@ -25,6 +25,7 @@ from batchalign.worker._types_v2 import (
     AtLeastSpeakersV2,
     EstimateSpeakersV2,
     ExactlySpeakersV2,
+    SpeakerBackendV2,
     SpeakerCountV2,
 )
 
@@ -71,7 +72,7 @@ def test_render_prepared_wav_returns_a_typed_valid_mono_wav() -> None:
 
 
 def test_client_transitions_through_upload_submit_and_completion_typestates() -> None:
-    """Guards: A diarization uploads the WAV, submits Precision-2 with exclusive output and the count, polls at the configured interval until success, reports each phase as progress, and returns the provider's output unchanged.
+    """Guards: A diarization uploads the WAV, submits Precision-3 with exclusive output, turn-level confidence and the count, polls at the configured interval until success, reports each phase as progress, and returns the provider's output unchanged.
     Kind: wire
     Not a type: The request order, the JSON the provider reads and its job statuses are pyannoteAI's HTTP API; only a recorded exchange shows the client follows it.
     State: A recorded opener replays five provider replies in memory and records the requests; sleeps and progress go to lists. No network.
@@ -101,6 +102,7 @@ def test_client_transitions_through_upload_submit_and_completion_typestates() ->
     progress: list[str] = []
     client = PyannoteAIClient(
         "secret",
+        backend=SpeakerBackendV2.PYANNOTE_AI_PRECISION_3,
         base_url="https://api.example",
         poll_interval_s=0.25,
         urlopen=opener,
@@ -131,16 +133,22 @@ def test_client_transitions_through_upload_submit_and_completion_typestates() ->
     submit_request = opener.requests[2][0]
     assert json.loads(submit_request.data) == {
         "url": uploaded.media_url,
-        "model": "precision-2",
+        "model": "precision-3",
+        "turnLevelConfidence": True,
         "exclusive": True,
         "numSpeakers": 2,
     }
 
 
-def _submitted_payload(speakers: SpeakerCountV2) -> dict[str, Any]:
-    """The JSON body pyannoteAI's diarize endpoint receives for one count."""
+def _submitted_payload(
+    speakers: SpeakerCountV2,
+    backend: SpeakerBackendV2 = SpeakerBackendV2.PYANNOTE_AI_PRECISION_3,
+) -> dict[str, Any]:
+    """The JSON body pyannoteAI's diarize endpoint receives for one request."""
     opener = _RecordedOpener([{"jobId": "job-1", "status": "created"}])
-    client = PyannoteAIClient("secret", base_url="https://api.example", urlopen=opener)
+    client = PyannoteAIClient(
+        "secret", backend=backend, base_url="https://api.example", urlopen=opener
+    )
     client.submit_diarization(UploadedMedia("media://audio"), speakers)
     return json.loads(opener.requests[0][0].data)
 
@@ -164,6 +172,32 @@ def test_each_speaker_count_kind_reaches_pyannote_ai_as_its_own_parameter() -> N
     assert count_keys(EstimateSpeakersV2()) == {}
     assert count_keys(ExactlySpeakersV2(count=2)) == {"numSpeakers": 2}
     assert count_keys(AtLeastSpeakersV2(count=3)) == {"minSpeakers": 3}
+
+
+def test_each_pyannote_ai_model_sends_its_own_request_and_precision_2_sends_what_it_always_has() -> (
+    None
+):
+    """Guards: Precision-3 is requested as "precision-3" with turnLevelConfidence, and Precision-2 as exactly the body sent before Precision-3 was selectable (url, model, exclusive, count), so its cached paid evidence keys still answer.
+    Kind: wire
+    Not a type: The model spellings and the confidence flag are pyannoteAI's API; that the Precision-2 body is unchanged is a fact about bytes already keyed in the evidence cache.
+    State: none
+    Concurrency: none
+    """
+
+    two = ExactlySpeakersV2(count=2)
+    assert _submitted_payload(two, SpeakerBackendV2.PYANNOTE_AI_PRECISION_3) == {
+        "url": "media://audio",
+        "model": "precision-3",
+        "turnLevelConfidence": True,
+        "exclusive": True,
+        "numSpeakers": 2,
+    }
+    assert _submitted_payload(two, SpeakerBackendV2.PYANNOTE_AI_PRECISION_2) == {
+        "url": "media://audio",
+        "model": "precision-2",
+        "exclusive": True,
+        "numSpeakers": 2,
+    }
 
 
 def test_api_key_resolution_prefers_environment_then_compatible_config(
@@ -203,6 +237,7 @@ class _ThrottlingOpener:
 def _client_with(opener: _ThrottlingOpener, sleeps: list[float]) -> PyannoteAIClient:
     return PyannoteAIClient(
         "secret",
+        backend=SpeakerBackendV2.PYANNOTE_AI_PRECISION_3,
         base_url="https://api.example",
         urlopen=opener,
         sleep=sleeps.append,

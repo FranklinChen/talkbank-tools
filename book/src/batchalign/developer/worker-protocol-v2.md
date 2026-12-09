@@ -119,7 +119,26 @@ Speaker results use a discriminated `SpeakerInferenceEvidenceV2` union:
   optional warning before normalization; and
 - `pyannote` carries local Pyannote segments.
 
-The Rust FFI checks that the response variant matches the backend selected by
+The request's `SpeakerBackend` names the engine and, for pyannoteAI, the
+model: `pyannote_ai_precision_3`, `pyannote_ai_precision_2` or `pyannote`.
+A speaker trace written before 2026-12-09 spells the hosted backend
+`pyannote_ai`; that spelling is still read, as Precision-2 (the only model
+those jobs requested), and is never written. The worker host is a separate
+value, `SpeakerRuntime` (`pyannote_ai` or `pyannote`): one hosted host, which
+loads nothing, serves both pyannoteAI models, so the FFI admits the loaded host
+by runtime and passes the backend to its runner with each call. The hosted
+runner turns the backend into the provider's `model` (and, for Precision-3,
+`turnLevelConfidence`) in one function, `_model_submission`.
+
+```mermaid
+flowchart LR
+    backend["SpeakerBackend\n(what ran: engine + model)"] -->|runtime()| runtime["SpeakerRuntime\n(which loaded host)"]
+    backend -->|request keys| provider["pyannoteAI model,\nturnLevelConfidence"]
+    backend -->|namespace| cache["speaker evidence cache"]
+    backend -->|source label| turns["turns.json source"]
+```
+
+The Rust FFI checks that the response variant matches the runtime selected by
 the request. Rust then owns versioned normalization and the separate raw and
 derived cache envelopes. This boundary is intentional: Python retains only
 irreducible runtime/provider behavior, while a future normalizer revision can

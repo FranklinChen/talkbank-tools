@@ -32,6 +32,7 @@ from batchalign.worker._types_v2 import (
     AtLeastSpeakersV2,
     EstimateSpeakersV2,
     ExactlySpeakersV2,
+    SpeakerBackendV2,
     SpeakerCountV2,
 )
 
@@ -45,17 +46,19 @@ def infer_pyannote_ai_prepared_audio(
     audio: np.ndarray,
     sample_rate_hz: int,
     speakers: SpeakerCountV2,
+    backend: SpeakerBackendV2,
 ) -> SpeakerResponse:
     """Diarize one prepared-audio item on pyannoteAI, a hosted API.
 
     An estimate sends no count, which the CLI defines as auto-detect (ruled
     by the operator, 2026-08-21); an exact count forces that count; a lower
-    bound is sent as pyannoteAI's ``minSpeakers``.
+    bound is sent as pyannoteAI's ``minSpeakers``. ``backend`` names the
+    model.
     """
 
     from batchalign.inference.pyannote_ai import infer_pyannote_ai
 
-    completed = infer_pyannote_ai(audio, sample_rate_hz, speakers)
+    completed = infer_pyannote_ai(audio, sample_rate_hz, speakers, backend)
     if completed.warning:
         L.warning("pyannoteAI warning: %s", completed.warning)
     return SpeakerResponse(
@@ -71,11 +74,27 @@ def infer_local_pyannote_prepared_audio(
     audio: np.ndarray,
     sample_rate_hz: int,
     speakers: SpeakerCountV2,
+    backend: SpeakerBackendV2,
     *,
     pipeline: LoadedPyannotePipeline,
 ) -> SpeakerResponse:
-    """Diarize one prepared-audio item on the pipeline the speaker task loaded."""
+    """Diarize one prepared-audio item on the pipeline the speaker task loaded.
 
+    The executor admitted the request by runtime, so ``backend`` is the local
+    one; a hosted backend here is a routing defect and is refused, never run
+    locally in place of a paid model.
+    """
+
+    match backend:
+        case SpeakerBackendV2.PYANNOTE:
+            pass
+        case (
+            SpeakerBackendV2.PYANNOTE_AI_PRECISION_3
+            | SpeakerBackendV2.PYANNOTE_AI_PRECISION_2
+        ):
+            raise ValueError(f"the local pyannote host was asked for {backend.value}")
+        case _:
+            typing.assert_never(backend)
     return SpeakerResponse(
         evidence=LocalPyannoteSpeakerEvidence(
             segments=infer_pyannote_speaker_prepared_audio(

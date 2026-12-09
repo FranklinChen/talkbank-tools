@@ -24,15 +24,20 @@
   ],
   "$defs": {
     "SpeakerBackendV2": {
-      "description": "Speaker diarization backend selected by Rust.",
+      "description": "Speaker diarization backend selected by Rust: the engine AND, for the\nhosted engine, the model, because evidence from two models is not the same\nevidence (the cache namespace, the turns' `source` label and the provider's\n`model` parameter are all derived from this one value).\n\nIt is a record as well as a request: speaker traces persist it. Before\n2026-12-09 the hosted engine had one model and was spelled `pyannote_ai`;\nevery such job sent `\"model\": \"precision-2\"` explicitly (the hosted client\nwas introduced that way on 2026-08-28), so that spelling is read as\nPrecision-2 and is never written.",
       "oneOf": [
         {
-          "description": "pyannoteAI cloud diarization using the Precision-2 model.",
+          "description": "pyannoteAI hosted diarization, model Precision-3 (released by\npyannoteAI 2026-09-17). Requested with `turnLevelConfidence`.",
           "type": "string",
-          "const": "pyannote_ai"
+          "const": "pyannote_ai_precision_3"
         },
         {
-          "description": "Pyannote diarization backend.",
+          "description": "pyannoteAI hosted diarization, model Precision-2. Its request is\nbyte-identical to the one sent before Precision-3 was selectable, so\nevidence already paid for under it still replays.",
+          "type": "string",
+          "const": "pyannote_ai_precision_2"
+        },
+        {
+          "description": "Local pyannote diarization (the TalkBank-pinned community graph).",
           "type": "string",
           "const": "pyannote"
         }

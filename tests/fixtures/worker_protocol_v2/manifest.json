@@ -82,7 +82,11 @@
     },
     {
       "schema": "execute_request",
-      "file": "execute_request_speaker_pyannote_ai_prepared_audio.json"
+      "file": "execute_request_speaker_pyannote_ai_precision_3_prepared_audio.json"
+    },
+    {
+      "schema": "execute_request",
+      "file": "execute_request_speaker_pyannote_ai_precision_2_prepared_audio.json"
     },
     {
       "schema": "execute_request",

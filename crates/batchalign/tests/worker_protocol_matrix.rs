@@ -205,13 +205,16 @@ const fn fa_fixture_coverage(backend: FaBackendV2) -> FixtureCoverage {
 
 const fn speaker_fixture_coverage(backend: SpeakerBackendV2) -> FixtureCoverage {
     match backend {
-        SpeakerBackendV2::PyannoteAi | SpeakerBackendV2::Pyannote => FixtureCoverage::Required,
+        SpeakerBackendV2::PyannoteAiPrecision3
+        | SpeakerBackendV2::PyannoteAiPrecision2
+        | SpeakerBackendV2::Pyannote => FixtureCoverage::Required,
     }
 }
 
 const fn speaker_backend_label(backend: SpeakerBackendV2) -> &'static str {
     match backend {
-        SpeakerBackendV2::PyannoteAi => "pyannote_ai",
+        SpeakerBackendV2::PyannoteAiPrecision3 => "pyannote_ai_precision_3",
+        SpeakerBackendV2::PyannoteAiPrecision2 => "pyannote_ai_precision_2",
         SpeakerBackendV2::Pyannote => "pyannote",
     }
 }
@@ -510,7 +513,9 @@ fn validate_execute_request_invariants(request: &ExecuteRequestV2) -> Result<(),
             };
             require_attachment_kind(request, audio_ref_id, "prepared_audio")?;
             match speaker_request.backend {
-                SpeakerBackendV2::PyannoteAi | SpeakerBackendV2::Pyannote => Ok(()),
+                SpeakerBackendV2::PyannoteAiPrecision3
+                | SpeakerBackendV2::PyannoteAiPrecision2
+                | SpeakerBackendV2::Pyannote => Ok(()),
             }
         }
         TaskRequestV2::SpeakerEmbedding(embedding_request) => {

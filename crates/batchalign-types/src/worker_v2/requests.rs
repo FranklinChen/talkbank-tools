@@ -357,13 +357,29 @@ impl FaBackendV2 {
     ];
 }
 
-/// Speaker diarization backend selected by Rust.
+/// Speaker diarization backend selected by Rust: the engine AND, for the
+/// hosted engine, the model, because evidence from two models is not the same
+/// evidence (the cache namespace, the turns' `source` label and the provider's
+/// `model` parameter are all derived from this one value).
+///
+/// It is a record as well as a request: speaker traces persist it. Before
+/// 2026-12-09 the hosted engine had one model and was spelled `pyannote_ai`;
+/// every such job sent `"model": "precision-2"` explicitly (the hosted client
+/// was introduced that way on 2026-08-28), so that spelling is read as
+/// Precision-2 and is never written.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
 pub enum SpeakerBackendV2 {
-    /// pyannoteAI cloud diarization using the Precision-2 model.
-    PyannoteAi,
-    /// Pyannote diarization backend.
+    /// pyannoteAI hosted diarization, model Precision-3 (released by
+    /// pyannoteAI 2026-09-17). Requested with `turnLevelConfidence`.
+    #[serde(rename = "pyannote_ai_precision_3")]
+    PyannoteAiPrecision3,
+    /// pyannoteAI hosted diarization, model Precision-2. Its request is
+    /// byte-identical to the one sent before Precision-3 was selectable, so
+    /// evidence already paid for under it still replays.
+    #[serde(rename = "pyannote_ai_precision_2", alias = "pyannote_ai")]
+    PyannoteAiPrecision2,
+    /// Local pyannote diarization (the TalkBank-pinned community graph).
+    #[serde(rename = "pyannote")]
     Pyannote,
 }
 
@@ -373,7 +389,33 @@ impl SpeakerBackendV2 {
     /// THE owner of "which speaker backends exist"; the fixture-coverage test
     /// iterated two literals and so never noticed that the DEFAULT engine,
     /// `pyannote_ai`, had no request fixture.
-    pub const ALL: [Self; 2] = [Self::PyannoteAi, Self::Pyannote];
+    pub const ALL: [Self; 3] = [
+        Self::PyannoteAiPrecision3,
+        Self::PyannoteAiPrecision2,
+        Self::Pyannote,
+    ];
+
+    /// The loaded host that serves this backend. Both pyannoteAI models are
+    /// served by one hosted host, which loads nothing and is told the backend
+    /// with each call.
+    pub const fn runtime(self) -> SpeakerRuntimeV2 {
+        match self {
+            Self::PyannoteAiPrecision3 | Self::PyannoteAiPrecision2 => SpeakerRuntimeV2::PyannoteAi,
+            Self::Pyannote => SpeakerRuntimeV2::Pyannote,
+        }
+    }
+}
+
+/// The worker host a speaker backend runs on, as the Python worker's loaded
+/// diarization host names itself. Distinct from [`SpeakerBackendV2`]: a host
+/// is a load, and one load (the hosted API client) serves several models.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakerRuntimeV2 {
+    /// The pyannoteAI API client; nothing is loaded.
+    PyannoteAi,
+    /// The local pyannote pipeline.
+    Pyannote,
 }
 
 /// Speaker-embedding backend selected by the Rust control plane.
@@ -1578,6 +1620,31 @@ pub struct WhisperChunkSpanV2 {
 #[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{NumSpeakers, ProviderDiarizationV2, SeparatedSpeakersV2};
+
+    /// Guards: Each speaker backend is written by its model-bearing name, a backend written before 2026-12-09 as `pyannote_ai` reads as Precision-2 (the only model such jobs requested), and that old spelling is never written.
+    /// Kind: wire
+    /// Not a type: Speaker traces persist this value as JSON; which model an older spelling denotes is a fact about bytes already on disk.
+    /// State: none
+    /// Concurrency: none
+    #[test]
+    fn a_speaker_backend_written_before_models_were_selectable_reads_as_precision_2() {
+        use super::SpeakerBackendV2;
+        let written: Vec<String> = SpeakerBackendV2::ALL
+            .iter()
+            .map(|backend| serde_json::to_string(backend).expect("serialize backend"))
+            .collect();
+        assert_eq!(
+            written,
+            [
+                r#""pyannote_ai_precision_3""#,
+                r#""pyannote_ai_precision_2""#,
+                r#""pyannote""#
+            ]
+        );
+        let legacy: SpeakerBackendV2 =
+            serde_json::from_str(r#""pyannote_ai""#).expect("legacy hosted backend");
+        assert_eq!(legacy, SpeakerBackendV2::PyannoteAiPrecision2);
+    }
 
     #[test]
     fn provider_capability_controls_separation() {

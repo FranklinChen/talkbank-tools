@@ -138,7 +138,7 @@ fn family_routes_preserve_bootstrap_probe_and_fallback_policy() {
     let hosted = GpuModelPlan::transcription(
         Some(AsrBackend::RustRevAi),
         &BTreeMap::new(),
-        Some(SpeakerBackendV2::PyannoteAi),
+        Some(SpeakerBackendV2::PyannoteAiPrecision3),
     );
     let probe = GpuRoute::worker_key(
         &hosted,
@@ -179,7 +179,7 @@ fn family_routes_preserve_bootstrap_probe_and_fallback_policy() {
 fn the_speaker_model_is_a_load_not_a_worker_key() {
     let plans = [
         GpuModelPlan::diarization(SpeakerBackendV2::Pyannote),
-        GpuModelPlan::diarization(SpeakerBackendV2::PyannoteAi),
+        GpuModelPlan::diarization(SpeakerBackendV2::PyannoteAiPrecision3),
         GpuModelPlan::speaker_identity(),
     ];
     for mode in [
@@ -293,7 +293,7 @@ fn route_admission_refuses_foreign_task_and_engine_choices() {
             .is_ok()
     );
     assert!(matches!(
-        local.admit(&speaker_request(SpeakerBackendV2::PyannoteAi)),
+        local.admit(&speaker_request(SpeakerBackendV2::PyannoteAiPrecision3)),
         Err(WorkerError::PlanMismatch(PlanMismatch::Engines { .. }))
     ));
     let embedding = route(

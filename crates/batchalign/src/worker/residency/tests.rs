@@ -100,7 +100,7 @@ fn selected_models_keep_their_declared_residency_policy() {
         assert_eq!(
             Residency::of(
                 InferTask::Speaker,
-                &engines(|e| e.speaker = Some(SpeakerEngineName::PyannoteAi))
+                &engines(|e| e.speaker = Some(SpeakerEngineName::PyannoteAiPrecision3))
             ),
             Residency::Nothing
         );

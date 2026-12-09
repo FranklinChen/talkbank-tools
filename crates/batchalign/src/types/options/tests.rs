@@ -326,20 +326,31 @@ fn legacy_diarize_job_defaults_to_historical_local_backend() {
     assert_eq!(options.output_mode, DiarizeOutputMode::TurnsJson);
 }
 
+/// Guards: A diarize job's hosted engine is persisted by its model-bearing wire name and read back as the same engine, and a job persisted before models were selectable (`pyannote_ai`) resumes on the current default model.
+/// Kind: wire
+/// Not a type: Job options are stored as JSON in the job database; the spelling of an engine there, and how an older spelling is read, exist only in the bytes.
+/// State: none
+/// Concurrency: none
 #[test]
 fn standalone_paid_speaker_backend_roundtrips_by_wire_name() {
     let options = CommandOptions::Diarize(DiarizeOptions {
         common: CommonOptions::default(),
-        speaker_engine: SpeakerEngineName::PyannoteAi,
+        speaker_engine: SpeakerEngineName::PyannoteAiPrecision3,
         expected_speakers: Some(
             DiarizationSpeakerCount::try_from(3).expect("three speakers is answerable"),
         ),
         output_mode: DiarizeOutputMode::TurnsJson,
     });
     let json = serde_json::to_string(&options).expect("serialize diarize options");
-    assert!(json.contains(r#""speaker_engine":"pyannote_ai""#));
+    assert!(json.contains(r#""speaker_engine":"pyannote_ai_precision_3""#));
     let back = serde_json::from_str(&json).expect("deserialize diarize options");
     assert_eq!(options, back);
+    let legacy: CommandOptions = serde_json::from_str(&json.replace(
+        r#""speaker_engine":"pyannote_ai_precision_3""#,
+        r#""speaker_engine":"pyannote_ai""#,
+    ))
+    .expect("a job persisted before models were selectable stays readable");
+    assert_eq!(legacy, options);
 }
 
 /// A diarization count of one has no representation, on either door.

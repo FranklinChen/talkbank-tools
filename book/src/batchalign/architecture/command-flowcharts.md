@@ -338,7 +338,7 @@ flowchart TD
     asr_tokens --> convert["convert_asr_response()\nALWAYS groups tokens by speaker label\nNo use_speaker_labels parameter"]
     convert --> dedicated_check{"--diarization enabled?"}
     dedicated_check -->|No| postprocess
-    dedicated_check -->|Yes| speaker_v2["execute_v2(task=speaker)\nprepared audio → raw diarization segments\npyannoteAI Precision-2 by default"]
+    dedicated_check -->|Yes| speaker_v2["execute_v2(task=speaker)\nprepared audio → raw diarization segments\npyannoteAI Precision-3 by default"]
     speaker_v2 --> postprocess
 
     subgraph postprocess ["Rust post-processing: process_raw_asr()"]
@@ -381,8 +381,8 @@ flowchart TD
 
 Produces anonymous acoustic speaker turns without ASR or CHAT mutation. The
 standalone command defaults to local Pyannote and can explicitly select
-pyannoteAI Precision-2. Integrated
-`transcribe --diarization enabled` defaults to pyannoteAI Precision-2 and is
+pyannoteAI Precision-3. Integrated
+`transcribe --diarization enabled` defaults to pyannoteAI Precision-3 and is
 shown separately in the transcribe diagram above. Both use the same typed
 raw/derived speaker-evidence cache.
 
@@ -398,7 +398,7 @@ flowchart TD
     raw -->|miss / refresh| prepare[Rust materializes canonical\nmono 16 kHz float32 PCM]
     prepare --> select{--speaker-engine}
     select -->|pyannote default| local[Local TalkBank Pyannote]
-    select -->|pyannote-ai| cloud[Paid pyannoteAI Precision-2]
+    select -->|pyannote-ai| cloud[Paid pyannoteAI Precision-3]
     local --> validate[Validate + durably commit raw evidence]
     cloud --> validate
     validate --> normalize

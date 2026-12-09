@@ -534,8 +534,7 @@ mod tests {
     /// Guards: local model runtime failures preserve their local category and bounded retry behavior.
     /// Kind: policy
     /// Not a type: backend locality and retry budget decisions remain semantic policy choices after outcome admission.
-    /// State: actual outcome readers admit typed failure fixtures with synthetic
-    /// messages and no model, credential, process or filesystem effects.
+    /// State: none
     /// Concurrency: none
     #[test]
     fn a_local_model_runtime_failure_retries_with_its_own_category() {
@@ -559,7 +558,7 @@ mod tests {
         );
         let remote = speaker_parse_failure_to_server_error(
             protocol_failure(ProtocolErrorCodeV2::RuntimeFailure, "upstream 503"),
-            ModelLocality::of_speaker(SpeakerBackendV2::PyannoteAi),
+            ModelLocality::of_speaker(SpeakerBackendV2::PyannoteAiPrecision3),
         );
         assert!(
             ((classify_server_error(&remote)).retryability()

@@ -189,9 +189,9 @@ async fn prepared_whisper_reprojection_writes_changed_speaker_and_bound_receipt(
     let count = SpeakerCount::admit(false, crate::api::NumSpeakers(2)).expect("speaker count");
     let speaker_request = SpeakerEvidenceRequest::from_audio(
         &media,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         count.for_diarizer(),
-        &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAi),
+        &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAiPrecision2),
     )
     .await
     .expect("exact speaker cache key");
@@ -503,9 +503,9 @@ async fn encoded_legacy_reprojection_requires_both_rows_and_both_audio_identitie
 
         let request = SpeakerEvidenceRequest::from_audio(
             historical_input,
-            SpeakerBackendV2::PyannoteAi,
+            SpeakerBackendV2::PyannoteAiPrecision2,
             count.for_diarizer(),
-            &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAi),
+            &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAiPrecision2),
         )
         .await
         .expect("exact speaker key");
@@ -673,9 +673,9 @@ async fn encoded_legacy_reprojection_requires_both_rows_and_both_audio_identitie
             // its last turn starts outside the exact audio clock.
             let wholly_outside = SpeakerEvidenceRequest::from_audio(
                 historical_input,
-                SpeakerBackendV2::PyannoteAi,
+                SpeakerBackendV2::PyannoteAiPrecision2,
                 SpeakerCount::Auto.for_diarizer(),
-                &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAi),
+                &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAiPrecision2),
             )
             .await
             .expect("alternate exact request");
@@ -921,9 +921,9 @@ async fn captured_whisper_correction_keeps_history_and_refuses_a_same_digest_sub
     let count = SpeakerCount::Auto;
     let request = SpeakerEvidenceRequest::from_audio(
         &media,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         count.for_diarizer(),
-        &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAi),
+        &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAiPrecision2),
     )
     .await
     .expect("matched speaker request");
@@ -1250,9 +1250,9 @@ async fn numeric_reviews_keep_marks_and_refuse_replay_of_a_substituted_source() 
     let count = SpeakerCount::Auto;
     let request = SpeakerEvidenceRequest::from_audio(
         &media,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         count.for_diarizer(),
-        &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAi),
+        &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAiPrecision2),
     )
     .await
     .expect("speaker request");

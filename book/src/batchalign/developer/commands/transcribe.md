@@ -34,7 +34,7 @@ documentation, see [User Guide: transcribe](../../user-guide/commands/transcribe
 | Rev job wait | `crates/batchalign/src/revai/poll.rs` | Typestate `SubmittedJob -> Polling -> PollEnd`: a `PollPolicy` (deadline, transient budget, interval schedule) is the only way to start a wait; a transient poll failure consumes budget, a terminal one ends the wait, and an unfinished job comes back by name (`Awaited::Unfinished`) for the cache to record. Failure verdicts come from `RevAiError::classify`, the client's one table. Tested at the socket against `revai/scripted_server.rs` with a virtual clock |
 | Speaker worker IPC | `batchalign/inference/speaker.py`: `infer_speaker_prepared_audio()` | Exhaustive dispatch over pyannoteAI and local Pyannote, returning a backend-specific evidence variant |
 | Local Pyannote graph | `batchalign/inference/local_pyannote_model.json` + `pyannote_local.py` | One validated manifest pins the pipeline, segmentation, and embedding commits; Rust hashes the same manifest into the evidence revision |
-| pyannoteAI adapter | `batchalign/inference/pyannote_ai.py` | Typed prepare, upload, submit, complete lifecycle for Precision-2 exclusive diarization |
+| pyannoteAI adapter | `batchalign/inference/pyannote_ai.py` | Typed prepare, upload, submit, complete lifecycle for exclusive diarization on the model the backend names (Precision-3 with turn-level confidence, or Precision-2) |
 
 ---
 
@@ -816,8 +816,8 @@ execute_v2 request:
 {
   "task": "speaker",
   "prepared_audio": { path, ... },
-  "backend": "pyannote_ai" | "pyannote",
-  "num_speakers": 2
+  "backend": "pyannote_ai_precision_3" | "pyannote_ai_precision_2" | "pyannote",
+  "speakers": { "kind": "exactly", "count": 2 }
 }
 
 execute_v2 response:
@@ -909,7 +909,7 @@ includes the completed job ID, complete provider output object, and optional
 warning. A separate envelope stores normalized `SpeakerSegmentV2` values and
 is keyed by the raw fingerprint plus `SpeakerNormalizationRevision`. Changing
 only the local projection therefore cannot authorize a new paid call. The
-pyannoteAI raw key uses its visible `precision-2` alias; the provider does not
+pyannoteAI raw key uses its visible model alias (`precision-3` or `precision-2`); the provider does not
 expose an immutable backend build hash. That limit is documented rather than
 hidden behind an overclaim of perfect invalidation.
 

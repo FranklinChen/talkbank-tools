@@ -212,7 +212,7 @@ should prefer `--diarization` and `--asr-engine`.
 
 Identical to `transcribe` above, except the pipeline may run a dedicated
 speaker diarization stage when separate diarization is needed. The default is
-pyannoteAI Precision-2; `--speaker-engine pyannote` selects the local
+pyannoteAI Precision-3; `--speaker-engine pyannote` selects the local
 alternative. Output
 `.cha` files have multiple `@Participants` and speaker-attributed utterances.
 Not a separate CLI command, triggered by `batchalign3 transcribe --diarize`.
@@ -457,9 +457,9 @@ CHAT mutation.
 
 The output identifies anonymous acoustic tracks (`PAR0`, `PAR1`, ...), not
 semantic CHAT roles. Standalone `diarize` defaults to local Pyannote and can
-explicitly select paid pyannoteAI Precision-2. Integrated
+explicitly select paid pyannoteAI Precision-3. Integrated
 `transcribe --diarization enabled` is a separate product path whose dedicated
-speaker backend defaults to paid pyannoteAI Precision-2. Both paths share the
+speaker backend defaults to paid pyannoteAI Precision-3. Both paths share the
 same raw/derived speaker-evidence cache.
 
 ---

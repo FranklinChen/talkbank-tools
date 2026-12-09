@@ -80,7 +80,7 @@ batchalign3 transcribe recording.wav -o out/ --lang auto
 # utterances by language; the eng,spa pair is withheld (see below)
 batchalign3 transcribe bilingual.wav -o out/ --lang auto
 
-# Transcribe with paid pyannoteAI Precision-2 diarization, the default
+# Transcribe with paid pyannoteAI Precision-3 diarization, the default
 batchalign3 transcribe interview.wav -o out/ --lang eng --asr-engine whisper --diarization enabled
 
 # Keep all audio local and use the TalkBank-pinned Pyannote model
@@ -90,8 +90,22 @@ batchalign3 transcribe interview.wav -o out/ --lang eng --diarization enabled --
 batchalign3 --server http://127.0.0.1:8001 transcribe corpus/ -o out/ --lang eng
 ```
 
-Dedicated diarization defaults to the pyannoteAI Precision-2 cloud model. Set
-its API key in the environment:
+Dedicated diarization defaults to the pyannoteAI Precision-3 cloud model.
+`--speaker-engine pyannote-ai-precision-2` selects the older Precision-2 model
+instead. Precision-3 became the default on 2026-12-09: pyannoteAI released it
+on 2026-09-17 at the same price and reports a lower diarization error on its
+own 15 benchmark datasets. None of those datasets is child speech, and neither
+model has been measured on TalkBank recordings, so the choice rests on the
+provider's report, not on our measurement.
+
+A Precision-3 request also asks pyannoteAI for turn-level confidence: each
+overlapping diarization turn in the provider's output carries a 0-100
+confidence for every speaker. That output is kept, unchanged, in the speaker
+evidence cache. A Precision-2 request is sent exactly as it was before
+Precision-3 was selectable, so Precision-2 evidence already in the cache is
+still reused.
+
+Set the pyannoteAI API key in the environment:
 
 ```bash
 export BATCHALIGN_PYANNOTE_API_KEY="your-key"
@@ -129,7 +143,7 @@ which uses `--speaker-engine pyannote-ai` and never reaches this local path.
 
 The standalone [`diarize`](diarize.md) command is intended for producing
 anonymous `.turns.json` evidence for an existing transcript. It defaults to
-local Pyannote but can explicitly select paid pyannoteAI Precision-2; both
+local Pyannote but can explicitly select paid pyannoteAI Precision-3; both
 surfaces share the same raw/derived speaker-evidence cache. Integrated
 diarized transcription projects speaker evidence onto
 timed ASR words before utterance segmentation and CHAT construction; it does
@@ -265,7 +279,7 @@ flowchart TD
     speaker_raw -->|hit| speaker_normalize["Versioned local normalization"]
     speaker_normalize --> speaker_store_derived["Commit derived segments"]
     speaker_store_derived --> retain_check
-    speaker_raw -->|raw miss/forced refresh| speaker_v2["execute_v2(task=speaker)\nprepared audio → backend evidence\npyannoteAI Precision-2 by default"]
+    speaker_raw -->|raw miss/forced refresh| speaker_v2["execute_v2(task=speaker)\nprepared audio → backend evidence\npyannoteAI Precision-3 by default"]
     speaker_v2 --> speaker_store["Validate + commit raw evidence\nthen derived segments"]
     speaker_store --> retain_check{"--debug-dir?"}
     retain_check -->|Yes| retain_turns["Write same-job canonical speaker turns\nwith typed backend provenance"]
@@ -416,7 +430,7 @@ acceptable CHAT segmentation.
 | `--auto-speakers` | off | Let the speaker engine infer the count instead. Accepted wherever the engines the run involves take it: Rev.AI's own diarization, and every dedicated `--speaker-engine` (pyannoteAI, pyannote), whatever the `--asr-engine`. Refused, by name, only with `--asr-engine tencent` and no `--diarization enabled`: Tencent's integrated diarization must be given the count, and it is the run's one speaker engine then. With a dedicated diarizer, Tencent is asked for no separation of its own and the diarizer infers the count. Conflicts with `--num-speakers`. |
 | `--speaker-roster FILE` | none | A speaker count for each recording, from a tab-separated file; see [a count per recording](#a-count-per-recording---speaker-roster). Every input must have a row, or the job is refused. Conflicts with `--num-speakers` and `--auto-speakers`. |
 | `--diarization {auto,enabled,disabled}` | `auto` | Dedicated speaker diarization stage (`auto` = disabled) |
-| `--speaker-engine {pyannote-ai,pyannote}` | `pyannote-ai` when enabled | Paid pyannoteAI Precision-2 cloud diarization, or an explicit local engine |
+| `--speaker-engine {pyannote-ai,pyannote-ai-precision-2,pyannote}` | `pyannote-ai` when enabled | Paid pyannoteAI Precision-3 (`pyannote-ai`) or Precision-2 cloud diarization, or an explicit local engine |
 | `--wor` / `--nowor` | `--nowor` | Whether the written file keeps the `%wor` word-timing tier. It changes nothing else: see [Word timing](#word-timing-wor) |
 | `--merge-abbrev` / `--no-merge-abbrev` | off | Merge single letters the recognizer emitted for an abbreviation (`F B I`) into one word (`FBI`), timed from the first letter's start to the last letter's end. See [Merging spelled-out abbreviations](#merging-spelled-out-abbreviations---merge-abbrev). Transcribe is the only command with this option. |
 | `--utseg-fallback-stanza` | off | Opt in to the legacy Stanza constituency-parser fallback for utterance segmentation when no TalkBank BERT model is configured for `--lang`. Default refuses substitution. See [utseg → Language support](utseg.md#language-support). |
@@ -599,7 +613,7 @@ This is the most common source of confusion with `transcribe`.
 response. These labels are **always** applied, you get multi-speaker output
 without passing `--diarization enabled`. Passing `--diarization enabled`
 explicitly makes dedicated diarization authoritative and ignores Rev's speaker
-projection. The default dedicated engine is pyannoteAI Precision-2.
+projection. The default dedicated engine is pyannoteAI Precision-3.
 
 **Whisper-based engines** (`--asr-engine whisper`, `whisper_hub`, `whisper_rs`):
 these engines produce no speaker labels. Without `--diarization enabled`, all
@@ -629,8 +643,8 @@ with `--diarization enabled`. In addition to the other debug artifacts, BA3
 writes one `<audio-stem>.turns.json` file containing the exact
 dedicated segments used to build that transcript. The artifact uses the same
 deterministic `PAR` coordinate system as the generated CHAT and records typed
-backend provenance, including `batchalign3:pyannote_ai:precision-2` for the
-cloud default.
+backend provenance: `batchalign3:pyannote_ai:precision-3` for the cloud
+default, `batchalign3:pyannote_ai:precision-2` for Precision-2.
 
 BA3 also writes a versioned `*_speaker_evidence.json` sidecar. It records the
 source digest, preparation revision, backend and expected-speaker request,

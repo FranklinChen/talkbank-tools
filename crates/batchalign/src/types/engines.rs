@@ -1701,11 +1701,18 @@ impl<'de> Deserialize<'de> for TranslateEngineName {
     }
 }
 
-/// Typed speaker-diarization engine selector.
+/// Typed speaker-diarization engine selector. The hosted engine is selected
+/// together with its model: two pyannoteAI models are two engines, whose
+/// evidence is never interchangeable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SpeakerEngineName {
-    /// pyannoteAI Precision-2 cloud diarization.
-    PyannoteAi,
+    /// pyannoteAI Precision-3 hosted diarization: the default since
+    /// 2026-12-09 (ruled by the operator). Neither pyannoteAI model has been
+    /// measured on TalkBank recordings; Precision-3 is the provider's newer
+    /// model at the same price.
+    PyannoteAiPrecision3,
+    /// pyannoteAI Precision-2 hosted diarization, still selectable.
+    PyannoteAiPrecision2,
     /// Local TalkBank-pinned Pyannote diarization.
     Pyannote,
 }
@@ -1717,7 +1724,8 @@ impl SpeakerEngineName {
     pub(crate) const fn worker_backend(self) -> crate::types::worker_v2::SpeakerBackendV2 {
         use crate::types::worker_v2::SpeakerBackendV2;
         match self {
-            Self::PyannoteAi => SpeakerBackendV2::PyannoteAi,
+            Self::PyannoteAiPrecision3 => SpeakerBackendV2::PyannoteAiPrecision3,
+            Self::PyannoteAiPrecision2 => SpeakerBackendV2::PyannoteAiPrecision2,
             Self::Pyannote => SpeakerBackendV2::Pyannote,
         }
     }
@@ -1726,7 +1734,8 @@ impl SpeakerEngineName {
 impl EngineBackend for SpeakerEngineName {
     fn wire_name(&self) -> &'static str {
         match self {
-            Self::PyannoteAi => "pyannote_ai",
+            Self::PyannoteAiPrecision3 => "pyannote_ai_precision_3",
+            Self::PyannoteAiPrecision2 => "pyannote_ai_precision_2",
             Self::Pyannote => "pyannote",
         }
     }
@@ -1742,21 +1751,36 @@ impl EngineBackend for SpeakerEngineName {
 
 impl SelectableEngine for SpeakerEngineName {
     type Selected = Self;
-    const ALL: &'static [Self] = &[Self::PyannoteAi, Self::Pyannote];
-    const DEFAULT: Self = Self::PyannoteAi;
+    const ALL: &'static [Self] = &[
+        Self::PyannoteAiPrecision3,
+        Self::PyannoteAiPrecision2,
+        Self::Pyannote,
+    ];
+    const DEFAULT: Self = Self::PyannoteAiPrecision3;
     const CATEGORY: &'static str = "speaker diarization";
 
     fn selection_name(&self) -> &'static str {
         match self {
-            Self::PyannoteAi => "pyannote-ai",
+            Self::PyannoteAiPrecision3 => "pyannote-ai",
+            Self::PyannoteAiPrecision2 => "pyannote-ai-precision-2",
             Self::Pyannote => "pyannote",
         }
     }
 
     fn accepted_names() -> &'static [(&'static str, Self)] {
+        // `pyannote-ai` names the provider's current default model here,
+        // Precision-3. `pyannote_ai` is also the token job options persisted
+        // before 2026-12-09; it was a request for "pyannoteAI", so it resumes
+        // on the current default. (A speaker TRACE's backend spelled
+        // `pyannote_ai` is a record of what ran and reads as Precision-2: see
+        // `SpeakerBackendV2`.)
         &[
-            ("pyannote-ai", Self::PyannoteAi),
-            ("pyannote_ai", Self::PyannoteAi),
+            ("pyannote-ai", Self::PyannoteAiPrecision3),
+            ("pyannote_ai", Self::PyannoteAiPrecision3),
+            ("pyannote-ai-precision-3", Self::PyannoteAiPrecision3),
+            ("pyannote_ai_precision_3", Self::PyannoteAiPrecision3),
+            ("pyannote-ai-precision-2", Self::PyannoteAiPrecision2),
+            ("pyannote_ai_precision_2", Self::PyannoteAiPrecision2),
             ("pyannote", Self::Pyannote),
         ]
     }

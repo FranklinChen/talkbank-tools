@@ -514,7 +514,8 @@ pub struct TranscribeArgs {
     #[arg(long, value_enum, default_value_t)]
     pub diarization: DiarizationMode,
 
-    /// Dedicated diarization engine. Defaults to pyannoteAI when diarization is enabled.
+    /// Dedicated diarization engine. Defaults to pyannoteAI Precision-3 (`pyannote-ai`) when
+    /// diarization is enabled; `pyannote-ai-precision-2` selects Precision-2.
     #[arg(long, value_parser = engine_selection_parser::<SpeakerEngineName>())]
     pub speaker_engine: Option<SpeakerEngineName>,
 
@@ -846,7 +847,8 @@ pub struct DiarizeArgs {
     #[command(flatten)]
     pub overwrite: OverwriteFlag,
 
-    /// Speaker diarization engine. The paid pyannoteAI path is opt-in.
+    /// Speaker diarization engine. The paid pyannoteAI path is opt-in: `pyannote-ai` is
+    /// Precision-3, `pyannote-ai-precision-2` is Precision-2.
     #[arg(
         long,
         value_parser = engine_selection_parser::<SpeakerEngineName>(),

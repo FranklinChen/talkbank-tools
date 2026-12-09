@@ -107,7 +107,22 @@ class FaBackendV2(str, Enum):
 
 
 class SpeakerBackendV2(str, Enum):
-    """Speaker backend selected by Rust."""
+    """Speaker backend selected by Rust: the engine and, when hosted, the model.
+
+    Mirrors ``crates/batchalign-types/src/worker_v2/requests.rs::SpeakerBackendV2``.
+    """
+
+    PYANNOTE_AI_PRECISION_3 = "pyannote_ai_precision_3"
+    PYANNOTE_AI_PRECISION_2 = "pyannote_ai_precision_2"
+    PYANNOTE = "pyannote"
+
+
+class SpeakerRuntimeV2(str, Enum):
+    """The loaded diarization host a backend runs on: one hosted pyannoteAI
+    client serves every hosted model.
+
+    Mirrors ``crates/batchalign-types/src/worker_v2/requests.rs::SpeakerRuntimeV2``.
+    """
 
     PYANNOTE_AI = "pyannote_ai"
     PYANNOTE = "pyannote"

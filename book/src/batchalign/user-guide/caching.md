@@ -307,9 +307,11 @@ Rev and speaker evidence use a true digest of the inference-media bytes. Rev als
 copies and renames share results only when their normalized upload extensions
 match. Engine or model revision strings are stored alongside each entry.
 
-pyannoteAI currently exposes the `precision-2` model alias, but not an
-immutable backend build hash. BA3 scopes cloud evidence to that alias and its
-own evidence schema. If the provider changes the implementation behind the
+pyannoteAI exposes model aliases (`precision-3`, `precision-2`), but not an
+immutable backend build hash. BA3 scopes cloud evidence to the alias and its
+own evidence schema: Precision-3 evidence (requested with turn-level
+confidence) and Precision-2 evidence are separate entries and never answer for
+each other. If the provider changes the implementation behind the
 same alias and you want fresh evidence, use `--override-media-cache`. The
 local Pyannote identifier is a digest of its pinned model manifest, so a
 change to any pinned pipeline, segmentation or embedding commit changes the

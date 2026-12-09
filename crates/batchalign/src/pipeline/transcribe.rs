@@ -683,7 +683,7 @@ pub(crate) async fn run_whisper_reprojection(
         plan,
         speakers: SpeakerPlan::admit(
             count,
-            SpeakerSeparation::Dedicated(SpeakerBackendV2::PyannoteAi),
+            SpeakerSeparation::Dedicated(SpeakerBackendV2::PyannoteAiPrecision2),
             None,
         )
         .map_err(|error| ServerError::Validation(error.to_string()))?,

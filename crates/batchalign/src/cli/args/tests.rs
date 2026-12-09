@@ -2270,15 +2270,35 @@ fn standalone_diarize_defaults_to_local_pyannote_without_paid_inference() {
     );
 }
 
+/// Guards: The user-typed `--speaker-engine pyannote-ai` selects pyannoteAI Precision-3 and `pyannote-ai-precision-2` selects Precision-2 for standalone diarize.
+/// Kind: boundary
+/// Not a type: The spellings are text an operator types; which engine each names exists only in the argument parser's table.
+/// State: none
+/// Concurrency: none
 #[test]
 fn standalone_diarize_accepts_explicit_pyannote_ai() {
+    for (typed, engine) in [
+        (
+            "pyannote-ai",
+            crate::options::SpeakerEngineName::PyannoteAiPrecision3,
+        ),
+        (
+            "pyannote-ai-precision-2",
+            crate::options::SpeakerEngineName::PyannoteAiPrecision2,
+        ),
+    ] {
+        assert_eq!(diarize_engine(typed), engine);
+    }
+}
+
+fn diarize_engine(typed: &str) -> crate::options::SpeakerEngineName {
     let cli = Cli::parse_from([
         "batchalign3",
         "diarize",
         "--lang",
         "eng",
         "--speaker-engine",
-        "pyannote-ai",
+        typed,
         "audio/",
     ]);
     let opts = build_typed_options(&cli.command, &cli.global)
@@ -2287,10 +2307,7 @@ fn standalone_diarize_accepts_explicit_pyannote_ai() {
     let CommandOptions::Diarize(options) = opts else {
         panic!("expected standalone diarize options");
     };
-    assert_eq!(
-        options.speaker_engine,
-        crate::options::SpeakerEngineName::PyannoteAi
-    );
+    options.speaker_engine
 }
 
 #[test]

@@ -266,10 +266,21 @@ impl Residency {
             InferTask::Speaker => match (&engines.speaker, &engines.speaker_embedding) {
                 (Some(SpeakerEngineName::Pyannote), _) => Self::WorkerLife(PYANNOTE_DIARIZATION),
                 (
-                    Some(SpeakerEngineName::PyannoteAi) | None,
+                    Some(
+                        SpeakerEngineName::PyannoteAiPrecision3
+                        | SpeakerEngineName::PyannoteAiPrecision2,
+                    )
+                    | None,
                     Some(SpeakerEmbeddingBackendV2::Pyannote),
                 ) => Self::WorkerLife(SPEAKER_EMBEDDING),
-                (Some(SpeakerEngineName::PyannoteAi) | None, None) => Self::Nothing,
+                (
+                    Some(
+                        SpeakerEngineName::PyannoteAiPrecision3
+                        | SpeakerEngineName::PyannoteAiPrecision2,
+                    )
+                    | None,
+                    None,
+                ) => Self::Nothing,
             },
             InferTask::Opensmile | InferTask::Avqi | InferTask::WordSegmentation => Self::Nothing,
         }

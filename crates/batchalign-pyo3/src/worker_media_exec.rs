@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use batchalign_types::worker_v2::{
     AvqiResultV2, OpenSmileResultV2, SpeakerBackendV2, SpeakerEmbeddingRequestV2,
     SpeakerEmbeddingResultV2, SpeakerInferenceEvidenceV2, SpeakerInputV2, SpeakerResultV2,
-    TaskRequestV2, TaskResultV2,
+    SpeakerRuntimeV2, TaskRequestV2, TaskResultV2,
 };
 use numpy::IntoPyArray;
 use pyo3::prelude::*;
@@ -34,16 +34,18 @@ fn parse_avqi_result(response: &Bound<'_, PyAny>) -> Result<AvqiResultV2, Execut
 
 fn parse_speaker_result(
     response: &Bound<'_, PyAny>,
-    expected_backend: SpeakerBackendV2,
+    expected: SpeakerRuntimeV2,
 ) -> Result<SpeakerResultV2, ExecuteFailure> {
     let parsed: SpeakerResultV2 = parse_host_output(response, "speaker")?;
     // Each segment's bounds are an `AdmittedInterval`, refused at parse when
-    // inverted, so only the evidence's backend is checked here.
-    match (&parsed.evidence, expected_backend) {
-        (SpeakerInferenceEvidenceV2::PyannoteAi { .. }, SpeakerBackendV2::PyannoteAi)
-        | (SpeakerInferenceEvidenceV2::Pyannote { .. }, SpeakerBackendV2::Pyannote) => Ok(parsed),
+    // inverted, so only the evidence's runtime is checked here. The model is
+    // not in the provider's output; the request named it, and the cache
+    // namespace derived from the request keeps two models' evidence apart.
+    match (&parsed.evidence, expected) {
+        (SpeakerInferenceEvidenceV2::PyannoteAi { .. }, SpeakerRuntimeV2::PyannoteAi)
+        | (SpeakerInferenceEvidenceV2::Pyannote { .. }, SpeakerRuntimeV2::Pyannote) => Ok(parsed),
         _ => Err(ExecuteFailure::Runtime(format!(
-            "speaker host evidence does not match requested backend {expected_backend:?}"
+            "speaker host evidence does not match requested runtime {expected:?}"
         ))),
     }
 }
@@ -154,19 +156,44 @@ fn run_speaker(
     // "estimate" indistinguishable from "exactly two", and then as the bare
     // optional, which could not say "at least".
     let speakers = speaker_count_for_python(py, speaker_request.speakers)?;
-    // The host is the load the request's backend names (local pyannote, or
-    // pyannoteAI, which is hosted); its own backend is checked against the
-    // request's.
-    let runner = admit_loaded_host(host, speaker_request.backend, "speaker")?;
+    // The host is the load the request's backend runs on (local pyannote, or
+    // the pyannoteAI client, which serves every hosted model); its own
+    // runtime is checked against the request's. The backend itself, model
+    // included, is passed with the call.
+    let runtime = speaker_request.backend.runtime();
+    let runner = admit_loaded_host(host, runtime, "speaker")?;
+    let backend = speaker_backend_for_python(py, speaker_request.backend)?;
     let audio_array = audio.samples()?.into_pyarray(py);
     let response = runner.call1(
         py,
-        (audio_array, audio.descriptor().sample_rate_hz.0, speakers),
+        (
+            audio_array,
+            audio.descriptor().sample_rate_hz.0,
+            speakers,
+            backend,
+        ),
     )?;
     Ok(TaskResultV2::SpeakerResult(parse_speaker_result(
-        &response,
-        speaker_request.backend,
+        &response, runtime,
     )?))
+}
+
+/// The request's backend as the Python mirror's `SpeakerBackendV2` member,
+/// built from its serde spelling so the two languages share one name.
+fn speaker_backend_for_python(
+    py: Python<'_>,
+    backend: SpeakerBackendV2,
+) -> Result<Bound<'_, PyAny>, ExecuteFailure> {
+    let raw = crate::py_json_bridge::serde_to_py(
+        py,
+        &backend,
+        "the worker protocol V2 speaker request's backend",
+    )
+    .map_err(ExecuteFailure::Runtime)?;
+    PyModule::import(py, "batchalign.worker._types_v2")
+        .and_then(|module| module.getattr("SpeakerBackendV2"))
+        .and_then(|enum_type| enum_type.call1((raw,)))
+        .map_err(|error| ExecuteFailure::Runtime(error.to_string()))
 }
 
 /// The request's speaker count as the Python mirror's `SpeakerCountV2` model.

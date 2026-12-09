@@ -15,9 +15,9 @@ evidence.
 
 The standalone command defaults to the local TalkBank-pinned Pyannote
 pipeline. Pass `--speaker-engine pyannote-ai` to use the paid pyannoteAI
-Precision-2 service instead. This is not merely an alternate spelling of
+Precision-3 service instead. This is not merely an alternate spelling of
 `transcribe --diarization enabled`: the integrated transcription path defaults
-to the paid pyannoteAI Precision-2 cloud service and applies its speaker
+to the paid pyannoteAI Precision-3 cloud service and applies its speaker
 evidence before utterance segmentation and CHAT construction. Use standalone
 `diarize` when you need reusable acoustic turns for an existing transcript;
 use integrated transcription when creating a new transcript from audio.
@@ -82,7 +82,7 @@ batchalign3 diarize recordings/ -o turns/ --lang eng
 # One file, with a known speaker count
 batchalign3 diarize session.mp3 -o turns/ --lang eng --num-speakers 2
 
-# Explicitly use paid pyannoteAI Precision-2 (requires its API key)
+# Explicitly use paid pyannoteAI Precision-3 (requires its API key)
 batchalign3 diarize session.mp3 -o turns/ --lang eng --speaker-engine pyannote-ai
 
 # Then repair a transcript's speaker attribution with chatter
@@ -108,7 +108,7 @@ flowchart TD
     raw -->|miss / forced refresh| pcm[Rust prepares canonical\nmono 16 kHz float32 PCM]
     pcm --> backend{--speaker-engine}
     backend -->|pyannote default| local["execute_v2(task='speaker')\nlocal TalkBank-pinned Pyannote"]
-    backend -->|pyannote-ai| cloud["execute_v2(task='speaker')\npaid pyannoteAI Precision-2"]
+    backend -->|pyannote-ai| cloud["execute_v2(task='speaker')\npaid pyannoteAI Precision-3"]
     local --> commit[Validate + durably commit raw evidence]
     cloud --> commit
     commit --> normalize
@@ -127,7 +127,7 @@ flowchart TD
 | `--overwrite` | off | Replace an existing `.turns.json` beside the recording. Without it, and without `-o DIR`, an existing artifact is refused before anything is submitted, naming the file. `--speaker-map` rewrites the transcript it was given and needs no authority. |
 | `--speaker-map MAP` | absent | Select timed-CHAT splitting with explicit `PAR0=CHI,PAR1=MOT` mappings to existing participants |
 | `--num-speakers N` | auto-detect | Expected speaker count, 2 or more. Omit unless known: auto-detection is the point of the engine. A count of 1 is refused when the arguments are parsed |
-| `--speaker-engine {pyannote,pyannote-ai}` | `pyannote` | Local TalkBank Pyannote, or paid pyannoteAI Precision-2 |
+| `--speaker-engine {pyannote,pyannote-ai,pyannote-ai-precision-2}` | `pyannote` | Local TalkBank Pyannote, or paid pyannoteAI Precision-3 (`pyannote-ai`) or Precision-2 |
 | `--lang CODE\|auto` | required | 3-letter ISO 639-3 code, or `auto`, for worker-pool selection only; diarization itself is language-independent. There is no default: the language is recorded in the job and must be the one the operator chose, so an invocation without `--lang` is refused before anything is submitted. A code-switched pair is refused here; it belongs to `transcribe`. |
 
 ---

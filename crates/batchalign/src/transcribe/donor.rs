@@ -575,8 +575,8 @@ pub(crate) mod test_support {
                     segments: self.segments.clone(),
                     loaded_graph: None,
                 },
-                SpeakerBackendV2::PyannoteAi => SpeakerInferenceEvidenceV2::PyannoteAi {
-                    job_id: crate::types::worker_v2::SpeakerProviderJobIdV2::from("fixture-precision-2"),
+                SpeakerBackendV2::PyannoteAiPrecision3 | SpeakerBackendV2::PyannoteAiPrecision2 => SpeakerInferenceEvidenceV2::PyannoteAi {
+                    job_id: crate::types::worker_v2::SpeakerProviderJobIdV2::from("fixture-hosted-job"),
                     output: serde_json::from_value(serde_json::json!({
                         "exclusiveDiarization": self.segments.iter().map(|segment| serde_json::json!({
                             "start": segment.interval.start_ms() as f64 / 1000.0,

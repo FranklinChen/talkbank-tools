@@ -167,7 +167,7 @@ ASR response and are always applied, you get multi-speaker output in both BA2
 and BA3 without `--diarize`, and BA-side utterance segmentation still runs
 separately. When `--diarize` is explicitly requested, both Jan 9 BA2 and
 current BA3 run a separate speaker stage on top of the ASR output, including
-Rev-labeled transcripts. BA3 now defaults that stage to pyannoteAI Precision-2
+Rev-labeled transcripts. BA3 now defaults that stage to pyannoteAI Precision-3
 and projects its segments onto timed ASR words before utterance segmentation;
 BA2 relabels already-built utterances. Use `--speaker-engine pyannote` for
 BA3's local alternative. The flag remains most

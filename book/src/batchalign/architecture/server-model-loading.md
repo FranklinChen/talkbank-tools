@@ -174,7 +174,7 @@ infer task, receives raw diarization segments, and projects them onto timed ASR
 words before utterance segmentation and CHAT assembly. That projection splits
 prepared chunks at speaker changes even on top of Rev-labeled output.
 
-The default dedicated diarization backend is pyannoteAI Precision-2. Its worker
+The default dedicated diarization backend is pyannoteAI Precision-3. Its worker
 adapter performs the typed `PreparedWav` to `UploadedMedia` to
 `SubmittedDiarizationJob` to `CompletedDiarizationJob` lifecycle and requests
 exclusive diarization for ASR reconciliation. Local Pyannote remains the
@@ -186,7 +186,7 @@ it), and reused within that process; pyannoteAI loads nothing.
 `diarize` share the same validated raw-evidence and derived-turn cache. A
 normal warm run can therefore replay evidence without another paid or local
 diarization call. Standalone defaults to local Pyannote but can explicitly
-select pyannoteAI Precision-2; the backend and optional/known speaker
+select pyannoteAI Precision-3; the backend and optional/known speaker
 count are part of the evidence identity.
 
 ---

@@ -97,7 +97,7 @@ impl From<HostedUtr> for HostedAsr {
 /// A hosted speaker-diarization service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostedSpeaker {
-    /// pyannoteAI Precision-2.
+    /// pyannoteAI (every model is billed by the same provider account).
     PyannoteAi,
 }
 
@@ -106,7 +106,9 @@ impl HostedSpeaker {
     pub(crate) const fn placement(backend: SpeakerBackendV2) -> Placement<Self> {
         match backend {
             SpeakerBackendV2::Pyannote => Placement::Local,
-            SpeakerBackendV2::PyannoteAi => Placement::Hosted(Self::PyannoteAi),
+            SpeakerBackendV2::PyannoteAiPrecision3 | SpeakerBackendV2::PyannoteAiPrecision2 => {
+                Placement::Hosted(Self::PyannoteAi)
+            }
         }
     }
 }

@@ -48,7 +48,9 @@ impl SpeakerEvidenceInference for CountingSpeakerService {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let segment = &self.segment;
         let evidence = match run.backend {
-            SpeakerBackendV2::PyannoteAi => raw_evidence(std::slice::from_ref(segment)),
+            SpeakerBackendV2::PyannoteAiPrecision3 | SpeakerBackendV2::PyannoteAiPrecision2 => {
+                raw_evidence(std::slice::from_ref(segment))
+            }
             SpeakerBackendV2::Pyannote => serde_json::from_value(serde_json::json!({
                 "kind": "pyannote",
                 "segments": [segment],
@@ -125,7 +127,7 @@ async fn semantic_request_changes_invalidate_the_key() {
     ) -> SpeakerEvidenceRequest {
         SpeakerEvidenceRequest::from_audio(
             path,
-            SpeakerBackendV2::PyannoteAi,
+            SpeakerBackendV2::PyannoteAiPrecision2,
             speakers,
             &SpeakerEvidenceModelRevision::for_test(model),
         )
@@ -180,7 +182,7 @@ fn estimate_and_exact_keys_keep_the_bytes_earlier_builds_wrote() {
             schema_version: RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION,
             audio_source_blake3: &digest,
             audio_preparation_revision: SPEAKER_AUDIO_PREPARATION_REVISION,
-            backend: SpeakerBackendV2::PyannoteAi,
+            backend: SpeakerBackendV2::PyannoteAiPrecision2,
             speakers: SpeakerCountKeyFields::of(speakers),
             model_revision: "pyannote-ai:precision-2",
         })
@@ -191,7 +193,7 @@ fn estimate_and_exact_keys_keep_the_bytes_earlier_builds_wrote() {
             schema_version: RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION,
             audio_source_blake3: &digest,
             audio_preparation_revision: SPEAKER_AUDIO_PREPARATION_REVISION,
-            backend: SpeakerBackendV2::PyannoteAi,
+            backend: SpeakerBackendV2::PyannoteAiPrecision2,
             expected_speakers,
             model_revision: "pyannote-ai:precision-2",
         })
@@ -225,7 +227,7 @@ async fn concurrent_identical_lookup_waits_for_first_inference_then_hits() {
     );
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
@@ -289,7 +291,7 @@ async fn production_resolver_crosses_billable_boundary_once_then_replays() {
         .expect("cache");
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
@@ -358,7 +360,7 @@ async fn production_resolver_crosses_billable_boundary_once_then_replays() {
     assert_eq!(warm_json["producer"], trace_json["producer"]);
     assert_eq!(trace_json["trace_schema_version"], 2);
     assert_eq!(trace_json["cache_key_algorithm"], "blake3");
-    assert_eq!(trace_json["backend"], "pyannote_ai");
+    assert_eq!(trace_json["backend"], "pyannote_ai_precision_2");
     assert_eq!(trace_json["expected_speakers"], 2);
     assert_eq!(
         trace_json["audio_preparation_revision"],
@@ -419,7 +421,7 @@ async fn source_drift_after_cache_identity_refuses_speaker_inference() {
         .expect("cache");
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
@@ -459,7 +461,7 @@ async fn required_cache_refuses_cold_speaker_inference() {
         .expect("cache");
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
@@ -492,7 +494,7 @@ async fn required_cache_replays_warm_speaker_evidence() {
         .expect("cache");
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
@@ -641,7 +643,7 @@ async fn corrupt_cached_evidence_fails_closed_instead_of_rebilling() {
         .expect("cache");
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
@@ -681,7 +683,7 @@ async fn forced_refresh_is_a_typed_miss_even_when_evidence_exists() {
         .expect("cache");
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
@@ -724,7 +726,7 @@ async fn invalid_cached_timing_fails_closed() {
         .expect("cache");
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
@@ -790,7 +792,7 @@ async fn zero_duration_segment_allowed_by_worker_protocol_round_trips() {
         .expect("cache");
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
-        SpeakerBackendV2::PyannoteAi,
+        SpeakerBackendV2::PyannoteAiPrecision2,
         exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
