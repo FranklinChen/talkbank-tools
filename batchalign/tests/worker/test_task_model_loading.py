@@ -43,7 +43,6 @@ from batchalign.worker._types import (
     _state,
     task_load,
 )
-from batchalign.worker._types_v2 import SpeakerRuntimeV2
 
 
 @pytest.fixture(autouse=True)
@@ -217,7 +216,7 @@ def test_the_local_runner_runs_on_the_pipeline_its_load_built(monkeypatch) -> No
     )
     seen: list[object] = []
 
-    def fake_local(audio, sample_rate_hz, num_speakers, backend, *, pipeline):
+    def fake_local(audio, sample_rate_hz, num_speakers, *, pipeline):
         seen.append(pipeline)
         return SimpleNamespace()
 
@@ -229,13 +228,12 @@ def test_the_local_runner_runs_on_the_pipeline_its_load_built(monkeypatch) -> No
 
     host = _state.loads.get(SPEAKER_LOCAL_PYANNOTE_LOAD)
     assert host is not None
-    assert host.backend is SpeakerRuntimeV2.PYANNOTE
-    host.runner(None, 16000, None, None)
+    host.runner(None, 16000, None)
     assert seen == [handle]
 
 
 def test_a_hosted_engine_loads_nothing(monkeypatch) -> None:
-    """Guards: A speaker load with no model override builds the hosted pyannoteAI host (runtime pyannote_ai) and calls neither local model builder.
+    """Guards: A speaker load with no model override builds the hosted pyannoteAI host and calls neither local model builder.
     Kind: policy
     Not a type: Which load an override set selects, and that the hosted one builds nothing, is decided by the worker's load table at run time; a builder called by mistake is seen only by refusing it.
     State: Both local builders are replaced by doubles that fail the test; the worker's process-wide load registry is started fresh by `_gpu_worker()`.
@@ -257,7 +255,6 @@ def test_a_hosted_engine_loads_nothing(monkeypatch) -> None:
     assert ensure_task_loaded("speaker").status == "loaded"
     host = _state.loads.get(SPEAKER_HOSTED_LOAD)
     assert host is not None
-    assert host.backend is SpeakerRuntimeV2.PYANNOTE_AI
     assert _state.loads.get(SPEAKER_LOCAL_PYANNOTE_LOAD) is None
 
 

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SpeakerRuntimeV2",
+  "description": "The worker host a speaker backend runs on, as the Python worker's loaded\ndiarization host names itself. Distinct from [`SpeakerBackendV2`]: a host\nis a load, and one load (the hosted API client) serves several models.",
+  "oneOf": [
+    {
+      "description": "The pyannoteAI API client; nothing is loaded.",
+      "type": "string",
+      "const": "pyannote_ai"
+    },
+    {
+      "description": "The local pyannote pipeline.",
+      "type": "string",
+      "const": "pyannote"
+    }
+  ]
+}

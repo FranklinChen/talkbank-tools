@@ -16,19 +16,22 @@ from __future__ import annotations
 import logging
 from functools import partial
 
-from batchalign.worker._loads import LoadedDiarization, LoadedSpeakerEmbedding
-from batchalign.worker._types_v2 import SpeakerEmbeddingBackendV2, SpeakerRuntimeV2
+from batchalign.worker._loads import (
+    LoadedHostedDiarization,
+    LoadedLocalDiarization,
+    LoadedSpeakerEmbedding,
+)
+from batchalign.worker._types_v2 import SpeakerEmbeddingBackendV2
 
 L = logging.getLogger("batchalign.worker")
 
 
-def load_local_pyannote_task() -> LoadedDiarization:
+def load_local_pyannote_task() -> LoadedLocalDiarization:
     """Build the local pyannote diarization pipeline and its host."""
     from batchalign.inference.pyannote_local import load_local_pyannote_pipeline
     from batchalign.inference.speaker import infer_local_pyannote_prepared_audio
 
-    host = LoadedDiarization(
-        backend=SpeakerRuntimeV2.PYANNOTE,
+    host = LoadedLocalDiarization(
         runner=partial(
             infer_local_pyannote_prepared_audio,
             pipeline=load_local_pyannote_pipeline(),
@@ -38,15 +41,12 @@ def load_local_pyannote_task() -> LoadedDiarization:
     return host
 
 
-def hosted_speaker_task() -> LoadedDiarization:
+def hosted_speaker_task() -> LoadedHostedDiarization:
     """The pyannoteAI host: a hosted API, so nothing is loaded."""
     from batchalign.inference.speaker import infer_pyannote_ai_prepared_audio
 
     L.info("No speaker model to load: the plan's engine is hosted")
-    return LoadedDiarization(
-        backend=SpeakerRuntimeV2.PYANNOTE_AI,
-        runner=infer_pyannote_ai_prepared_audio,
-    )
+    return LoadedHostedDiarization(runner=infer_pyannote_ai_prepared_audio)
 
 
 def load_speaker_embedding_task() -> LoadedSpeakerEmbedding:

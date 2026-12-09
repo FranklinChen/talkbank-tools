@@ -35,14 +35,14 @@ release is measured in ``worker/residency.rs`` on the Rust side).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeAlias
 
 from batchalign.inference._admission import _FactoryAdmission
 from batchalign.worker._types import LoadKey, TaskLoad
 from batchalign.worker._types_v2 import (
     AsrBackendV2,
     FaBackendV2,
-    SpeakerBackendV2,
+    PyannoteAiModelV2,
     SpeakerCountV2,
     SpeakerEmbeddingBackendV2,
     SpeakerRuntimeV2,
@@ -95,13 +95,18 @@ if TYPE_CHECKING:
     """Wave2Vec, Cantonese and Qwen3 FA: audio and the requested words, to one
     timing row per word."""
 
-    DiarizationRunner = Callable[
-        [np.ndarray, int, SpeakerCountV2, SpeakerBackendV2], SpeakerResponse
+    HostedDiarizationRunner = Callable[
+        [np.ndarray, int, SpeakerCountV2, PyannoteAiModelV2], SpeakerResponse
     ]
     """Prepared audio, its sample rate, how many speakers to find (an
-    estimate, an exact count or a lower bound) and the request's backend
-    (which, for the hosted host, names the model), to the diarization
-    evidence."""
+    estimate, an exact count or a lower bound) and the pyannoteAI model to
+    run, to the provider's diarization evidence."""
+
+    LocalDiarizationRunner = Callable[
+        [np.ndarray, int, SpeakerCountV2], SpeakerResponse
+    ]
+    """Prepared audio, its sample rate and how many speakers to find, to the
+    local pipeline's diarization evidence. Told no backend: it runs one."""
 
     ProgressCallback = Callable[[int, int], None]
     """Items completed and total, for a request's progress events."""
@@ -292,16 +297,29 @@ FaLoad = LoadedWhisperFa | LoadedWordFa
 
 
 @dataclass(frozen=True, slots=True)
-class LoadedDiarization:
-    """A diarization engine: local pyannote (the pipeline its load built) or
-    pyannoteAI (hosted, so its load built nothing and its runner calls the
-    API). ``backend`` is checked against the request's by the Rust executor.
-    """
+class LoadedHostedDiarization:
+    """pyannoteAI: hosted, so its load built nothing; its runner calls the API
+    with the model the request names."""
 
     # The runtime this host serves, read by the Rust executor under the
-    # attribute name every loaded host uses for what it serves.
-    backend: SpeakerRuntimeV2
-    runner: DiarizationRunner
+    # attribute name every loaded host uses for what it serves. Fixed by the
+    # class, so a host cannot claim another runtime than the runner it holds.
+    backend: ClassVar[SpeakerRuntimeV2] = SpeakerRuntimeV2.PYANNOTE_AI
+    runner: HostedDiarizationRunner
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedLocalDiarization:
+    """Local pyannote: the pipeline its load built, inside ``runner``."""
+
+    # As on the hosted host: what this host serves, fixed by the class.
+    backend: ClassVar[SpeakerRuntimeV2] = SpeakerRuntimeV2.PYANNOTE
+    runner: LocalDiarizationRunner
+
+
+LoadedDiarization: TypeAlias = LoadedHostedDiarization | LoadedLocalDiarization
+"""Either diarization host; the Rust executor admits one by its runtime and
+calls it with only what that host can use."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,25 +421,13 @@ AVQI_LOAD: Final = LoadKey[LoadedAvqi](TaskLoad.AVQI)
 WORD_SEGMENTATION_LOAD: Final = LoadKey[LoadedWordSegmentation](
     TaskLoad.WORD_SEGMENTATION
 )
-SPEAKER_HOSTED_LOAD: Final = LoadKey[LoadedDiarization](TaskLoad.SPEAKER_HOSTED)
-SPEAKER_LOCAL_PYANNOTE_LOAD: Final = LoadKey[LoadedDiarization](
+SPEAKER_HOSTED_LOAD: Final = LoadKey[LoadedHostedDiarization](TaskLoad.SPEAKER_HOSTED)
+SPEAKER_LOCAL_PYANNOTE_LOAD: Final = LoadKey[LoadedLocalDiarization](
     TaskLoad.SPEAKER_LOCAL_PYANNOTE
 )
 SPEAKER_EMBEDDING_LOAD: Final = LoadKey[LoadedSpeakerEmbedding](
     TaskLoad.SPEAKER_EMBEDDING
 )
-
-
-def diarization_load(backend: SpeakerBackendV2) -> LoadKey[LoadedDiarization]:
-    """The load a diarization request needs: its backend's."""
-    match backend:
-        case SpeakerBackendV2.PYANNOTE:
-            return SPEAKER_LOCAL_PYANNOTE_LOAD
-        case (
-            SpeakerBackendV2.PYANNOTE_AI_PRECISION_3
-            | SpeakerBackendV2.PYANNOTE_AI_PRECISION_2
-        ):
-            return SPEAKER_HOSTED_LOAD
 
 
 __all__ = [
@@ -443,7 +449,9 @@ __all__ = [
     "LoadedAvqi",
     "LoadedCoref",
     "LoadedDiarization",
+    "LoadedHostedDiarization",
     "LoadedLocalAsr",
+    "LoadedLocalDiarization",
     "LoadedMorphosyntax",
     "LoadedOpenSmile",
     "LoadedProviderAsr",
@@ -453,5 +461,4 @@ __all__ = [
     "LoadedWhisperFa",
     "LoadedWordFa",
     "LoadedWordSegmentation",
-    "diarization_load",
 ]

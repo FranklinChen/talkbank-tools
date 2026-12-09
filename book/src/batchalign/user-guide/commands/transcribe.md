@@ -101,9 +101,9 @@ provider's report, not on our measurement.
 A Precision-3 request also asks pyannoteAI for turn-level confidence: each
 overlapping diarization turn in the provider's output carries a 0-100
 confidence for every speaker. That output is kept, unchanged, in the speaker
-evidence cache. A Precision-2 request is sent exactly as it was before
-Precision-3 was selectable, so Precision-2 evidence already in the cache is
-still reused.
+evidence cache. Precision-2 evidence already in the cache is still reused
+(its cache keys did not change), and a Precision-2 request asks pyannoteAI for
+exactly what it asked before Precision-3 was selectable.
 
 Set the pyannoteAI API key in the environment:
 

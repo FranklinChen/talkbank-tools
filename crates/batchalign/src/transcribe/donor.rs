@@ -519,8 +519,8 @@ pub(crate) mod test_support {
         SpeakerEvidenceInference, SpeakerInferenceReply, VerifiedSpeakerEvidenceRun,
     };
     use crate::types::worker_v2::{
-        ExecuteResponseV2, SpeakerBackendV2, SpeakerInferenceEvidenceV2, SpeakerResultV2,
-        SpeakerSegmentV2, TaskResultV2,
+        ExecuteResponseV2, SpeakerInferenceEvidenceV2, SpeakerResultV2, SpeakerSegmentV2,
+        TaskResultV2,
     };
     use crate::worker::{
         artifacts_v2::PreparedArtifactRuntimeV2,
@@ -570,12 +570,12 @@ pub(crate) mod test_support {
             .await
             .expect("prepare speaker PCM");
             let pcm = AudioEvidencePolicy::Retain.observe_pcm(&request).await?;
-            let evidence = match backend {
-                SpeakerBackendV2::Pyannote => SpeakerInferenceEvidenceV2::Pyannote {
+            let evidence = match backend.runtime() {
+                crate::types::worker_v2::SpeakerRuntimeV2::Pyannote => SpeakerInferenceEvidenceV2::Pyannote {
                     segments: self.segments.clone(),
                     loaded_graph: None,
                 },
-                SpeakerBackendV2::PyannoteAiPrecision3 | SpeakerBackendV2::PyannoteAiPrecision2 => SpeakerInferenceEvidenceV2::PyannoteAi {
+                crate::types::worker_v2::SpeakerRuntimeV2::PyannoteAi => SpeakerInferenceEvidenceV2::PyannoteAi {
                     job_id: crate::types::worker_v2::SpeakerProviderJobIdV2::from("fixture-hosted-job"),
                     output: serde_json::from_value(serde_json::json!({
                         "exclusiveDiarization": self.segments.iter().map(|segment| serde_json::json!({

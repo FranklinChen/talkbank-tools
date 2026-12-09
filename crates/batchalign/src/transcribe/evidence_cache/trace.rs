@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CacheKey, SpeakerAudioSourceDigest, SpeakerBackendV2, SpeakerEvidenceMissReason,
-    SpeakerEvidenceProducer, SpeakerEvidenceResolution, SpeakerEvidenceSource, SpeakerSegmentV2,
+    CacheKey, SpeakerAudioSourceDigest, SpeakerEvidenceMissReason, SpeakerEvidenceProducer,
+    SpeakerEvidenceResolution, SpeakerEvidenceSource, SpeakerSegmentV2,
 };
 
 const SPEAKER_TRACE_SCHEMA_VERSION: u32 = 2;
@@ -32,7 +32,7 @@ pub enum SpeakerEvidenceCacheOutcome {
 pub(super) struct SpeakerEvidenceTraceSeed {
     pub(super) source_media_blake3: SpeakerAudioSourceDigest,
     pub(super) audio_preparation_revision: &'static str,
-    pub(super) backend: SpeakerBackendV2,
+    pub(super) backend: super::SpeakerBackendRecord,
     #[serde(flatten)]
     pub(super) speakers: super::SpeakerCountKeyFields,
     pub(super) model_revision: String,
@@ -98,7 +98,7 @@ pub(crate) struct RetainedSpeakerWitness {
     cache_key_algorithm: String,
     source_media_blake3: String,
     audio_preparation_revision: String,
-    backend: SpeakerBackendV2,
+    backend: super::SpeakerBackendRecord,
     #[serde(flatten)]
     speakers: super::SpeakerCountKeyFields,
     model_revision: String,

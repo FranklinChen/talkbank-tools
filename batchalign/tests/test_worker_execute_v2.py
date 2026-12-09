@@ -31,9 +31,9 @@ from batchalign.tests._asr_model_pins import (
 )
 from batchalign.tests._loaded_hosts import (
     TEST_LOCAL_SPEAKER_GRAPH,
-    diarization,
     loads,
     local_asr,
+    local_diarization,
     morphosyntax,
     prepare_fa_fixture,
     provider_asr,
@@ -407,7 +407,7 @@ def test_routes_speaker_execute_v2_request(tmp_path: Path) -> None:
         loads(
             (
                 SPEAKER_LOCAL_PYANNOTE_LOAD,
-                diarization(
+                local_diarization(
                     lambda audio, sample_rate_hz, speakers: SpeakerResponse(
                         evidence=LocalPyannoteSpeakerEvidence(
                             loaded_graph=TEST_LOCAL_SPEAKER_GRAPH,

@@ -8,9 +8,9 @@
 use std::collections::BTreeSet;
 
 use batchalign_types::worker_v2::{
-    AvqiResultV2, OpenSmileResultV2, SpeakerBackendV2, SpeakerEmbeddingRequestV2,
-    SpeakerEmbeddingResultV2, SpeakerInferenceEvidenceV2, SpeakerInputV2, SpeakerResultV2,
-    SpeakerRuntimeV2, TaskRequestV2, TaskResultV2,
+    AvqiResultV2, OpenSmileResultV2, PyannoteAiModelV2, SpeakerEmbeddingRequestV2,
+    SpeakerEmbeddingResultV2, SpeakerHostCallV2, SpeakerInferenceEvidenceV2, SpeakerInputV2,
+    SpeakerResultV2, SpeakerRuntimeV2, TaskRequestV2, TaskResultV2,
 };
 use numpy::IntoPyArray;
 use pyo3::prelude::*;
@@ -156,42 +156,48 @@ fn run_speaker(
     // "estimate" indistinguishable from "exactly two", and then as the bare
     // optional, which could not say "at least".
     let speakers = speaker_count_for_python(py, speaker_request.speakers)?;
-    // The host is the load the request's backend runs on (local pyannote, or
-    // the pyannoteAI client, which serves every hosted model); its own
-    // runtime is checked against the request's. The backend itself, model
-    // included, is passed with the call.
-    let runtime = speaker_request.backend.runtime();
+    // The host is the load the request's backend runs on: local pyannote,
+    // or the pyannoteAI client, which serves every hosted model. Its own
+    // runtime is checked against the request's, and each host is called with
+    // only what it can use: the hosted runner is told the model, the local
+    // runner is told nothing more, so neither can be handed the other's work.
+    let call = speaker_request.backend.host_call();
+    let runtime = call.runtime();
     let runner = admit_loaded_host(host, runtime, "speaker")?;
-    let backend = speaker_backend_for_python(py, speaker_request.backend)?;
     let audio_array = audio.samples()?.into_pyarray(py);
-    let response = runner.call1(
-        py,
-        (
-            audio_array,
-            audio.descriptor().sample_rate_hz.0,
-            speakers,
-            backend,
-        ),
-    )?;
+    let sample_rate_hz = audio.descriptor().sample_rate_hz.0;
+    let response = match call {
+        SpeakerHostCallV2::PyannoteAi(model) => runner.call1(
+            py,
+            (
+                audio_array,
+                sample_rate_hz,
+                speakers,
+                pyannote_ai_model_for_python(py, model)?,
+            ),
+        )?,
+        SpeakerHostCallV2::Pyannote => runner.call1(py, (audio_array, sample_rate_hz, speakers))?,
+    };
     Ok(TaskResultV2::SpeakerResult(parse_speaker_result(
         &response, runtime,
     )?))
 }
 
-/// The request's backend as the Python mirror's `SpeakerBackendV2` member,
-/// built from its serde spelling so the two languages share one name.
-fn speaker_backend_for_python(
+/// An attribute of the Python mirror module, `batchalign.worker._types_v2`.
+fn types_v2_attr<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    PyModule::import(py, "batchalign.worker._types_v2").and_then(|module| module.getattr(name))
+}
+
+/// The hosted model as the Python mirror's `PyannoteAiModelV2` member, built
+/// from its serde spelling (the provider's own model name), so the two
+/// languages share one name, held to the generated schema.
+fn pyannote_ai_model_for_python(
     py: Python<'_>,
-    backend: SpeakerBackendV2,
+    model: PyannoteAiModelV2,
 ) -> Result<Bound<'_, PyAny>, ExecuteFailure> {
-    let raw = crate::py_json_bridge::serde_to_py(
-        py,
-        &backend,
-        "the worker protocol V2 speaker request's backend",
-    )
-    .map_err(ExecuteFailure::Runtime)?;
-    PyModule::import(py, "batchalign.worker._types_v2")
-        .and_then(|module| module.getattr("SpeakerBackendV2"))
+    let raw = crate::py_json_bridge::serde_to_py(py, &model, "the pyannoteAI model")
+        .map_err(ExecuteFailure::Runtime)?;
+    types_v2_attr(py, "PyannoteAiModelV2")
         .and_then(|enum_type| enum_type.call1((raw,)))
         .map_err(|error| ExecuteFailure::Runtime(error.to_string()))
 }
@@ -208,8 +214,7 @@ fn speaker_count_for_python(
         "the worker protocol V2 speaker request's count",
     )
     .map_err(ExecuteFailure::Runtime)?;
-    PyModule::import(py, "batchalign.worker._types_v2")
-        .and_then(|module| module.getattr("SPEAKER_COUNT_V2"))
+    types_v2_attr(py, "SPEAKER_COUNT_V2")
         .and_then(|adapter| adapter.call_method1("validate_python", (raw,)))
         .map_err(runtime)
 }

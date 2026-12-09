@@ -16,7 +16,9 @@
 use crate::api::TranslationService;
 use crate::transcribe::AsrBackend;
 use crate::types::engines::UtrEngine;
-use crate::types::worker_v2::{AsrBackendV2, SpeakerBackendV2, TranslateBackendV2};
+use crate::types::worker_v2::{
+    AsrBackendV2, SpeakerBackendV2, SpeakerRuntimeV2, TranslateBackendV2,
+};
 
 /// Where one engine's model runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,11 +106,9 @@ pub(crate) enum HostedSpeaker {
 impl HostedSpeaker {
     /// Where a speaker backend's model runs: the one table.
     pub(crate) const fn placement(backend: SpeakerBackendV2) -> Placement<Self> {
-        match backend {
-            SpeakerBackendV2::Pyannote => Placement::Local,
-            SpeakerBackendV2::PyannoteAiPrecision3 | SpeakerBackendV2::PyannoteAiPrecision2 => {
-                Placement::Hosted(Self::PyannoteAi)
-            }
+        match backend.runtime() {
+            SpeakerRuntimeV2::Pyannote => Placement::Local,
+            SpeakerRuntimeV2::PyannoteAi => Placement::Hosted(Self::PyannoteAi),
         }
     }
 }

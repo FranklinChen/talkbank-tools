@@ -1,7 +1,7 @@
 """pyannoteAI hosted diarization (Precision-3 by default, Precision-2 selectable).
 
-The Rust control plane supplies normalized mono PCM and names the model through
-the request's ``SpeakerBackendV2``. This module renders that PCM as WAV,
+The Rust control plane supplies normalized mono PCM and the model to run, a
+``PyannoteAiModelV2`` taken from the request's backend. This module renders that PCM as WAV,
 uploads it through pyannoteAI's temporary-media endpoint, submits one
 diarization job, and returns the completed job's raw output. The request asks
 for exclusive diarization because pyannoteAI documents that output as the form
@@ -48,7 +48,7 @@ from batchalign.worker._types_v2 import (
     AtLeastSpeakersV2,
     EstimateSpeakersV2,
     ExactlySpeakersV2,
-    SpeakerBackendV2,
+    PyannoteAiModelV2,
     SpeakerCountV2,
 )
 
@@ -148,24 +148,22 @@ def render_prepared_wav(audio: np.ndarray, sample_rate_hz: int) -> PreparedWav:
     return PreparedWav(output.getvalue())
 
 
-def _model_submission(backend: SpeakerBackendV2) -> dict[str, Any]:
-    """The diarize-request keys that name the backend's model.
+def _model_submission(model: PyannoteAiModelV2) -> dict[str, Any]:
+    """The diarize-request keys for ``model``.
 
-    The one place a backend becomes provider spelling. Precision-3 adds
+    The model's value is the provider's own spelling. Precision-3 adds
     ``turnLevelConfidence`` (the API reference allows it on every model; only
     the frame-level scores are Precision-3 only). Precision-2 sends exactly
-    what it always has, so its cached evidence keys stay valid.
+    what it always has.
     """
 
-    match backend:
-        case SpeakerBackendV2.PYANNOTE_AI_PRECISION_3:
-            return {"model": "precision-3", "turnLevelConfidence": True}
-        case SpeakerBackendV2.PYANNOTE_AI_PRECISION_2:
-            return {"model": "precision-2"}
-        case SpeakerBackendV2.PYANNOTE:
-            raise ValueError("local pyannote is not a pyannoteAI model")
+    match model:
+        case PyannoteAiModelV2.PRECISION_3:
+            return {"model": model.value, "turnLevelConfidence": True}
+        case PyannoteAiModelV2.PRECISION_2:
+            return {"model": model.value}
         case _:
-            typing.assert_never(backend)
+            typing.assert_never(model)
 
 
 class PyannoteAIClient:
@@ -175,7 +173,7 @@ class PyannoteAIClient:
         self,
         api_key: str,
         *,
-        backend: SpeakerBackendV2,
+        model: PyannoteAiModelV2,
         base_url: str = _BASE_URL,
         poll_interval_s: float = 5.0,
         timeout_s: float = 3600.0,
@@ -190,7 +188,7 @@ class PyannoteAIClient:
             raise ValueError("pyannoteAI polling and HTTP timeouts must be positive")
         self._api_key = api_key.strip()
         self._base_url = base_url.rstrip("/")
-        self._submission = _model_submission(backend)
+        self._submission = _model_submission(model)
         self._poll_interval_s = poll_interval_s
         self._timeout_s = timeout_s
         self._http_timeout_s = http_timeout_s
@@ -359,7 +357,7 @@ def infer_pyannote_ai(
     audio: np.ndarray,
     sample_rate_hz: int,
     speakers: SpeakerCountV2,
-    backend: SpeakerBackendV2,
+    model: PyannoteAiModelV2,
 ) -> CompletedDiarizationJob:
     """Return completed provider evidence without discarding its raw output."""
 
@@ -370,7 +368,7 @@ def infer_pyannote_ai(
             "BATCHALIGN_PYANNOTE_API_KEY, or add engine.pyannote.key to the "
             "[diarize] section of ~/.batchalign.ini"
         )
-    return PyannoteAIClient(api_key, backend=backend).diarize_wav(
+    return PyannoteAIClient(api_key, model=model).diarize_wav(
         render_prepared_wav(audio, sample_rate_hz), speakers
     )
 

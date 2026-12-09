@@ -116,6 +116,31 @@ class SpeakerBackendV2(str, Enum):
     PYANNOTE_AI_PRECISION_2 = "pyannote_ai_precision_2"
     PYANNOTE = "pyannote"
 
+    @property
+    def runtime(self) -> SpeakerRuntimeV2:
+        """The loaded host that serves this backend (Rust: ``runtime``)."""
+        match self:
+            case (
+                SpeakerBackendV2.PYANNOTE_AI_PRECISION_3
+                | SpeakerBackendV2.PYANNOTE_AI_PRECISION_2
+            ):
+                return SpeakerRuntimeV2.PYANNOTE_AI
+            case SpeakerBackendV2.PYANNOTE:
+                return SpeakerRuntimeV2.PYANNOTE
+
+
+class PyannoteAiModelV2(str, Enum):
+    """A pyannoteAI model, spelled as the provider's ``model`` parameter.
+
+    The hosted runner's argument: the executor passes the model, never the
+    backend, so the hosted runner cannot be handed the local engine.
+
+    Mirrors ``crates/batchalign-types/src/worker_v2/requests.rs::PyannoteAiModelV2``.
+    """
+
+    PRECISION_3 = "precision-3"
+    PRECISION_2 = "precision-2"
+
 
 class SpeakerRuntimeV2(str, Enum):
     """The loaded diarization host a backend runs on: one hosted pyannoteAI

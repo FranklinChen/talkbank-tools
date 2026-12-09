@@ -23,7 +23,7 @@ from batchalign.worker._types_v2 import (
     AtLeastSpeakersV2,
     EstimateSpeakersV2,
     ExactlySpeakersV2,
-    SpeakerBackendV2,
+    PyannoteAiModelV2,
     SpeakerCountV2,
 )
 
@@ -64,7 +64,6 @@ def test_local_pyannote_runs_on_the_loaded_pipeline() -> None:
         np.asarray([0.1, 0.2, 0.3], dtype=np.float32),
         22050,
         ExactlySpeakersV2(count=3),
-        SpeakerBackendV2.PYANNOTE,
         pipeline=handle,
     )
 
@@ -75,7 +74,7 @@ def test_local_pyannote_runs_on_the_loaded_pipeline() -> None:
 
 
 def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
-    """Guards: The pyannoteAI entry point hands the audio, sample rate, speaker count and model-naming backend to the hosted client unchanged and returns the job's output as pyannoteAI evidence.
+    """Guards: The pyannoteAI entry point hands the audio, sample rate, speaker count and model to the hosted client unchanged and returns the job's output as pyannoteAI evidence.
     Kind: contract
     Not a type: Python checks no argument at the call; a count dropped or swapped on its way to the client is seen only by calling the entry point.
     State: The hosted call is replaced, through monkeypatch, by a function that records its arguments and returns a completed job.
@@ -84,11 +83,11 @@ def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
 
     captured: dict[str, object] = {}
 
-    def fake_pyannote_ai(audio, sample_rate_hz, speakers, backend):
+    def fake_pyannote_ai(audio, sample_rate_hz, speakers, model):
         captured["audio"] = audio.copy()
         captured["sample_rate_hz"] = sample_rate_hz
         captured["speakers"] = speakers
-        captured["backend"] = backend
+        captured["model"] = model
         return CompletedDiarizationJob(
             job_id="job-route-test",
             output={
@@ -106,7 +105,7 @@ def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
         np.asarray([0.1, 0.2], dtype=np.float32),
         16000,
         AtLeastSpeakersV2(count=2),
-        SpeakerBackendV2.PYANNOTE_AI_PRECISION_3,
+        PyannoteAiModelV2.PRECISION_3,
     )
 
     assert isinstance(response.evidence, PyannoteAISpeakerEvidence)
@@ -116,7 +115,7 @@ def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
     )
     assert captured["sample_rate_hz"] == 16000
     assert captured["speakers"] == AtLeastSpeakersV2(count=2)
-    assert captured["backend"] is SpeakerBackendV2.PYANNOTE_AI_PRECISION_3
+    assert captured["model"] is PyannoteAiModelV2.PRECISION_3
 
 
 class _ItertracksResult:

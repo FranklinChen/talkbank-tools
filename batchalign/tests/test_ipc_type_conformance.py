@@ -420,6 +420,23 @@ class TestWorkerV2Conformance:
         )
         _assert_fields_match(_load_schema("worker_v2", "UdPieceV2"), UdPieceV2)
 
+    def test_speaker_enums(self) -> None:
+        """Guards: The Python mirrors of the speaker backend, the loaded diarization host's runtime and the pyannoteAI model name exactly the values the Rust schema does.
+        Kind: wire
+        Not a type: The Python enums are hand-written beside the Rust ones; their agreement crosses a language boundary no single type checker sees, so the generated schema is the referee.
+        State: Reads the committed generated schema files under `ipc-schema/worker_v2`.
+        Concurrency: none
+        """
+        from batchalign.worker._types_v2 import (
+            PyannoteAiModelV2,
+            SpeakerBackendV2,
+            SpeakerRuntimeV2,
+        )
+
+        for mirror in (SpeakerBackendV2, SpeakerRuntimeV2, PyannoteAiModelV2):
+            schema = _load_schema("worker_v2", mirror.__name__)
+            assert _schema_enum_values(schema) == {member.value for member in mirror}
+
     def test_protocol_error_codes(self) -> None:
         """Every protocol error code reads the same on both sides: a code one
         side cannot read turns a classified failure into a protocol fault."""

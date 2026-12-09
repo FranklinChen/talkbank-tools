@@ -1,5 +1,5 @@
 use super::*;
-use crate::types::engines::{AsrEngineName, FaEngineName};
+use crate::types::engines::{AsrEngineName, FaEngineName, SpeakerEngineName};
 fn engines(set: impl FnOnce(&mut EngineOverrides)) -> EngineOverrides {
     let mut values = EngineOverrides::default();
     set(&mut values);

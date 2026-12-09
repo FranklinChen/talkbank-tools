@@ -22,8 +22,9 @@ from batchalign.tests._asr_model_pins import loaded_identity
 from batchalign.worker._loads import (
     ASR_LOAD,
     FA_LOAD,
-    LoadedDiarization,
+    LoadedHostedDiarization,
     LoadedLocalAsr,
+    LoadedLocalDiarization,
     LoadedMorphosyntax,
     LoadedProviderAsr,
     LoadedSpeakerEmbedding,
@@ -45,7 +46,6 @@ from batchalign.worker._types_v2 import (
     FaProjectedMemoryV2,
     ForcedAlignmentRequestV2,
     SpeakerEmbeddingBackendV2,
-    SpeakerRuntimeV2,
 )
 
 # One immutable local-graph observation for the typed worker doubles.
@@ -196,12 +196,14 @@ def fa_loads(host: object) -> TaskLoadRegistry:
     return loads((FA_LOAD, host))
 
 
-def diarization(
-    runner: Callable[..., Any],
-    backend: SpeakerRuntimeV2 = SpeakerRuntimeV2.PYANNOTE,
-) -> LoadedDiarization:
-    """A diarization host (local pyannote by default) over ``runner``."""
-    return LoadedDiarization(backend=backend, runner=runner)
+def local_diarization(runner: Callable[..., Any]) -> LoadedLocalDiarization:
+    """The local pyannote diarization host over ``runner(audio, sr, count)``."""
+    return LoadedLocalDiarization(runner=runner)
+
+
+def hosted_diarization(runner: Callable[..., Any]) -> LoadedHostedDiarization:
+    """The pyannoteAI host over ``runner(audio, sr, count, model)``."""
+    return LoadedHostedDiarization(runner=runner)
 
 
 def speaker_embedding(runner: Callable[..., Any]) -> LoadedSpeakerEmbedding:

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "SpeakerBackendV2",
-  "description": "Speaker diarization backend selected by Rust: the engine AND, for the\nhosted engine, the model, because evidence from two models is not the same\nevidence (the cache namespace, the turns' `source` label and the provider's\n`model` parameter are all derived from this one value).\n\nIt is a record as well as a request: speaker traces persist it. Before\n2026-12-09 the hosted engine had one model and was spelled `pyannote_ai`;\nevery such job sent `\"model\": \"precision-2\"` explicitly (the hosted client\nwas introduced that way on 2026-08-28), so that spelling is read as\nPrecision-2 and is never written.",
+  "description": "Speaker diarization backend selected by Rust: the engine AND, for the\nhosted engine, the model, because evidence from two models is not the same\nevidence (the cache namespace, the turns' `source` label and the provider's\n`model` parameter are all derived from this one value).\n\nThis is the live wire spelling only. What is persisted (cache keys and\nspeaker traces) has its own record type in the speaker evidence cache,\nwhich keeps the spelling Precision-2 had before Precision-3 existed.",
   "oneOf": [
     {
       "description": "pyannoteAI hosted diarization, model Precision-3 (released by\npyannoteAI 2026-09-17). Requested with `turnLevelConfidence`.",
@@ -9,7 +9,7 @@
       "const": "pyannote_ai_precision_3"
     },
     {
-      "description": "pyannoteAI hosted diarization, model Precision-2. Its request is\nbyte-identical to the one sent before Precision-3 was selectable, so\nevidence already paid for under it still replays.",
+      "description": "pyannoteAI hosted diarization, model Precision-2. Its provider request\nis byte-identical to the one sent before Precision-3 was selectable.",
       "type": "string",
       "const": "pyannote_ai_precision_2"
     },

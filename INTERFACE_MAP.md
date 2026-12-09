@@ -156,7 +156,7 @@ does not join an uncancellable OS stdin read.
 |--------|----------|
 | Rust FFI | `crates/batchalign-pyo3/src/worker_media_exec.rs::execute_speaker_request_v2()` |
 | Python executor | `batchalign/worker/_speaker_v2.py::execute_speaker_request_v2()` |
-| Python host | `batchalign/worker/_loads.py::LoadedDiarization` (local pyannote, or pyannoteAI, a load of its own that builds nothing), built by `_model_loading/speaker.py` |
+| Python host | `batchalign/worker/_loads.py::LoadedLocalDiarization` (local pyannote; runner told audio, sample rate and count) or `LoadedHostedDiarization` (pyannoteAI, a load of its own that builds nothing; runner also told the `PyannoteAiModelV2`), built by `_model_loading/speaker.py` |
 | Schema | `ipc-schema/worker_v2/SpeakerRequestV2.json` |
 
 **Rust/Python contract:**

@@ -61,7 +61,7 @@ use crate::api::WorkerLanguage;
 use crate::transcribe::{AsrBackend, AsrWorkerMode};
 use crate::types::engines::{AsrEngineName, EngineOverrides, FaEngineName, SpeakerEngineName};
 use crate::types::worker_v2::{
-    ExecuteRequestV2, SpeakerBackendV2, SpeakerEmbeddingBackendV2, TaskRequestV2,
+    ExecuteRequestV2, SpeakerBackendV2, SpeakerEmbeddingBackendV2, SpeakerRuntimeV2, TaskRequestV2,
 };
 use crate::worker::error::WorkerError;
 use crate::worker::{WorkerBootstrapMode, WorkerTarget};
@@ -112,13 +112,14 @@ impl PlannedSpeaker {
     /// (`execute_request_overrides`) alike.
     pub(super) fn loaded_model_overrides(self) -> EngineOverrides {
         match self {
-            Self::Diarization(SpeakerBackendV2::Pyannote) => EngineOverrides {
-                speaker: Some(SpeakerEngineName::Pyannote),
-                ..EngineOverrides::default()
+            Self::Diarization(backend) => match backend.runtime() {
+                SpeakerRuntimeV2::Pyannote => EngineOverrides {
+                    speaker: Some(SpeakerEngineName::Pyannote),
+                    ..EngineOverrides::default()
+                },
+                // The hosted load builds nothing, whichever model it runs.
+                SpeakerRuntimeV2::PyannoteAi => EngineOverrides::default(),
             },
-            Self::Diarization(
-                SpeakerBackendV2::PyannoteAiPrecision3 | SpeakerBackendV2::PyannoteAiPrecision2,
-            ) => EngineOverrides::default(),
             Self::Embedding(backend) => EngineOverrides {
                 speaker_embedding: Some(backend),
                 ..EngineOverrides::default()

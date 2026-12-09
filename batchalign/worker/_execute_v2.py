@@ -42,13 +42,14 @@ from batchalign.worker._loads import (
     MORPHOSYNTAX_LOAD,
     OPENSMILE_LOAD,
     SPEAKER_EMBEDDING_LOAD,
+    SPEAKER_HOSTED_LOAD,
+    SPEAKER_LOCAL_PYANNOTE_LOAD,
     TRANSLATE_LOAD,
     UTSEG_LOAD,
     WORD_SEGMENTATION_LOAD,
     ControlPlaneAsr,
     LoadedLocalAsr,
     LoadedProviderAsr,
-    diarization_load,
 )
 from batchalign.worker._opensmile_v2 import execute_opensmile_request_v2
 from batchalign.worker._speaker_embedding_v2 import (
@@ -77,6 +78,7 @@ from batchalign.worker._types_v2 import (
     ProtocolErrorCodeV2,
     SpeakerEmbeddingRequestV2,
     SpeakerRequestV2,
+    SpeakerRuntimeV2,
     TranslateRequestV2,
     UdPiecesRequestV2,
     UtsegRequestV2,
@@ -191,7 +193,13 @@ def execute_on_loads(
         case ForcedAlignmentRequestV2():
             return on(FA_LOAD, execute_forced_alignment_request_v2)
         case SpeakerRequestV2(backend=speaker_backend):
-            return on(diarization_load(speaker_backend), execute_speaker_request_v2)
+            match speaker_backend.runtime:
+                case SpeakerRuntimeV2.PYANNOTE_AI:
+                    return on(SPEAKER_HOSTED_LOAD, execute_speaker_request_v2)
+                case SpeakerRuntimeV2.PYANNOTE:
+                    return on(SPEAKER_LOCAL_PYANNOTE_LOAD, execute_speaker_request_v2)
+                case _:
+                    assert_never(speaker_backend.runtime)
         case SpeakerEmbeddingRequestV2():
             return on(SPEAKER_EMBEDDING_LOAD, execute_speaker_embedding_request_v2)
         case OpenSmileRequestV2():
@@ -305,7 +313,6 @@ def _echo_placeholder_result(request: ExecuteRequestV2) -> TaskResultV2:
         PreparedAudioRefV2,
         PyannoteAISpeakerEvidenceV2,
         SpanTooShortForEmbeddingV2,
-        SpeakerBackendV2,
         SpeakerEmbeddingRequestV2,
         SpeakerEmbeddingResultPayloadV2,
         SpeakerEmbeddingSpanResultV2,
@@ -390,23 +397,20 @@ def _echo_placeholder_result(request: ExecuteRequestV2) -> TaskResultV2:
                 case _:
                     assert_never(payload.phase)
         case SpeakerRequestV2(backend=backend):
-            match backend:
-                case (
-                    SpeakerBackendV2.PYANNOTE_AI_PRECISION_3
-                    | SpeakerBackendV2.PYANNOTE_AI_PRECISION_2
-                ):
+            match backend.runtime:
+                case SpeakerRuntimeV2.PYANNOTE_AI:
                     return SpeakerResultPayloadV2(
                         evidence=PyannoteAISpeakerEvidenceV2(
                             job_id="echo-job",
                             output={"exclusiveDiarization": []},
                         )
                     )
-                case SpeakerBackendV2.PYANNOTE:
+                case SpeakerRuntimeV2.PYANNOTE:
                     return SpeakerResultPayloadV2(
                         evidence=LocalPyannoteSpeakerEvidenceV2(segments=[])
                     )
                 case _:
-                    assert_never(backend)
+                    assert_never(backend.runtime)
         case SpeakerEmbeddingRequestV2(spans=spans):
             # Every requested span is echoed back by NAME, refused as
             # unmeasurable. That is the only honest placeholder available: an

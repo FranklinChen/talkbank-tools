@@ -3,7 +3,7 @@ use crate::cache::UtteranceCache;
 use crate::error::ServerError;
 use crate::types::worker_v2::{
     ExecuteResponseV2, SpeakerBackendV2, SpeakerInferenceEvidenceV2, SpeakerProviderJobIdV2,
-    SpeakerResultV2, SpeakerSegmentV2, TaskResultV2, WorkerRequestIdV2,
+    SpeakerResultV2, SpeakerRuntimeV2, SpeakerSegmentV2, TaskResultV2, WorkerRequestIdV2,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -47,11 +47,9 @@ impl SpeakerEvidenceInference for CountingSpeakerService {
     ) -> Result<SpeakerInferenceReply, ServerError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let segment = &self.segment;
-        let evidence = match run.backend {
-            SpeakerBackendV2::PyannoteAiPrecision3 | SpeakerBackendV2::PyannoteAiPrecision2 => {
-                raw_evidence(std::slice::from_ref(segment))
-            }
-            SpeakerBackendV2::Pyannote => serde_json::from_value(serde_json::json!({
+        let evidence = match run.backend.runtime() {
+            SpeakerRuntimeV2::PyannoteAi => raw_evidence(std::slice::from_ref(segment)),
+            SpeakerRuntimeV2::Pyannote => serde_json::from_value(serde_json::json!({
                 "kind": "pyannote",
                 "segments": [segment],
                 "loaded_graph": {
@@ -157,9 +155,9 @@ async fn semantic_request_changes_invalidate_the_key() {
     assert_ne!(auto.cache_key(), floor.cache_key());
 }
 
-/// Guards: Adding lower bounds left every earlier speaker cache key's bytes unchanged.
+/// Guards: Adding lower bounds, and renaming the hosted backend on the wire when Precision-3 was added, left every earlier Precision-2 speaker cache key's bytes unchanged; a Precision-3 key spells its own backend.
 /// Kind: wire
-/// Not a type: The claim is about serialized bytes written by earlier builds, which no type in this build can describe; the old key shape is restated here as the fixture.
+/// Not a type: The claim is about serialized bytes written by earlier builds, which no type in this build can describe; the old key shape is restated here as the fixture, its backend as the literal those builds wrote (a live type there moved with the code it was meant to check).
 /// State: Pure serialization of key material; no cache, file or provider.
 /// Concurrency: None.
 #[test]
@@ -172,28 +170,29 @@ fn estimate_and_exact_keys_keep_the_bytes_earlier_builds_wrote() {
         schema_version: u32,
         audio_source_blake3: &'a SpeakerAudioSourceDigest,
         audio_preparation_revision: &'static str,
-        backend: SpeakerBackendV2,
+        backend: &'static str,
         expected_speakers: Option<u32>,
         model_revision: &'a str,
     }
     let digest = SpeakerAudioSourceDigest("ab".repeat(32));
-    let now = |speakers| {
+    let key_text = |digest, backend, speakers| {
         serde_json::to_string(&SpeakerEvidenceKeyMaterial {
             schema_version: RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION,
-            audio_source_blake3: &digest,
+            audio_source_blake3: digest,
             audio_preparation_revision: SPEAKER_AUDIO_PREPARATION_REVISION,
-            backend: SpeakerBackendV2::PyannoteAiPrecision2,
+            backend: SpeakerBackendRecord::of(backend),
             speakers: SpeakerCountKeyFields::of(speakers),
             model_revision: "pyannote-ai:precision-2",
         })
         .expect("serialize")
     };
+    let now = |speakers| key_text(&digest, SpeakerBackendV2::PyannoteAiPrecision2, speakers);
     let earlier = |expected_speakers| {
         serde_json::to_string(&EarlierKeyMaterial {
             schema_version: RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION,
             audio_source_blake3: &digest,
             audio_preparation_revision: SPEAKER_AUDIO_PREPARATION_REVISION,
-            backend: SpeakerBackendV2::PyannoteAiPrecision2,
+            backend: "pyannote_ai",
             expected_speakers,
             model_revision: "pyannote-ai:precision-2",
         })
@@ -206,6 +205,15 @@ fn estimate_and_exact_keys_keep_the_bytes_earlier_builds_wrote() {
     assert_ne!(floor, earlier(Some(2)));
     assert_ne!(floor, earlier(None));
     assert!(floor.contains(r#""minimum_speakers":2"#), "{floor}");
+    let precision_3 = key_text(
+        &digest,
+        SpeakerBackendV2::PyannoteAiPrecision3,
+        SpeakerCountV2::Estimate,
+    );
+    assert!(
+        precision_3.contains(r#""backend":"pyannote_ai_precision_3""#),
+        "{precision_3}"
+    );
 }
 
 /// Guards: Concurrent speaker lookups wait for the first commit and use its stored projection.
@@ -360,7 +368,7 @@ async fn production_resolver_crosses_billable_boundary_once_then_replays() {
     assert_eq!(warm_json["producer"], trace_json["producer"]);
     assert_eq!(trace_json["trace_schema_version"], 2);
     assert_eq!(trace_json["cache_key_algorithm"], "blake3");
-    assert_eq!(trace_json["backend"], "pyannote_ai_precision_2");
+    assert_eq!(trace_json["backend"], "pyannote_ai");
     assert_eq!(trace_json["expected_speakers"], 2);
     assert_eq!(
         trace_json["audio_preparation_revision"],

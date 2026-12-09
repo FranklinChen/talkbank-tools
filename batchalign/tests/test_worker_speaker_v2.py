@@ -14,7 +14,11 @@ from batchalign.inference.speaker import (
     SpeakerResponse,
     SpeakerSegment,
 )
-from batchalign.tests._loaded_hosts import TEST_LOCAL_SPEAKER_GRAPH, diarization
+from batchalign.tests._loaded_hosts import (
+    TEST_LOCAL_SPEAKER_GRAPH,
+    hosted_diarization,
+    local_diarization,
+)
 from batchalign.worker._speaker_v2 import execute_speaker_request_v2
 from batchalign.worker._types_v2 import (
     AtLeastSpeakersV2,
@@ -33,7 +37,6 @@ from batchalign.worker._types_v2 import (
     SpeakerPreparedAudioInputV2,
     SpeakerRequestV2,
     SpeakerResultV2,
-    SpeakerRuntimeV2,
 )
 
 
@@ -143,8 +146,8 @@ def test_execute_speaker_request_v2_returns_typed_segments(tmp_path: Path) -> No
 
     response = execute_speaker_request_v2(
         _make_request(tmp_path),
-        diarization(
-            lambda audio, sample_rate_hz, speakers, _backend: _pyannote_response(
+        local_diarization(
+            lambda audio, sample_rate_hz, speakers: _pyannote_response(
                 [
                     SpeakerSegment(
                         start_ms=10,
@@ -188,13 +191,13 @@ def test_execute_speaker_request_v2_delivers_each_count_kind_as_itself(
 
     captured: list[SpeakerCountV2] = []
 
-    def runner(audio, sample_rate_hz, received, backend):
+    def runner(audio, sample_rate_hz, received):
         captured.append(received)
         return _pyannote_response()
 
     response = execute_speaker_request_v2(
         _make_request(tmp_path, speakers=speakers),
-        diarization(runner),
+        local_diarization(runner),
     )
 
     assert isinstance(response.outcome, ExecuteSuccessV2)
@@ -204,7 +207,7 @@ def test_execute_speaker_request_v2_delivers_each_count_kind_as_itself(
 def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -> None:
     """A pyannoteAI request runs on the hosted diarization host its load built.
 
-    Guards: A pyannoteAI speaker request runs on the hosted runner with the decoded audio, its sample rate, the count and the backend naming its model, and its evidence keeps the provider's job id.
+    Guards: A pyannoteAI speaker request runs on the hosted runner with the decoded audio, its sample rate, the count and the provider's name for the requested model, and its evidence keeps the provider's job id.
     Kind: contract
     Not a type: The backend selects a host at run time from the loads the worker built; that routing and the decoded attachment are only seen by executing a request.
     State: [speaker-attachment] The hosted runner is a double that records its arguments.
@@ -213,9 +216,9 @@ def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -
 
     called: list[str] = []
 
-    def cloud_runner(audio, sample_rate_hz, speakers, backend):
+    def cloud_runner(audio, sample_rate_hz, speakers, model):
         called.append(
-            f"cloud:{audio.shape[0]}:{sample_rate_hz}:{speakers.count}:{backend.value}"
+            f"cloud:{audio.shape[0]}:{sample_rate_hz}:{speakers.count}:{model.value}"
         )
         return SpeakerResponse(
             evidence=PyannoteAISpeakerEvidence(
@@ -230,11 +233,11 @@ def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -
 
     response = execute_speaker_request_v2(
         _make_request(tmp_path, backend=SpeakerBackendV2.PYANNOTE_AI_PRECISION_2),
-        diarization(cloud_runner, SpeakerRuntimeV2.PYANNOTE_AI),
+        hosted_diarization(cloud_runner),
     )
 
     assert isinstance(response.outcome, ExecuteSuccessV2)
-    assert called == ["cloud:4:16000:2:pyannote_ai_precision_2"]
+    assert called == ["cloud:4:16000:2:precision-2"]
     assert response.result is not None
     assert response.result.evidence.kind == "pyannote_ai"
     assert response.result.evidence.job_id == "job-paid-1"
@@ -254,7 +257,7 @@ def test_execute_speaker_request_v2_rejects_backend_evidence_mismatch(
 
     response = execute_speaker_request_v2(
         _make_request(tmp_path, backend=SpeakerBackendV2.PYANNOTE),
-        diarization(lambda *_args: _pyannote_ai_response()),
+        local_diarization(lambda *_args: _pyannote_ai_response()),
     )
 
     _assert_error_response(
@@ -291,7 +294,7 @@ def test_execute_speaker_request_v2_rejects_wrong_task() -> None:
             ),
             attachments=[],
         ),
-        diarization(lambda *_args: _pyannote_response()),
+        local_diarization(lambda *_args: _pyannote_response()),
     )
 
     _assert_error_response(
@@ -320,30 +323,19 @@ def test_speaker_provider_media_requests_fail_schema_validation() -> None:
         )
 
 
-def test_missing_speaker_attachment_returns_typed_error(tmp_path: Path) -> None:
-    """Missing prepared audio should become a typed protocol error."""
-
-    request = _make_request(tmp_path)
-    request.attachments = []
-
-    response = execute_speaker_request_v2(
-        request,
-        diarization(lambda *_args: _pyannote_response()),
-    )
-
-    _assert_error_response(
-        response,
-        ProtocolErrorCodeV2.MISSING_ATTACHMENT,
-        "missing worker protocol V2 attachment",
-    )
-
-
 def test_multichannel_speaker_audio_is_rejected(tmp_path: Path) -> None:
-    """The live speaker path should reject multi-channel prepared audio explicitly."""
+    """The live speaker path should reject multi-channel prepared audio explicitly.
+
+    Guards: Two-channel prepared audio is refused as INVALID_PAYLOAD naming mono before any diarization host runs.
+    Kind: boundary
+    Not a type: The channel count is a field of a prepared-audio file descriptor written by another process; the shared mono check reads it at the boundary, and this is its one end-to-end probe.
+    State: [speaker-attachment] Written with two channels and twice the bytes.
+    Concurrency: [private-tmp]
+    """
 
     response = execute_speaker_request_v2(
         _make_request(tmp_path, channels=2, byte_len=32),
-        diarization(lambda *_args: _pyannote_response()),
+        local_diarization(lambda *_args: _pyannote_response()),
     )
 
     _assert_error_response(
@@ -352,11 +344,18 @@ def test_multichannel_speaker_audio_is_rejected(tmp_path: Path) -> None:
 
 
 def test_malformed_speaker_audio_returns_attachment_unreadable(tmp_path: Path) -> None:
-    """Truncated prepared audio should map to ATTACHMENT_UNREADABLE."""
+    """Truncated prepared audio should map to ATTACHMENT_UNREADABLE.
+
+    Guards: A prepared-audio file one byte shorter than its declared frames is refused as ATTACHMENT_UNREADABLE with the byte counts, never handed to a model short.
+    Kind: boundary
+    Not a type: The disagreement is between a descriptor and the bytes of a file on disk; it exists only when the file is read.
+    State: [speaker-attachment] Written one byte short of four frames.
+    Concurrency: [private-tmp]
+    """
 
     response = execute_speaker_request_v2(
         _make_request(tmp_path, byte_len=15),
-        diarization(lambda *_args: _pyannote_response()),
+        local_diarization(lambda *_args: _pyannote_response()),
     )
 
     _assert_error_response(
@@ -385,7 +384,7 @@ def test_a_request_for_another_backend_than_the_loaded_one_is_refused(
 
     response = execute_speaker_request_v2(
         _make_request(tmp_path, backend=SpeakerBackendV2.PYANNOTE_AI_PRECISION_3),
-        diarization(must_not_run, SpeakerRuntimeV2.PYANNOTE),
+        local_diarization(must_not_run),
     )
 
     _assert_error_response(
@@ -396,56 +395,19 @@ def test_a_request_for_another_backend_than_the_loaded_one_is_refused(
     )
 
 
-def test_speaker_runtime_failures_are_typed(tmp_path: Path) -> None:
-    """Unexpected speaker host failures should surface as runtime failures."""
-
-    def boom(*_args):
-        raise RuntimeError("speaker host exploded")
-
-    response = execute_speaker_request_v2(
-        _make_request(tmp_path),
-        diarization(boom),
-    )
-
-    _assert_error_response(
-        response, ProtocolErrorCodeV2.RUNTIME_FAILURE, "speaker host exploded"
-    )
-
-
-def test_invalid_numeric_attachment_becomes_invalid_payload_even_if_validation_is_bypassed(
-    tmp_path: Path,
-) -> None:
-    """Rust should still reject bad prepared-audio numerics if a caller bypasses Pydantic."""
-
-    request = _make_request(tmp_path)
-    raw_attachment = request.attachments[0].model_dump()
-    raw_attachment["sample_rate_hz"] = 0
-    bad_attachment = PreparedAudioRefV2.model_construct(**raw_attachment)
-    bad_request = ExecuteRequestV2.model_construct(
-        request_id=request.request_id,
-        task=request.task,
-        payload=request.payload,
-        attachments=[bad_attachment],
-    )
-
-    response = execute_speaker_request_v2(
-        bad_request,
-        diarization(lambda *_args: _pyannote_response()),
-    )
-
-    _assert_error_response(
-        response,
-        ProtocolErrorCodeV2.INVALID_PAYLOAD,
-        "positive sample_rate_hz",
-    )
-
-
 def test_invalid_speaker_host_output_becomes_runtime_failure(tmp_path: Path) -> None:
-    """Malformed speaker host output should be classified as runtime failure."""
+    """Malformed speaker host output should be classified as runtime failure.
+
+    Guards: A local host segment that ends before it starts is refused as RUNTIME_FAILURE ("invalid speaker host output"), never admitted as evidence.
+    Kind: boundary
+    Not a type: The host is Python returning a model the native executor parses; an inverted interval is a value the Python model admits and only the native parse refuses.
+    State: [speaker-attachment] The host is a double returning one inverted segment.
+    Concurrency: [private-tmp]
+    """
 
     response = execute_speaker_request_v2(
         _make_request(tmp_path),
-        diarization(
+        local_diarization(
             lambda *_args: _pyannote_response(
                 [
                     SpeakerSegment(

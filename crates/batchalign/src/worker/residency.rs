@@ -44,8 +44,8 @@
 //! amount: the safe direction.
 
 use crate::api::MemoryMb;
-use crate::types::engines::{EngineOverrides, SpeakerEngineName, TranslateEngineName};
-use crate::types::worker_v2::SpeakerEmbeddingBackendV2;
+use crate::types::engines::{EngineOverrides, TranslateEngineName};
+use crate::types::worker_v2::{SpeakerEmbeddingBackendV2, SpeakerRuntimeV2};
 use crate::worker::InferTask;
 
 /// How far over a load's own footprint its lease reserves, in percent: the
@@ -263,24 +263,18 @@ impl Residency {
                 },
                 None => Self::Nothing,
             },
-            InferTask::Speaker => match (&engines.speaker, &engines.speaker_embedding) {
-                (Some(SpeakerEngineName::Pyannote), _) => Self::WorkerLife(PYANNOTE_DIARIZATION),
+            InferTask::Speaker => match (
+                engines
+                    .speaker
+                    .map(|engine| engine.worker_backend().runtime()),
+                &engines.speaker_embedding,
+            ) {
+                (Some(SpeakerRuntimeV2::Pyannote), _) => Self::WorkerLife(PYANNOTE_DIARIZATION),
                 (
-                    Some(
-                        SpeakerEngineName::PyannoteAiPrecision3
-                        | SpeakerEngineName::PyannoteAiPrecision2,
-                    )
-                    | None,
+                    Some(SpeakerRuntimeV2::PyannoteAi) | None,
                     Some(SpeakerEmbeddingBackendV2::Pyannote),
                 ) => Self::WorkerLife(SPEAKER_EMBEDDING),
-                (
-                    Some(
-                        SpeakerEngineName::PyannoteAiPrecision3
-                        | SpeakerEngineName::PyannoteAiPrecision2,
-                    )
-                    | None,
-                    None,
-                ) => Self::Nothing,
+                (Some(SpeakerRuntimeV2::PyannoteAi) | None, None) => Self::Nothing,
             },
             InferTask::Opensmile | InferTask::Avqi | InferTask::WordSegmentation => Self::Nothing,
         }

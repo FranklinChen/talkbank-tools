@@ -362,21 +362,18 @@ impl FaBackendV2 {
 /// evidence (the cache namespace, the turns' `source` label and the provider's
 /// `model` parameter are all derived from this one value).
 ///
-/// It is a record as well as a request: speaker traces persist it. Before
-/// 2026-12-09 the hosted engine had one model and was spelled `pyannote_ai`;
-/// every such job sent `"model": "precision-2"` explicitly (the hosted client
-/// was introduced that way on 2026-08-28), so that spelling is read as
-/// Precision-2 and is never written.
+/// This is the live wire spelling only. What is persisted (cache keys and
+/// speaker traces) has its own record type in the speaker evidence cache,
+/// which keeps the spelling Precision-2 had before Precision-3 existed.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub enum SpeakerBackendV2 {
     /// pyannoteAI hosted diarization, model Precision-3 (released by
     /// pyannoteAI 2026-09-17). Requested with `turnLevelConfidence`.
     #[serde(rename = "pyannote_ai_precision_3")]
     PyannoteAiPrecision3,
-    /// pyannoteAI hosted diarization, model Precision-2. Its request is
-    /// byte-identical to the one sent before Precision-3 was selectable, so
-    /// evidence already paid for under it still replays.
-    #[serde(rename = "pyannote_ai_precision_2", alias = "pyannote_ai")]
+    /// pyannoteAI hosted diarization, model Precision-2. Its provider request
+    /// is byte-identical to the one sent before Precision-3 was selectable.
+    #[serde(rename = "pyannote_ai_precision_2")]
     PyannoteAiPrecision2,
     /// Local pyannote diarization (the TalkBank-pinned community graph).
     #[serde(rename = "pyannote")]
@@ -395,12 +392,58 @@ impl SpeakerBackendV2 {
         Self::Pyannote,
     ];
 
-    /// The loaded host that serves this backend. Both pyannoteAI models are
-    /// served by one hosted host, which loads nothing and is told the backend
-    /// with each call.
+    /// How the worker runs this backend: which loaded host, and what that
+    /// host is told with each call. The one place a backend is split into
+    /// host and model.
+    pub const fn host_call(self) -> SpeakerHostCallV2 {
+        match self {
+            Self::PyannoteAiPrecision3 => {
+                SpeakerHostCallV2::PyannoteAi(PyannoteAiModelV2::Precision3)
+            }
+            Self::PyannoteAiPrecision2 => {
+                SpeakerHostCallV2::PyannoteAi(PyannoteAiModelV2::Precision2)
+            }
+            Self::Pyannote => SpeakerHostCallV2::Pyannote,
+        }
+    }
+
+    /// The loaded host that serves this backend.
+    pub const fn runtime(self) -> SpeakerRuntimeV2 {
+        self.host_call().runtime()
+    }
+}
+
+/// A pyannoteAI model, spelled as the provider's `model` parameter spells it.
+///
+/// It crosses to the Python worker as the hosted runner's argument, so the
+/// hosted runner cannot be handed the local engine, and the provider's model
+/// name has one spelling, this one, in both languages.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub enum PyannoteAiModelV2 {
+    /// Precision-3, requested with turn-level confidence.
+    #[serde(rename = "precision-3")]
+    Precision3,
+    /// Precision-2.
+    #[serde(rename = "precision-2")]
+    Precision2,
+}
+
+/// A speaker backend split into the host that runs it and what that host is
+/// told: the hosted client is told the model; the local pipeline is told
+/// nothing beyond the audio and the count. Not on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakerHostCallV2 {
+    /// The pyannoteAI client, running this model.
+    PyannoteAi(PyannoteAiModelV2),
+    /// The local pyannote pipeline.
+    Pyannote,
+}
+
+impl SpeakerHostCallV2 {
+    /// The loaded host this call goes to.
     pub const fn runtime(self) -> SpeakerRuntimeV2 {
         match self {
-            Self::PyannoteAiPrecision3 | Self::PyannoteAiPrecision2 => SpeakerRuntimeV2::PyannoteAi,
+            Self::PyannoteAi(_) => SpeakerRuntimeV2::PyannoteAi,
             Self::Pyannote => SpeakerRuntimeV2::Pyannote,
         }
     }
@@ -1620,31 +1663,6 @@ pub struct WhisperChunkSpanV2 {
 #[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{NumSpeakers, ProviderDiarizationV2, SeparatedSpeakersV2};
-
-    /// Guards: Each speaker backend is written by its model-bearing name, a backend written before 2026-12-09 as `pyannote_ai` reads as Precision-2 (the only model such jobs requested), and that old spelling is never written.
-    /// Kind: wire
-    /// Not a type: Speaker traces persist this value as JSON; which model an older spelling denotes is a fact about bytes already on disk.
-    /// State: none
-    /// Concurrency: none
-    #[test]
-    fn a_speaker_backend_written_before_models_were_selectable_reads_as_precision_2() {
-        use super::SpeakerBackendV2;
-        let written: Vec<String> = SpeakerBackendV2::ALL
-            .iter()
-            .map(|backend| serde_json::to_string(backend).expect("serialize backend"))
-            .collect();
-        assert_eq!(
-            written,
-            [
-                r#""pyannote_ai_precision_3""#,
-                r#""pyannote_ai_precision_2""#,
-                r#""pyannote""#
-            ]
-        );
-        let legacy: SpeakerBackendV2 =
-            serde_json::from_str(r#""pyannote_ai""#).expect("legacy hosted backend");
-        assert_eq!(legacy, SpeakerBackendV2::PyannoteAiPrecision2);
-    }
 
     #[test]
     fn provider_capability_controls_separation() {

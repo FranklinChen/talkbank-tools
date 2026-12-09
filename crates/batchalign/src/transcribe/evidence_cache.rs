@@ -101,10 +101,41 @@ struct SpeakerEvidenceKeyMaterial<'a> {
     schema_version: u32,
     audio_source_blake3: &'a SpeakerAudioSourceDigest,
     audio_preparation_revision: &'static str,
-    backend: SpeakerBackendV2,
+    backend: SpeakerBackendRecord,
     #[serde(flatten)]
     speakers: SpeakerCountKeyFields,
     model_revision: &'a str,
+}
+
+/// A speaker backend as it is persisted: inside every cache key and in every
+/// speaker trace. A format of its own, separate from the worker wire.
+///
+/// The wire renamed the hosted backend on 2026-12-09 (`pyannote_ai` became
+/// `pyannote_ai_precision_2` when Precision-3 was added). Every Precision-2
+/// key was hashed with `"backend":"pyannote_ai"` and every Precision-2 trace
+/// records it, so the record keeps that spelling: renaming it would change
+/// every such key, orphaning evidence already paid for, and leave every
+/// retained trace unreadable. Precision-3, which has no history, records its
+/// own name. Written only by [`Self::of`]; read back from a retained trace only
+/// to be compared with a request's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum SpeakerBackendRecord {
+    #[serde(rename = "pyannote_ai_precision_3")]
+    PyannoteAiPrecision3,
+    #[serde(rename = "pyannote_ai")]
+    PyannoteAiPrecision2,
+    #[serde(rename = "pyannote")]
+    Pyannote,
+}
+
+impl SpeakerBackendRecord {
+    pub(super) const fn of(backend: SpeakerBackendV2) -> Self {
+        match backend {
+            SpeakerBackendV2::PyannoteAiPrecision3 => Self::PyannoteAiPrecision3,
+            SpeakerBackendV2::PyannoteAiPrecision2 => Self::PyannoteAiPrecision2,
+            SpeakerBackendV2::Pyannote => Self::Pyannote,
+        }
+    }
 }
 
 pub(super) use speaker_count_key::SpeakerCountKeyFields;
@@ -172,7 +203,10 @@ impl SpeakerEvidenceModelRevision {
     pub(crate) fn for_backend(backend: SpeakerBackendV2) -> Self {
         Self(match backend {
             // Precision-2 keeps the namespace its paid evidence was stored
-            // under; its request is unchanged, so that evidence still answers.
+            // under (and `SpeakerBackendRecord` keeps its backend spelling),
+            // so its keys are the ones already written and that evidence
+            // still answers. Precision-3 asks for more (turn-level
+            // confidence), so its evidence is its own.
             SpeakerBackendV2::PyannoteAiPrecision3 => {
                 BuildOwnedNamespace::literal("pyannote-ai:precision-3+turn-confidence")
             }
@@ -287,7 +321,7 @@ impl SpeakerEvidenceRequest {
             schema_version: RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION,
             audio_source_blake3: &provider_media.source_digest,
             audio_preparation_revision: SPEAKER_AUDIO_PREPARATION_REVISION,
-            backend,
+            backend: SpeakerBackendRecord::of(backend),
             speakers: SpeakerCountKeyFields::of(speakers),
             model_revision: model_revision.as_str(),
         };
@@ -315,7 +349,7 @@ impl SpeakerEvidenceRequest {
         SpeakerEvidenceTraceSeed {
             source_media_blake3: self.provider_media.source_digest.clone(),
             audio_preparation_revision: SPEAKER_AUDIO_PREPARATION_REVISION,
-            backend: self.backend,
+            backend: SpeakerBackendRecord::of(self.backend),
             speakers: SpeakerCountKeyFields::of(self.speakers),
             model_revision: self.model_revision.as_str().to_owned(),
             raw_evidence_key: self.raw_cache_key.clone(),

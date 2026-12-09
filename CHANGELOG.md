@@ -10,13 +10,11 @@ design; this file records how it changed.
   pyannote-ai-precision-2` keeps Precision-2. BA3 had sent `precision-2` since
   the hosted engine was added. Neither model has been measured on TalkBank
   recordings. A Precision-3 request also asks for turn-level confidence, kept
-  in the raw speaker evidence; a Precision-2 request is byte-identical to
-  before, so Precision-2 evidence already in the cache is still reused, while
-  Precision-3 evidence is a new cache entry and is paid for again. The
-  speaker backend is written `pyannote_ai_precision_3` or
-  `pyannote_ai_precision_2` in traces and turn files (`source`
-  `batchalign3:pyannote_ai:precision-3`); a trace written earlier as
-  `pyannote_ai` still reads, as Precision-2.
+  in the raw speaker evidence. Precision-2 cache keys and speaker traces are
+  unchanged, so Precision-2 evidence already in the cache is still reused;
+  Precision-3 evidence is a new cache entry and is paid for again. Precision-3
+  traces record the backend as `pyannote_ai_precision_3`, and its turn files
+  carry `source` `batchalign3:pyannote_ai:precision-3`.
 - `transcribe --speaker-roster FILE` takes a speaker count for each recording
   from a tab-separated file (`path`, `speakers`), each row saying `exactly N`
   or `at least N`. Every input must have a row and every row must match an

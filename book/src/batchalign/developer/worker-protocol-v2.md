@@ -121,19 +121,30 @@ Speaker results use a discriminated `SpeakerInferenceEvidenceV2` union:
 
 The request's `SpeakerBackend` names the engine and, for pyannoteAI, the
 model: `pyannote_ai_precision_3`, `pyannote_ai_precision_2` or `pyannote`.
-A speaker trace written before 2026-12-09 spells the hosted backend
-`pyannote_ai`; that spelling is still read, as Precision-2 (the only model
-those jobs requested), and is never written. The worker host is a separate
-value, `SpeakerRuntime` (`pyannote_ai` or `pyannote`): one hosted host, which
-loads nothing, serves both pyannoteAI models, so the FFI admits the loaded host
-by runtime and passes the backend to its runner with each call. The hosted
-runner turns the backend into the provider's `model` (and, for Precision-3,
-`turnLevelConfidence`) in one function, `_model_submission`.
+That is the live wire only. What is persisted (the speaker cache key and the
+speaker trace) is written by its own record type in
+`crates/batchalign/src/transcribe/evidence_cache.rs`, `SpeakerBackendRecord`,
+which keeps Precision-2's spelling from before Precision-3 existed
+(`pyannote_ai`): a key is a hash of that text, so renaming it there would
+orphan every Precision-2 entry already paid for.
+
+`SpeakerBackend::host_call` is the one place a backend is split into the host
+that runs it and what that host is told. One hosted host, which loads nothing,
+serves both pyannoteAI models and is told a `PyannoteAiModel` (`precision-3`
+or `precision-2`, the provider's own spelling) with each call; the local
+pyannote host is told nothing beyond the audio and the count. So the hosted
+runner cannot be handed the local engine and the local runner cannot be
+handed a paid model: neither has an argument that could carry one. The host
+a worker loaded is named by a `SpeakerRuntime` (`pyannote_ai` or `pyannote`),
+fixed by its Python class (`LoadedHostedDiarization`,
+`LoadedLocalDiarization`), and the FFI admits it against the request's.
 
 ```mermaid
 flowchart LR
-    backend["SpeakerBackend\n(what ran: engine + model)"] -->|runtime()| runtime["SpeakerRuntime\n(which loaded host)"]
-    backend -->|request keys| provider["pyannoteAI model,\nturnLevelConfidence"]
+    backend["SpeakerBackend\n(wire: engine + model)"] -->|host_call()| call{"SpeakerHostCall"}
+    call -->|"PyannoteAi(model)"| hosted["hosted runner(audio, sr, count, model)"]
+    call -->|Pyannote| local["local runner(audio, sr, count)"]
+    backend -->|"SpeakerBackendRecord::of"| record["cache key and trace\n(persisted spelling)"]
     backend -->|namespace| cache["speaker evidence cache"]
     backend -->|source label| turns["turns.json source"]
 ```

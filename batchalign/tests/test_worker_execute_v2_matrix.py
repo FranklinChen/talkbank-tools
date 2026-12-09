@@ -33,10 +33,11 @@ from batchalign.tests._asr_model_pins import request_models
 from batchalign.tests._loaded_hosts import (
     TEST_LOCAL_SPEAKER_GRAPH,
     asr_loads,
-    diarization,
     fa_loads,
+    hosted_diarization,
     loads,
     local_asr,
+    local_diarization,
     morphosyntax,
     prepare_fa_fixture,
     provider_asr,
@@ -47,12 +48,13 @@ from batchalign.worker._execute_v2 import execute_on_loads
 from batchalign.worker._loads import (
     COREF_LOAD,
     MORPHOSYNTAX_LOAD,
+    SPEAKER_HOSTED_LOAD,
+    SPEAKER_LOCAL_PYANNOTE_LOAD,
     TRANSLATE_LOAD,
     UTSEG_LOAD,
     LoadedCoref,
     LoadedTranslate,
     LoadedUtseg,
-    diarization_load,
 )
 from batchalign.worker._types import (
     BatchInferResponse,
@@ -90,6 +92,7 @@ from batchalign.worker._types_v2 import (
     PreparedTextRefV2,
     ProtocolErrorCodeV2,
     ProviderMediaInputV2,
+    PyannoteAiModelV2,
     SpeakerBackendV2,
     SpeakerCountV2,
     SpeakerPreparedAudioInputV2,
@@ -342,13 +345,14 @@ def _make_speaker_request(
 
 def _speaker_loads(backend: SpeakerBackendV2) -> TaskLoadRegistry:
     """A worker whose speaker load for ``backend`` completed, its runner
-    marking which backend ran."""
+    marking what ran: the hosted runner the model it was told, the local
+    runner its own name."""
 
     def _pyannote_ai(
         audio: np.ndarray,
         sample_rate_hz: int,
         speakers: SpeakerCountV2,
-        requested: SpeakerBackendV2,
+        model: PyannoteAiModelV2,
     ) -> SpeakerResponse:
         return SpeakerResponse(
             evidence=PyannoteAISpeakerEvidence(
@@ -358,7 +362,7 @@ def _speaker_loads(backend: SpeakerBackendV2) -> TaskLoadRegistry:
                         {
                             "start": 0.0,
                             "end": 1.0,
-                            "speaker": f"{requested.value}-{sample_rate_hz}-{speakers.kind}-{audio.shape[0]}",
+                            "speaker": f"{model.value}-{sample_rate_hz}-{speakers.kind}-{audio.shape[0]}",
                         }
                     ]
                 },
@@ -369,7 +373,6 @@ def _speaker_loads(backend: SpeakerBackendV2) -> TaskLoadRegistry:
         audio: np.ndarray,
         sample_rate_hz: int,
         speakers: SpeakerCountV2,
-        requested: SpeakerBackendV2,
     ) -> SpeakerResponse:
         return SpeakerResponse(
             evidence=LocalPyannoteSpeakerEvidence(
@@ -378,23 +381,19 @@ def _speaker_loads(backend: SpeakerBackendV2) -> TaskLoadRegistry:
                     SpeakerSegment(
                         start_ms=0,
                         end_ms=1000,
-                        speaker=f"{requested.value}-{sample_rate_hz}-{speakers.kind}-{audio.shape[0]}",
+                        speaker=f"local-pyannote-{sample_rate_hz}-{speakers.kind}-{audio.shape[0]}",
                     )
                 ],
             )
         )
 
-    match backend:
-        case (
-            SpeakerBackendV2.PYANNOTE_AI_PRECISION_3
-            | SpeakerBackendV2.PYANNOTE_AI_PRECISION_2
-        ):
-            host = diarization(_pyannote_ai, SpeakerRuntimeV2.PYANNOTE_AI)
-        case SpeakerBackendV2.PYANNOTE:
-            host = diarization(_pyannote, SpeakerRuntimeV2.PYANNOTE)
+    match backend.runtime:
+        case SpeakerRuntimeV2.PYANNOTE_AI:
+            return loads((SPEAKER_HOSTED_LOAD, hosted_diarization(_pyannote_ai)))
+        case SpeakerRuntimeV2.PYANNOTE:
+            return loads((SPEAKER_LOCAL_PYANNOTE_LOAD, local_diarization(_pyannote)))
         case _:
-            assert_never(backend)
-    return loads((diarization_load(backend), host))
+            assert_never(backend.runtime)
 
 
 def _make_text_request(tmp_path: Path, task_name: TextTaskName) -> ExecuteRequestV2:
@@ -581,18 +580,25 @@ def test_routes_forced_alignment_backend_matrix(
 
 
 @pytest.mark.parametrize(
-    "backend",
+    ("backend", "ran"),
     [
-        SpeakerBackendV2.PYANNOTE_AI_PRECISION_3,
-        SpeakerBackendV2.PYANNOTE_AI_PRECISION_2,
-        SpeakerBackendV2.PYANNOTE,
+        (SpeakerBackendV2.PYANNOTE_AI_PRECISION_3, "precision-3"),
+        (SpeakerBackendV2.PYANNOTE_AI_PRECISION_2, "precision-2"),
+        (SpeakerBackendV2.PYANNOTE, "local-pyannote"),
     ],
-    ids=lambda backend: backend.value,
+    ids=lambda value: value.value if isinstance(value, SpeakerBackendV2) else "",
 )
 def test_routes_speaker_backend_matrix(
-    backend: SpeakerBackendV2, tmp_path: Path
+    backend: SpeakerBackendV2, ran: str, tmp_path: Path
 ) -> None:
-    """Speaker backends should route to the matching host runner."""
+    """Speaker backends should route to the matching host runner.
+
+    Guards: Each speaker backend runs on its runtime's loaded host, the hosted host told the provider's name for the requested model and the local host told nothing more, end to end through the native executor.
+    Kind: contract
+    Not a type: Which loaded host serves a request and what the native executor passes it happen across the Rust and Python boundary at call time; neither type system sees both sides.
+    State: [speaker-attachment] Each host's runner is a double that stamps what it was told into its one segment.
+    Concurrency: [private-tmp]
+    """
 
     request = _make_speaker_request(tmp_path, backend)
     response = execute_on_loads(request, _speaker_loads(backend))
@@ -602,9 +608,9 @@ def test_routes_speaker_backend_matrix(
     if response.result.evidence.kind == "pyannote_ai":
         first = response.result.evidence.output["exclusiveDiarization"][0]
         assert isinstance(first, dict)
-        assert str(first["speaker"]).startswith(backend.value)
+        assert str(first["speaker"]).startswith(f"{ran}-")
     else:
-        assert response.result.evidence.segments[0].speaker.startswith(backend.value)
+        assert response.result.evidence.segments[0].speaker.startswith(f"{ran}-")
 
 
 @pytest.mark.parametrize(
