@@ -827,6 +827,19 @@ fn cli_transcribe_explicit_server_never_falls_back_to_local_daemon() {
 /// Audio commands cannot target a non-loopback server until the CLI has a
 /// real media-body upload transport. Refusal must happen before HTTP so a
 /// same-named recording on that server cannot be mistaken for this input.
+///
+/// Guards: the released binary's `transcribe --server <remote>` route reaches
+///   the explicit-server admission and exits with its refusal, never a request.
+/// Kind: journey
+/// Not a type: `ServerTarget::parse_explicit` already makes the refusal the only
+///   outcome for recording inputs (unit-tested beside it); what remains is that
+///   argv parsing and dispatch send `--server` through that constructor, which
+///   is wiring across the CLI binary and no type spans the process boundary.
+/// State: a `CliHarness` with its own temporary HOME and setup configuration,
+///   and one silent WAV in it; the remote origin is never contacted.
+/// Concurrency: one CLI subprocess per test, isolated by its own HOME; it runs
+///   beside the suite's daemon-spawning tests, so its kill budget is the
+///   validation one rather than a start-up race.
 #[test]
 fn cli_transcribe_explicit_remote_server_refuses_unshippable_audio() {
     let harness = CliHarness::new();
