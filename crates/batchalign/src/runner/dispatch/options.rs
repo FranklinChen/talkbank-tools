@@ -90,9 +90,10 @@ pub struct BenchmarkDispatchParams {
     pub asr_engine: AsrEngineName,
     pub wor_tier: WorTierPolicy,
     pub cache_policy: CachePolicy,
-    /// Per-engine configuration extras (see
-    /// [`TranscribeDispatchParams::engine_extras`] for the rationale
-    /// benchmark reuses the transcribe pipeline so the same knobs apply).
+    /// Per-engine configuration extras from
+    /// `CommonOptions.engine_overrides.extras` (e.g. `qwen_model`): the
+    /// engine selector names WHICH engine loads, these are its knobs.
+    /// Benchmark reuses the transcribe pipeline, so the same knobs apply.
     pub engine_extras: std::collections::BTreeMap<String, String>,
 }
 

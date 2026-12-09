@@ -169,15 +169,6 @@ const WIDE_STRUCT_ALLOWANCES: &[WideStructAllowance] = &[
                  fields can contradict those derivations; seal construction and derive redundant views",
     },
     WideStructAllowance {
-        path: "crates/batchalign/src/runner/dispatch/options.rs",
-        struct_name: "TranscribeDispatchParams",
-        max_fields: 10,
-        max_bool_fields: 3,
-        disposition: WideStructDisposition::BoundaryShim,
-        reason: "extracted command policy before language/backend/speaker admission into the \
-                 transcription plan; this is not an executable ASR request or admitted evidence",
-    },
-    WideStructAllowance {
         path: "crates/batchalign/src/chat_ops/speaker_identity/evidence.rs",
         struct_name: "SpeakerIdentityProvenance",
         max_fields: 14,
