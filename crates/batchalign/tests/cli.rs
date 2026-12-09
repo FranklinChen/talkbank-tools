@@ -846,7 +846,7 @@ fn cli_transcribe_explicit_remote_server_refuses_unshippable_audio() {
             "--server",
             "https://worker.example.org",
         ])
-        .timeout(CliRunBudget::ImmediateRefusal.as_duration())
+        .timeout(CliRunBudget::ArgumentValidation.as_duration())
         .output()
         .expect("spawn CLI");
 

@@ -518,9 +518,14 @@ const SUBJECT_REFUSAL_GRACE: Duration = Duration::from_secs(30);
 pub enum CliRunBudget {
     /// Argument parsing, `--help`, and validation failures that never reach a
     /// server.
+    ///
+    /// Refusals that must happen before any network round trip use this too.
+    /// There was a 3 s `ImmediateRefusal` budget for them, and it proved
+    /// nothing: whether the CLI refused before HTTP is shown by the refusal it
+    /// prints, and a short kill only raced the debug binary's start-up against
+    /// a fully loaded machine. Under the worker job's parallel suite it killed
+    /// the CLI before it wrote its refusal, failing with empty stderr.
     ArgumentValidation,
-    /// A refusal that must happen without any network round trip at all.
-    ImmediateRefusal,
     /// A command that talks to a local server and comes back.
     ServerRoundTrip,
     /// `serve start`, which spawns a daemon and waits for it to publish the
@@ -555,7 +560,6 @@ impl CliRunBudget {
     pub fn as_duration(self) -> Duration {
         match self {
             Self::ArgumentValidation => Duration::from_secs(30),
-            Self::ImmediateRefusal => Duration::from_secs(3),
             Self::ServerRoundTrip => Duration::from_secs(60),
             // Derived, never restated: the daemon's own startup budget plus the
             // margin it needs to report its own failure. A number written here
