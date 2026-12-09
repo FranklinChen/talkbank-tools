@@ -474,6 +474,8 @@ lint:
 	@python3 scripts/check_push_gate_sync.py
 	@echo "==> batchalign-core purity gate"
 	@cargo run -q -p xtask -- lint-core-purity
+	@echo "==> no environment variables in Rust tests"
+	@cargo run -q -p xtask -- lint-test-env
 	@echo "==> wide struct audit"
 	@cargo run -q -p xtask -- lint-wide-structs
 	@echo "==> prose references"
@@ -627,8 +629,13 @@ gate:
 # existed before the policy are listed in the baseline until their body
 # changes; the list only shrinks. The checker is a copy of the workspace
 # master; never edit it here.
+# Tests never read, set or pass on environment variables (Franklin,
+# 2026-12-09: "Permanently ban use of env var in tests"). This is the Python
+# half; `lint` runs the Rust half (`xtask lint-test-env`). Both read
+# test-env-baseline.tsv, which only shrinks.
 test-rubric:
 	python3 scripts/test_rubric.py check . --baseline test-rubric-baseline.tsv
+	python3 scripts/check_test_env.py .
 
 gate-receipts-test:
 	python3 scripts/test_push_gate_sync.py

@@ -143,6 +143,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ferrous-opencc = "0.4.0"
 
 walkdir = "^3.0"
+syn = { version = "^2.0.119", features = ["full", "parsing", "printing"] }
+quote = "^1.0"
+proc-macro2 = { version = "^1.0.107", features = ["span-locations"] }
 # rusqlite was previously a workspace dep for xtask audit-docs; now
 # replaced by sqlx (with a small tokio runtime in xtask) so the
 # workspace links a single libsqlite3-sys version, and sqlx tracks

@@ -1,0 +1,46 @@
+# Environment variable uses in test code that existed when they were banned.
+#
+# Franklin, 2026-12-09: "Permanently ban use of env var in tests." Checked by
+# `cargo run -q -p xtask -- lint-test-env` (the .rs lines) and
+# `scripts/check_test_env.py .` (the .py lines), both in `make lint`.
+#
+# THIS LIST ONLY SHRINKS. A use in an unlisted file fails, a count above its
+# entry fails, and an entry above its file's count fails until it is lowered
+# with --shrink, in the commit that removes the use. Never add or raise an
+# entry: pass typed configuration or a typed double instead.
+#
+# Format: repository-relative path, a tab, the number of uses.
+batchalign/tests/_subprocess_pytest.py	2
+batchalign/tests/conftest.py	5
+batchalign/tests/languages/cantonese/morphosyntax/test_cantonese_all_corpora.py	1
+batchalign/tests/languages/cantonese/morphosyntax/test_cantonese_mor_comparison.py	1
+batchalign/tests/languages/cantonese/morphosyntax/test_cantonese_tagset_analysis.py	1
+batchalign/tests/languages/cantonese/morphosyntax/test_pycantonese_corpus_quality.py	1
+batchalign/tests/pipelines/asr/test_qwen_asr_forced_aligner.py	1
+batchalign/tests/pipelines/morphosyntax/_managed_morphotag.py	2
+batchalign/tests/test_device.py	2
+batchalign/tests/test_fresh_install_stanza_bootstrap.py	1
+batchalign/tests/test_handler_engine_version.py	2
+batchalign/tests/test_handshake_stdout_discipline.py	2
+batchalign/tests/test_stock_batchalign_harness.py	6
+batchalign/tests/test_stock_comparison_harness.py	2
+batchalign/tests/worker/test_stanza_manifest_refresh.py	2
+crates/batchalign-transform/src/asr_postprocess/num2text_baseline.rs	1
+crates/batchalign/src/pipeline/transcribe/tests/rev_replay.rs	1
+crates/batchalign/src/pipeline/transcribe/tests/stages.rs	1
+crates/batchalign/src/pipeline/transcribe/tests/whisper_reprojection.rs	1
+crates/batchalign/src/worker/pool/reaper.rs	2
+crates/batchalign/tests/cli.rs	11
+crates/batchalign/tests/cli_common/mod.rs	4
+crates/batchalign/tests/cli_live.rs	3
+crates/batchalign/tests/common/drift_staging.rs	1
+crates/batchalign/tests/common/mod.rs	2
+crates/batchalign/tests/ml_golden/regression_fixtures/harness.rs	1
+crates/batchalign/tests/pool_per_key_worker_throughput.rs	1
+crates/batchalign/tests/prerequisite.rs	1
+crates/batchalign/tests/restart_handoff/live_probe_worker.py	1
+crates/batchalign/tests/serve_start_workers_persisted.rs	1
+scripts/test_mdbook_git_dates.py	8
+tests/test_extension_build_evidence.py	2
+tests/test_python_dev_workflow.py	3
+tests/test_wheel_build_profile.py	3

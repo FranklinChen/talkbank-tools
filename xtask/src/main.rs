@@ -126,6 +126,7 @@ mod dead_variant_audit;
 mod gen_runtime_toml;
 mod panic_audit;
 mod rust_scan;
+mod test_env_ban;
 mod test_targets;
 mod wide_struct_audit;
 
@@ -177,6 +178,7 @@ fn run_main() -> Result<()> {
             audit_prose_references::run(repo_root())
         }
         Some("test-targets") => test_targets::main(repo_root(), &mut args),
+        Some("lint-test-env") => test_env_ban::run(repo_root(), args.collect()),
         Some("gen-runtime-toml") => {
             let check = args.any(|a| a == "--check");
             gen_runtime_toml::run(check).map_err(|e| e.to_string().into())
@@ -220,6 +222,11 @@ fn print_help() {
     println!("      Run tests for the affected Rust surface.");
     println!("  lint-wide-structs");
     println!("      Audit oversized structs against the repo's architecture rules.");
+    println!("  lint-test-env [--shrink | --init]");
+    println!(
+        "      Fail if test code reads, sets or passes on an environment variable beyond \
+         test-env-baseline.tsv, which only shrinks."
+    );
     println!("  lint-ci-hygiene");
     println!("      Verify merged Batchalign/CI retirement and version-consistency rules.");
     println!("  lint-core-purity");

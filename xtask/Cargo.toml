@@ -16,6 +16,13 @@ serde_json = { workspace = true }
 yaml_serde = { workspace = true }
 toml = { workspace = true }
 walkdir = { workspace = true }
+# `lint-test-env` parses test code with syn rather than matching lines, so a
+# use inside a `#[cfg(test)]` module, a test-only file or a macro is found and
+# a comment or string is not. syn 2 is already built for this workspace's
+# proc macros; span-locations gives each finding its line.
+syn = { workspace = true }
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
 blake3 = { workspace = true }
 jiff = { workspace = true }
 # `audit-docs` writes a SQLite catalog. sqlx (the same crate the
