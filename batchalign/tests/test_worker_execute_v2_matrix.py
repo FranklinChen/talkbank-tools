@@ -584,7 +584,8 @@ def test_routes_forced_alignment_backend_matrix(
     [
         (
             SpeakerBackendV2.PYANNOTE_AI_PRECISION_3,
-            '{"model": "precision-3", "turnLevelConfidence": true}',
+            '{"crosstalkProbability": true, "model": "precision-3", "speakerProbability": true, '
+            '"speechProbability": true, "turnLevelConfidence": true}',
         ),
         (SpeakerBackendV2.PYANNOTE_AI_PRECISION_2, '{"model": "precision-2"}'),
         (SpeakerBackendV2.PYANNOTE, "local-pyannote"),
@@ -596,7 +597,7 @@ def test_routes_speaker_backend_matrix(
 ) -> None:
     """Speaker backends should route to the matching host runner.
 
-    Guards: Each speaker backend runs on its runtime's loaded host, the hosted host handed the provider keys Rust built for the requested model (turn-level confidence asked on Precision-3 and not on Precision-2, whose request must stay what earlier runs sent), and the local host told nothing more, end to end through the native executor.
+    Guards: Each speaker backend runs on its runtime's loaded host, the hosted host handed the provider keys Rust built for the requested model (turn-level confidence and the frame-level scores asked on Precision-3 and neither on Precision-2, whose request must stay what earlier runs sent), and the local host told nothing more, end to end through the native executor.
     Kind: contract
     Not a type: Which loaded host serves a request and what the native executor passes it happen across the Rust and Python boundary at call time; neither type system sees both sides.
     State: [speaker-attachment] Each host's runner is a double that stamps what it was told into its one segment.

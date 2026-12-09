@@ -543,9 +543,12 @@ Speaker evidence deliberately does not accept that generic ASR/FA engine
 version. `SpeakerEvidenceModelRevision` is a distinct newtype with private
 construction from `SpeakerBackendV2`; this prevents an ASR version from being
 used accidentally. The cloud revision is the provider-visible model alias:
-`pyannote-ai:precision-3+turn-confidence` for Precision-3 (whose request also
-asks for turn-level confidence) and `pyannote-ai:precision-2` for Precision-2,
-whose request is unchanged so its retained evidence still answers. pyannoteAI does not return an immutable
+`pyannote-ai:precision-3+turn-confidence+frame-scores` for Precision-3 (whose
+request also asks for turn-level confidence and the frame-level scores) and
+`pyannote-ai:precision-2` for Precision-2, whose request is unchanged so its
+retained evidence still answers. The namespace is derived from the job's
+options (`hosted_namespace`, one arm per choice a job can make), so changing
+what a model asks moves its evidence to a new key. pyannoteAI does not return an immutable
 backend build hash, so controlled experiments should use a forced refresh if
 the provider may have changed the implementation behind that alias. Local
 identifiers include the configured model family and BA3 package version; their

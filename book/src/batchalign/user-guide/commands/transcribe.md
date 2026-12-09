@@ -662,15 +662,22 @@ With pyannoteAI (either model), BA3 also writes
 `*_speaker_provider_turns.json`: the provider's own overlapping `diarization`
 turns, exactly as pyannoteAI returned them and not joined to the transcript.
 On Precision-3 each turn carries the provider's confidence per speaker (0 to
-100); these are pyannoteAI's numbers, not measured probabilities. The file also
-records the model, whether turn-level confidence was requested
-(`turn_level_confidence`: `requested` or `not_requested`), the provider job id
-and the `raw_evidence_key` that `*_speaker_evidence.json` also records, so a
-dump ties to its cache entry. BA3's own speaker tracks come from pyannoteAI's
+100), and the file also carries `frame_scores`: pyannoteAI's
+`speechProbability`, `crosstalkProbability` and `speakerProbability` objects
+as returned, each a `score` array (one value from 0 to 100 every 20 ms, one
+array per speaker for `speakerProbability`) with its `resolution`. These are
+pyannoteAI's numbers; none has been measured against human labels. They add
+about 2 MB of cache per recording-hour at two speakers (measured on
+pyannoteAI's 79.3 s sample). The file also records the model, the request
+state of each option (`turn_level_confidence`, `speech_probability`,
+`crosstalk_probability`, `speaker_probability`: `requested` or
+`not_requested`), the provider job id and the `raw_evidence_key` that
+`*_speaker_evidence.json` also records, so a dump ties to its cache entry. BA3's own speaker tracks come from pyannoteAI's
 `exclusiveDiarization`, which carries no confidence. The turns are read back
 from the retained raw evidence, so a replayed run writes the same file as the
 run that paid for it; if that raw evidence is not in the cache, the file fails
-rather than being written empty, and it fails if that raw evidence now comes
+rather than being written empty; it fails if frame scores the job asked for
+are missing, and if that raw evidence now comes
 from a different provider job than the run's speaker segments (a forced
 refresh of the same media in between). Local pyannote has no provider turns
 and writes no such file.

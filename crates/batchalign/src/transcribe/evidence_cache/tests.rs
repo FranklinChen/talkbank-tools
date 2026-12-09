@@ -155,7 +155,7 @@ async fn semantic_request_changes_invalidate_the_key() {
     assert_ne!(auto.cache_key(), floor.cache_key());
 }
 
-/// Guards: Adding lower bounds, and renaming the hosted backend on the wire when Precision-3 was added, left every earlier Precision-2 speaker cache key's bytes unchanged; a Precision-3 key spells its own backend.
+/// Guards: Adding lower bounds, renaming the hosted backend on the wire when Precision-3 was added, and deriving the namespace from each model's job options left every earlier Precision-2 speaker cache key's bytes unchanged; a Precision-3 key spells its own backend.
 /// Kind: wire
 /// Not a type: The claim is about serialized bytes written by earlier builds, which no type in this build can describe; the old key shape is restated here as the fixture, its backend as the literal those builds wrote (a live type there moved with the code it was meant to check).
 /// State: Pure serialization of key material; no cache, file or provider.
@@ -182,7 +182,9 @@ fn estimate_and_exact_keys_keep_the_bytes_earlier_builds_wrote() {
             audio_preparation_revision: SPEAKER_AUDIO_PREPARATION_REVISION,
             backend: SpeakerBackendRecord::of(backend),
             speakers: SpeakerCountKeyFields::of(speakers),
-            model_revision: "pyannote-ai:precision-2",
+            // This build's namespace for the backend, so a namespace that
+            // moved would show here as changed bytes.
+            model_revision: SpeakerEvidenceModelRevision::for_backend(backend).as_str(),
         })
         .expect("serialize")
     };
@@ -825,7 +827,7 @@ async fn zero_duration_segment_allowed_by_worker_protocol_round_trips() {
     assert_eq!(replay.segments(), &[zero_duration]);
 }
 
-/// Guards: The provider-turn dump's fields are the ones the merge reads (the raw evidence key, the job's options flattened as `model` and `turn_level_confidence`, the provider job id and the stored `diarization` turns); a row from a provider job other than the one the run's segments came from is refused, and so is a request whose raw row is not retained, instead of dumping the wrong turns or none.
+/// Guards: The provider-turn dump's fields are the ones the merge reads (the raw evidence key, the request state of each option flattened beside `model`, the provider job id, the stored `diarization` turns and the three frame-score curves under the provider's names); a row from a provider job other than the one the run's segments came from, a row missing frame scores the job asked for, and a request whose raw row is not retained are each refused instead of dumping the wrong data or none.
 /// Kind: wire
 /// Not a type: The dump is read by the IISRP/MichiganChild merge as JSON, and the turns are provider-shaped JSON kept unparsed on purpose; only reading a stored row shows nothing was dropped or renamed on the way.
 /// State: Private SQLite holds a seeded raw row for one request and only a derived row for another; no worker runs.
@@ -860,19 +862,38 @@ async fn provider_turns_read_back_the_stored_diarization_turns_unchanged() {
         panic!("raw_evidence builds hosted evidence");
     };
     output.insert("diarization".to_owned(), serde_json::json!([turn]));
+    let curve = |score: serde_json::Value| serde_json::json!({"resolution": 0.02, "score": score});
+    let frame_scores = serde_json::json!({
+        "speechProbability": curve(serde_json::json!([95, 3])),
+        "crosstalkProbability": curve(serde_json::json!([3, 0])),
+        "speakerProbability": curve(serde_json::json!({"SPEAKER_00": [95, 1]})),
+    });
+    let seed = |output: serde_json::Map<String, serde_json::Value>| {
+        serde_json::json!({
+            "schema_version": RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION,
+            "request_fingerprint": request.raw_cache_key.as_str(),
+            "evidence": SpeakerInferenceEvidenceV2::PyannoteAi {
+                job_id: SpeakerProviderJobIdV2::from("job-test"),
+                output,
+                warning: None,
+            },
+        })
+    };
+    // A row without the frame scores its Precision-3 job asked for is refused.
     request
-        .store_unchecked_raw_for_test(
-            &cache,
-            serde_json::json!({
-                "schema_version": RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION,
-                "request_fingerprint": request.raw_cache_key.as_str(),
-                "evidence": SpeakerInferenceEvidenceV2::PyannoteAi {
-                    job_id: SpeakerProviderJobIdV2::from("job-test"),
-                    output,
-                    warning: None,
-                },
-            }),
-        )
+        .store_unchecked_raw_for_test(&cache, seed(output.clone()))
+        .await
+        .expect("seed raw evidence without frame scores");
+    assert!(matches!(
+        request.provider_turns(&cache, None).await,
+        Err(SpeakerEvidenceCacheError::InvalidCachedEvidence(_))
+    ));
+    let serde_json::Value::Object(curves) = frame_scores.clone() else {
+        panic!("frame scores are an object");
+    };
+    output.extend(curves);
+    request
+        .store_unchecked_raw_for_test(&cache, seed(output))
         .await
         .expect("seed raw evidence");
 
@@ -891,8 +912,12 @@ async fn provider_turns_read_back_the_stored_diarization_turns_unchanged() {
             "raw_evidence_key": request.raw_cache_key.as_str(),
             "model": "precision-3",
             "turn_level_confidence": "requested",
+            "speech_probability": "requested",
+            "crosstalk_probability": "requested",
+            "speaker_probability": "requested",
             "provider_job_id": "job-test",
             "diarization": [turn],
+            "frame_scores": frame_scores,
         })
     );
     assert!(matches!(

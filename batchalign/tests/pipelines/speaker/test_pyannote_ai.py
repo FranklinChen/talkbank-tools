@@ -29,7 +29,13 @@ from batchalign.worker._types_v2 import (
 )
 
 # The keys Rust builds for a Precision-3 job (Rust's own test pins them).
-_PRECISION_3_KEYS = {"model": "precision-3", "turnLevelConfidence": True}
+_PRECISION_3_KEYS = {
+    "model": "precision-3",
+    "turnLevelConfidence": True,
+    "speechProbability": True,
+    "crosstalkProbability": True,
+    "speakerProbability": True,
+}
 
 
 @dataclass
@@ -135,8 +141,7 @@ def test_client_transitions_through_upload_submit_and_completion_typestates() ->
     submit_request = opener.requests[2][0]
     assert json.loads(submit_request.data) == {
         "url": uploaded.media_url,
-        "model": "precision-3",
-        "turnLevelConfidence": True,
+        **_PRECISION_3_KEYS,
         "exclusive": True,
         "numSpeakers": 2,
     }

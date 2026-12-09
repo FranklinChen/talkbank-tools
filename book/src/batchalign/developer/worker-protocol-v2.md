@@ -132,12 +132,15 @@ orphan every Precision-2 entry already paid for.
 that runs it and what that host is told. One hosted host, which loads nothing,
 serves both pyannoteAI models and is told the job's options with each call.
 `PyannoteAiModel::job_options` is the only constructor of a
-`PyannoteAiJobOptions` (the model, and whether to ask for turn-level
-confidence: asked on Precision-3, not on Precision-2), so a model cannot be
-paired with a confidence choice it does not call for. The runner receives
-them as the provider's own request keys (`{"model": "precision-3",
-"turnLevelConfidence": true}`, or `{"model": "precision-2"}`), which the
-Python client merges into the diarize body without interpreting. The same
+`PyannoteAiJobOptions`, which holds a `PyannoteAiJobAsk`: Precision-3 asks
+for turn-level confidence and the three frame-level scores; Precision-2 asks
+for neither and has no frame-score choice at all, because pyannoteAI refuses
+the scores there. So a job cannot ask for something its model's choice does
+not. The runner receives the options as the provider's own request keys
+(`{"model": "precision-3", "turnLevelConfidence": true, "speechProbability":
+true, "crosstalkProbability": true, "speakerProbability": true}`, or
+`{"model": "precision-2"}`), which the Python client merges into the diarize
+body without interpreting. The same
 options derive the speaker cache namespace (one exhaustive match over every
 model and confidence pair) and are recorded in the provider-turn dump, so
 what was asked, where its evidence is keyed and what the dump says it asked

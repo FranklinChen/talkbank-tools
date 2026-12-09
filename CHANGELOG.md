@@ -15,10 +15,16 @@ design; this file records how it changed.
   Precision-3 evidence is a new cache entry and is paid for again. Precision-3
   traces record the backend as `pyannote_ai_precision_3`, and its turn files
   carry `source` `batchalign3:pyannote_ai:precision-3`.
+- Precision-3 jobs also ask pyannoteAI for its frame-level speech, cross-talk
+  and per-speaker probabilities (20 ms). pyannoteAI's pricing page lists no
+  surcharge for them, but billing is unconfirmed until the invoice line of a
+  paid job that asked for them has been seen. They add about 2 MB of cache
+  per recording-hour at two speakers.
 - With `--debug-dir`, a pyannoteAI run (transcribe or diarize) also writes
   `<stem>_speaker_provider_turns.json`: the provider's own `diarization`
-  turns, unjoined, with their per-speaker confidence on Precision-3, plus the
-  model, whether confidence was requested and the raw evidence key. What a
+  turns, unjoined, with their per-speaker confidence on Precision-3, and on
+  Precision-3 the three frame-score curves as returned, plus the model, the
+  request state of each option and the raw evidence key. What a
   job asks pyannoteAI for is now built in Rust and handed to the Python client
   as request keys it merges unchanged; the cache namespace is derived from
   the same options. A dump refuses a raw row from a provider job other than

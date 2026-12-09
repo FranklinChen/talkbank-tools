@@ -129,6 +129,45 @@ pub(crate) fn take_pyannote_ai_overlapping_turns(
     }
 }
 
+/// The keys of pyannoteAI's three frame-level score curves, present when a
+/// Precision-3 job asked for them; each holds `{"resolution", "score"}`.
+const PYANNOTE_AI_SPEECH_PROBABILITY: &str = "speechProbability";
+const PYANNOTE_AI_CROSSTALK_PROBABILITY: &str = "crosstalkProbability";
+const PYANNOTE_AI_SPEAKER_PROBABILITY: &str = "speakerProbability";
+
+/// pyannoteAI's three frame-level score curves for one job, as the provider
+/// wrote them and under the provider's key names: kept as JSON values so no
+/// field is dropped or renamed on the way to the dump.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct PyannoteAiFrameScoreCurves {
+    #[serde(rename = "speechProbability")]
+    speech: serde_json::Value,
+    #[serde(rename = "crosstalkProbability")]
+    crosstalk: serde_json::Value,
+    #[serde(rename = "speakerProbability")]
+    speaker: serde_json::Value,
+}
+
+/// Take the three frame-level score curves out of a completed job's output,
+/// for a job that asked for them: each must be present as an object, or the
+/// output is not what the request asked for.
+pub(crate) fn take_pyannote_ai_frame_scores(
+    output: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<PyannoteAiFrameScoreCurves, String> {
+    let mut take = |key: &str| match output.remove(key) {
+        Some(curve @ serde_json::Value::Object(_)) => Ok(curve),
+        Some(_) => Err(format!("pyannoteAI output's `{key}` is not an object")),
+        None => Err(format!(
+            "pyannoteAI output has no `{key}`, which the job asked for"
+        )),
+    };
+    Ok(PyannoteAiFrameScoreCurves {
+        speech: take(PYANNOTE_AI_SPEECH_PROBABILITY)?,
+        crosstalk: take(PYANNOTE_AI_CROSSTALK_PROBABILITY)?,
+        speaker: take(PYANNOTE_AI_SPEAKER_PROBABILITY)?,
+    })
+}
+
 /// One segment of a pyannoteAI job's output, as the provider wrote it.
 ///
 /// `start` and `end` are POSITIONS in the recording, in seconds: reading them

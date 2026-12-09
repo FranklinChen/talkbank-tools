@@ -73,7 +73,7 @@ def test_local_pyannote_runs_on_the_loaded_pipeline() -> None:
 
 
 def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
-    """Guards: The pyannoteAI entry point hands the audio, sample rate, speaker count and model to the hosted client unchanged and returns the job's output as pyannoteAI evidence.
+    """Guards: The pyannoteAI entry point hands the audio, sample rate, speaker count and provider keys to the hosted client unchanged and returns the job's output as pyannoteAI evidence.
     Kind: contract
     Not a type: Python checks no argument at the call; a count dropped or swapped on its way to the client is seen only by calling the entry point.
     State: The hosted call is replaced, through monkeypatch, by a function that records its arguments and returns a completed job.
@@ -104,7 +104,7 @@ def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
         np.asarray([0.1, 0.2], dtype=np.float32),
         16000,
         AtLeastSpeakersV2(count=2),
-        {"model": "precision-3", "turnLevelConfidence": True},
+        {"model": "precision-3", "speechProbability": True},
     )
 
     assert isinstance(response.evidence, PyannoteAISpeakerEvidence)
@@ -116,7 +116,7 @@ def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
     assert captured["speakers"] == AtLeastSpeakersV2(count=2)
     assert captured["provider_keys"] == {
         "model": "precision-3",
-        "turnLevelConfidence": True,
+        "speechProbability": True,
     }
 
 

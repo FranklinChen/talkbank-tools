@@ -11,12 +11,13 @@ use crate::chat_ops::CacheKey;
 use crate::error::ServerError;
 use crate::params::CachePolicy;
 use crate::types::worker_v2::{
-    PyannoteAiJobOptionsV2, PyannoteAiModelV2, PyannoteAiTurnConfidenceV2, SpeakerBackendV2,
-    SpeakerCountV2, SpeakerHostCallV2, SpeakerInferenceEvidenceV2, SpeakerProviderJobIdV2,
-    SpeakerSegmentV2,
+    PyannoteAiFrameScoresV2, PyannoteAiJobAskV2, PyannoteAiJobOptionsV2,
+    PyannoteAiTurnConfidenceV2, SpeakerBackendV2, SpeakerCountV2, SpeakerHostCallV2,
+    SpeakerInferenceEvidenceV2, SpeakerProviderJobIdV2, SpeakerSegmentV2,
 };
 use crate::worker::speaker_result_v2::{
-    normalize_speaker_evidence_v2, take_pyannote_ai_overlapping_turns,
+    PyannoteAiFrameScoreCurves, normalize_speaker_evidence_v2, take_pyannote_ai_frame_scores,
+    take_pyannote_ai_overlapping_turns,
 };
 
 mod producer;
@@ -199,27 +200,35 @@ struct DerivedSpeakerEvidenceKeyMaterial<'a> {
 }
 
 /// The speaker cache namespace of a hosted job, from exactly what the job
-/// asks pyannoteAI for. Every pair is named, so changing what a model asks
-/// (in [`PyannoteAiModelV2::job_options`]) moves its evidence to another
-/// key instead of serving rows that were asked for something else, and the
-/// options a provider-turn dump records are the ones its row was asked with.
-/// The two pairs in use keep the namespaces their evidence was stored under:
-/// Precision-2 without confidence (every Precision-2 row ever written) and
-/// Precision-3 with it (every Precision-3 row).
+/// asks pyannoteAI for. Every choice a job can make is named, so changing
+/// what a model asks (in [`job_options`](crate::types::worker_v2::PyannoteAiModelV2::job_options)) moves its
+/// evidence to another key instead of serving rows that were asked for
+/// something else, and the options a provider-turn dump records are the ones
+/// its row was asked with. Precision-2 without confidence keeps the
+/// namespace every Precision-2 row was stored under; Precision-3 with both
+/// confidence and frame scores is the first namespace Precision-3 evidence
+/// is stored under (no earlier build deployed Precision-3).
 const fn hosted_namespace(options: PyannoteAiJobOptionsV2) -> &'static str {
-    match (options.model(), options.turn_level_confidence()) {
-        (PyannoteAiModelV2::Precision3, PyannoteAiTurnConfidenceV2::Requested) => {
-            "pyannote-ai:precision-3+turn-confidence"
-        }
-        (PyannoteAiModelV2::Precision3, PyannoteAiTurnConfidenceV2::NotRequested) => {
-            "pyannote-ai:precision-3"
-        }
-        (PyannoteAiModelV2::Precision2, PyannoteAiTurnConfidenceV2::NotRequested) => {
-            "pyannote-ai:precision-2"
-        }
-        (PyannoteAiModelV2::Precision2, PyannoteAiTurnConfidenceV2::Requested) => {
-            "pyannote-ai:precision-2+turn-confidence"
-        }
+    use PyannoteAiFrameScoresV2 as Frames;
+    use PyannoteAiTurnConfidenceV2 as Turns;
+    match options.ask() {
+        PyannoteAiJobAskV2::Precision3 {
+            turn_level_confidence,
+            frame_scores,
+        } => match (turn_level_confidence, frame_scores) {
+            (Turns::Requested, Frames::Requested) => {
+                "pyannote-ai:precision-3+turn-confidence+frame-scores"
+            }
+            (Turns::Requested, Frames::NotRequested) => "pyannote-ai:precision-3+turn-confidence",
+            (Turns::NotRequested, Frames::Requested) => "pyannote-ai:precision-3+frame-scores",
+            (Turns::NotRequested, Frames::NotRequested) => "pyannote-ai:precision-3",
+        },
+        PyannoteAiJobAskV2::Precision2 {
+            turn_level_confidence,
+        } => match turn_level_confidence {
+            Turns::NotRequested => "pyannote-ai:precision-2",
+            Turns::Requested => "pyannote-ai:precision-2+turn-confidence",
+        },
     }
 }
 
@@ -749,18 +758,22 @@ pub enum SpeakerProviderTurnsOutcome {
 /// joins these turns to utterances itself, because the join rule has not been
 /// measured. BA3 projects speakers from `exclusiveDiarization`, which carries
 /// no confidence; these turns do (0-100 per speaker) when the options say it
-/// was requested. The numbers are the provider's and are not probabilities.
+/// was requested. When the job asked for them, the file also carries the
+/// provider's three frame-level score curves (speech, cross-talk and
+/// per-speaker probability, 0-100 every 20 ms), unjoined. All the numbers
+/// are the provider's; none has been measured against human labels.
 #[derive(Debug, Serialize)]
 pub struct SpeakerProviderTurns {
     schema_version: u32,
     /// The raw speaker evidence row these turns were read from, the same key
     /// the speaker evidence trace records, so a dump ties to its cache entry.
     raw_evidence_key: CacheKey,
-    /// What the job asked pyannoteAI for: the model and whether turn-level
-    /// confidence was requested. The row's cache namespace is derived from
-    /// these same options, so they are the ones this row was asked with.
-    /// Flattened, so the file carries `model` and `turn_level_confidence`
-    /// as top-level fields.
+    /// What the job asked pyannoteAI for: the model and the request state of
+    /// each option. The row's cache namespace is derived from these same
+    /// options, so they are the ones this row was asked with. Flattened, so
+    /// the file carries `model`, `turn_level_confidence`,
+    /// `speech_probability`, `crosstalk_probability` and
+    /// `speaker_probability` as top-level fields.
     #[serde(flatten)]
     options: PyannoteAiJobOptionsV2,
     provider_job_id: SpeakerProviderJobIdV2,
@@ -768,6 +781,11 @@ pub struct SpeakerProviderTurns {
     /// no field the provider sent, confidence included, is dropped or
     /// reinterpreted on the way to the merge.
     diarization: Vec<serde_json::Value>,
+    /// The provider's `speechProbability`, `crosstalkProbability` and
+    /// `speakerProbability` objects, untouched. Present exactly when the
+    /// options say the frame scores were requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_scores: Option<PyannoteAiFrameScoreCurves>,
 }
 
 /// Stable causal origin of the speaker evidence used for one projection.
@@ -1063,12 +1081,20 @@ impl StoredRawSpeakerEvidence {
                 }
                 let diarization = take_pyannote_ai_overlapping_turns(&mut output)
                     .map_err(SpeakerEvidenceCacheError::InvalidCachedEvidence)?;
+                let frame_scores = match options.frame_scores() {
+                    PyannoteAiFrameScoresV2::Requested => Some(
+                        take_pyannote_ai_frame_scores(&mut output)
+                            .map_err(SpeakerEvidenceCacheError::InvalidCachedEvidence)?,
+                    ),
+                    PyannoteAiFrameScoresV2::NotRequested => None,
+                };
                 Ok(SpeakerProviderTurns {
                     schema_version: SPEAKER_PROVIDER_TURNS_SCHEMA_VERSION,
                     raw_evidence_key: request.raw_cache_key.clone(),
                     options,
                     provider_job_id: job_id,
                     diarization,
+                    frame_scores,
                 })
             }
             SpeakerInferenceEvidenceV2::Pyannote { .. } => Err(backend_refusal(request.backend)),

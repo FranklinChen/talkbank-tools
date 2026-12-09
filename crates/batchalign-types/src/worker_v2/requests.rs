@@ -430,17 +430,22 @@ impl PyannoteAiModelV2 {
     /// [`PyannoteAiJobOptionsV2::provider_keys`], the speaker cache namespace
     /// is derived from them, and the provider-turn dump records them.
     ///
-    /// Precision-2 does not ask for turn-level confidence, so its request
-    /// body is byte-identical to the one sent before Precision-3 existed and
-    /// the Precision-2 evidence already paid for still replays.
+    /// Precision-3 asks for turn-level confidence and the three frame-level
+    /// scores (Franklin, 2026-12-09, before the first Precision-3 deploy, so
+    /// no Precision-3 evidence is paid for twice). Precision-2 asks for
+    /// neither, so its request body is byte-identical to the one sent before
+    /// Precision-3 existed and the Precision-2 evidence already paid for
+    /// still replays.
     pub const fn job_options(self) -> PyannoteAiJobOptionsV2 {
-        PyannoteAiJobOptionsV2 {
-            model: self,
-            turn_level_confidence: match self {
-                Self::Precision3 => PyannoteAiTurnConfidenceV2::Requested,
-                Self::Precision2 => PyannoteAiTurnConfidenceV2::NotRequested,
+        PyannoteAiJobOptionsV2(match self {
+            Self::Precision3 => PyannoteAiJobAskV2::Precision3 {
+                turn_level_confidence: PyannoteAiTurnConfidenceV2::Requested,
+                frame_scores: PyannoteAiFrameScoresV2::Requested,
             },
-        }
+            Self::Precision2 => PyannoteAiJobAskV2::Precision2 {
+                turn_level_confidence: PyannoteAiTurnConfidenceV2::NotRequested,
+            },
+        })
     }
 }
 
@@ -448,7 +453,7 @@ impl PyannoteAiModelV2 {
 /// 0-100 confidence on each overlapping `diarization` turn (pyannoteAI API
 /// reference; measured 2026-12-09 present on `diarization`, absent from
 /// `exclusiveDiarization`).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PyannoteAiTurnConfidenceV2 {
     /// The request carries `"turnLevelConfidence": true`.
@@ -457,56 +462,151 @@ pub enum PyannoteAiTurnConfidenceV2 {
     NotRequested,
 }
 
-/// What BA3 asks pyannoteAI for on one job. Its fields are private and its
-/// only constructor is [`PyannoteAiModelV2::job_options`], so a model and a
-/// confidence choice that the model does not call for cannot be paired.
-///
-/// Serializes in BA3's own spelling (`{"model": "precision-3",
-/// "turn_level_confidence": "requested"}`) for the evidence it is recorded
-/// in; [`Self::provider_keys`] is the provider's spelling of the same choice.
+/// Whether a Precision-3 job asks for the three frame-level scores together:
+/// `speechProbability`, `crosstalkProbability` and `speakerProbability`,
+/// each 0-100 on one shared 20 ms axis (pyannoteAI API reference and its
+/// "Output Scores" tutorial, read 2026-12-09). The API offers them on
+/// Precision-3 only, so only [`PyannoteAiJobAskV2::Precision3`] carries this
+/// choice. Measured 2026-12-09 on pyannoteAI's 79.3 s public sample with two
+/// speakers: 43.2 KB of compact JSON, about 2 MB per recording-hour. Billing
+/// is unconfirmed: the pricing page lists no surcharge, but no invoice line
+/// for a job that asked for them has been seen.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-pub struct PyannoteAiJobOptionsV2 {
-    model: PyannoteAiModelV2,
-    turn_level_confidence: PyannoteAiTurnConfidenceV2,
+#[serde(rename_all = "snake_case")]
+pub enum PyannoteAiFrameScoresV2 {
+    /// The request carries all three keys as `true`.
+    Requested,
+    /// The request carries none of them.
+    NotRequested,
 }
 
+/// What a pyannoteAI job asks for, per model: Precision-2 has no frame-score
+/// choice, because the API refuses it there. Anyone may build one to match
+/// on, but only [`PyannoteAiModelV2::job_options`] turns one into the
+/// [`PyannoteAiJobOptionsV2`] a request is sent and keyed by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PyannoteAiJobAskV2 {
+    /// A Precision-3 job.
+    Precision3 {
+        /// Whether it asks for turn-level confidence.
+        turn_level_confidence: PyannoteAiTurnConfidenceV2,
+        /// Whether it asks for the frame-level scores.
+        frame_scores: PyannoteAiFrameScoresV2,
+    },
+    /// A Precision-2 job.
+    Precision2 {
+        /// Whether it asks for turn-level confidence.
+        turn_level_confidence: PyannoteAiTurnConfidenceV2,
+    },
+}
+
+/// What BA3 asks pyannoteAI for on one job. Its field is private and its
+/// only constructor is [`PyannoteAiModelV2::job_options`], so a job cannot
+/// ask for something its model's choice does not.
+///
+/// Serializes in BA3's own spelling, one field per option (`model`,
+/// `turn_level_confidence`, `speech_probability`, `crosstalk_probability`,
+/// `speaker_probability`, each `requested` or `not_requested`), for the
+/// evidence it is recorded in; [`Self::provider_keys`] is the provider's
+/// spelling of the same choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PyannoteAiJobOptionsV2(PyannoteAiJobAskV2);
+
 impl PyannoteAiJobOptionsV2 {
+    /// What the job asks for, to match on.
+    pub const fn ask(self) -> PyannoteAiJobAskV2 {
+        self.0
+    }
+
     /// The model the job runs.
     pub const fn model(self) -> PyannoteAiModelV2 {
-        self.model
+        match self.0 {
+            PyannoteAiJobAskV2::Precision3 { .. } => PyannoteAiModelV2::Precision3,
+            PyannoteAiJobAskV2::Precision2 { .. } => PyannoteAiModelV2::Precision2,
+        }
     }
 
     /// Whether the job asks for turn-level confidence.
     pub const fn turn_level_confidence(self) -> PyannoteAiTurnConfidenceV2 {
-        self.turn_level_confidence
+        match self.0 {
+            PyannoteAiJobAskV2::Precision3 {
+                turn_level_confidence,
+                ..
+            }
+            | PyannoteAiJobAskV2::Precision2 {
+                turn_level_confidence,
+            } => turn_level_confidence,
+        }
+    }
+
+    /// Whether the job asks for the frame-level scores: never on
+    /// Precision-2, where the API does not offer them.
+    pub const fn frame_scores(self) -> PyannoteAiFrameScoresV2 {
+        match self.0 {
+            PyannoteAiJobAskV2::Precision3 { frame_scores, .. } => frame_scores,
+            PyannoteAiJobAskV2::Precision2 { .. } => PyannoteAiFrameScoresV2::NotRequested,
+        }
     }
 
     /// These options as the keys of pyannoteAI's diarize request body,
-    /// which the Python client merges unchanged: `model`, and
-    /// `turnLevelConfidence: true` only when it is requested.
+    /// which the Python client merges unchanged: `model`, and each option
+    /// key as `true` only when it is requested.
     pub const fn provider_keys(self) -> PyannoteAiProviderKeysV2 {
+        let frame_scores = matches!(self.frame_scores(), PyannoteAiFrameScoresV2::Requested);
         PyannoteAiProviderKeysV2 {
-            model: self.model,
-            turn_level_confidence: match self.turn_level_confidence {
-                PyannoteAiTurnConfidenceV2::Requested => true,
-                PyannoteAiTurnConfidenceV2::NotRequested => false,
-            },
+            model: self.model(),
+            turn_level_confidence: matches!(
+                self.turn_level_confidence(),
+                PyannoteAiTurnConfidenceV2::Requested
+            ),
+            speech_probability: frame_scores,
+            crosstalk_probability: frame_scores,
+            speaker_probability: frame_scores,
         }
+    }
+}
+
+impl Serialize for PyannoteAiJobOptionsV2 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        /// The options in BA3's spelling, one field per provider option, so
+        /// a reader sees the request state of each without knowing which
+        /// options travel together.
+        #[derive(Serialize)]
+        struct Record {
+            model: PyannoteAiModelV2,
+            turn_level_confidence: PyannoteAiTurnConfidenceV2,
+            speech_probability: PyannoteAiFrameScoresV2,
+            crosstalk_probability: PyannoteAiFrameScoresV2,
+            speaker_probability: PyannoteAiFrameScoresV2,
+        }
+        let frame_scores = self.frame_scores();
+        Record {
+            model: self.model(),
+            turn_level_confidence: self.turn_level_confidence(),
+            speech_probability: frame_scores,
+            crosstalk_probability: frame_scores,
+            speaker_probability: frame_scores,
+        }
+        .serialize(serializer)
     }
 }
 
 /// [`PyannoteAiJobOptionsV2`] in the provider's own request-body spelling.
 /// Serialize-only: it is written once, at the Python boundary, and never
-/// read back. A `false` confidence is left out rather than sent, which is
-/// what keeps the Precision-2 body as it always was.
+/// read back. A `false` option is left out rather than sent, which is what
+/// keeps the Precision-2 body as it always was.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct PyannoteAiProviderKeysV2 {
     model: PyannoteAiModelV2,
-    #[serde(
-        rename = "turnLevelConfidence",
-        skip_serializing_if = "core::ops::Not::not"
-    )]
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
     turn_level_confidence: bool,
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    speech_probability: bool,
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    crosstalk_probability: bool,
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    speaker_probability: bool,
 }
 
 /// A speaker backend split into the host that runs it and what that host is
@@ -2015,7 +2115,7 @@ mod tests {
 mod pyannote_ai_job_options_tests {
     use super::PyannoteAiModelV2;
 
-    /// Guards: Precision-3 asks pyannoteAI for `{"model": "precision-3", "turnLevelConfidence": true}` and Precision-2 for exactly `{"model": "precision-2"}`, the keys every Precision-2 request has carried, so a Precision-2 run asks the provider for what earlier runs asked.
+    /// Guards: Precision-3 asks pyannoteAI for its model, turn-level confidence and the three frame-level scores, under the provider's key names, and Precision-2 for exactly `{"model": "precision-2"}`, the keys every Precision-2 request has carried, so a Precision-2 run asks the provider for what earlier runs asked.
     /// Kind: wire
     /// Not a type: The key names and values are pyannoteAI's API, and that the Precision-2 keys are unchanged is a fact about the bytes earlier builds sent.
     /// State: none
@@ -2027,7 +2127,7 @@ mod pyannote_ai_job_options_tests {
         };
         assert_eq!(
             keys(PyannoteAiModelV2::Precision3),
-            r#"{"model":"precision-3","turnLevelConfidence":true}"#
+            r#"{"model":"precision-3","turnLevelConfidence":true,"speechProbability":true,"crosstalkProbability":true,"speakerProbability":true}"#
         );
         assert_eq!(
             keys(PyannoteAiModelV2::Precision2),
