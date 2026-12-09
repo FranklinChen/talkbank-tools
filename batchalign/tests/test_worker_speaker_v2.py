@@ -17,6 +17,9 @@ from batchalign.inference.speaker import (
 from batchalign.tests._loaded_hosts import TEST_LOCAL_SPEAKER_GRAPH, diarization
 from batchalign.worker._speaker_v2 import execute_speaker_request_v2
 from batchalign.worker._types_v2 import (
+    AtLeastSpeakersV2,
+    EstimateSpeakersV2,
+    ExactlySpeakersV2,
     ExecuteErrorV2,
     ExecuteRequestV2,
     ExecuteSuccessV2,
@@ -26,6 +29,7 @@ from batchalign.worker._types_v2 import (
     PreparedAudioRefV2,
     ProtocolErrorCodeV2,
     SpeakerBackendV2,
+    SpeakerCountV2,
     SpeakerPreparedAudioInputV2,
     SpeakerRequestV2,
     SpeakerResultV2,
@@ -59,11 +63,15 @@ def _pyannote_ai_response() -> SpeakerResponse:
     )
 
 
+# The count a request carries when a test is not about the count.
+_TWO_SPEAKERS = ExactlySpeakersV2(count=2)
+
+
 def _make_request(
     tmp_path: Path,
     *,
     backend: SpeakerBackendV2 = SpeakerBackendV2.PYANNOTE,
-    expected_speakers: int | None = 2,
+    speakers: SpeakerCountV2 = _TWO_SPEAKERS,
     channels: int = 1,
     byte_len: int | None = None,
 ) -> ExecuteRequestV2:
@@ -87,7 +95,7 @@ def _make_request(
         payload=SpeakerRequestV2(
             backend=backend,
             input=SpeakerPreparedAudioInputV2(audio_ref_id="audio-ref-speaker-1"),
-            expected_speakers=expected_speakers,
+            speakers=speakers,
         ),
         attachments=[
             PreparedAudioRefV2(
@@ -129,12 +137,12 @@ def test_execute_speaker_request_v2_returns_typed_segments(tmp_path: Path) -> No
     response = execute_speaker_request_v2(
         _make_request(tmp_path),
         diarization(
-            lambda audio, sample_rate_hz, num_speakers: _pyannote_response(
+            lambda audio, sample_rate_hz, speakers: _pyannote_response(
                 [
                     SpeakerSegment(
                         start_ms=10,
                         end_ms=25,
-                        speaker=f"SPEAKER_{num_speakers}_{sample_rate_hz}_{audio.shape[0]}",
+                        speaker=f"SPEAKER_{speakers.count}_{sample_rate_hz}_{audio.shape[0]}",
                     )
                 ]
             )
@@ -149,45 +157,41 @@ def test_execute_speaker_request_v2_returns_typed_segments(tmp_path: Path) -> No
     assert response.result.evidence.segments[0].start_ms == 10
 
 
-def test_execute_speaker_request_v2_preserves_an_unspecified_speaker_count(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "speakers",
+    [
+        EstimateSpeakersV2(),
+        ExactlySpeakersV2(count=2),
+        AtLeastSpeakersV2(count=3),
+    ],
+)
+def test_execute_speaker_request_v2_delivers_each_count_kind_as_itself(
+    tmp_path: Path, speakers: SpeakerCountV2
 ) -> None:
-    """An omitted expected_speakers reaches the runner as None, not as 2.
-
-    POLICY CHANGED 2026-08-21, and this test asserted the old behaviour, so it
-    is rewritten rather than deleted. It used to be named
-    ``..._defaults_expected_speakers_to_two`` and pinned ``num_speakers == 2``
-    for a request that had specified nothing.
-
-    That default was the defect. The CLI records an absent ``--num-speakers``
-    as auto-detect (it says so in ``cli/args/mod.rs``), the protocol omits the
-    field entirely, and pyannote estimates the count when given None. Rust
-    collapsed all of that with ``.unwrap_or(2)`` at the FFI, so a request
-    saying "I do not know" was indistinguishable from one asking for exactly
-    two, and estimation was unreachable through the V2 path. Since ``diarize``
-    hardcodes the pyannote backend, every run without an explicit count was
-    quietly forced to two speakers.
-
-    The value a caller SPECIFIED and a value we INVENTED must not arrive
-    looking the same; keeping None intact is how that holds across the
-    boundary.
+    """Guards: An estimate, an exact count and a lower bound each reach the runner as that same kind and number after crossing the native executor.
+    Kind: wire
+    Not a type: The count crosses Rust serialization and a Python adapter; the types on each side cannot see that the other side's tags and numbers survive the crossing.
+    State: Real PCM and the native extension call an in-process runner that records its argument.
+    Concurrency: Private PCM file per parameter.
     """
+    # History: this was ``..._preserves_an_unspecified_speaker_count``. An
+    # absent count once collapsed to two at this boundary (``.unwrap_or(2)``),
+    # so "estimate" was unreachable; the count is now a required tagged
+    # value, and the hazard left is a kind or number changing in transit.
 
-    captured: dict[str, object] = {}
+    captured: list[SpeakerCountV2] = []
 
-    def runner(audio, sample_rate_hz, num_speakers):
-        captured["shape"] = audio.shape
-        captured["sample_rate_hz"] = sample_rate_hz
-        captured["num_speakers"] = num_speakers
+    def runner(audio, sample_rate_hz, received):
+        captured.append(received)
         return _pyannote_response()
 
     response = execute_speaker_request_v2(
-        _make_request(tmp_path, expected_speakers=None),
+        _make_request(tmp_path, speakers=speakers),
         diarization(runner),
     )
 
     assert isinstance(response.outcome, ExecuteSuccessV2)
-    assert captured == {"shape": (4,), "sample_rate_hz": 16000, "num_speakers": None}
+    assert captured == [speakers]
 
 
 def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -> None:
@@ -195,8 +199,8 @@ def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -
 
     called: list[str] = []
 
-    def cloud_runner(audio, sample_rate_hz, num_speakers):
-        called.append(f"cloud:{audio.shape[0]}:{sample_rate_hz}:{num_speakers}")
+    def cloud_runner(audio, sample_rate_hz, speakers):
+        called.append(f"cloud:{audio.shape[0]}:{sample_rate_hz}:{speakers.count}")
         return SpeakerResponse(
             evidence=PyannoteAISpeakerEvidence(
                 job_id="job-paid-1",
@@ -254,6 +258,7 @@ def test_execute_speaker_request_v2_rejects_wrong_task() -> None:
             payload=SpeakerRequestV2(
                 backend=SpeakerBackendV2.PYANNOTE,
                 input=SpeakerPreparedAudioInputV2(audio_ref_id="audio-ref-speaker-2"),
+                speakers=ExactlySpeakersV2(count=2),
             ),
             attachments=[],
         ),

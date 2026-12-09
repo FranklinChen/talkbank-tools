@@ -97,7 +97,7 @@ pub async fn dispatch_transcribe_infer(
 ) {
     let TranscribeDispatchPlan {
         kernel_plan,
-        base_options,
+        recordings,
     } = plan;
     let job_id = &job.identity.job_id;
     let sink = host.sink().clone();
@@ -145,7 +145,7 @@ pub async fn dispatch_transcribe_infer(
         let pool = runtime.pool.clone();
         let cache = runtime.cache.clone();
         let job = job.clone();
-        let mut opts = base_options.clone();
+        let opts = recordings.options_for(file);
         let file = file.clone();
         let filename = file.filename().clone();
 
@@ -154,8 +154,17 @@ pub async fn dispatch_transcribe_infer(
             "transcribe file task",
             async move {
                 let _permit = permit;
-                let services = PipelineServices::new(&pool, &cache);
-                process_one_transcribe_file(&job, sink.clone(), services, &file, &mut opts).await
+                match opts {
+                    Ok(mut opts) => {
+                        let services = PipelineServices::new(&pool, &cache);
+                        process_one_transcribe_file(&job, sink.clone(), services, &file, &mut opts)
+                            .await
+                    }
+                    Err(unrostered) => FileRunTracker::new(sink.as_ref(), file.filename().as_ref())
+                        .record_setup_failure(&unrostered.to_string(), FailureCategory::Validation)
+                        .await
+                        .into(),
+                }
             },
         ));
     }
@@ -382,6 +391,7 @@ mod tests {
                 num_speakers: NumSpeakers(1),
                 options: CommandOptions::Transcribe(TranscribeCommand {
                     auto_speakers: false,
+                    speaker_roster: None,
                     common: CommonOptions::default(),
                     asr_engine: AsrEngineName::RevAi,
                     diarize: false,

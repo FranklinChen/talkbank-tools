@@ -23,7 +23,7 @@ fn speaker_request(backend: SpeakerBackendV2) -> ExecuteRequestV2 {
             input: SpeakerInputV2::PreparedAudio(SpeakerPreparedAudioInputV2 {
                 audio_ref_id: WorkerArtifactIdV2::from("audio-1"),
             }),
-            expected_speakers: None,
+            speakers: crate::types::worker_v2::SpeakerCountV2::Estimate,
         }),
         attachments: Vec::new(),
     }

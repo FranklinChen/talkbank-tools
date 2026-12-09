@@ -43,6 +43,7 @@ from batchalign.worker._types_v2 import (
     AsrBackendV2,
     FaBackendV2,
     SpeakerBackendV2,
+    SpeakerCountV2,
     SpeakerEmbeddingBackendV2,
 )
 
@@ -93,9 +94,10 @@ if TYPE_CHECKING:
     """Wave2Vec, Cantonese and Qwen3 FA: audio and the requested words, to one
     timing row per word."""
 
-    DiarizationRunner = Callable[[np.ndarray, int, int | None], SpeakerResponse]
-    """Prepared audio, its sample rate and the requested speaker count
-    (``None`` asks the diarizer to estimate), to the diarization evidence."""
+    DiarizationRunner = Callable[[np.ndarray, int, SpeakerCountV2], SpeakerResponse]
+    """Prepared audio, its sample rate and how many speakers to find (an
+    estimate, an exact count or a lower bound), to the diarization
+    evidence."""
 
     ProgressCallback = Callable[[int, int], None]
     """Items completed and total, for a request's progress events."""

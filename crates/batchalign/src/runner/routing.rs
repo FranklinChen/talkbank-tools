@@ -197,8 +197,12 @@ pub(super) async fn dispatch_job_with_execution_context(
     // send to paid services, so the notice precedes every file's work. What
     // is paid is read from the plan the job runs, never its raw options.
     let paid = match &family {
-        JobLevelFamily::Transcribe(plan) => JobLevelPaidWork::of_transcription(&plan.base_options),
-        JobLevelFamily::Benchmark(plan) => JobLevelPaidWork::of_transcription(&plan.base_options),
+        JobLevelFamily::Transcribe(plan) => {
+            JobLevelPaidWork::of_transcription(plan.recordings.job_wide())
+        }
+        JobLevelFamily::Benchmark(plan) => JobLevelPaidWork::of_transcription(
+            crate::runner::dispatch::JobWideTranscribe::of_options(&plan.base_options),
+        ),
         JobLevelFamily::MediaAnalysis(MediaAnalysisDispatchPlan::Diarize {
             backend,
             cache_policy,

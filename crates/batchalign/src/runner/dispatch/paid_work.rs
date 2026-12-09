@@ -930,19 +930,18 @@ pub(crate) struct SpeakerStage {
 impl JobLevelPaidWork {
     /// A transcribe or benchmark plan: its admitted recognizer, and its
     /// dedicated diarizer when one runs.
-    pub(crate) fn of_transcription(options: &crate::transcribe::TranscribeOptions) -> Self {
-        let recognition = match HostedAsr::of_backend(options.plan.asr().backend()) {
+    pub(crate) fn of_transcription(job: super::plan::JobWideTranscribe<'_>) -> Self {
+        let recognition = match HostedAsr::of_backend(job.asr_backend()) {
             Placement::Local => None,
             Placement::Hosted(HostedAsr::RevAi) => Some(RecognitionStage::RevAi {
-                saved: options.cache_policies.rev_asr,
+                saved: job.cache_policies().rev_asr,
             }),
             Placement::Hosted(HostedAsr::Tencent) => Some(RecognitionStage::Tencent),
             Placement::Hosted(HostedAsr::Aliyun) => Some(RecognitionStage::Aliyun),
         };
-        let speakers = options
-            .speakers
-            .dedicated()
-            .and_then(|backend| Self::speakers(backend, options.cache_policies.speaker));
+        let speakers = job
+            .dedicated_speaker_engine()
+            .and_then(|backend| Self::speakers(backend, job.cache_policies().speaker));
         match (recognition, speakers) {
             (None, None) => Self::Nothing,
             (Some(asr), None) => Self::Recordings(RecordingStages::Recognition(asr)),

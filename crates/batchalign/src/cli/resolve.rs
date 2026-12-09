@@ -37,13 +37,14 @@ pub enum InputSource<'a> {
     FileList(&'a Path),
 }
 
-/// 1-based line number inside a `--file-list` file.
+/// 1-based line number inside a line-oriented list file: `--file-list`, and
+/// `--speaker-roster` (`cli::speaker_roster`), which is read the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileListLine(NonZeroUsize);
 
 impl FileListLine {
     /// Line number for the zero-based index `str::lines` yields.
-    const fn from_index(index: usize) -> Self {
+    pub(crate) const fn from_index(index: usize) -> Self {
         Self(NonZeroUsize::MIN.saturating_add(index))
     }
 

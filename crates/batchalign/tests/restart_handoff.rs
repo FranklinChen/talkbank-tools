@@ -60,6 +60,7 @@ fn echo_submission() -> JobSubmission {
         source_dir: Default::default(),
         options: CommandOptions::Transcribe(TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions::default(),
             asr_engine: batchalign::options::AsrEngineName::RevAi,
             diarize: false,

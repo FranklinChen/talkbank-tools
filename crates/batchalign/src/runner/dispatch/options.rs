@@ -90,6 +90,8 @@ pub fn extract_fa_dispatch_params(
 #[derive(Debug, PartialEq)]
 pub struct TranscribeDispatchParams {
     pub auto_speakers: bool,
+    /// Per-recording counts replacing the job's one count, when given.
+    pub speaker_roster: Option<crate::options::SpeakerRoster>,
     pub asr_engine: AsrEngineName,
     pub speaker_engine: Option<crate::options::SpeakerEngineName>,
     pub diarize: bool,
@@ -121,6 +123,7 @@ pub fn extract_transcribe_dispatch_params(
 ) -> TranscribeDispatchParams {
     TranscribeDispatchParams {
         auto_speakers: t.auto_speakers,
+        speaker_roster: t.speaker_roster.clone(),
         asr_engine: t.effective_asr_engine(),
         speaker_engine: t.common.engine_overrides.speaker,
         diarize: t.diarize,
@@ -344,6 +347,7 @@ mod tests {
     fn transcribe_dispatch_reads_all_fields() {
         let opts = TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common: common_with_cache_override(),
             asr_engine: AsrEngineName::WhisperX,
             diarize: false,
@@ -377,6 +381,7 @@ mod tests {
         common.engine_overrides.asr = Some(AsrEngineName::HkTencent);
         let opts = TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common,
             asr_engine: AsrEngineName::RevAi,
             diarize: false,
@@ -467,6 +472,7 @@ mod tests {
             }),
             CommandOptions::Transcribe(TranscribeOptions {
                 auto_speakers: false,
+                speaker_roster: None,
                 common: common.clone(),
                 asr_engine: AsrEngineName::RevAi,
                 diarize: false,

@@ -599,7 +599,7 @@ impl RevAsrEvidenceRequest {
     ) -> Result<Self, RevAsrEvidenceCacheError> {
         // The provider's parameter: `None` is "infer", never a sentinel. Zero
         // is unrepresentable in the count, so nothing is re-checked here.
-        let expected_speakers = speakers.known();
+        let expected_speakers = speakers.exact();
         // One formula for both keys: the material differs in the
         // presentation alone, so a legacy key is exactly what this build
         // would have written for the same request before 2026-11-03.

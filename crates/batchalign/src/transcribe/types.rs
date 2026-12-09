@@ -427,6 +427,12 @@ pub(crate) enum SpeakerCount {
     /// Exactly this many. A `u8`: no recording has more than 255 speakers,
     /// and zero names nobody.
     Known(std::num::NonZeroU8),
+    /// At least this many: a roster that is only a lower bound (a lab sheet
+    /// naming the child and a clinician, when a parent may also speak).
+    /// Only a dedicated diarizer takes it; [`SpeakerPlan::admit`] refuses it
+    /// for a recognizer that is the run's one speaker engine, since Rev.AI's
+    /// `speakers_count` and Tencent's count are exact.
+    AtLeast(std::num::NonZeroU8),
     /// The speaker engine infers the count.
     Auto,
 }
@@ -448,11 +454,35 @@ impl SpeakerCount {
             .ok_or(SpeakerPlanError::InvalidCount(count.0))
     }
 
-    /// The count as a provider parameter: `None` is "infer", never a sentinel.
-    pub(crate) fn known(self) -> Option<crate::api::NumSpeakers> {
+    /// A roster row's count. A roster has no "estimate" row, so neither
+    /// result is [`Self::Auto`].
+    pub(crate) const fn of_roster(count: crate::options::RosterSpeakerCount) -> Self {
+        use crate::options::RosterSpeakerCount;
+        match count {
+            RosterSpeakerCount::Exactly { count } => Self::Known(count),
+            RosterSpeakerCount::AtLeast { count } => Self::AtLeast(count),
+        }
+    }
+
+    /// The count as an exact-only provider parameter (Rev.AI's
+    /// `speakers_count`, Tencent's count): `None` is "infer", never a
+    /// sentinel. A lower bound is `None` here: such a provider is reached with
+    /// one only beside a dedicated diarizer (admission refuses it otherwise),
+    /// whose labels replace the provider's, so the provider infers.
+    pub(crate) fn exact(self) -> Option<crate::api::NumSpeakers> {
         match self {
             Self::Known(count) => Some(crate::api::NumSpeakers(u32::from(count.get()))),
-            Self::Auto => None,
+            Self::AtLeast(_) | Self::Auto => None,
+        }
+    }
+
+    /// The count as a dedicated diarizer is asked for it.
+    pub(crate) const fn for_diarizer(self) -> crate::types::worker_v2::SpeakerCountV2 {
+        use crate::types::worker_v2::SpeakerCountV2;
+        match self {
+            Self::Known(count) => SpeakerCountV2::Exactly { count },
+            Self::AtLeast(count) => SpeakerCountV2::AtLeast { count },
+            Self::Auto => SpeakerCountV2::Estimate,
         }
     }
 }
@@ -516,16 +546,23 @@ pub(crate) struct SpeakerPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Recognizer {
     backend: AsrBackend,
-    separation: RecognizerSeparation,
+    integrated: IntegratedDiarization,
 }
 
-/// Whether a recognizer separates speakers itself.
+/// What a recognizer's own speaker separation can be told about the count.
+/// Each variant is a different contract, so admission decides by variant and
+/// never by backend name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecognizerSeparation {
-    /// It attributes words to speakers when given a count.
-    Separates,
+pub(crate) enum IntegratedDiarization {
     /// It labels no speakers, so it is never asked to separate them.
-    LabelsNoSpeakers,
+    Absent,
+    /// Rev.AI: given an exact count it uses it, given none it infers one. Its
+    /// Rust client passes the count itself (`SpeakerCount::exact`), so no
+    /// worker request carries it.
+    ExactOrInfer,
+    /// A worker recognizer (Tencent on a separating engine) that must be
+    /// given the exact count, in its worker request.
+    ExactOnly(AsrWorkerMode),
 }
 
 impl Recognizer {
@@ -535,7 +572,7 @@ impl Recognizer {
     pub(crate) fn submitted(backend: AsrBackend) -> Self {
         Self {
             backend,
-            separation: Self::backend_separation(backend),
+            integrated: Self::backend_diarization(backend),
         }
     }
 
@@ -547,30 +584,29 @@ impl Recognizer {
         tencent: &crate::model_manifest::TencentEngineSetting,
     ) -> Self {
         use crate::model_manifest::TencentEngineSetting as T;
-        let separation = match (backend, tencent) {
-            (AsrBackend::Worker(AsrWorkerMode::HkTencentV2), T::Chosen(engine)) => {
+        let integrated = match (backend, tencent) {
+            (AsrBackend::Worker(mode @ AsrWorkerMode::HkTencentV2), T::Chosen(engine)) => {
                 if engine.separates_speakers() {
-                    RecognizerSeparation::Separates
+                    IntegratedDiarization::ExactOnly(mode)
                 } else {
-                    RecognizerSeparation::LabelsNoSpeakers
+                    IntegratedDiarization::Absent
                 }
             }
-            (_, T::Chosen(_) | T::Unset | T::Unusable(_)) => Self::backend_separation(backend),
+            (_, T::Chosen(_) | T::Unset | T::Unusable(_)) => Self::backend_diarization(backend),
         };
         Self {
             backend,
-            separation,
+            integrated,
         }
     }
 
-    const fn backend_separation(backend: AsrBackend) -> RecognizerSeparation {
+    const fn backend_diarization(backend: AsrBackend) -> IntegratedDiarization {
         match backend {
+            AsrBackend::RustRevAi => IntegratedDiarization::ExactOrInfer,
             AsrBackend::Worker(mode) if mode.as_v2_backend().separates_speakers() => {
-                RecognizerSeparation::Separates
+                IntegratedDiarization::ExactOnly(mode)
             }
-            AsrBackend::Worker(_) | AsrBackend::RustRevAi | AsrBackend::RustWhisperRs => {
-                RecognizerSeparation::LabelsNoSpeakers
-            }
+            AsrBackend::Worker(_) | AsrBackend::RustWhisperRs => IntegratedDiarization::Absent,
         }
     }
 }
@@ -611,9 +647,89 @@ pub enum SpeakerPlanError {
         /// The recognizer's engine name, as provenance spells it.
         engine: crate::api::StampSafeText,
     },
+    /// A lower-bound count for a run whose one speaker engine is the
+    /// recognizer's integrated diarization, which takes only an exact count
+    /// (Rev.AI's `speakers_count` is "the total number of unique speakers").
+    #[error(
+        "a minimum speaker count (at least {minimum}) cannot be given to {engine}'s \
+         integrated diarization, which takes only an exact count; enable a dedicated \
+         speaker engine (--diarization enabled), or give the exact count"
+    )]
+    MinimumUnsupported {
+        /// The recognizer's engine name, as provenance spells it.
+        engine: crate::api::StampSafeText,
+        /// The lower bound that was asked for.
+        minimum: u8,
+    },
+}
+
+/// A speaker roster row whose count the run's speaker engines cannot take.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("speaker roster row for {recording} ({count}): {source}")]
+pub(crate) struct RosterRowRefusal {
+    /// The row's recording.
+    recording: batchalign_types::paths::ClientPath,
+    /// The row's count.
+    count: crate::options::RosterSpeakerCount,
+    /// Why the engines cannot take it.
+    #[source]
+    source: SpeakerPlanError,
+}
+
+/// Each roster recording's admitted speaker plan, in the roster's shape:
+/// the first row held apart, so it is never empty. Built only by
+/// [`SpeakerPlan::admit_roster`].
+#[derive(Debug, Clone)]
+pub(crate) struct RosterPlans {
+    first: (batchalign_types::paths::ClientPath, SpeakerPlan),
+    rest: std::collections::BTreeMap<batchalign_types::paths::ClientPath, SpeakerPlan>,
+}
+
+impl RosterPlans {
+    /// The plan for `recording`, if the roster has a row for it.
+    pub(crate) fn of(
+        &self,
+        recording: &batchalign_types::paths::ClientPath,
+    ) -> Option<SpeakerPlan> {
+        if self.first.0 == *recording {
+            return Some(self.first.1);
+        }
+        self.rest.get(recording).copied()
+    }
+
+    /// The first recording's plan. Every plan shares the job's separation
+    /// and recognizer; this is how options shared by every recording get a
+    /// plan to carry before each recording's own replaces it.
+    pub(crate) const fn first(&self) -> SpeakerPlan {
+        self.first.1
+    }
 }
 
 impl SpeakerPlan {
+    /// Admit every row of `roster` under one separation and recognizer. The
+    /// one admission both submission (to refuse early) and dispatch (to run)
+    /// make, so they cannot judge a row differently.
+    pub(crate) fn admit_roster(
+        roster: &crate::options::SpeakerRoster,
+        separation: SpeakerSeparation,
+        recognizer: Option<Recognizer>,
+    ) -> Result<RosterPlans, RosterRowRefusal> {
+        let admit = |(recording, count): (&batchalign_types::paths::ClientPath, _)| {
+            Self::admit(SpeakerCount::of_roster(count), separation, recognizer)
+                .map(|plan| (recording.clone(), plan))
+                .map_err(|source| RosterRowRefusal {
+                    recording: recording.clone(),
+                    count,
+                    source,
+                })
+        };
+        let (first, rest) = roster.first_and_rest();
+        Ok(RosterPlans {
+            first: admit(first)?,
+            rest: rest.map(admit).collect::<Result<_, _>>()?,
+        })
+    }
+
     /// Admit `count` and `separation` for a run whose recognizer is
     /// `recognizer` (`None` for a replay, which runs none).
     pub(crate) fn admit(
@@ -626,43 +742,47 @@ impl SpeakerPlan {
         {
             return Err(SpeakerPlanError::SeparatingOneSpeaker);
         }
-        let recognizer_diarization = match recognizer.map(|r| (r.backend, r.separation)) {
-            // No worker request carries these: a replay runs no recognizer,
-            // native Whisper labels no speakers, and Rev.AI's Rust client
-            // reads the count itself through `SpeakerCount::known`, taking
-            // either kind.
-            None | Some((AsrBackend::RustRevAi | AsrBackend::RustWhisperRs, _)) => {
+        use IntegratedDiarization as I;
+        use SpeakerCount as C;
+        use SpeakerSeparation as S;
+        let integrated = recognizer.map(|r| (r.backend, r.integrated));
+        let recognizer_diarization = match (separation, integrated, count) {
+            // A dedicated engine's labels replace the recognizer's, so the
+            // recognizer is asked for no separation and the count, of any
+            // kind, is the dedicated engine's. (Until 2026-11-03 Tencent was
+            // asked to separate anyway, and refused `Auto` for a count it was
+            // not going to use.) A replay runs no recognizer, and one that
+            // labels no speakers is never asked to separate them.
+            (S::Dedicated(_), _, _) | (S::RecognizerOnly, None | Some((_, I::Absent)), _) => {
                 ProviderDiarizationV2::NotRequested
             }
-            // A worker recognizer that labels no speakers (Whisper, or a
-            // Tencent engine such as `16k_yue`) is never asked to separate
-            // them, so it needs no count either.
-            Some((AsrBackend::Worker(_), RecognizerSeparation::LabelsNoSpeakers)) => {
+            // Rev.AI's client reads the count itself.
+            (S::RecognizerOnly, Some((_, I::ExactOrInfer)), C::Known(_) | C::Auto) => {
                 ProviderDiarizationV2::NotRequested
             }
-            Some((AsrBackend::Worker(mode), RecognizerSeparation::Separates)) => {
-                let backend = mode.as_v2_backend();
-                match (separation, count) {
-                    // A dedicated engine's labels replace the recognizer's,
-                    // so the recognizer is asked for no separation and the
-                    // count, known or inferred, is the dedicated engine's.
-                    // Until 2026-11-03 Tencent was asked to separate anyway,
-                    // and refused `Auto` for a count it was not going to use.
-                    (SpeakerSeparation::Dedicated(_), _) => ProviderDiarizationV2::NotRequested,
-                    (SpeakerSeparation::RecognizerOnly, SpeakerCount::Known(known)) => {
-                        ProviderDiarizationV2::for_backend(
-                            backend,
-                            crate::api::NumSpeakers(u32::from(known.get())),
-                        )
-                    }
-                    // The recognizer is the run's one speaker engine, and its
-                    // integrated diarization must be given the count.
-                    (SpeakerSeparation::RecognizerOnly, SpeakerCount::Auto) => {
-                        return Err(SpeakerPlanError::AutoCountUnsupported {
-                            engine: AsrBackend::Worker(mode).provenance_name(),
-                        });
-                    }
-                }
+            (S::RecognizerOnly, Some((_, I::ExactOnly(mode))), C::Known(known)) => {
+                ProviderDiarizationV2::for_backend(
+                    mode.as_v2_backend(),
+                    crate::api::NumSpeakers(u32::from(known.get())),
+                )
+            }
+            // The recognizer is the run's one speaker engine, and its own
+            // separation takes no lower bound.
+            (
+                S::RecognizerOnly,
+                Some((backend, I::ExactOrInfer | I::ExactOnly(_))),
+                C::AtLeast(minimum),
+            ) => {
+                return Err(SpeakerPlanError::MinimumUnsupported {
+                    engine: backend.provenance_name(),
+                    minimum: minimum.get(),
+                });
+            }
+            // It must be given the count.
+            (S::RecognizerOnly, Some((backend, I::ExactOnly(_))), C::Auto) => {
+                return Err(SpeakerPlanError::AutoCountUnsupported {
+                    engine: backend.provenance_name(),
+                });
             }
         };
         Ok(Self {
@@ -1104,9 +1224,9 @@ pub(crate) struct TranscribeOptions<P = TranscribeAsrPlan> {
 }
 
 impl<P: TranscribePlan> TranscribeOptions<P> {
-    /// Provider/diarizer count hint; automatic mode never uses a numeric sentinel.
-    pub(crate) fn expected_speakers(&self) -> Option<crate::api::NumSpeakers> {
-        self.speakers.count().known()
+    /// The count as a dedicated diarizer is asked for it.
+    pub(crate) fn diarizer_speakers(&self) -> crate::types::worker_v2::SpeakerCountV2 {
+        self.speakers.count().for_diarizer()
     }
 
     /// The language recognition is asked for, admitted with the engine in
@@ -1305,7 +1425,7 @@ mod speaker_plan_tests {
 
         let plan = SpeakerPlan::admit(auto, dedicated, Some(Recognizer::submitted(whisper)))
             .expect("the dedicated diarizer infers the count");
-        assert_eq!(plan.count().known(), None);
+        assert_eq!(plan.count().exact(), None);
         assert_eq!(plan.dedicated(), Some(SpeakerBackendV2::Pyannote));
         assert_eq!(
             plan.recognizer_diarization(),
@@ -1415,7 +1535,7 @@ mod speaker_plan_tests {
             Some(Recognizer::submitted(AsrBackend::RustRevAi)),
         )
         .expect("Rev.AI takes a count");
-        assert_eq!(rev.count().known(), Some(NumSpeakers(3)));
+        assert_eq!(rev.count().exact(), Some(NumSpeakers(3)));
         assert_eq!(
             rev.recognizer_diarization(),
             ProviderDiarizationV2::NotRequested

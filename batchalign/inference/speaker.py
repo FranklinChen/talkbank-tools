@@ -17,17 +17,23 @@ takes the pipeline the worker's speaker task load built.
 from __future__ import annotations
 
 import logging
+import typing
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias
 
 import numpy as np
 from pydantic import BaseModel, Field
 
 from batchalign.inference._domain_types import (
-    NumSpeakers,
     SpeakerId,
     TimestampMs,
 )
 from batchalign.inference._speaker_model_evidence import SpeakerLoadedModelGraph
+from batchalign.worker._types_v2 import (
+    AtLeastSpeakersV2,
+    EstimateSpeakersV2,
+    ExactlySpeakersV2,
+    SpeakerCountV2,
+)
 
 if TYPE_CHECKING:
     from batchalign.inference.pyannote_local import LoadedPyannotePipeline
@@ -38,18 +44,18 @@ L = logging.getLogger("batchalign.worker")
 def infer_pyannote_ai_prepared_audio(
     audio: np.ndarray,
     sample_rate_hz: int,
-    num_speakers: NumSpeakers | None,
+    speakers: SpeakerCountV2,
 ) -> SpeakerResponse:
     """Diarize one prepared-audio item on pyannoteAI, a hosted API.
 
-    ``num_speakers`` of ``None`` means "not specified", which the CLI defines
-    as auto-detect (ruled by the operator, 2026-08-21): pyannoteAI is sent no
-    count and estimates it. A specified count forces exactly that count.
+    An estimate sends no count, which the CLI defines as auto-detect (ruled
+    by the operator, 2026-08-21); an exact count forces that count; a lower
+    bound is sent as pyannoteAI's ``minSpeakers``.
     """
 
     from batchalign.inference.pyannote_ai import infer_pyannote_ai
 
-    completed = infer_pyannote_ai(audio, sample_rate_hz, num_speakers)
+    completed = infer_pyannote_ai(audio, sample_rate_hz, speakers)
     if completed.warning:
         L.warning("pyannoteAI warning: %s", completed.warning)
     return SpeakerResponse(
@@ -64,19 +70,16 @@ def infer_pyannote_ai_prepared_audio(
 def infer_local_pyannote_prepared_audio(
     audio: np.ndarray,
     sample_rate_hz: int,
-    num_speakers: NumSpeakers | None,
+    speakers: SpeakerCountV2,
     *,
     pipeline: LoadedPyannotePipeline,
 ) -> SpeakerResponse:
-    """Diarize one prepared-audio item on the pipeline the speaker task loaded.
-
-    ``num_speakers`` of ``None`` lets local pyannote estimate the count.
-    """
+    """Diarize one prepared-audio item on the pipeline the speaker task loaded."""
 
     return SpeakerResponse(
         evidence=LocalPyannoteSpeakerEvidence(
             segments=infer_pyannote_speaker_prepared_audio(
-                audio, sample_rate_hz, num_speakers, pipeline=pipeline
+                audio, sample_rate_hz, speakers, pipeline=pipeline
             ),
             loaded_graph=pipeline.loaded_graph,
         )
@@ -125,24 +128,37 @@ class SpeakerResponse(BaseModel):
     evidence: SpeakerEvidence
 
 
+def _pyannote_count_arguments(speakers: SpeakerCountV2) -> dict[str, int]:
+    """The keyword pyannote's ``SpeakerDiarization.apply`` takes for a count:
+    none for an estimate, ``num_speakers`` for an exact count,
+    ``min_speakers`` for a lower bound."""
+
+    match speakers:
+        case EstimateSpeakersV2():
+            return {}
+        case ExactlySpeakersV2(count=count):
+            return {"num_speakers": count}
+        case AtLeastSpeakersV2(count=count):
+            return {"min_speakers": count}
+        case _:
+            typing.assert_never(speakers)
+
+
 def infer_pyannote_speaker_prepared_audio(
     audio: np.ndarray,
     sample_rate_hz: int,
-    num_speakers: NumSpeakers | None,
+    speakers: SpeakerCountV2,
     *,
     pipeline: LoadedPyannotePipeline,
 ) -> list[SpeakerSegment]:
-    """Run Pyannote diarization on Rust-prepared mono PCM audio.
-
-    ``None`` is passed straight through: pyannote estimates the speaker count
-    when ``num_speakers`` is absent, which is what "not specified" means.
-    """
+    """Run Pyannote diarization on Rust-prepared mono PCM audio."""
     import torch
 
     waveform = torch.from_numpy(np.asarray(audio, dtype=np.float32)).unsqueeze(0)
     pipe: Any = pipeline.pipeline
     result = pipe(
-        {"waveform": waveform, "sample_rate": sample_rate_hz}, num_speakers=num_speakers
+        {"waveform": waveform, "sample_rate": sample_rate_hz},
+        **_pyannote_count_arguments(speakers),
     )
 
     segments: list[SpeakerSegment] = []

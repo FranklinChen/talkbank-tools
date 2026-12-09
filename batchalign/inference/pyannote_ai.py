@@ -35,6 +35,12 @@ from batchalign.inference.provider_retry import (
     RetryPolicy,
     parse_retry_after,
 )
+from batchalign.worker._types_v2 import (
+    AtLeastSpeakersV2,
+    EstimateSpeakersV2,
+    ExactlySpeakersV2,
+    SpeakerCountV2,
+)
 
 _RETRY_POLICY = RetryPolicy.pyannote_ai()
 
@@ -187,7 +193,7 @@ class PyannoteAIClient:
     def submit_diarization(
         self,
         uploaded: UploadedMedia,
-        num_speakers: int | None,
+        speakers: SpeakerCountV2,
     ) -> SubmittedDiarizationJob:
         """Transition uploaded media to a submitted diarization job."""
 
@@ -197,10 +203,19 @@ class PyannoteAIClient:
             "model": self._model,
             "exclusive": True,
         }
-        if num_speakers is not None:
-            if num_speakers < 1:
-                raise ValueError("pyannoteAI num_speakers must be at least 1")
-            payload["numSpeakers"] = num_speakers
+        # pyannoteAI's API takes ``numSpeakers`` (exact) or ``minSpeakers`` /
+        # ``maxSpeakers`` (bounds), and refuses ``numSpeakers`` beside either
+        # bound, so exactly one key is sent, or none for an estimate. The
+        # count's 1..255 range was checked when the request was parsed.
+        match speakers:
+            case EstimateSpeakersV2():
+                pass
+            case ExactlySpeakersV2(count=count):
+                payload["numSpeakers"] = count
+            case AtLeastSpeakersV2(count=count):
+                payload["minSpeakers"] = count
+            case _:
+                typing.assert_never(speakers)
         submitted = self._request_json("POST", "/v1/diarize", payload=payload)
         job_id = submitted.get("jobId")
         if not isinstance(job_id, str) or not job_id:
@@ -242,12 +257,12 @@ class PyannoteAIClient:
     def diarize_wav(
         self,
         prepared: PreparedWav,
-        num_speakers: int | None,
+        speakers: SpeakerCountV2,
     ) -> CompletedDiarizationJob:
         """Compose the three explicit lifecycle transitions."""
 
         uploaded = self.upload_wav(prepared)
-        submitted = self.submit_diarization(uploaded, num_speakers)
+        submitted = self.submit_diarization(uploaded, speakers)
         return self.wait_for_completion(submitted)
 
     def _request_json(
@@ -315,7 +330,7 @@ class PyannoteAIClient:
 def infer_pyannote_ai(
     audio: np.ndarray,
     sample_rate_hz: int,
-    num_speakers: int | None,
+    speakers: SpeakerCountV2,
 ) -> CompletedDiarizationJob:
     """Return completed provider evidence without discarding its raw output."""
 
@@ -327,7 +342,7 @@ def infer_pyannote_ai(
             "[diarize] section of ~/.batchalign.ini"
         )
     return PyannoteAIClient(api_key).diarize_wav(
-        render_prepared_wav(audio, sample_rate_hz), num_speakers
+        render_prepared_wav(audio, sample_rate_hz), speakers
     )
 
 

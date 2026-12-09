@@ -10,7 +10,7 @@ use super::{
     SpeakerEvidenceTrace, SpeakerInferenceReply, SpeakerProjectionRevision,
     VerifiedSpeakerEvidenceRun, resolve_speaker_evidence,
 };
-use crate::api::{LanguageCode3, NumSpeakers, WorkerLanguage};
+use crate::api::{LanguageCode3, WorkerLanguage};
 use crate::cache::UtteranceCache;
 use crate::chat_ops::CacheKey;
 use crate::error::{MissingRequiredEvidence, MissingSpeakerEvidence, ServerError};
@@ -271,7 +271,7 @@ async fn infer_speaker(
     run: VerifiedSpeakerEvidenceRun,
     policy: AudioEvidencePolicy,
 ) -> Result<SpeakerInferenceReply, ServerError> {
-    let (source_bytes, backend, expected_speakers) = run.into_worker_input();
+    let (source_bytes, backend, speakers) = run.into_worker_input();
     let artifacts = PreparedArtifactRuntimeV2::new("speaker_v2").map_err(|error| {
         ServerError::Validation(format!(
             "failed to create speaker V2 artifact runtime: {error}"
@@ -283,7 +283,7 @@ async fn infer_speaker(
             ids: &PreparedSpeakerRequestIdsV2::fresh(),
             audio: SpeakerAudioBuildSourceV2::Bytes(source_bytes),
             backend,
-            expected_speakers,
+            speakers,
         },
     )
     .await
@@ -374,7 +374,7 @@ impl SpeakerEvidenceInference for SpeakerWorkerInference<'_> {
 pub struct SpeakerEvidenceRunParams<'a> {
     pub audio_path: &'a Path,
     pub backend: SpeakerBackendV2,
-    pub expected_speakers: Option<NumSpeakers>,
+    pub speakers: batchalign_types::worker_v2::SpeakerCountV2,
     pub cache_policy: CachePolicy,
     pub(crate) audio_evidence: AudioEvidencePolicy,
 }
@@ -424,7 +424,7 @@ pub async fn resolve_speaker_evidence_for_audio(
     let request = SpeakerEvidenceRequest::from_audio(
         params.audio_path,
         params.backend,
-        params.expected_speakers,
+        params.speakers,
         &model_revision,
     )
     .await

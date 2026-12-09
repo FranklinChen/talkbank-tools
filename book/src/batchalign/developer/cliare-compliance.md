@@ -382,6 +382,18 @@ release qualification.
 
 ## Current change inventory
 
+`transcribe --speaker-roster FILE` (new, additive) gives each recording its
+own speaker count, exact or a lower bound, from a tab-separated file. Every
+input needs a row and every row an input, or the job is refused at
+submission; a lower bound is refused where only Rev.AI's or Tencent's own
+diarization would take it. The worker speaker request now carries a required
+tagged count (`estimate`, `exactly`, `at_least`) in place of the optional
+`expected_speakers`; earlier speaker-evidence cache keys are unchanged for
+estimate and exact counts. `--num-speakers` and `--auto-speakers` keep their
+forms and meaning, and `--dry-run` lists the roster. Roster parsing,
+submission policy and both engines' parameter mapping have focused tests;
+the final candidate still needs CLI measurement.
+
 Chatter 0.39.0 generates `%wor` with the utterance language precode left
 on the main tier. Alignment refresh consumes Chatter's ordered stretch
 dispositions, so omitted or untimed markers clear their old timing and

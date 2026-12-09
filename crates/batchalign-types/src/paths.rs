@@ -32,7 +32,19 @@ use serde::{Deserialize, Serialize};
 ///
 /// Deliberately does NOT implement `AsRef<Path>` to prevent accidental
 /// filesystem operations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    utoipa::ToSchema,
+)]
 #[serde(transparent)]
 pub struct ClientPath(String);
 
@@ -43,6 +55,14 @@ impl ClientPath {
     /// Create a new client path.
     pub fn new(s: impl Into<String>) -> Self {
         Self(s.into())
+    }
+
+    /// How a client spells a path on its own machine when it sends one. Every
+    /// client route that keys a job's files (its source paths, a speaker
+    /// roster) spells them here, so the keys compare equal.
+    #[must_use]
+    pub fn of_local(path: &Path) -> Self {
+        Self(path.to_string_lossy().into_owned())
     }
 
     /// The raw path string as submitted by the client.

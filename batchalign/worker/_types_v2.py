@@ -20,7 +20,14 @@ from __future__ import annotations
 from enum import Enum
 from typing import Annotated, Any, Literal, TypeAlias
 
-from pydantic import BaseModel, Field, FiniteFloat, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    FiniteFloat,
+    StringConstraints,
+    TypeAdapter,
+    model_validator,
+)
 
 from batchalign.inference._domain_types import (
     LanguageCode,
@@ -594,13 +601,48 @@ class CorefRequestV2(BaseModel):
     item_count: int = Field(ge=0)
 
 
+class EstimateSpeakersV2(BaseModel):
+    """The diarizer estimates how many speakers there are."""
+
+    kind: Literal["estimate"] = "estimate"
+
+
+class ExactlySpeakersV2(BaseModel):
+    """Exactly this many speakers."""
+
+    kind: Literal["exactly"] = "exactly"
+    count: int = Field(ge=1, le=255)
+
+
+class AtLeastSpeakersV2(BaseModel):
+    """At least this many speakers; the diarizer decides how many more."""
+
+    kind: Literal["at_least"] = "at_least"
+    count: int = Field(ge=1, le=255)
+
+
+SpeakerCountV2: TypeAlias = Annotated[
+    EstimateSpeakersV2 | ExactlySpeakersV2 | AtLeastSpeakersV2,
+    Field(discriminator="kind"),
+]
+"""How many speakers a diarizer is asked to find (mirrors Rust's
+``SpeakerCountV2``). Replaced ``expected_speakers: int | None`` on
+2026-12-09, which could say "exactly" and "estimate" but not "at least", so a
+lab roster that was only a lower bound had no way to reach the diarizer."""
+
+SPEAKER_COUNT_V2: TypeAdapter[SpeakerCountV2] = TypeAdapter(SpeakerCountV2)
+"""Parses the count the Rust executor serializes, once, at the pyo3 call."""
+
+
 class SpeakerRequestV2(BaseModel):
     """V2 speaker diarization request payload (internally tagged as ``"speaker"``)."""
 
     kind: Literal["speaker"] = "speaker"
     backend: SpeakerBackendV2
     input: SpeakerInputV2
-    expected_speakers: NumSpeakers | None = None
+    # Required: the worker ships with the server, so no sender omits it, and
+    # an absent count must not be read as "estimate".
+    speakers: SpeakerCountV2
 
 
 class SpeakerEmbeddingSpanV2(BaseModel):

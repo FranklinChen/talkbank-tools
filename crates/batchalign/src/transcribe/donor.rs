@@ -555,7 +555,7 @@ pub(crate) mod test_support {
             run: VerifiedSpeakerEvidenceRun,
         ) -> Result<SpeakerInferenceReply, ServerError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let (source_bytes, backend, expected_speakers) = run.into_worker_input();
+            let (source_bytes, backend, speakers) = run.into_worker_input();
             let artifacts =
                 PreparedArtifactRuntimeV2::new("donor-fixture").expect("artifact runtime");
             let request = build_speaker_request_v2(
@@ -564,7 +564,7 @@ pub(crate) mod test_support {
                     ids: &PreparedSpeakerRequestIdsV2::fresh(),
                     audio: SpeakerAudioBuildSourceV2::Bytes(source_bytes),
                     backend,
-                    expected_speakers,
+                    speakers,
                 },
             )
             .await

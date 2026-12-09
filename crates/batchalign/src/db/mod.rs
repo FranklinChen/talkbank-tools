@@ -696,6 +696,7 @@ mod tests {
             "transcribe",
             CommandOptions::Transcribe(crate::options::TranscribeOptions {
                 auto_speakers: false,
+                speaker_roster: None,
                 common: CommonOptions::default(),
                 asr_engine: crate::options::AsrEngineName::RevAi,
                 diarize: false,

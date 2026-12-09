@@ -387,6 +387,7 @@ mod tests {
             let options = match &self {
                 Self::Transcription => CommandOptions::Transcribe(TranscribeOptions {
                     auto_speakers: false,
+                    speaker_roster: None,
                     common: CommonOptions::default(),
                     asr_engine: AsrEngineName::Whisper,
                     diarize: false,

@@ -14,6 +14,7 @@ use batchalign_types::worker_v2::{
 };
 use numpy::IntoPyArray;
 use pyo3::prelude::*;
+use pyo3::types::PyModule;
 
 use crate::worker_artifacts::require_mono_prepared_audio;
 use crate::worker_execute::{
@@ -144,20 +145,15 @@ fn run_speaker(
         audio_ref_id,
         "worker protocol V2 speaker",
     )?;
-    // Carried as an Option, never collapsed to a number here.
+    // The count crosses as the tagged value it is (estimate, exactly N, at
+    // least N) and is parsed once, by the Python mirror's adapter, into the
+    // model the runner takes. Serialized rather than assembled here, so the
+    // tags are serde's and the generated schema's.
     //
-    // `None` is a REAL STATE with a documented meaning: the CLI records it as
-    // "auto-detect" (see `cli/args/mod.rs`, which says so in as many words),
-    // the protocol skips the field entirely when it is absent, and pyannote
-    // estimates the speaker count when handed `num_speakers=None`.
-    //
-    // This used to be `.unwrap_or(2)`, which erased that state at the FFI: a
-    // request that deliberately said "I do not know" arrived at the diarizer
-    // indistinguishable from one that asked for exactly two speakers. Since
-    // `diarize` hardcodes the pyannote backend, every `batchalign3 diarize`
-    // without `--num-speakers` was silently forced to two speakers instead of
-    // estimating, and no reader of the result could tell.
-    let expected_speakers = speaker_request.expected_speakers.map(|value| value.0);
+    // It once crossed as `.unwrap_or(2)` of an optional count, which made
+    // "estimate" indistinguishable from "exactly two", and then as the bare
+    // optional, which could not say "at least".
+    let speakers = speaker_count_for_python(py, speaker_request.speakers)?;
     // The host is the load the request's backend names (local pyannote, or
     // pyannoteAI, which is hosted); its own backend is checked against the
     // request's.
@@ -165,16 +161,30 @@ fn run_speaker(
     let audio_array = audio.samples()?.into_pyarray(py);
     let response = runner.call1(
         py,
-        (
-            audio_array,
-            audio.descriptor().sample_rate_hz.0,
-            expected_speakers,
-        ),
+        (audio_array, audio.descriptor().sample_rate_hz.0, speakers),
     )?;
     Ok(TaskResultV2::SpeakerResult(parse_speaker_result(
         &response,
         speaker_request.backend,
     )?))
+}
+
+/// The request's speaker count as the Python mirror's `SpeakerCountV2` model.
+fn speaker_count_for_python(
+    py: Python<'_>,
+    speakers: batchalign_types::worker_v2::SpeakerCountV2,
+) -> Result<Bound<'_, PyAny>, ExecuteFailure> {
+    let runtime = |error: PyErr| ExecuteFailure::Runtime(error.to_string());
+    let raw = crate::py_json_bridge::serde_to_py(
+        py,
+        &speakers,
+        "the worker protocol V2 speaker request's count",
+    )
+    .map_err(ExecuteFailure::Runtime)?;
+    PyModule::import(py, "batchalign.worker._types_v2")
+        .and_then(|module| module.getattr("SPEAKER_COUNT_V2"))
+        .and_then(|adapter| adapter.call_method1("validate_python", (raw,)))
+        .map_err(runtime)
 }
 
 /// Check that the host answered about EXACTLY the spans it was asked about.

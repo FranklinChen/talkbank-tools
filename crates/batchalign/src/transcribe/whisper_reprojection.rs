@@ -424,7 +424,7 @@ impl MatchedReplayRecording {
         let request = SpeakerEvidenceRequest::for_reprojection(
             self.inference.path(&self.supplied),
             digest,
-            count.known(),
+            count.for_diarizer(),
         )
         .map_err(refuse)?;
         Ok((request, identity))

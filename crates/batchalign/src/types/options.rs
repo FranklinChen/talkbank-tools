@@ -237,12 +237,157 @@ impl Default for AlignBoundaryOptions {
     }
 }
 
+/// One recording's speaker count, as a roster row gives it.
+///
+/// There is no "estimate" row: a roster exists to say what the lab knows,
+/// and a recording whose count nobody knows is transcribed without a roster.
+/// Zero names nobody, and no recording has 256 speakers, hence `NonZeroU8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RosterSpeakerCount {
+    /// Exactly this many speakers.
+    Exactly {
+        /// The count.
+        count: std::num::NonZeroU8,
+    },
+    /// At least this many; the diarizer may find more.
+    AtLeast {
+        /// The lower bound.
+        count: std::num::NonZeroU8,
+    },
+}
+
+impl std::fmt::Display for RosterSpeakerCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exactly { count } => write!(f, "exactly {count}"),
+            Self::AtLeast { count } => write!(f, "at least {count}"),
+        }
+    }
+}
+
+/// A roster row's count that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "speaker count '{0}' must be 'exactly N' or 'at least N', with N a whole number from 1 to 255"
+)]
+pub struct InvalidRosterSpeakerCount(pub String);
+
+impl std::str::FromStr for RosterSpeakerCount {
+    type Err = InvalidRosterSpeakerCount;
+
+    /// `exactly 2` or `at least 3`: the words a lab sheet would use, so the
+    /// file reads as what it claims, and no bare number whose kind a reader
+    /// would have to guess.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let refuse = || InvalidRosterSpeakerCount(text.to_owned());
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let (kind, number): (fn(std::num::NonZeroU8) -> Self, &str) = match words.as_slice() {
+            ["exactly", number] => (|count| Self::Exactly { count }, number),
+            ["at", "least", number] => (|count| Self::AtLeast { count }, number),
+            _ => return Err(refuse()),
+        };
+        number
+            .parse::<std::num::NonZeroU8>()
+            .map(kind)
+            .map_err(|_| refuse())
+    }
+}
+
+/// Per-recording speaker counts for one transcribe job, keyed by each
+/// recording's source path exactly as the job submits it (canonical, in
+/// paths mode). Replaces the job's single count: submission refuses a roster
+/// that lacks a row for any recording, or has a row for a recording not in
+/// the job, so no recording falls back to a count nobody gave.
+///
+/// Never empty: [`SpeakerRoster::new`] is the only constructor, and the wire
+/// form is read through it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RosterRows", into = "RosterRows")]
+pub struct SpeakerRoster {
+    /// The row with the first path, held apart so the roster has one.
+    first: (batchalign_types::paths::ClientPath, RosterSpeakerCount),
+    /// Every other row; none repeats `first`'s path.
+    rest: RosterRows,
+}
+
+/// A roster's rows as they cross the wire: recording to count.
+type RosterRows =
+    std::collections::BTreeMap<batchalign_types::paths::ClientPath, RosterSpeakerCount>;
+
+/// A speaker roster with no rows, which names no recording's count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a speaker roster needs at least one row")]
+pub struct EmptySpeakerRoster;
+
+impl SpeakerRoster {
+    /// A roster of `rows`, refused when there are none.
+    ///
+    /// # Errors
+    ///
+    /// [`EmptySpeakerRoster`] for no rows.
+    pub fn new(mut rows: RosterRows) -> Result<Self, EmptySpeakerRoster> {
+        let first = rows.pop_first().ok_or(EmptySpeakerRoster)?;
+        Ok(Self { first, rest: rows })
+    }
+
+    /// The first row, and every other row in path order.
+    pub(crate) fn first_and_rest(
+        &self,
+    ) -> (
+        (&batchalign_types::paths::ClientPath, RosterSpeakerCount),
+        impl Iterator<Item = (&batchalign_types::paths::ClientPath, RosterSpeakerCount)>,
+    ) {
+        (
+            (&self.first.0, self.first.1),
+            self.rest
+                .iter()
+                .map(|(recording, count)| (recording, *count)),
+        )
+    }
+
+    /// Each recording and its count, in path order.
+    pub fn rows(
+        &self,
+    ) -> impl Iterator<Item = (&batchalign_types::paths::ClientPath, RosterSpeakerCount)> {
+        let (first, rest) = self.first_and_rest();
+        std::iter::once(first).chain(rest)
+    }
+
+    /// Whether `recording` has a row.
+    #[must_use]
+    pub fn names(&self, recording: &batchalign_types::paths::ClientPath) -> bool {
+        self.first.0 == *recording || self.rest.contains_key(recording)
+    }
+}
+
+impl TryFrom<RosterRows> for SpeakerRoster {
+    type Error = EmptySpeakerRoster;
+
+    fn try_from(rows: RosterRows) -> Result<Self, Self::Error> {
+        Self::new(rows)
+    }
+}
+
+impl From<SpeakerRoster> for RosterRows {
+    fn from(roster: SpeakerRoster) -> Self {
+        let mut rows = roster.rest;
+        rows.insert(roster.first.0, roster.first.1);
+        rows
+    }
+}
+
 /// Options for the `transcribe` and `transcribe_s` commands.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscribeOptions {
     /// Infer speaker count rather than imposing the job's numeric default.
     #[serde(default)]
     pub auto_speakers: bool,
+    /// Per-recording speaker counts, replacing the job's one count. Absent
+    /// from every job submitted before rosters existed (2026-12-09), which is
+    /// exactly what `None` means: the job's count applies to every file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_roster: Option<SpeakerRoster>,
     /// Shared options.
     #[serde(flatten)]
     pub common: CommonOptions,
@@ -479,7 +624,7 @@ pub struct OpensmileOptions {
 /// exactly N (N at least 2) or automatic, for every diarizer."
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
-pub struct DiarizationSpeakerCount(u32);
+pub struct DiarizationSpeakerCount(std::num::NonZeroU8);
 
 impl DiarizationSpeakerCount {
     /// The smallest count that asks a diarizer a question it can answer.
@@ -488,6 +633,12 @@ impl DiarizationSpeakerCount {
     /// The count, as the diarizer's own parameter.
     #[must_use]
     pub const fn get(self) -> u32 {
+        self.0.get() as u32
+    }
+
+    /// The count as the worker protocol carries it.
+    #[must_use]
+    pub const fn count(self) -> std::num::NonZeroU8 {
         self.0
     }
 }
@@ -495,17 +646,22 @@ impl DiarizationSpeakerCount {
 impl TryFrom<u32> for DiarizationSpeakerCount {
     type Error = InvalidDiarizationSpeakerCount;
 
+    /// At least two, and at most 255: no recording has more speakers, and the
+    /// worker protocol's count is a `u8`, so a larger value would otherwise
+    /// be admitted here and refused only when the request is built.
     fn try_from(value: u32) -> Result<Self, Self::Error> {
-        if value < Self::MINIMUM {
-            return Err(InvalidDiarizationSpeakerCount { value });
-        }
-        Ok(Self(value))
+        u8::try_from(value)
+            .ok()
+            .filter(|&count| u32::from(count) >= Self::MINIMUM)
+            .and_then(std::num::NonZeroU8::new)
+            .map(Self)
+            .ok_or(InvalidDiarizationSpeakerCount { value })
     }
 }
 
 impl From<DiarizationSpeakerCount> for u32 {
     fn from(value: DiarizationSpeakerCount) -> Self {
-        value.0
+        value.get()
     }
 }
 
@@ -518,7 +674,7 @@ impl std::fmt::Display for DiarizationSpeakerCount {
 /// A speaker count that cannot be asked of a diarizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "a diarization speaker count must be at least {minimum}, and {value} was given. \
+    "a diarization speaker count must be at least {minimum} and at most 255, and {value} was given. \
      Omit the count to have the diarizer detect it, which is the recommended mode.",
     minimum = DiarizationSpeakerCount::MINIMUM
 )]
@@ -752,6 +908,28 @@ impl CommandOptions {
             Self::SpeakerIdentify(o) => &o.common,
             Self::Convert(o) => &o.common,
             Self::CheckPairing(o) => &o.common,
+        }
+    }
+
+    /// The per-recording speaker roster, when this is a transcription given
+    /// one. Every other command takes no speaker count per recording.
+    #[must_use]
+    pub const fn speaker_roster(&self) -> Option<&SpeakerRoster> {
+        match self {
+            Self::Transcribe(o) | Self::TranscribeS(o) => o.speaker_roster.as_ref(),
+            Self::Align(_)
+            | Self::Translate(_)
+            | Self::Morphotag(_)
+            | Self::Coref(_)
+            | Self::Utseg(_)
+            | Self::Benchmark(_)
+            | Self::Opensmile(_)
+            | Self::Compare(_)
+            | Self::Avqi(_)
+            | Self::Diarize(_)
+            | Self::SpeakerIdentify(_)
+            | Self::Convert(_)
+            | Self::CheckPairing(_) => None,
         }
     }
 

@@ -190,7 +190,7 @@ async fn prepared_whisper_reprojection_writes_changed_speaker_and_bound_receipt(
     let speaker_request = SpeakerEvidenceRequest::from_audio(
         &media,
         SpeakerBackendV2::PyannoteAi,
-        count.known(),
+        count.for_diarizer(),
         &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAi),
     )
     .await
@@ -504,7 +504,7 @@ async fn encoded_legacy_reprojection_requires_both_rows_and_both_audio_identitie
         let request = SpeakerEvidenceRequest::from_audio(
             historical_input,
             SpeakerBackendV2::PyannoteAi,
-            count.known(),
+            count.for_diarizer(),
             &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAi),
         )
         .await
@@ -674,7 +674,7 @@ async fn encoded_legacy_reprojection_requires_both_rows_and_both_audio_identitie
             let wholly_outside = SpeakerEvidenceRequest::from_audio(
                 historical_input,
                 SpeakerBackendV2::PyannoteAi,
-                SpeakerCount::Auto.known(),
+                SpeakerCount::Auto.for_diarizer(),
                 &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAi),
             )
             .await
@@ -922,7 +922,7 @@ async fn captured_whisper_correction_keeps_history_and_refuses_a_same_digest_sub
     let request = SpeakerEvidenceRequest::from_audio(
         &media,
         SpeakerBackendV2::PyannoteAi,
-        count.known(),
+        count.for_diarizer(),
         &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAi),
     )
     .await
@@ -1251,7 +1251,7 @@ async fn numeric_reviews_keep_marks_and_refuse_replay_of_a_substituted_source() 
     let request = SpeakerEvidenceRequest::from_audio(
         &media,
         SpeakerBackendV2::PyannoteAi,
-        count.known(),
+        count.for_diarizer(),
         &SpeakerEvidenceModelRevision::for_backend(SpeakerBackendV2::PyannoteAi),
     )
     .await

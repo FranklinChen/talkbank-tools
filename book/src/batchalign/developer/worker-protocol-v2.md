@@ -719,9 +719,25 @@ Rust still owns:
 SpeakerRequest {
   backend: SpeakerBackend,
   input: SpeakerInput,
-  expected_speakers: u16 | null
+  speakers: SpeakerCount
 }
 ```
+
+```text
+SpeakerCount =
+  { kind: "estimate" }
+  | { kind: "exactly", count: 1..255 }
+  | { kind: "at_least", count: 1..255 }
+```
+
+The count is required and tagged: "estimate" is its own kind, never an absent
+field, so a missing count cannot be read as any number. Each engine maps the
+kind to its own parameters (`batchalign/inference/pyannote_ai.py`:
+`numSpeakers` or `minSpeakers`; `batchalign/inference/speaker.py`:
+`num_speakers` or `min_speakers`). The speaker-evidence cache key keeps the
+earlier `expected_speakers` field for estimate and exact counts, so rows
+written before the change still match, and adds `minimum_speakers` only for a
+lower bound.
 
 ```text
 SpeakerInput =

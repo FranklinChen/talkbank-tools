@@ -150,6 +150,9 @@ pub(crate) enum DispatchPlanRefusal {
     /// The command and options did not establish the requested plan family.
     #[error("command plan could not be built from job options")]
     Options,
+    /// A roster row's count is not one the run's speaker engines can take.
+    #[error(transparent)]
+    SpeakerRoster(#[from] crate::transcribe::RosterRowRefusal),
     #[error(transparent)]
     CachePolicy(#[from] crate::params::InvalidCachePolicy),
     /// Benchmark scores a recording against a gold transcript in one language.
@@ -182,9 +185,122 @@ pub(crate) enum DispatchPlanRefusal {
 pub(crate) struct TranscribeDispatchPlan {
     /// Resource-aware execution profile for the command's remaining workload.
     pub kernel_plan: CommandKernelPlan,
-    /// Base transcribe options cloned per file before media-specific values are
-    /// filled in.
-    pub base_options: TranscribeOptions,
+    /// The options each recording starts from, cloned per file before
+    /// media-specific values are filled in.
+    pub recordings: TranscribeRecordings,
+}
+
+/// The options each recording of a transcription runs under.
+///
+/// Everything but the speaker plan is shared by every recording and held
+/// once. A roster job's own plans are held per recording, and the shared
+/// options' plan is then only a carrier for the job's separation and
+/// recognizer: [`Self::job_wide`] exposes no count, and [`Self::options_for`]
+/// replaces the plan with the recording's own, so no roster recording can
+/// run under another's count.
+#[derive(Clone)]
+pub(crate) struct TranscribeRecordings {
+    shared: TranscribeOptions,
+    speakers: RecordingSpeakers,
+}
+
+/// Where each recording's speaker plan comes from.
+#[derive(Clone)]
+enum RecordingSpeakers {
+    /// The shared options' plan, for every recording.
+    JobWide,
+    /// Each recording's admitted roster row.
+    Roster(crate::transcribe::RosterPlans),
+}
+
+/// The job-wide face of a transcription: what every recording shares, and
+/// no speaker count, which a roster job does not have.
+#[derive(Clone, Copy)]
+pub(crate) struct JobWideTranscribe<'a>(&'a TranscribeOptions);
+
+impl<'a> JobWideTranscribe<'a> {
+    /// The view of options a whole job runs under, as a benchmark's do (it
+    /// takes one count, never a roster).
+    pub(crate) const fn of_options(options: &'a TranscribeOptions) -> Self {
+        Self(options)
+    }
+
+    /// The GPU-profile engines the job's workers load.
+    pub(crate) fn gpu_models(self) -> crate::worker::pool::GpuModelPlan {
+        self.0.gpu_models()
+    }
+
+    /// The recognizer every recording runs.
+    pub(crate) fn asr_backend(self) -> AsrBackend {
+        self.0.plan.asr().backend()
+    }
+
+    /// The job's Rev and speaker evidence policies.
+    pub(crate) const fn cache_policies(self) -> crate::transcribe::TranscribeCachePolicies {
+        self.0.cache_policies
+    }
+
+    /// The dedicated speaker engine, if the job has one.
+    pub(crate) const fn dedicated_speaker_engine(
+        self,
+    ) -> Option<crate::types::worker_v2::SpeakerBackendV2> {
+        self.0.speakers.dedicated()
+    }
+}
+
+/// A recording a roster job has no row for. Submission refuses such a job,
+/// so this is met only by a persisted job that did not pass that check; the
+/// file fails by name rather than running under a count nobody gave.
+#[derive(Debug, Clone, thiserror::Error)]
+pub(crate) enum UnrosteredRecording {
+    /// The recording's source path has no roster row.
+    #[error("recording {0} has no row in this job's speaker roster")]
+    NoRow(batchalign_types::paths::ClientPath),
+    /// A roster job's file was staged rather than read in place, so it has no
+    /// source path to look up.
+    #[error("recording {0} was staged, and a speaker roster names recordings by source path")]
+    Staged(crate::api::DisplayPath),
+}
+
+impl TranscribeRecordings {
+    /// What every recording shares: GPU models, paid work.
+    pub(crate) const fn job_wide(&self) -> JobWideTranscribe<'_> {
+        JobWideTranscribe(&self.shared)
+    }
+
+    /// A job-wide job's options, for tests that inspect every field.
+    #[cfg(test)]
+    pub(crate) fn job_wide_options(&self) -> &TranscribeOptions {
+        match self.speakers {
+            RecordingSpeakers::JobWide => &self.shared,
+            RecordingSpeakers::Roster(_) => panic!("test: a roster job has no job-wide count"),
+        }
+    }
+
+    /// The options one recording runs under.
+    pub(crate) fn options_for(
+        &self,
+        file: &crate::store::PendingJobFile,
+    ) -> Result<TranscribeOptions, UnrosteredRecording> {
+        match &self.speakers {
+            RecordingSpeakers::JobWide => Ok(self.shared.clone()),
+            RecordingSpeakers::Roster(plans) => {
+                let source = match file.location() {
+                    crate::store::InputLocation::Paths(paths) => paths.source.client(),
+                    crate::store::InputLocation::Staged => {
+                        return Err(UnrosteredRecording::Staged(file.filename().clone()));
+                    }
+                };
+                let speakers = plans
+                    .of(source)
+                    .ok_or_else(|| UnrosteredRecording::NoRow(source.clone()))?;
+                Ok(TranscribeOptions {
+                    speakers,
+                    ..self.shared.clone()
+                })
+            }
+        }
+    }
 }
 
 impl TranscribeDispatchPlan {
@@ -203,6 +319,7 @@ impl TranscribeDispatchPlan {
         };
         let TranscribeDispatchParams {
             auto_speakers,
+            speaker_roster,
             asr_engine,
             speaker_engine,
             diarize,
@@ -234,29 +351,41 @@ impl TranscribeDispatchPlan {
         )?;
         // The speaker plan is admitted against the recognizer, so a count an
         // engine the run involves cannot take is refused here, by name, and
-        // the recognizer path never sees the count at all.
-        let speakers = crate::transcribe::SpeakerPlan::admit(
-            crate::transcribe::SpeakerCount::admit(auto_speakers, context.num_speakers)?,
-            crate::transcribe::SpeakerSeparation::from_request(diarize, speaker_engine),
-            // Planned with the account's Tencent engine, which decides
-            // whether a Tencent recognizer separates speakers.
-            Some(crate::transcribe::Recognizer::planned(
-                asr.backend(),
-                tencent,
-            )),
-        )?;
-
+        // the recognizer path never sees the count at all. Planned with the
+        // account's Tencent engine, which decides whether a Tencent
+        // recognizer separates speakers.
+        let recognizer = crate::transcribe::Recognizer::planned(asr.backend(), tencent);
+        let separation =
+            crate::transcribe::SpeakerSeparation::from_request(diarize, speaker_engine);
         let plan = crate::transcribe::types::AdmittedTranscribePlan::admit(
             asr,
             with_utseg,
             utseg_fallback,
         )?;
-
-        Ok(Self {
-            kernel_plan: context.kernel_plan(host_policy),
-            base_options: TranscribeOptions {
+        // The job's one count, or each roster row's, admitted by the same
+        // rule submission applied.
+        let (job_plan, speakers) = match speaker_roster {
+            None => (
+                crate::transcribe::SpeakerPlan::admit(
+                    crate::transcribe::SpeakerCount::admit(auto_speakers, context.num_speakers)?,
+                    separation,
+                    Some(recognizer),
+                )?,
+                RecordingSpeakers::JobWide,
+            ),
+            Some(roster) => {
+                let plans = crate::transcribe::SpeakerPlan::admit_roster(
+                    &roster,
+                    separation,
+                    Some(recognizer),
+                )?;
+                (plans.first(), RecordingSpeakers::Roster(plans))
+            }
+        };
+        let recordings = TranscribeRecordings {
+            shared: TranscribeOptions {
                 plan,
-                speakers,
+                speakers: job_plan,
                 with_morphosyntax,
                 cache_policies,
                 wor: wor_tier,
@@ -264,6 +393,12 @@ impl TranscribeDispatchPlan {
                 media_name: None,
                 engine_extras,
             },
+            speakers,
+        };
+
+        Ok(Self {
+            kernel_plan: context.kernel_plan(host_policy),
+            recordings,
         })
     }
 }
@@ -271,7 +406,7 @@ impl TranscribeDispatchPlan {
 impl TranscribeDispatchPlan {
     /// The GPU-profile engines this transcribe job's requests name.
     pub(crate) fn gpu_models(&self) -> crate::worker::pool::GpuModelPlan {
-        self.base_options.gpu_models()
+        self.recordings.job_wide().gpu_models()
     }
 }
 
@@ -389,8 +524,8 @@ pub(crate) enum MediaAnalysisDispatchPlan {
         kernel_plan: CommandKernelPlan,
         /// Fully resolved speaker backend; dispatch cannot invent a default.
         backend: SpeakerBackendV2,
-        /// Expected speaker count; `None` lets the diarizer auto-detect.
-        expected_speakers: Option<crate::api::NumSpeakers>,
+        /// How many speakers the diarizer is asked to find.
+        speakers: crate::types::worker_v2::SpeakerCountV2,
         /// Evidence-cache policy resolved from the job's global cache flags.
         cache_policy: CachePolicy,
         /// Explicit media evidence or declared-participant CHAT rewrite.
@@ -433,9 +568,14 @@ impl MediaAnalysisDispatchPlan {
             MediaOptions::Diarize(options) => Self::Diarize {
                 kernel_plan,
                 backend: options.speaker_engine.worker_backend(),
-                expected_speakers: options
-                    .expected_speakers
-                    .map(|count| crate::api::NumSpeakers(count.get())),
+                // The command takes an exact count or none; a lower bound is
+                // a transcribe roster's, not standalone diarization's.
+                speakers: options.expected_speakers.map_or(
+                    crate::types::worker_v2::SpeakerCountV2::Estimate,
+                    |count| crate::types::worker_v2::SpeakerCountV2::Exactly {
+                        count: count.count(),
+                    },
+                ),
                 cache_policy: CacheOverrides::from_common(&options.common)?
                     .policy_for(CacheTaskName::SpeakerDiarizationRawEvidence),
                 output_mode: options.output_mode.clone(),

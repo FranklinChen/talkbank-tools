@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
-use crate::api::NumSpeakers;
 use crate::cache::BuildOwnedNamespace;
 use crate::cache::{CacheError, CacheNamespace, InferenceLease, UtteranceCache, tasks};
 use crate::chat_ops::CacheKey;
 use crate::error::ServerError;
 use crate::params::CachePolicy;
-use crate::types::worker_v2::{SpeakerBackendV2, SpeakerInferenceEvidenceV2, SpeakerSegmentV2};
+use crate::types::worker_v2::{
+    SpeakerBackendV2, SpeakerCountV2, SpeakerInferenceEvidenceV2, SpeakerSegmentV2,
+};
 use crate::worker::speaker_result_v2::normalize_speaker_evidence_v2;
 
 mod producer;
@@ -101,8 +102,55 @@ struct SpeakerEvidenceKeyMaterial<'a> {
     audio_source_blake3: &'a SpeakerAudioSourceDigest,
     audio_preparation_revision: &'static str,
     backend: SpeakerBackendV2,
-    expected_speakers: Option<u32>,
+    #[serde(flatten)]
+    speakers: SpeakerCountKeyFields,
     model_revision: &'a str,
+}
+
+pub(super) use speaker_count_key::SpeakerCountKeyFields;
+
+/// Its own module so its fields are private even from this module's
+/// children: [`SpeakerCountKeyFields::of`] is the only way to make one.
+mod speaker_count_key {
+    use super::SpeakerCountV2;
+    use serde::{Deserialize, Serialize};
+
+    /// A speaker count as it appears in cache keys and traces.
+    ///
+    /// Two fields, not the enum's own tagged form, so that every key written
+    /// before the lower bound existed (2026-12-09) is byte-identical now: an
+    /// estimate is `"expected_speakers":null`, an exact count is
+    /// `"expected_speakers":N`, and only a lower bound adds `minimum_speakers`,
+    /// which no older key carries. Paid pyannoteAI evidence cached under those
+    /// keys therefore still replays. Built only by [`Self::of`], so the two
+    /// fields are never both set. Read back from a retained trace only to be
+    /// compared with a request's, so a damaged trace matches no request.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub(in super::super) struct SpeakerCountKeyFields {
+        expected_speakers: Option<u32>,
+        /// Absent from every key and trace written before lower bounds existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minimum_speakers: Option<u32>,
+    }
+
+    impl SpeakerCountKeyFields {
+        pub(in super::super) fn of(count: SpeakerCountV2) -> Self {
+            match count {
+                SpeakerCountV2::Estimate => Self {
+                    expected_speakers: None,
+                    minimum_speakers: None,
+                },
+                SpeakerCountV2::Exactly { count } => Self {
+                    expected_speakers: Some(u32::from(count.get())),
+                    minimum_speakers: None,
+                },
+                SpeakerCountV2::AtLeast { count } => Self {
+                    expected_speakers: None,
+                    minimum_speakers: Some(u32::from(count.get())),
+                },
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -187,7 +235,7 @@ pub struct SpeakerEvidenceRequest {
     derived_cache_key: CacheKey,
     provider_media: PreparedSpeakerProviderMedia,
     backend: SpeakerBackendV2,
-    expected_speakers: Option<NumSpeakers>,
+    speakers: SpeakerCountV2,
     model_revision: SpeakerEvidenceModelRevision,
     normalization_revision: SpeakerNormalizationRevision,
 }
@@ -196,11 +244,11 @@ impl SpeakerEvidenceRequest {
     pub(crate) async fn from_audio(
         audio_path: &Path,
         backend: SpeakerBackendV2,
-        expected_speakers: Option<NumSpeakers>,
+        speakers: SpeakerCountV2,
         model_revision: &SpeakerEvidenceModelRevision,
     ) -> Result<Self, SpeakerEvidenceCacheError> {
         let provider_media = PreparedSpeakerProviderMedia::from_source(audio_path).await?;
-        Self::for_media(provider_media, backend, expected_speakers, model_revision)
+        Self::for_media(provider_media, backend, speakers, model_revision)
     }
 
     /// Use the exact realized media passed to the speaker producer. For
@@ -208,7 +256,7 @@ impl SpeakerEvidenceRequest {
     pub(crate) fn for_reprojection(
         inference_path: &Path,
         inference_digest: String,
-        expected_speakers: Option<NumSpeakers>,
+        speakers: SpeakerCountV2,
     ) -> Result<Self, SpeakerEvidenceCacheError> {
         let backend = SpeakerBackendV2::PyannoteAi;
         Self::for_media(
@@ -217,7 +265,7 @@ impl SpeakerEvidenceRequest {
                 source_digest: SpeakerAudioSourceDigest(inference_digest),
             },
             backend,
-            expected_speakers,
+            speakers,
             &SpeakerEvidenceModelRevision::for_backend(backend),
         )
     }
@@ -225,7 +273,7 @@ impl SpeakerEvidenceRequest {
     fn for_media(
         provider_media: PreparedSpeakerProviderMedia,
         backend: SpeakerBackendV2,
-        expected_speakers: Option<NumSpeakers>,
+        speakers: SpeakerCountV2,
         model_revision: &SpeakerEvidenceModelRevision,
     ) -> Result<Self, SpeakerEvidenceCacheError> {
         let key_material = SpeakerEvidenceKeyMaterial {
@@ -233,7 +281,7 @@ impl SpeakerEvidenceRequest {
             audio_source_blake3: &provider_media.source_digest,
             audio_preparation_revision: SPEAKER_AUDIO_PREPARATION_REVISION,
             backend,
-            expected_speakers: expected_speakers.map(|count| count.0),
+            speakers: SpeakerCountKeyFields::of(speakers),
             model_revision: model_revision.as_str(),
         };
         let canonical = serde_json::to_string(&key_material)?;
@@ -245,7 +293,7 @@ impl SpeakerEvidenceRequest {
             derived_cache_key,
             provider_media,
             backend,
-            expected_speakers,
+            speakers,
             model_revision: model_revision.clone(),
             normalization_revision,
         })
@@ -261,7 +309,7 @@ impl SpeakerEvidenceRequest {
             source_media_blake3: self.provider_media.source_digest.clone(),
             audio_preparation_revision: SPEAKER_AUDIO_PREPARATION_REVISION,
             backend: self.backend,
-            expected_speakers: self.expected_speakers.map(|count| count.0),
+            speakers: SpeakerCountKeyFields::of(self.speakers),
             model_revision: self.model_revision.as_str().to_owned(),
             raw_evidence_key: self.raw_cache_key.clone(),
             normalization_revision: self.normalization_revision.as_str().to_owned(),
@@ -759,12 +807,12 @@ struct SpeakerEvidenceMiss<'scope> {
 pub struct VerifiedSpeakerEvidenceRun {
     source_bytes: Vec<u8>,
     backend: SpeakerBackendV2,
-    expected_speakers: Option<NumSpeakers>,
+    speakers: SpeakerCountV2,
 }
 
 impl VerifiedSpeakerEvidenceRun {
-    pub(super) fn into_worker_input(self) -> (Vec<u8>, SpeakerBackendV2, Option<NumSpeakers>) {
-        (self.source_bytes, self.backend, self.expected_speakers)
+    pub(super) fn into_worker_input(self) -> (Vec<u8>, SpeakerBackendV2, SpeakerCountV2) {
+        (self.source_bytes, self.backend, self.speakers)
     }
 }
 
@@ -778,7 +826,7 @@ impl SpeakerEvidenceMiss<'_> {
         let run = VerifiedSpeakerEvidenceRun {
             source_bytes: self.request.provider_media.verify().await?,
             backend: self.request.backend,
-            expected_speakers: self.request.expected_speakers,
+            speakers: self.request.speakers,
         };
         let reply = inference.infer(run).await?;
         let (invocation, evidence) = reply.into_parts();

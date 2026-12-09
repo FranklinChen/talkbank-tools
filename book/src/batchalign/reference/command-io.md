@@ -162,7 +162,7 @@ below.
 | **Extensions filter** | `["mp3", "mp4", "wav"]` | Same |
 | **Output** | New `.cha` files (audio extension replaced: `foo.wav` → `foo.cha`) | Same `.cha` files returned to the client, which writes them locally |
 | **Mutation** | **Never mutates input.** Creates new `.cha` files in `OUT_DIR`. Original audio untouched. If `OUT_DIR = IN_DIR`, the new `.cha` appears alongside the audio. | Same |
-| **Key options** | `--asr-engine`, `--diarization`, `--speaker-engine`, `--wor/--nowor` (default `--nowor`: the written file omits `%wor`, which the run still uses), `--merge-abbrev`, `--lang`, `--num-speakers`, `--batch-size` | Same |
+| **Key options** | `--asr-engine`, `--diarization`, `--speaker-engine`, `--wor/--nowor` (default `--nowor`: the written file omits `%wor`, which the run still uses), `--merge-abbrev`, `--lang`, `--num-speakers`, `--speaker-roster`, `--batch-size` | Same |
 
 **Current routing note (Rust CLI):** when `auto_daemon` is enabled (the
 default), `transcribe`-family commands try the local daemon first. Explicit

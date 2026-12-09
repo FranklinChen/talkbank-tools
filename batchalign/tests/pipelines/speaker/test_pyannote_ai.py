@@ -21,6 +21,12 @@ from batchalign.inference.pyannote_ai import (
     render_prepared_wav,
     resolve_pyannote_ai_api_key,
 )
+from batchalign.worker._types_v2 import (
+    AtLeastSpeakersV2,
+    EstimateSpeakersV2,
+    ExactlySpeakersV2,
+    SpeakerCountV2,
+)
 
 
 @dataclass
@@ -98,7 +104,7 @@ def test_client_transitions_through_upload_submit_and_completion_typestates() ->
 
     uploaded = client.upload_wav(prepared)
     assert isinstance(uploaded, UploadedMedia)
-    submitted = client.submit_diarization(uploaded, num_speakers=2)
+    submitted = client.submit_diarization(uploaded, ExactlySpeakersV2(count=2))
     assert isinstance(submitted, SubmittedDiarizationJob)
     completed = client.wait_for_completion(submitted)
     assert isinstance(completed, CompletedDiarizationJob)
@@ -122,6 +128,35 @@ def test_client_transitions_through_upload_submit_and_completion_typestates() ->
         "exclusive": True,
         "numSpeakers": 2,
     }
+
+
+def _submitted_payload(speakers: SpeakerCountV2) -> dict[str, Any]:
+    """The JSON body pyannoteAI's diarize endpoint receives for one count."""
+    opener = _RecordedOpener([{"jobId": "job-1", "status": "created"}])
+    client = PyannoteAIClient("secret", base_url="https://api.example", urlopen=opener)
+    client.submit_diarization(UploadedMedia("media://audio"), speakers)
+    return json.loads(opener.requests[0][0].data)
+
+
+def test_each_speaker_count_kind_reaches_pyannote_ai_as_its_own_parameter() -> None:
+    """Guards: An estimate sends no count, an exact count sends numSpeakers alone, and a lower bound sends minSpeakers alone.
+    Kind: wire
+    Not a type: The provider's JSON parameter names and its refusal of numSpeakers beside a bound are external API facts; the typed count cannot say which key the provider reads.
+    State: A recorded opener captures one submit request in memory; no network.
+    Concurrency: None.
+    """
+
+    def count_keys(speakers: SpeakerCountV2) -> dict[str, Any]:
+        payload = _submitted_payload(speakers)
+        return {
+            key: value
+            for key, value in payload.items()
+            if key in {"numSpeakers", "minSpeakers", "maxSpeakers"}
+        }
+
+    assert count_keys(EstimateSpeakersV2()) == {}
+    assert count_keys(ExactlySpeakersV2(count=2)) == {"numSpeakers": 2}
+    assert count_keys(AtLeastSpeakersV2(count=3)) == {"minSpeakers": 3}
 
 
 def test_api_key_resolution_prefers_environment_then_compatible_config(

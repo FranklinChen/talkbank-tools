@@ -8,33 +8,21 @@
       "description": "Backend selected by Rust.",
       "$ref": "#/$defs/SpeakerBackendV2"
     },
-    "expected_speakers": {
-      "description": "Expected number of speakers when known.",
-      "anyOf": [
-        {
-          "$ref": "#/$defs/NumSpeakers"
-        },
-        {
-          "type": "null"
-        }
-      ]
-    },
     "input": {
       "description": "Input transport for the speaker runtime.",
       "$ref": "#/$defs/SpeakerInputV2"
+    },
+    "speakers": {
+      "description": "How many speakers to find. Required on the wire: the worker ships in\nthe same wheel as the server, so no older sender omits it, and an\nabsent field must not be read as \"estimate\".",
+      "$ref": "#/$defs/SpeakerCountV2"
     }
   },
   "required": [
     "backend",
-    "input"
+    "input",
+    "speakers"
   ],
   "$defs": {
-    "NumSpeakers": {
-      "description": "Number of speakers in a recording.",
-      "type": "integer",
-      "format": "uint32",
-      "minimum": 0
-    },
     "SpeakerBackendV2": {
       "description": "Speaker diarization backend selected by Rust.",
       "oneOf": [
@@ -47,6 +35,66 @@
           "description": "Pyannote diarization backend.",
           "type": "string",
           "const": "pyannote"
+        }
+      ]
+    },
+    "SpeakerCountV2": {
+      "description": "How many speakers a diarizer is asked to find.\n\nThree states, because the callers have three answers: no count (the\ndiarizer estimates), an exact count (an interview of two), or a lower\nbound (a lab roster that names the child and a clinician but may miss a\nparent who walked in). Until 2026-12-09 this was `Option<NumSpeakers>`,\nwhich could say the first two and not the third, so a roster that was\nonly a minimum had to be sent as an exact count or not at all.\n\nBoth diarizers take all three: pyannoteAI as `numSpeakers` or\n`minSpeakers` (its API forbids sending both), local pyannote as\n`num_speakers` or `min_speakers`. The count is a `NonZeroU8`: zero names\nnobody, and no recording has 256 speakers.",
+      "oneOf": [
+        {
+          "description": "The diarizer estimates the count.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "estimate"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Exactly this many speakers.",
+          "type": "object",
+          "properties": {
+            "count": {
+              "description": "The count.",
+              "type": "integer",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 1
+            },
+            "kind": {
+              "type": "string",
+              "const": "exactly"
+            }
+          },
+          "required": [
+            "kind",
+            "count"
+          ]
+        },
+        {
+          "description": "At least this many speakers; the diarizer decides how many more.",
+          "type": "object",
+          "properties": {
+            "count": {
+              "description": "The lower bound.",
+              "type": "integer",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 1
+            },
+            "kind": {
+              "type": "string",
+              "const": "at_least"
+            }
+          },
+          "required": [
+            "kind",
+            "count"
+          ]
         }
       ]
     },

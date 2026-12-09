@@ -1,5 +1,4 @@
 use super::*;
-use crate::api::NumSpeakers;
 use crate::cache::UtteranceCache;
 use crate::error::ServerError;
 use crate::types::worker_v2::{
@@ -7,6 +6,20 @@ use crate::types::worker_v2::{
     SpeakerResultV2, SpeakerSegmentV2, TaskResultV2, WorkerRequestIdV2,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// An exact speaker count, as a test writes one.
+fn exactly(count: u8) -> SpeakerCountV2 {
+    SpeakerCountV2::Exactly {
+        count: std::num::NonZeroU8::new(count).expect("a test count is nonzero"),
+    }
+}
+
+/// A lower-bound speaker count, as a test writes one.
+fn at_least(count: u8) -> SpeakerCountV2 {
+    SpeakerCountV2::AtLeast {
+        count: std::num::NonZeroU8::new(count).expect("a test count is nonzero"),
+    }
+}
 
 struct CountingSpeakerService {
     calls: AtomicUsize,
@@ -107,7 +120,7 @@ async fn semantic_request_changes_invalidate_the_key() {
 
     async fn request(
         path: &std::path::Path,
-        speakers: Option<NumSpeakers>,
+        speakers: SpeakerCountV2,
         model: &str,
     ) -> SpeakerEvidenceRequest {
         SpeakerEvidenceRequest::from_audio(
@@ -120,20 +133,77 @@ async fn semantic_request_changes_invalidate_the_key() {
         .expect("speaker request")
     }
 
-    let two = Some(NumSpeakers(2));
+    let two = exactly(2);
     let baseline = request(&audio, two, "precision-2").await;
     let relocated = request(&renamed, two, "precision-2").await;
     assert_eq!(baseline.cache_key(), relocated.cache_key());
     for altered in [
-        request(&audio, Some(NumSpeakers(3)), "precision-2").await,
+        request(&audio, exactly(3), "precision-2").await,
+        request(&audio, at_least(2), "precision-2").await,
         request(&audio, two, "precision-3").await,
         request(&changed, two, "precision-2").await,
     ] {
         assert_ne!(baseline.cache_key(), altered.cache_key());
     }
-    let auto = request(&audio, None, "precision-2").await;
+    let auto = request(&audio, SpeakerCountV2::Estimate, "precision-2").await;
     assert_ne!(baseline.cache_key(), auto.cache_key());
-    assert_eq!(auto.trace_seed().expected_speakers, None);
+    assert_eq!(
+        auto.trace_seed().speakers,
+        SpeakerCountKeyFields::of(SpeakerCountV2::Estimate)
+    );
+    let floor = request(&audio, at_least(2), "precision-2").await;
+    assert_ne!(auto.cache_key(), floor.cache_key());
+}
+
+/// Guards: Adding lower bounds left every earlier speaker cache key's bytes unchanged.
+/// Kind: wire
+/// Not a type: The claim is about serialized bytes written by earlier builds, which no type in this build can describe; the old key shape is restated here as the fixture.
+/// State: Pure serialization of key material; no cache, file or provider.
+/// Concurrency: None.
+#[test]
+fn estimate_and_exact_keys_keep_the_bytes_earlier_builds_wrote() {
+    // The key material as every build before 2026-12-09 serialized it: a
+    // bare optional count. Paid pyannoteAI evidence is cached under these
+    // bytes' hash, so they must not move.
+    #[derive(serde::Serialize)]
+    struct EarlierKeyMaterial<'a> {
+        schema_version: u32,
+        audio_source_blake3: &'a SpeakerAudioSourceDigest,
+        audio_preparation_revision: &'static str,
+        backend: SpeakerBackendV2,
+        expected_speakers: Option<u32>,
+        model_revision: &'a str,
+    }
+    let digest = SpeakerAudioSourceDigest("ab".repeat(32));
+    let now = |speakers| {
+        serde_json::to_string(&SpeakerEvidenceKeyMaterial {
+            schema_version: RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION,
+            audio_source_blake3: &digest,
+            audio_preparation_revision: SPEAKER_AUDIO_PREPARATION_REVISION,
+            backend: SpeakerBackendV2::PyannoteAi,
+            speakers: SpeakerCountKeyFields::of(speakers),
+            model_revision: "pyannote-ai:precision-2",
+        })
+        .expect("serialize")
+    };
+    let earlier = |expected_speakers| {
+        serde_json::to_string(&EarlierKeyMaterial {
+            schema_version: RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION,
+            audio_source_blake3: &digest,
+            audio_preparation_revision: SPEAKER_AUDIO_PREPARATION_REVISION,
+            backend: SpeakerBackendV2::PyannoteAi,
+            expected_speakers,
+            model_revision: "pyannote-ai:precision-2",
+        })
+        .expect("serialize")
+    };
+    assert_eq!(now(exactly(2)), earlier(Some(2)));
+    assert_eq!(now(SpeakerCountV2::Estimate), earlier(None));
+    // A lower bound is new, so its key must differ from both earlier shapes.
+    let floor = now(at_least(2));
+    assert_ne!(floor, earlier(Some(2)));
+    assert_ne!(floor, earlier(None));
+    assert!(floor.contains(r#""minimum_speakers":2"#), "{floor}");
 }
 
 /// Guards: Concurrent speaker lookups wait for the first commit and use its stored projection.
@@ -156,7 +226,7 @@ async fn concurrent_identical_lookup_waits_for_first_inference_then_hits() {
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
         SpeakerBackendV2::PyannoteAi,
-        Some(NumSpeakers(2)),
+        exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
     .await
@@ -220,7 +290,7 @@ async fn production_resolver_crosses_billable_boundary_once_then_replays() {
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
         SpeakerBackendV2::PyannoteAi,
-        Some(NumSpeakers(2)),
+        exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
     .await
@@ -350,7 +420,7 @@ async fn source_drift_after_cache_identity_refuses_speaker_inference() {
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
         SpeakerBackendV2::PyannoteAi,
-        Some(NumSpeakers(2)),
+        exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
     .await
@@ -390,7 +460,7 @@ async fn required_cache_refuses_cold_speaker_inference() {
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
         SpeakerBackendV2::PyannoteAi,
-        Some(NumSpeakers(2)),
+        exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
     .await
@@ -423,7 +493,7 @@ async fn required_cache_replays_warm_speaker_evidence() {
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
         SpeakerBackendV2::PyannoteAi,
-        Some(NumSpeakers(2)),
+        exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
     .await
@@ -502,7 +572,7 @@ async fn a_new_normalizer_revision_reuses_raw_evidence_without_another_service_c
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
         SpeakerBackendV2::Pyannote,
-        Some(NumSpeakers(2)),
+        exactly(2),
         &SpeakerEvidenceModelRevision::for_test("requested-local-graph"),
     )
     .await
@@ -572,7 +642,7 @@ async fn corrupt_cached_evidence_fails_closed_instead_of_rebilling() {
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
         SpeakerBackendV2::PyannoteAi,
-        Some(NumSpeakers(2)),
+        exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
     .await
@@ -612,7 +682,7 @@ async fn forced_refresh_is_a_typed_miss_even_when_evidence_exists() {
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
         SpeakerBackendV2::PyannoteAi,
-        Some(NumSpeakers(2)),
+        exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
     .await
@@ -655,7 +725,7 @@ async fn invalid_cached_timing_fails_closed() {
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
         SpeakerBackendV2::PyannoteAi,
-        Some(NumSpeakers(2)),
+        exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
     .await
@@ -721,7 +791,7 @@ async fn zero_duration_segment_allowed_by_worker_protocol_round_trips() {
     let request = SpeakerEvidenceRequest::from_audio(
         &audio,
         SpeakerBackendV2::PyannoteAi,
-        Some(NumSpeakers(2)),
+        exactly(2),
         &SpeakerEvidenceModelRevision::for_test("precision-2"),
     )
     .await

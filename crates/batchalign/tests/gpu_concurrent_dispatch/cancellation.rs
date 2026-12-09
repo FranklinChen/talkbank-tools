@@ -182,6 +182,7 @@ async fn cancel_over_http_stops_a_file_held_in_a_worker_dispatch() {
         source_dir: Default::default(),
         options: CommandOptions::Transcribe(TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions::default(),
             asr_engine: AsrEngineName::Whisper,
             diarize: false,

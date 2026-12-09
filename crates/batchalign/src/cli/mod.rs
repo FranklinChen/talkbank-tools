@@ -180,6 +180,7 @@ pub(crate) mod self_exe;
 #[cfg(feature = "server")]
 pub mod serve_cmd;
 pub mod setup_cmd;
+pub mod speaker_roster;
 pub mod tui;
 pub mod worker_cmd;
 

@@ -369,7 +369,7 @@ impl MediaAnalysisAttempt<'_, '_> {
             MediaAnalysisDispatchPlan::Diarize {
                 kernel_plan: _,
                 backend,
-                expected_speakers,
+                speakers,
                 cache_policy,
                 output_mode,
             } => {
@@ -417,7 +417,7 @@ impl MediaAnalysisAttempt<'_, '_> {
                         SpeakerEvidenceRunParams {
                             audio_path: &audio_path,
                             backend: *backend,
-                            expected_speakers: *expected_speakers,
+                            speakers: *speakers,
                             cache_policy: *cache_policy,
                             audio_evidence: crate::transcribe::donor::AudioEvidencePolicy::Skip,
                         },
@@ -448,7 +448,7 @@ impl MediaAnalysisAttempt<'_, '_> {
                     SpeakerEvidenceRunParams {
                         audio_path: &audio_path,
                         backend: *backend,
-                        expected_speakers: *expected_speakers,
+                        speakers: *speakers,
                         cache_policy: *cache_policy,
                         audio_evidence: crate::transcribe::donor::AudioEvidencePolicy::Skip,
                     },

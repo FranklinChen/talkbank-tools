@@ -145,6 +145,7 @@ async fn e2e_empty_input() {
         source_dir: Default::default(),
         options: CommandOptions::Transcribe(TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions::default(),
             asr_engine: batchalign::options::AsrEngineName::RevAi,
             diarize: false,
@@ -404,6 +405,7 @@ async fn e2e_override_media_cache_option() {
 
     let options = CommandOptions::Transcribe(TranscribeOptions {
         auto_speakers: false,
+        speaker_roster: None,
         common: CommonOptions {
             override_media_cache: true,
             ..CommonOptions::default()
@@ -443,6 +445,7 @@ async fn e2e_retokenize_option() {
 
     let options = CommandOptions::Transcribe(TranscribeOptions {
         auto_speakers: false,
+        speaker_roster: None,
         common: CommonOptions::default(),
         asr_engine: batchalign::options::AsrEngineName::RevAi,
         diarize: false,
@@ -622,6 +625,7 @@ async fn e2e_lang_propagates() {
     // refuses the job (400), which is the rule, not this test's subject.
     let options = CommandOptions::Transcribe(TranscribeOptions {
         auto_speakers: false,
+        speaker_roster: None,
         common: CommonOptions::default(),
         asr_engine: batchalign::options::AsrEngineName::RevAi,
         diarize: false,
@@ -786,6 +790,7 @@ async fn e2e_cancel_job() {
         source_dir: Default::default(),
         options: CommandOptions::Transcribe(TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions::default(),
             asr_engine: batchalign::options::AsrEngineName::RevAi,
             diarize: false,
@@ -858,6 +863,7 @@ async fn e2e_job_status_lifecycle() {
         source_dir: Default::default(),
         options: CommandOptions::Transcribe(TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions::default(),
             asr_engine: batchalign::options::AsrEngineName::RevAi,
             diarize: false,

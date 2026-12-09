@@ -77,6 +77,7 @@ from batchalign.worker._types_v2 import (
     CorefRequestV2,
     CorefResolvedItemV2,
     CorefResultV2,
+    ExactlySpeakersV2,
     ExecuteErrorV2,
     ExecuteRequestV2,
     ExecuteResponseV2,
@@ -224,6 +225,7 @@ def test_test_echo_derives_speaker_evidence_from_backend_payload() -> None:
                         input=SpeakerPreparedAudioInputV2(
                             audio_ref_id="unused-in-echo"
                         ),
+                        speakers=ExactlySpeakersV2(count=2),
                     ),
                     attachments=[],
                 )
@@ -418,7 +420,7 @@ def test_routes_speaker_execute_v2_request(tmp_path: Path) -> None:
             payload=SpeakerRequestV2(
                 backend=SpeakerBackendV2.PYANNOTE,
                 input=SpeakerPreparedAudioInputV2(audio_ref_id="audio-ref-speaker-1"),
-                expected_speakers=3,
+                speakers=ExactlySpeakersV2(count=3),
             ),
             attachments=[
                 PreparedAudioRefV2(
@@ -437,14 +439,14 @@ def test_routes_speaker_execute_v2_request(tmp_path: Path) -> None:
             (
                 SPEAKER_LOCAL_PYANNOTE_LOAD,
                 diarization(
-                    lambda audio, sample_rate_hz, num_speakers: SpeakerResponse(
+                    lambda audio, sample_rate_hz, speakers: SpeakerResponse(
                         evidence=LocalPyannoteSpeakerEvidence(
                             loaded_graph=TEST_LOCAL_SPEAKER_GRAPH,
                             segments=[
                                 SpeakerSegment(
                                     start_ms=0,
                                     end_ms=1200,
-                                    speaker=f"SPEAKER_{num_speakers}_{sample_rate_hz}_{audio.shape[0]}",
+                                    speaker=f"SPEAKER_{speakers.count}_{sample_rate_hz}_{audio.shape[0]}",
                                 )
                             ],
                         )

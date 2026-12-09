@@ -1237,6 +1237,36 @@ pub struct CorefRequestV2 {
     pub item_count: u32,
 }
 
+/// How many speakers a diarizer is asked to find.
+///
+/// Three states, because the callers have three answers: no count (the
+/// diarizer estimates), an exact count (an interview of two), or a lower
+/// bound (a lab roster that names the child and a clinician but may miss a
+/// parent who walked in). Until 2026-12-09 this was `Option<NumSpeakers>`,
+/// which could say the first two and not the third, so a roster that was
+/// only a minimum had to be sent as an exact count or not at all.
+///
+/// Both diarizers take all three: pyannoteAI as `numSpeakers` or
+/// `minSpeakers` (its API forbids sending both), local pyannote as
+/// `num_speakers` or `min_speakers`. The count is a `NonZeroU8`: zero names
+/// nobody, and no recording has 256 speakers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SpeakerCountV2 {
+    /// The diarizer estimates the count.
+    Estimate,
+    /// Exactly this many speakers.
+    Exactly {
+        /// The count.
+        count: std::num::NonZeroU8,
+    },
+    /// At least this many speakers; the diarizer decides how many more.
+    AtLeast {
+        /// The lower bound.
+        count: std::num::NonZeroU8,
+    },
+}
+
 /// V2 speaker diarization request payload.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct SpeakerRequestV2 {
@@ -1244,9 +1274,10 @@ pub struct SpeakerRequestV2 {
     pub backend: SpeakerBackendV2,
     /// Input transport for the speaker runtime.
     pub input: SpeakerInputV2,
-    /// Expected number of speakers when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_speakers: Option<NumSpeakers>,
+    /// How many speakers to find. Required on the wire: the worker ships in
+    /// the same wheel as the server, so no older sender omits it, and an
+    /// absent field must not be read as "estimate".
+    pub speakers: SpeakerCountV2,
 }
 
 /// One span of the prepared recording to embed, in PREPARED-AUDIO FRAMES.

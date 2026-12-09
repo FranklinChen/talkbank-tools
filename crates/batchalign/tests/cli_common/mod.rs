@@ -606,6 +606,7 @@ pub fn default_options_for(command: &str) -> CommandOptions {
         }),
         "transcribe" => CommandOptions::Transcribe(TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions::default(),
             asr_engine: batchalign::options::AsrEngineName::RevAi,
             diarize: false,
@@ -616,6 +617,7 @@ pub fn default_options_for(command: &str) -> CommandOptions {
         }),
         "transcribe_s" => CommandOptions::TranscribeS(TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions::default(),
             asr_engine: batchalign::options::AsrEngineName::RevAi,
             diarize: true,
@@ -660,6 +662,7 @@ pub fn default_options_for(command: &str) -> CommandOptions {
         // mismatched command string.
         _ => CommandOptions::Transcribe(TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions::default(),
             asr_engine: batchalign::options::AsrEngineName::RevAi,
             diarize: false,

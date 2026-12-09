@@ -179,10 +179,10 @@ pub(super) fn prepare_paths_submission(
         .iter()
         .map(|input| input.server_name().to_owned())
         .collect();
-    let source_paths: Vec<String> = plan
+    let source_paths: Vec<batchalign_types::paths::ClientPath> = plan
         .inputs()
         .iter()
-        .map(|input| input.source().to_string_lossy().to_string())
+        .map(|input| batchalign_types::paths::ClientPath::of_local(input.source()))
         .collect();
     let output_paths: Vec<String> = plan
         .inputs()
@@ -246,7 +246,7 @@ pub(super) fn prepare_paths_submission(
             source_dir: base_dir.to_string_lossy().to_string().into(),
             options: opts,
             paths_mode: true,
-            source_paths: source_paths.into_iter().map(Into::into).collect(),
+            source_paths,
             output_paths: output_paths.into_iter().map(Into::into).collect(),
             display_names: server_names,
             debug_traces,

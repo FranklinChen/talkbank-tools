@@ -95,7 +95,7 @@ async fn rev_cold_and_replayed_transcribe_bind_the_fbi_donor_receipt() {
         let speaker_request = SpeakerEvidenceRequest::from_audio(
             recording.path(),
             backend,
-            opts.expected_speakers(),
+            opts.diarizer_speakers(),
             &SpeakerEvidenceModelRevision::for_backend(backend),
         )
         .await

@@ -141,6 +141,7 @@ async fn serve_start_workers_propagates_to_submitted_job_num_workers() {
         // submission schema but not actually invoked.
         options: CommandOptions::Transcribe(TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions::default(),
             asr_engine: AsrEngineName::RevAi,
             diarize: false,

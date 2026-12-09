@@ -15,7 +15,6 @@ use numpy::IntoPyArray;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule};
 
-use crate::py_json_bridge::json_value_to_py;
 use crate::worker_artifacts::require_mono_prepared_audio;
 use crate::worker_execute::{
     ExecuteFailure, LoadedRunner, ValidatedRequestV2, admit_loaded_host, execute_request_v2,
@@ -251,17 +250,14 @@ fn build_provider_media_item<'py>(
     //
     // Serialized rather than assembled here, so the tags are serde's and the
     // generated schema's, not a third copy written out at this call site.
-    let diarization = serde_json::to_value(provider_input.diarization).map_err(|error| {
-        ExecuteFailure::Runtime(format!(
-            "worker protocol V2 ASR request could not serialize its diarization: {error}"
-        ))
-    })?;
+    let diarization = crate::py_json_bridge::serde_to_py(
+        py,
+        &provider_input.diarization,
+        "the worker protocol V2 ASR request's diarization",
+    )
+    .map_err(ExecuteFailure::Runtime)?;
     kwargs
-        .set_item(
-            "diarization",
-            json_value_to_py(py, &diarization)
-                .map_err(|error| ExecuteFailure::Runtime(error.to_string()))?,
-        )
+        .set_item("diarization", diarization)
         .map_err(|error| ExecuteFailure::Runtime(error.to_string()))?;
     // Forward the request's own decode budget verbatim: `None` when Rust
     // could not derive one (see `AsrRequestV2::decode_budget_seconds`),

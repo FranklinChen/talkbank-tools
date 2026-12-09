@@ -44,10 +44,13 @@ fn auto_speakers_http_contract_reaches_provider_and_speaker_boundary() {
     )
     .expect("dispatch plan");
     assert_eq!(
-        plan.base_options.plan.asr().backend(),
+        plan.recordings.job_wide_options().plan.asr().backend(),
         AsrBackend::RustRevAi
     );
-    assert_eq!(plan.base_options.expected_speakers(), None);
+    assert_eq!(
+        plan.recordings.job_wide_options().speakers.count().exact(),
+        None
+    );
     // Plan admission checks recognizer policy before worker execution.
     // An automatic count with a recognizer that labels no speakers
     // is admissible (nothing needs the count); one with a recognizer whose
@@ -65,7 +68,15 @@ fn auto_speakers_http_contract_reaches_provider_and_speaker_boundary() {
         &crate::model_manifest::TencentEngineSetting::LARGE_MODEL_2,
     )
     .expect("an automatic count is not the recognizer's to refuse");
-    assert_eq!(whisper_plan.base_options.expected_speakers(), None);
+    assert_eq!(
+        whisper_plan
+            .recordings
+            .job_wide_options()
+            .speakers
+            .count()
+            .exact(),
+        None
+    );
     let tencent_options = serde_json::from_value(serde_json::json!({
         "command": "transcribe", "auto_speakers": true,
         "engine_overrides": {"asr": "tencent"}
@@ -82,14 +93,23 @@ fn auto_speakers_http_contract_reaches_provider_and_speaker_boundary() {
             crate::transcribe::SpeakerPlanError::AutoCountUnsupported { .. }
         ))
     ));
-    assert!(plan.base_options.speakers.dedicated().is_some());
-    assert_eq!(plan.base_options.wor, crate::params::WorTierPolicy::Include);
+    assert!(
+        plan.recordings
+            .job_wide_options()
+            .speakers
+            .dedicated()
+            .is_some()
+    );
     assert_eq!(
-        plan.base_options.cache_policies.rev_asr,
+        plan.recordings.job_wide_options().wor,
+        crate::params::WorTierPolicy::Include
+    );
+    assert_eq!(
+        plan.recordings.job_wide_options().cache_policies.rev_asr,
         crate::params::CachePolicy::SkipCache
     );
     assert_eq!(
-        plan.base_options.cache_policies.speaker,
+        plan.recordings.job_wide_options().cache_policies.speaker,
         crate::params::CachePolicy::SkipCache
     );
 }
@@ -140,6 +160,7 @@ fn transcribe_plan_reads_runtime_flags_and_speaker_override() {
     let snapshot = make_request(
         CommandOptions::Transcribe(TranscribeCommand {
             auto_speakers: false,
+            speaker_roster: None,
             common,
             asr_engine: AsrEngineName::HkAliyun,
             diarize: true,
@@ -160,27 +181,36 @@ fn transcribe_plan_reads_runtime_flags_and_speaker_override() {
 
     assert_eq!(plan.kernel_plan.command, ReleasedCommand::Transcribe);
     assert!(matches!(
-        plan.base_options.plan.asr().backend(),
+        plan.recordings.job_wide_options().plan.asr().backend(),
         AsrBackend::Worker(AsrWorkerMode::HkAliyunV2)
     ));
-    assert!(plan.base_options.speakers.dedicated().is_some());
+    assert!(
+        plan.recordings
+            .job_wide_options()
+            .speakers
+            .dedicated()
+            .is_some()
+    );
     assert_eq!(
-        plan.base_options.speakers.dedicated(),
+        plan.recordings.job_wide_options().speakers.dedicated(),
         Some(SpeakerBackendV2::PyannoteAi)
     );
     assert_eq!(
-        plan.base_options.language(),
+        plan.recordings.job_wide_options().language(),
         crate::api::AsrLanguageRequest::One(LanguageCode3::eng())
     );
-    assert_eq!(plan.base_options.expected_speakers(), Some(NumSpeakers(3)));
-    assert!(!plan.base_options.plan.with_utseg());
-    assert!(plan.base_options.with_morphosyntax);
     assert_eq!(
-        plan.base_options.cache_policies,
+        plan.recordings.job_wide_options().speakers.count().exact(),
+        Some(NumSpeakers(3))
+    );
+    assert!(!plan.recordings.job_wide_options().plan.with_utseg());
+    assert!(plan.recordings.job_wide_options().with_morphosyntax);
+    assert_eq!(
+        plan.recordings.job_wide_options().cache_policies,
         TranscribeCachePolicies::uniform(crate::params::CachePolicy::SkipCache)
     );
     assert_eq!(
-        plan.base_options.merge_abbrev,
+        plan.recordings.job_wide_options().merge_abbrev,
         crate::params::MergeAbbrevPolicy::Merge
     );
 }
@@ -194,6 +224,7 @@ fn transcribe_s_plan_defaults_to_pyannote_ai_precision_2() {
     let snapshot = make_request(
         CommandOptions::TranscribeS(TranscribeCommand {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions::default(),
             asr_engine: AsrEngineName::RevAi,
             diarize: true,
@@ -214,27 +245,36 @@ fn transcribe_s_plan_defaults_to_pyannote_ai_precision_2() {
 
     assert_eq!(plan.kernel_plan.command, ReleasedCommand::TranscribeS);
     assert!(matches!(
-        plan.base_options.plan.asr().backend(),
+        plan.recordings.job_wide_options().plan.asr().backend(),
         AsrBackend::RustRevAi
     ));
-    assert!(plan.base_options.speakers.dedicated().is_some());
+    assert!(
+        plan.recordings
+            .job_wide_options()
+            .speakers
+            .dedicated()
+            .is_some()
+    );
     assert_eq!(
-        plan.base_options.speakers.dedicated(),
+        plan.recordings.job_wide_options().speakers.dedicated(),
         Some(SpeakerBackendV2::PyannoteAi)
     );
     assert_eq!(
-        plan.base_options.language(),
+        plan.recordings.job_wide_options().language(),
         crate::api::AsrLanguageRequest::One(LanguageCode3::eng())
     );
-    assert_eq!(plan.base_options.expected_speakers(), Some(NumSpeakers(3)));
-    assert!(plan.base_options.plan.with_utseg());
-    assert!(!plan.base_options.with_morphosyntax);
     assert_eq!(
-        plan.base_options.cache_policies,
+        plan.recordings.job_wide_options().speakers.count().exact(),
+        Some(NumSpeakers(3))
+    );
+    assert!(plan.recordings.job_wide_options().plan.with_utseg());
+    assert!(!plan.recordings.job_wide_options().with_morphosyntax);
+    assert_eq!(
+        plan.recordings.job_wide_options().cache_policies,
         TranscribeCachePolicies::uniform(crate::params::CachePolicy::UseCache)
     );
     assert_eq!(
-        plan.base_options.merge_abbrev,
+        plan.recordings.job_wide_options().merge_abbrev,
         crate::params::MergeAbbrevPolicy::Keep
     );
 }
@@ -253,6 +293,7 @@ fn transcribe_plan_propagates_an_unimplemented_engine_refusal() {
     let snapshot = make_request(
         CommandOptions::Transcribe(TranscribeCommand {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions::default(),
             asr_engine: AsrEngineName::WhisperX,
             diarize: false,
@@ -321,6 +362,7 @@ fn transcribe_plan_preserves_required_cache_policy() {
     let snapshot = make_request(
         CommandOptions::Transcribe(TranscribeCommand {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions {
                 require_media_cache: true,
                 ..Default::default()
@@ -343,7 +385,7 @@ fn transcribe_plan_preserves_required_cache_policy() {
     .expect("transcribe plan");
 
     assert_eq!(
-        plan.base_options.cache_policies,
+        plan.recordings.job_wide_options().cache_policies,
         TranscribeCachePolicies::uniform(crate::params::CachePolicy::RequireCache)
     );
 }
@@ -357,6 +399,7 @@ fn transcribe_plan_can_refresh_rev_without_refreshing_speaker_evidence() {
     let snapshot = make_request(
         CommandOptions::TranscribeS(TranscribeCommand {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions {
                 override_media_cache_tasks: vec!["rev_asr_evidence".to_owned()],
                 ..Default::default()
@@ -379,11 +422,11 @@ fn transcribe_plan_can_refresh_rev_without_refreshing_speaker_evidence() {
     .expect("transcribe plan");
 
     assert_eq!(
-        plan.base_options.cache_policies.rev_asr,
+        plan.recordings.job_wide_options().cache_policies.rev_asr,
         crate::params::CachePolicy::SkipCache
     );
     assert_eq!(
-        plan.base_options.cache_policies.speaker,
+        plan.recordings.job_wide_options().cache_policies.speaker,
         crate::params::CachePolicy::UseCache
     );
 }
@@ -397,6 +440,7 @@ fn transcribe_plan_can_refresh_speaker_without_refreshing_rev_evidence() {
     let snapshot = make_request(
         CommandOptions::TranscribeS(TranscribeCommand {
             auto_speakers: false,
+            speaker_roster: None,
             common: CommonOptions {
                 override_media_cache_tasks: vec!["speaker_diarization_raw_evidence".to_owned()],
                 ..Default::default()
@@ -419,11 +463,11 @@ fn transcribe_plan_can_refresh_speaker_without_refreshing_rev_evidence() {
     .expect("transcribe plan");
 
     assert_eq!(
-        plan.base_options.cache_policies.rev_asr,
+        plan.recordings.job_wide_options().cache_policies.rev_asr,
         crate::params::CachePolicy::UseCache
     );
     assert_eq!(
-        plan.base_options.cache_policies.speaker,
+        plan.recordings.job_wide_options().cache_policies.speaker,
         crate::params::CachePolicy::SkipCache
     );
 }
@@ -510,6 +554,7 @@ fn transcribe_s_plan_honors_explicit_local_pyannote_override() {
     let snapshot = make_request(
         CommandOptions::TranscribeS(TranscribeCommand {
             auto_speakers: false,
+            speaker_roster: None,
             common,
             asr_engine: AsrEngineName::RevAi,
             diarize: true,
@@ -529,7 +574,7 @@ fn transcribe_s_plan_honors_explicit_local_pyannote_override() {
     .expect("transcribe_s plan");
 
     assert_eq!(
-        plan.base_options.speakers.dedicated(),
+        plan.recordings.job_wide_options().speakers.dedicated(),
         Some(SpeakerBackendV2::Pyannote)
     );
 }
@@ -563,7 +608,10 @@ fn benchmark_plan_builds_rust_owned_transcribe_options() {
         plan.base_options.plan.asr().backend(),
         AsrBackend::RustRevAi
     ));
-    assert_eq!(plan.base_options.expected_speakers(), Some(NumSpeakers(3)));
+    assert_eq!(
+        plan.base_options.speakers.count().exact(),
+        Some(NumSpeakers(3))
+    );
     assert!(!plan.base_options.plan.with_utseg());
     assert!(!plan.base_options.with_morphosyntax);
     assert_eq!(plan.base_options.wor, crate::params::WorTierPolicy::Include);
@@ -663,7 +711,7 @@ fn standalone_diarize_plan_carries_backend_and_required_cache_policy() {
         .expect("standalone diarize plan");
     let MediaAnalysisDispatchPlan::Diarize {
         backend,
-        expected_speakers,
+        speakers,
         cache_policy,
         ..
     } = plan
@@ -672,7 +720,7 @@ fn standalone_diarize_plan_carries_backend_and_required_cache_policy() {
     };
 
     assert_eq!(backend, SpeakerBackendV2::PyannoteAi);
-    assert_eq!(expected_speakers, None);
+    assert_eq!(speakers, crate::types::worker_v2::SpeakerCountV2::Estimate);
     assert_eq!(cache_policy, crate::params::CachePolicy::RequireCache);
 }
 

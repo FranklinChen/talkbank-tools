@@ -162,6 +162,9 @@ pub enum InvalidCommandOptions {
     /// Cache requirements and refreshes must be admitted together.
     #[error(transparent)]
     CachePolicy(#[from] crate::params::InvalidCachePolicy),
+    /// The `--speaker-roster` file could not be read as a roster.
+    #[error(transparent)]
+    SpeakerRoster(#[from] crate::cli::speaker_roster::SpeakerRosterFileError),
 }
 
 /// Resolve parsed options, checking enrollment and anchoring explicit CLI
@@ -286,6 +289,11 @@ fn build_typed_options_with_cwd(
             };
             let variant = TranscribeOptions {
                 auto_speakers: a.auto_speakers,
+                speaker_roster: a
+                    .speaker_roster
+                    .as_deref()
+                    .map(crate::cli::speaker_roster::read_speaker_roster)
+                    .transpose()?,
                 common,
                 asr_engine,
                 diarize,

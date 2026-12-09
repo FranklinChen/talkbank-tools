@@ -74,6 +74,7 @@ fn align_job_stored_without_main_bullets_reads_as_derive() {
 fn transcribe_roundtrip() {
     let opts = CommandOptions::Transcribe(TranscribeOptions {
         auto_speakers: false,
+        speaker_roster: None,
         common: CommonOptions::default(),
         asr_engine: AsrEngineName::WhisperX,
         diarize: true,
@@ -91,6 +92,7 @@ fn transcribe_roundtrip() {
 fn transcribe_s_roundtrip() {
     let opts = CommandOptions::TranscribeS(TranscribeOptions {
         auto_speakers: false,
+        speaker_roster: None,
         common: CommonOptions::default(),
         asr_engine: AsrEngineName::RevAi,
         diarize: true,
@@ -244,6 +246,7 @@ fn transcribe_asr_override_effective_engine_prefers_override() {
     };
     let opts = TranscribeOptions {
         auto_speakers: false,
+        speaker_roster: None,
         common: CommonOptions {
             engine_overrides: overrides,
             ..CommonOptions::default()

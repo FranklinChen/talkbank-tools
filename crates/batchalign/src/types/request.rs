@@ -351,18 +351,27 @@ impl JobSubmission {
             let recognizer =
                 crate::transcribe::AsrBackend::try_from_engine(&options.effective_asr_engine())
                     .map_err(|error| ValidationError(error.to_string()))?;
-            let count =
-                crate::transcribe::SpeakerCount::admit(options.auto_speakers, self.num_speakers)
+            let separation = crate::transcribe::SpeakerSeparation::from_request(
+                options.diarize,
+                options.common.engine_overrides.speaker,
+            );
+            let recognizer = Some(crate::transcribe::Recognizer::submitted(recognizer));
+            match &options.speaker_roster {
+                None => {
+                    let count = crate::transcribe::SpeakerCount::admit(
+                        options.auto_speakers,
+                        self.num_speakers,
+                    )
                     .map_err(|error| ValidationError(error.to_string()))?;
-            crate::transcribe::SpeakerPlan::admit(
-                count,
-                crate::transcribe::SpeakerSeparation::from_request(
-                    options.diarize,
-                    options.common.engine_overrides.speaker,
-                ),
-                Some(crate::transcribe::Recognizer::submitted(recognizer)),
-            )
-            .map_err(|error| ValidationError(error.to_string()))?;
+                    crate::transcribe::SpeakerPlan::admit(count, separation, recognizer)
+                        .map_err(|error| ValidationError(error.to_string()))?;
+                }
+                Some(roster) => {
+                    self.validate_speaker_roster(roster, options.auto_speakers)?;
+                    crate::transcribe::SpeakerPlan::admit_roster(roster, separation, recognizer)
+                        .map_err(|error| ValidationError(error.to_string()))?;
+                }
+            }
         }
 
         // Validate the (command, lang) pairing is a legal one. A per-file
@@ -682,6 +691,70 @@ impl JobSubmission {
                 })
             })
             .collect::<Result<Vec<_>, ValidationError>>()
+    }
+
+    /// A roster and the job's recordings correspond one to one.
+    ///
+    /// A recording with no row would fall back to a count nobody gave for
+    /// it, which is the failure a roster exists to end; a row with no
+    /// recording is a roster written for a different set of files, and
+    /// running it would leave the operator believing a count was applied.
+    /// Both are refused with every offending path named. Rows are keyed by
+    /// source path, so a roster needs paths mode: content mode sends no
+    /// paths to match.
+    fn validate_speaker_roster(
+        &self,
+        roster: &crate::options::SpeakerRoster,
+        auto_speakers: bool,
+    ) -> Result<(), ValidationError> {
+        if !self.paths_mode {
+            return Err(ValidationError(
+                "a speaker roster names recordings by their paths, so it needs a server that \
+                 reads the files where they are (paths mode); this submission sends file \
+                 content"
+                    .into(),
+            ));
+        }
+        if auto_speakers {
+            return Err(ValidationError(
+                "a speaker roster gives each recording's count; it cannot be combined with \
+                 auto_speakers"
+                    .into(),
+            ));
+        }
+        let sources: std::collections::BTreeSet<&batchalign_types::paths::ClientPath> =
+            self.source_paths.iter().collect();
+        let listed = |paths: Vec<&batchalign_types::paths::ClientPath>| {
+            paths
+                .iter()
+                .map(|path| format!("\n  {path}"))
+                .collect::<String>()
+        };
+        let unlisted: Vec<_> = sources
+            .iter()
+            .copied()
+            .filter(|source| !roster.names(source))
+            .collect();
+        if !unlisted.is_empty() {
+            return Err(ValidationError(format!(
+                "{} recording(s) have no row in the speaker roster:{}",
+                unlisted.len(),
+                listed(unlisted)
+            )));
+        }
+        let strangers: Vec<_> = roster
+            .rows()
+            .map(|(recording, _)| recording)
+            .filter(|recording| !sources.contains(recording))
+            .collect();
+        if !strangers.is_empty() {
+            return Err(ValidationError(format!(
+                "{} speaker roster row(s) name no recording in this job:{}",
+                strangers.len(),
+                listed(strangers)
+            )));
+        }
+        Ok(())
     }
 
     /// What the Stanza registry must serve for this submission's job-level
@@ -1606,6 +1679,7 @@ mod tests {
             source_dir: Default::default(),
             options: CommandOptions::Transcribe(TranscribeOptions {
                 auto_speakers: false,
+                speaker_roster: None,
                 common: CommonOptions::default(),
                 asr_engine,
                 diarize: false,
@@ -1854,6 +1928,89 @@ mod tests {
     /// returned a single track, which is why diarized runs produced one `PAR0`
     /// and the two `ml_golden` "surfaces multiple speakers" tests failed with the
     /// very count they submitted.
+    /// Guards: A roster must name exactly the job's recordings, come in paths mode without auto_speakers, and give each recording a count its speaker engines can take.
+    /// Kind: policy
+    /// Not a type: The roster's keys and the job's source list are submitted separately, and whether they match is a relation between two values no single type holds.
+    /// State: Pure in-memory submissions; validation reads no file.
+    /// Concurrency: None.
+    #[test]
+    fn a_speaker_roster_must_match_the_job_and_its_engines() {
+        use crate::options::{RosterSpeakerCount, SpeakerRoster};
+        let two = std::num::NonZeroU8::new(2).expect("two");
+        let exact = RosterSpeakerCount::Exactly { count: two };
+        let floor = RosterSpeakerCount::AtLeast { count: two };
+        let submit = |rows: &[(&str, RosterSpeakerCount)], diarize: bool| {
+            let mut submission = transcribe_submission("eng", AsrEngineName::RevAi);
+            submission.source_paths = vec!["/rec/a.wav".into(), "/rec/b.wav".into()];
+            submission.output_paths = vec!["/out/a.cha".into(), "/out/b.cha".into()];
+            let CommandOptions::Transcribe(options) = &mut submission.options else {
+                panic!("the helper builds transcribe options")
+            };
+            options.diarize = diarize;
+            options.speaker_roster = Some(
+                SpeakerRoster::new(
+                    rows.iter()
+                        .map(|(path, count)| ((*path).into(), *count))
+                        .collect(),
+                )
+                .expect("test: a roster with rows"),
+            );
+            submission
+        };
+        let refusal = |submission: JobSubmission| {
+            submission
+                .validate()
+                .expect_err("the roster is refused")
+                .to_string()
+        };
+
+        submit(&[("/rec/a.wav", exact), ("/rec/b.wav", exact)], false)
+            .validate()
+            .expect("a roster naming every recording with an exact count");
+        submit(&[("/rec/a.wav", floor), ("/rec/b.wav", exact)], true)
+            .validate()
+            .expect("a lower bound with a dedicated diarizer");
+
+        let missing = refusal(submit(&[("/rec/a.wav", exact)], false));
+        assert!(
+            missing.contains("no row") && missing.contains("/rec/b.wav"),
+            "{missing}"
+        );
+        let stranger = refusal(submit(
+            &[
+                ("/rec/a.wav", exact),
+                ("/rec/b.wav", exact),
+                ("/rec/c.wav", exact),
+            ],
+            false,
+        ));
+        assert!(stranger.contains("/rec/c.wav"), "{stranger}");
+        // Rev.AI's own diarization takes only an exact count.
+        let rev_floor = refusal(submit(
+            &[("/rec/a.wav", floor), ("/rec/b.wav", exact)],
+            false,
+        ));
+        assert!(
+            rev_floor.contains("/rec/a.wav") && rev_floor.contains("at least 2"),
+            "{rev_floor}"
+        );
+        assert!(rev_floor.contains("--diarization enabled"), "{rev_floor}");
+
+        let mut auto = submit(&[("/rec/a.wav", exact), ("/rec/b.wav", exact)], false);
+        let CommandOptions::Transcribe(options) = &mut auto.options else {
+            panic!("the helper builds transcribe options")
+        };
+        options.auto_speakers = true;
+        assert!(refusal(auto).contains("auto_speakers"));
+
+        let mut content = submit(&[("/rec/a.wav", exact)], false);
+        content.paths_mode = false;
+        content.source_paths.clear();
+        content.output_paths.clear();
+        content.media_files = vec!["a.wav".into()];
+        assert!(refusal(content).contains("paths mode"));
+    }
+
     #[test]
     fn diarization_with_a_count_of_one_is_refused_at_submission() {
         let mut submission = transcribe_submission("eng", AsrEngineName::Whisper);

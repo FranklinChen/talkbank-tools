@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
-use crate::api::NumSpeakers;
 use crate::types::worker_v2::{
     ArtifactRefV2, ExecuteRequestV2, InferenceTaskV2, SpeakerBackendV2,
     SpeakerPreparedAudioInputV2, SpeakerRequestV2, TaskRequestV2, WorkerArtifactIdV2,
@@ -64,8 +63,8 @@ pub struct SpeakerBuildInputV2<'a> {
     pub audio: SpeakerAudioBuildSourceV2<'a>,
     /// Concrete V2 speaker backend selected by Rust.
     pub backend: SpeakerBackendV2,
-    /// Expected number of speakers when known.
-    pub expected_speakers: Option<NumSpeakers>,
+    /// How many speakers the diarizer is asked to find.
+    pub speakers: crate::types::worker_v2::SpeakerCountV2,
 }
 
 /// Provenance state of media crossing the speaker request-builder boundary.
@@ -125,7 +124,7 @@ pub async fn build_speaker_request_v2(
                     audio_ref_id: audio_attachment.id.clone(),
                 },
             ),
-            expected_speakers: input.expected_speakers,
+            speakers: input.speakers,
         }),
         attachments: vec![ArtifactRefV2::PreparedAudio(audio_attachment)],
     })
@@ -197,7 +196,9 @@ mod tests {
                 ids: &ids,
                 audio: SpeakerAudioBuildSourceV2::Bytes(media_bytes),
                 backend: SpeakerBackendV2::Pyannote,
-                expected_speakers: Some(NumSpeakers(2)),
+                speakers: crate::types::worker_v2::SpeakerCountV2::Exactly {
+                    count: std::num::NonZeroU8::new(2).expect("two"),
+                },
             },
         )
         .await

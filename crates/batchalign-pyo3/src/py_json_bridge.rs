@@ -281,6 +281,20 @@ pub fn json_value_to_py<'py>(
     }
 }
 
+/// Serialize a typed wire value with serde and convert the result into the
+/// Python object its JSON form makes: the route [`json_value_to_py`]
+/// describes, as one call, with each failure said in a message naming
+/// `what` was being sent.
+pub fn serde_to_py<'py, T: serde::Serialize>(
+    py: Python<'py>,
+    value: &T,
+    what: &str,
+) -> Result<Bound<'py, PyAny>, String> {
+    let json = serde_json::to_value(value)
+        .map_err(|error| format!("could not serialize {what}: {error}"))?;
+    json_value_to_py(py, &json).map_err(|error| format!("could not convert {what}: {error}"))
+}
+
 /// Read a JSON number as the Python number it is.
 ///
 /// Asked in the order the JSON data model allows: an integer stays an integer,

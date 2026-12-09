@@ -33,7 +33,8 @@ pub(super) struct SpeakerEvidenceTraceSeed {
     pub(super) source_media_blake3: SpeakerAudioSourceDigest,
     pub(super) audio_preparation_revision: &'static str,
     pub(super) backend: SpeakerBackendV2,
-    pub(super) expected_speakers: Option<u32>,
+    #[serde(flatten)]
+    pub(super) speakers: super::SpeakerCountKeyFields,
     pub(super) model_revision: String,
     pub(super) raw_evidence_key: CacheKey,
     pub(super) normalization_revision: String,
@@ -98,7 +99,8 @@ pub(crate) struct RetainedSpeakerWitness {
     source_media_blake3: String,
     audio_preparation_revision: String,
     backend: SpeakerBackendV2,
-    expected_speakers: Option<u32>,
+    #[serde(flatten)]
+    speakers: super::SpeakerCountKeyFields,
     model_revision: String,
     raw_evidence_key: CacheKey,
     normalization_revision: String,
@@ -117,7 +119,7 @@ impl RetainedSpeakerWitness {
             && self.source_media_blake3 == request.source_media_blake3.0
             && self.audio_preparation_revision == request.audio_preparation_revision
             && self.backend == request.backend
-            && self.expected_speakers == request.expected_speakers
+            && self.speakers == request.speakers
             && self.model_revision == request.model_revision
             && self.raw_evidence_key == request.raw_evidence_key
             && self.normalization_revision == request.normalization_revision

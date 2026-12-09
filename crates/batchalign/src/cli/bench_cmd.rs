@@ -69,6 +69,7 @@ fn build_options(_global: &GlobalOpts, args: &BenchArgs) -> CommandOptions {
         }),
         BenchTarget::Transcribe => CommandOptions::Transcribe(TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common,
             asr_engine: crate::options::AsrEngineName::RevAi,
             diarize: false,
@@ -79,6 +80,7 @@ fn build_options(_global: &GlobalOpts, args: &BenchArgs) -> CommandOptions {
         }),
         BenchTarget::TranscribeS => CommandOptions::TranscribeS(TranscribeOptions {
             auto_speakers: false,
+            speaker_roster: None,
             common,
             asr_engine: crate::options::AsrEngineName::RevAi,
             diarize: true,

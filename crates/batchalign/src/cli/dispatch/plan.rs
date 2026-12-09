@@ -397,7 +397,17 @@ impl fmt::Display for SubmissionPlan {
                     }
                 };
                 writeln!(f, "language:   {}", submission.lang)?;
-                writeln!(f, "speakers:   {}", submission.num_speakers.0)?;
+                // Under a roster the job-wide count is not used: say so, or
+                // the line would show a default nothing reads.
+                match submission.options.speaker_roster() {
+                    Some(roster) => {
+                        writeln!(f, "speakers:   per recording, from the speaker roster:")?;
+                        for (recording, count) in roster.rows() {
+                            writeln!(f, "            {count}  {recording}")?;
+                        }
+                    }
+                    None => writeln!(f, "speakers:   {}", submission.num_speakers.0)?,
+                }
                 if !submission.media_mapping.as_str().is_empty() {
                     writeln!(
                         f,

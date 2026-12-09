@@ -10,7 +10,7 @@ pub(super) async fn stage_asr_infer<'a>(
     info!(
         audio_path = %ctx.audio_path.display(),
                                 lang = %ctx.opts.language(),
-        expected_speakers = ?ctx.opts.expected_speakers(),
+        speakers = ?ctx.opts.diarizer_speakers(),
         "Starting ASR inference"
     );
 
@@ -150,10 +150,10 @@ pub(super) async fn stage_speaker_diarization<P: TranscribePlan>(
     info!(
         audio_path = %ctx.audio_path.display(),
         speaker_backend = ?speaker_backend,
-        expected_speakers = ?ctx.opts.expected_speakers(),
+        speakers = ?ctx.opts.diarizer_speakers(),
         "Running dedicated speaker diarization"
     );
-    let expected_speakers = ctx.opts.expected_speakers();
+    let speakers = ctx.opts.diarizer_speakers();
     let cache_policy = ctx.opts.cache_policies.speaker;
     let resolution = resolve_speaker_evidence_for_audio(
         ctx.services.pool,
@@ -163,7 +163,7 @@ pub(super) async fn stage_speaker_diarization<P: TranscribePlan>(
         SpeakerEvidenceRunParams {
             audio_path: ctx.audio_path,
             backend: speaker_backend,
-            expected_speakers,
+            speakers,
             cache_policy,
             audio_evidence: AudioEvidencePolicy::for_debug(ctx.dumper.is_enabled()),
         },

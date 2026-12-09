@@ -68,6 +68,7 @@ from batchalign.worker._types_v2 import (
     AsrRequestV2,
     CorefRequestV2,
     CorefResultV2,
+    ExactlySpeakersV2,
     ExecuteErrorV2,
     ExecuteRequestV2,
     ExecuteSuccessV2,
@@ -90,6 +91,7 @@ from batchalign.worker._types_v2 import (
     ProtocolErrorCodeV2,
     ProviderMediaInputV2,
     SpeakerBackendV2,
+    SpeakerCountV2,
     SpeakerPreparedAudioInputV2,
     SpeakerRequestV2,
     SpeakerResultV2,
@@ -331,7 +333,7 @@ def _make_speaker_request(
         payload=SpeakerRequestV2(
             backend=backend,
             input=SpeakerPreparedAudioInputV2(audio_ref_id=audio_attachment.id),
-            expected_speakers=3,
+            speakers=ExactlySpeakersV2(count=3),
         ),
         attachments=[audio_attachment],
     )
@@ -342,7 +344,7 @@ def _speaker_loads(backend: SpeakerBackendV2) -> TaskLoadRegistry:
     marking which backend ran."""
 
     def _pyannote_ai(
-        audio: np.ndarray, sample_rate_hz: int, num_speakers: int | None
+        audio: np.ndarray, sample_rate_hz: int, speakers: SpeakerCountV2
     ) -> SpeakerResponse:
         return SpeakerResponse(
             evidence=PyannoteAISpeakerEvidence(
@@ -352,7 +354,7 @@ def _speaker_loads(backend: SpeakerBackendV2) -> TaskLoadRegistry:
                         {
                             "start": 0.0,
                             "end": 1.0,
-                            "speaker": f"pyannote_ai-{sample_rate_hz}-{num_speakers}-{audio.shape[0]}",
+                            "speaker": f"pyannote_ai-{sample_rate_hz}-{speakers.kind}-{audio.shape[0]}",
                         }
                     ]
                 },
@@ -360,7 +362,7 @@ def _speaker_loads(backend: SpeakerBackendV2) -> TaskLoadRegistry:
         )
 
     def _pyannote(
-        audio: np.ndarray, sample_rate_hz: int, num_speakers: int | None
+        audio: np.ndarray, sample_rate_hz: int, speakers: SpeakerCountV2
     ) -> SpeakerResponse:
         return SpeakerResponse(
             evidence=LocalPyannoteSpeakerEvidence(
@@ -369,7 +371,7 @@ def _speaker_loads(backend: SpeakerBackendV2) -> TaskLoadRegistry:
                     SpeakerSegment(
                         start_ms=0,
                         end_ms=1000,
-                        speaker=f"pyannote-{sample_rate_hz}-{num_speakers}-{audio.shape[0]}",
+                        speaker=f"pyannote-{sample_rate_hz}-{speakers.kind}-{audio.shape[0]}",
                     )
                 ],
             )

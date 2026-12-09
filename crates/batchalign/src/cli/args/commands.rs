@@ -567,6 +567,17 @@ pub struct TranscribeArgs {
     #[arg(long, conflicts_with = "num_speakers")]
     pub auto_speakers: bool,
 
+    /// A speaker count for each recording, from a tab-separated file: a
+    /// header line `path<TAB>speakers`, then one row per recording, its path
+    /// (relative to the roster file, or absolute) and `exactly N` or
+    /// `at least N`. Every input recording must have a row, and every row must
+    /// name an input recording; otherwise the job is refused. A lower bound
+    /// needs a dedicated speaker engine (`--diarization enabled`), since
+    /// Rev.AI's and Tencent's own diarization take only an exact count.
+    /// Lines starting with `#` are comments.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["num_speakers", "auto_speakers"])]
+    pub speaker_roster: Option<std::path::PathBuf>,
+
     // -- Hidden BA2 compatibility aliases --
     /// BA2 compat: use --diarization enabled instead.
     #[arg(long, hide = true)]

@@ -414,6 +414,7 @@ acceptable CHAT segmentation.
 | `--asr-engine-custom NAME` |: | **Deprecated alias for `--asr-engine`**, still honoured so existing scripts keep working. Hidden from `--help`. |
 | `--num-speakers N` | `2` | Speaker count passed to Rev.AI and to the dedicated diarizer. With `--diarization enabled` it must be 2 or more: a count of 1 is refused at submission, not obeyed. NOT a worker count; see `--workers`. No short flag, deliberately: see below. |
 | `--auto-speakers` | off | Let the speaker engine infer the count instead. Accepted wherever the engines the run involves take it: Rev.AI's own diarization, and every dedicated `--speaker-engine` (pyannoteAI, pyannote), whatever the `--asr-engine`. Refused, by name, only with `--asr-engine tencent` and no `--diarization enabled`: Tencent's integrated diarization must be given the count, and it is the run's one speaker engine then. With a dedicated diarizer, Tencent is asked for no separation of its own and the diarizer infers the count. Conflicts with `--num-speakers`. |
+| `--speaker-roster FILE` | none | A speaker count for each recording, from a tab-separated file; see [a count per recording](#a-count-per-recording---speaker-roster). Every input must have a row, or the job is refused. Conflicts with `--num-speakers` and `--auto-speakers`. |
 | `--diarization {auto,enabled,disabled}` | `auto` | Dedicated speaker diarization stage (`auto` = disabled) |
 | `--speaker-engine {pyannote-ai,pyannote}` | `pyannote-ai` when enabled | Paid pyannoteAI Precision-2 cloud diarization, or an explicit local engine |
 | `--wor` / `--nowor` | `--nowor` | Whether the written file keeps the `%wor` word-timing tier. It changes nothing else: see [Word timing](#word-timing-wor) |
@@ -448,6 +449,43 @@ recognized.
 Other commands do not have this option. They work on transcripts that already
 exist, where a merge after the fact can give a merged word no truthful timing
 and would rewrite words other tiers are aligned to.
+
+### A count per recording: `--speaker-roster`
+
+`--num-speakers` gives every recording in a job the same count. When the
+recordings differ (a session with a child and one clinician beside one with a
+parent too), give each its own count in a roster file:
+
+```text
+path	speakers
+# relative paths are read from the roster's own folder
+visit1/session-a.wav	exactly 2
+visit1/session-b.wav	at least 3
+```
+
+The first line that is not a comment is the header `path` and `speakers`,
+separated by a tab. Each row is a recording and its count, also separated by
+a tab:
+
+- `exactly N` is the count, as `--num-speakers N` gives it.
+- `at least N` is a lower bound: the speaker engine estimates the count but
+  finds no fewer than N. pyannoteAI receives it as `minSpeakers`, local
+  pyannote as `min_speakers`.
+
+A relative path is read against the roster's folder, never the shell's
+working directory, and every path is resolved to the file it names, so two
+spellings of one recording are one row (and two rows for it are refused).
+
+The roster must match the job exactly. A recording in the job with no row
+is refused, and so is a row naming a recording that is not in the job,
+before anything runs; there is no fallback to the default count of 2. A
+roster needs the files to be read in place (the default for a local server)
+and cannot be combined with `--num-speakers` or `--auto-speakers`.
+
+Rev.AI's and Tencent's own diarization take only an exact count, so `at least
+N` is refused for a run where one of them is the only speaker engine; with
+`--diarization enabled` the dedicated engine takes the bound and the
+recognizer is asked for no count. `--dry-run` lists each recording's count.
 
 ### Why `--num-speakers` has no short flag
 
