@@ -1916,23 +1916,11 @@ mod tests {
         assert!(message.contains("--diarization enabled"), "{message}");
     }
 
-    /// Diarization with a speaker count of one is refused at SUBMISSION.
-    ///
-    /// Policy: a diarization count is exactly N (N at
-    /// least 2) or automatic. One is neither. It is refused rather than quietly
-    /// read as automatic, because asking to separate speakers while asserting
-    /// there is one speaker is a contradiction, and inferring the count would
-    /// do something other than what was asked.
-    ///
-    /// What it used to do was obey. The count reached the diarizer, which
-    /// returned a single track, which is why diarized runs produced one `PAR0`
-    /// and the two `ml_golden` "surfaces multiple speakers" tests failed with the
-    /// very count they submitted.
     /// Guards: A roster must name exactly the job's recordings, come in paths mode without auto_speakers, and give each recording a count its speaker engines can take.
     /// Kind: policy
     /// Not a type: The roster's keys and the job's source list are submitted separately, and whether they match is a relation between two values no single type holds.
-    /// State: Pure in-memory submissions; validation reads no file.
-    /// Concurrency: None.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn a_speaker_roster_must_match_the_job_and_its_engines() {
         use crate::options::{RosterSpeakerCount, SpeakerRoster};
@@ -2011,6 +1999,36 @@ mod tests {
         assert!(refusal(content).contains("paths mode"));
     }
 
+    /// Guards: A content-mode submission with neither a file nor a media file is refused at validation, before any job exists.
+    /// Kind: policy
+    /// Not a type: `JobSubmission` carries both modes' input lists side by side and `paths_mode` says which one counts, so an empty content list is representable on the wire; a submission split into content and paths variants, each non-empty, is owed.
+    /// State: none
+    /// Concurrency: none
+    #[test]
+    fn a_content_mode_submission_with_no_files_is_refused() {
+        let mut submission = transcribe_submission("eng", AsrEngineName::RevAi);
+        submission.paths_mode = false;
+        submission.source_paths.clear();
+        submission.output_paths.clear();
+        let message = submission
+            .validate()
+            .expect_err("a job with no input is refused")
+            .to_string();
+        assert!(message.contains("at least one file"), "{message}");
+    }
+
+    /// Diarization with a speaker count of one is refused at SUBMISSION.
+    ///
+    /// Policy: a diarization count is exactly N (N at
+    /// least 2) or automatic. One is neither. It is refused rather than quietly
+    /// read as automatic, because asking to separate speakers while asserting
+    /// there is one speaker is a contradiction, and inferring the count would
+    /// do something other than what was asked.
+    ///
+    /// What it used to do was obey. The count reached the diarizer, which
+    /// returned a single track, which is why diarized runs produced one `PAR0`
+    /// and the two `ml_golden` "surfaces multiple speakers" tests failed with the
+    /// very count they submitted.
     #[test]
     fn diarization_with_a_count_of_one_is_refused_at_submission() {
         let mut submission = transcribe_submission("eng", AsrEngineName::Whisper);

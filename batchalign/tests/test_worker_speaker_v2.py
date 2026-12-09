@@ -195,7 +195,14 @@ def test_execute_speaker_request_v2_delivers_each_count_kind_as_itself(
 
 
 def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -> None:
-    """A pyannoteAI request runs on the hosted diarization host its load built."""
+    """A pyannoteAI request runs on the hosted diarization host its load built.
+
+    Guards: A pyannoteAI speaker request runs on the hosted runner with the decoded audio, its sample rate and the count, and its evidence keeps the provider's job id.
+    Kind: contract
+    Not a type: The backend selects a host at run time from the loads the worker built; that routing and the decoded attachment are only seen by executing a request.
+    State: One prepared-audio attachment written to the test's temporary directory, because the executor decodes audio from a file reference.
+    Concurrency: The temporary directory is the test's own.
+    """
 
     called: list[str] = []
 
@@ -249,6 +256,12 @@ def test_execute_speaker_request_v2_rejects_wrong_task() -> None:
     plane's single wording ("declared task ... does not match payload task
     ...") rather than the speaker executor's old "expected speaker task"
     message. The wire code is unchanged (INVALID_PAYLOAD).
+
+    Guards: A request whose declared task disagrees with its payload's task is refused as INVALID_PAYLOAD by the shared control-plane check before any executor runs.
+    Kind: contract
+    Not a type: `ExecuteRequestV2` carries the task twice, as `task` and as the payload's kind; deriving one from the other is an owed wire change, and until then the agreement is this check.
+    State: none
+    Concurrency: none
     """
 
     response = execute_speaker_request_v2(

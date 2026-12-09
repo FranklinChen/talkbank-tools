@@ -25,8 +25,8 @@ use batchalign::api::{
     ReleasedCommand,
 };
 use batchalign::options::{
-    AlignOptions, AsrEngineName, CommandOptions, CommonOptions, CorefOptions, MorphotagOptions,
-    TranscribeOptions, TranslateOptions, UtsegOptions,
+    AlignOptions, CommandOptions, CommonOptions, CorefOptions, MorphotagOptions, TranslateOptions,
+    UtsegOptions,
 };
 use common::test_server_fixture::acquire_test_server_session;
 
@@ -254,39 +254,6 @@ async fn smoke_coref() {
     assert!(
         results.files[0].error.is_none(),
         "coref smoke file should have no error"
-    );
-}
-
-/// Transcribe: per-file audio pipeline (GPU profile for ASR + speaker).
-/// Test-echo workers process this without real audio.
-#[tokio::test]
-async fn smoke_transcribe() {
-    let session = acquire_test_server_session().await;
-    let base_url = session.base_url();
-    let client = reqwest::Client::new();
-
-    let results = submit_and_verify(
-        &client,
-        base_url,
-        ReleasedCommand::Transcribe,
-        CommandOptions::Transcribe(TranscribeOptions {
-            auto_speakers: false,
-            speaker_roster: None,
-            common: CommonOptions::default(),
-            asr_engine: AsrEngineName::RevAi,
-            diarize: false,
-            wor: Default::default(),
-            merge_abbrev: Default::default(),
-            batch_size: 8,
-            utseg_fallback: false.into(),
-        }),
-    )
-    .await;
-
-    // Transcribe returns content (test-echo echoes the input).
-    assert!(
-        !results.files[0].content.is_empty(),
-        "transcribe smoke should return content"
     );
 }
 

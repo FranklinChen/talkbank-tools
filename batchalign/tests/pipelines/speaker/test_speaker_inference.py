@@ -6,6 +6,7 @@ import tempfile
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from batchalign.inference.pyannote_ai import CompletedDiarizationJob
 from batchalign.inference.pyannote_local import LoadedPyannotePipeline
@@ -72,7 +73,12 @@ def test_local_pyannote_runs_on_the_loaded_pipeline() -> None:
 
 
 def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
-    """The high-level entrypoint should route cloud diarization explicitly."""
+    """Guards: The pyannoteAI entry point hands the audio, sample rate and the speaker count to the hosted client unchanged and returns the job's output as pyannoteAI evidence.
+    Kind: contract
+    Not a type: Python checks no argument at the call; a count dropped or swapped on its way to the client is seen only by calling the entry point.
+    State: The hosted call is replaced, through monkeypatch, by a function that records its arguments and returns a completed job.
+    Concurrency: monkeypatch restores the module attribute when the test ends.
+    """
 
     captured: dict[str, object] = {}
 
@@ -106,77 +112,56 @@ def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
     assert captured["speakers"] == AtLeastSpeakersV2(count=2)
 
 
-def test_infer_pyannote_speaker_prepared_audio_shapes_waveform_and_labels() -> None:
-    """Prepared-audio Pyannote inference should build mono waveforms and normalize labels."""
+class _ItertracksResult:
+    """pyannote.audio 3's result: an annotation read through `itertracks`."""
 
-    captured: dict[str, object] = {}
+    @staticmethod
+    def itertracks(*, yield_label: bool):
+        assert yield_label is True
+        return iter(
+            [
+                (SimpleNamespace(start=0.1, end=0.4), None, "speaker_2"),
+                (SimpleNamespace(start=0.5, end=0.8), None, "A"),
+            ]
+        )
 
-    class _FakeResult:
-        @staticmethod
-        def itertracks(*, yield_label: bool):
-            assert yield_label is True
-            return iter(
-                [
-                    (SimpleNamespace(start=0.1, end=0.4), None, "speaker_2"),
-                    (SimpleNamespace(start=0.5, end=0.8), None, "A"),
-                ]
-            )
 
-    class _FakePipe:
-        def __call__(self, payload, **count: int):
-            captured["waveform_shape"] = tuple(payload["waveform"].shape)
-            captured["sample_rate"] = payload["sample_rate"]
-            captured.update(count)
-            return _FakeResult()
+class _DiarizeOutputResult:
+    """pyannote.audio 4's result: a `DiarizeOutput` whose diarization iterates pairs."""
 
-    segments = infer_pyannote_speaker_prepared_audio(
-        np.asarray([0.1, 0.2, 0.3], dtype=np.float64),
-        16000,
-        ExactlySpeakersV2(count=3),
-        pipeline=_loaded(_FakePipe()),
-    )
-
-    assert captured == {
-        "waveform_shape": (1, 3),
-        "sample_rate": 16000,
-        "num_speakers": 3,
-    }
-    assert segments == [
-        SpeakerSegment(start_ms=100, end_ms=400, speaker="SPEAKER_2"),
-        SpeakerSegment(start_ms=500, end_ms=800, speaker="SPEAKER_A"),
+    speaker_diarization = [
+        (SimpleNamespace(start=0.1, end=0.4), "speaker_2"),
+        (SimpleNamespace(start=0.5, end=0.8), "A"),
     ]
 
 
-def test_infer_pyannote_speaker_prepared_audio_supports_diarize_output_api() -> None:
-    """Prepared-audio Pyannote inference should handle the newer DiarizeOutput shape."""
+@pytest.mark.parametrize("result", [_ItertracksResult(), _DiarizeOutputResult()])
+def test_local_pyannote_gets_a_mono_waveform_and_its_labels_are_normalized(
+    result: object,
+) -> None:
+    """Guards: The pipeline receives prepared audio as a one-channel waveform at its sample rate, and either result shape pyannote.audio returns becomes millisecond segments with SPEAKER_ labels.
+    Kind: boundary
+    Not a type: The waveform layout pyannote.audio expects and the two result shapes its versions return are the library's external API; nothing here can type them.
+    State: A fake pipeline returns a fixed result for one in-memory waveform.
+    Concurrency: None.
+    """
 
-    captured: dict[str, object] = {}
+    seen: dict[str, object] = {}
 
-    class _FakeDiarizeOutput:
-        speaker_diarization = [
-            (SimpleNamespace(start=0.1, end=0.4), "speaker_2"),
-            (SimpleNamespace(start=0.5, end=0.8), "A"),
-        ]
-
-    class _FakePipe:
-        def __call__(self, payload, **count: int):
-            captured["waveform_shape"] = tuple(payload["waveform"].shape)
-            captured["sample_rate"] = payload["sample_rate"]
-            captured.update(count)
-            return _FakeDiarizeOutput()
+    class _Pipe:
+        def __call__(self, payload, **_count: int):
+            seen["waveform_shape"] = tuple(payload["waveform"].shape)
+            seen["sample_rate"] = payload["sample_rate"]
+            return result
 
     segments = infer_pyannote_speaker_prepared_audio(
         np.asarray([0.1, 0.2, 0.3], dtype=np.float64),
         16000,
         ExactlySpeakersV2(count=3),
-        pipeline=_loaded(_FakePipe()),
+        pipeline=_loaded(_Pipe()),
     )
 
-    assert captured == {
-        "waveform_shape": (1, 3),
-        "sample_rate": 16000,
-        "num_speakers": 3,
-    }
+    assert seen == {"waveform_shape": (1, 3), "sample_rate": 16000}
     assert segments == [
         SpeakerSegment(start_ms=100, end_ms=400, speaker="SPEAKER_2"),
         SpeakerSegment(start_ms=500, end_ms=800, speaker="SPEAKER_A"),

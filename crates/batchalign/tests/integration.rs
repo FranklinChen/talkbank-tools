@@ -988,6 +988,11 @@ async fn restart_completed_job_returns_409() {
     assert_eq!(resp.status(), 409);
 }
 
+/// Guards: A paths-mode job reads its input from disk and writes the output beside the requested folder under the source's own name, not the requested file name, through the local control plane.
+/// Kind: journey
+/// Not a type: The output name and the written bytes are effects on a real filesystem performed by the running server; only reading the files afterward shows them.
+/// State: An input and an output folder in the shared test server's state directory, because paths mode exists to read and write real files.
+/// Concurrency: The shared test server session serves this job beside others; the folders and file names are this test's own, so no other job reads or writes them.
 #[tokio::test]
 async fn paths_mode_job() {
     let session = acquire_test_server_session().await;

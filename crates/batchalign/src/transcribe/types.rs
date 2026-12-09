@@ -1416,6 +1416,11 @@ mod speaker_plan_tests {
     /// the count AND is the run's one speaker engine (Tencent's integrated
     /// diarization, on the worker wire, with no dedicated diarizer) refuses
     /// `Auto`, by name.
+    /// Guards: An automatic count is admitted wherever some engine in the run infers it (a dedicated diarizer, Rev.AI, a recognizer that labels no speakers, a replay), Tencent's integrated diarization alone refuses it by name with the remedy, and a dedicated diarizer asks the recognizer for no separation.
+    /// Kind: policy
+    /// Not a type: Every recognizer and separation pairing is a legal input; which pairings can infer a count is the admission rule `SpeakerPlan::admit` decides, and this is that constructor's own table.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn the_speaker_plan_admits_auto_wherever_the_speaker_engine_takes_it() {
         let auto = SpeakerCount::admit(true, crate::api::NumSpeakers(2)).expect("auto");
@@ -1525,6 +1530,11 @@ mod speaker_plan_tests {
     /// (two or more; one is a single track), and a dedicated diarizer with a
     /// count of one is the contradiction it always was. The count itself is
     /// admitted once, in `1..=255`.
+    /// Guards: A known count reaches Rev.AI as its count and Tencent as a separation request only from two speakers up, a dedicated diarizer refuses a count of one, counts outside 1..=255 are refused at admission, and diarization with or without a named engine chooses the dedicated diarizer.
+    /// Kind: policy
+    /// Not a type: The count arrives as a wire integer and the engines as independent choices; the per-engine parameter and the one-speaker contradiction are rules of the admitting constructors, not shapes.
+    /// State: none
+    /// Concurrency: none
     #[test]
     fn a_known_count_reaches_each_engine_as_its_own_parameter() {
         use crate::api::NumSpeakers;

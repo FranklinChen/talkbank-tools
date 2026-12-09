@@ -70,29 +70,28 @@ fn align_job_stored_without_main_bullets_reads_as_derive() {
     );
 }
 
+/// Guards: Transcription options, a speaker roster of each count kind included, read back as written under both transcription commands, each tagged with its own command name.
+/// Kind: wire
+/// Not a type: The stored job row and the HTTP body are JSON read by a later process; only reading the written bytes back shows the roster's non-empty map form and the command tag survive.
+/// State: none
+/// Concurrency: none
 #[test]
-fn transcribe_roundtrip() {
-    let opts = CommandOptions::Transcribe(TranscribeOptions {
+fn transcription_options_with_a_roster_read_back_under_both_commands() {
+    let count = |count| std::num::NonZeroU8::new(count).expect("a nonzero test count");
+    let roster = SpeakerRoster::new(std::collections::BTreeMap::from([
+        (
+            batchalign_types::paths::ClientPath::from("/data/a.wav"),
+            RosterSpeakerCount::Exactly { count: count(2) },
+        ),
+        (
+            batchalign_types::paths::ClientPath::from("/data/b.wav"),
+            RosterSpeakerCount::AtLeast { count: count(3) },
+        ),
+    ]))
+    .expect("a roster with rows");
+    let options = TranscribeOptions {
         auto_speakers: false,
-        speaker_roster: None,
-        common: CommonOptions::default(),
-        asr_engine: AsrEngineName::WhisperX,
-        diarize: true,
-        wor: false.into(),
-        merge_abbrev: false.into(),
-        utseg_fallback: false.into(),
-        batch_size: 16,
-    });
-    let json = serde_json::to_string(&opts).unwrap();
-    let back: CommandOptions = serde_json::from_str(&json).unwrap();
-    assert_eq!(opts, back);
-}
-
-#[test]
-fn transcribe_s_roundtrip() {
-    let opts = CommandOptions::TranscribeS(TranscribeOptions {
-        auto_speakers: false,
-        speaker_roster: None,
+        speaker_roster: Some(roster),
         common: CommonOptions::default(),
         asr_engine: AsrEngineName::RevAi,
         diarize: true,
@@ -100,11 +99,16 @@ fn transcribe_s_roundtrip() {
         merge_abbrev: false.into(),
         utseg_fallback: false.into(),
         batch_size: 8,
-    });
-    let json = serde_json::to_string(&opts).unwrap();
-    assert!(json.contains("\"command\":\"transcribe_s\""));
-    let back: CommandOptions = serde_json::from_str(&json).unwrap();
-    assert_eq!(opts, back);
+    };
+    for (written, tag) in [
+        (CommandOptions::Transcribe(options.clone()), "transcribe"),
+        (CommandOptions::TranscribeS(options), "transcribe_s"),
+    ] {
+        let json = serde_json::to_string(&written).expect("options serialize");
+        assert!(json.contains(&format!("\"command\":\"{tag}\"")), "{json}");
+        let back: CommandOptions = serde_json::from_str(&json).expect("options read back");
+        assert_eq!(back, written);
+    }
 }
 
 #[test]
@@ -236,6 +240,11 @@ fn debug_dir_serializes_as_json_string() {
     assert_eq!(back.debug_dir, Some(PathBuf::from("/tmp/some/abs/path")));
 }
 
+/// Guards: An ASR engine named in the common engine overrides is the recognizer a transcription runs, over the command's own engine.
+/// Kind: policy
+/// Not a type: Both engine fields hold valid engines; which one wins is a precedence rule `effective_asr_engine` decides, not a shape a type can hold.
+/// State: none
+/// Concurrency: none
 #[test]
 fn transcribe_asr_override_effective_engine_prefers_override() {
     let overrides = EngineOverrides {

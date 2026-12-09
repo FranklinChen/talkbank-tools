@@ -71,6 +71,13 @@ def test_render_prepared_wav_returns_a_typed_valid_mono_wav() -> None:
 
 
 def test_client_transitions_through_upload_submit_and_completion_typestates() -> None:
+    """Guards: A diarization uploads the WAV, submits Precision-2 with exclusive output and the count, polls at the configured interval until success, reports each phase as progress, and returns the provider's output unchanged.
+    Kind: wire
+    Not a type: The request order, the JSON the provider reads and its job statuses are pyannoteAI's HTTP API; only a recorded exchange shows the client follows it.
+    State: A recorded opener replays five provider replies in memory and records the requests; sleeps and progress go to lists. No network.
+    Concurrency: None.
+    """
+
     opener = _RecordedOpener(
         [
             {"url": "https://upload.example/audio"},

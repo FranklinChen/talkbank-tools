@@ -13,14 +13,12 @@
 #[cfg(test)]
 #[path = "gap_policy_tests.rs"]
 mod gap_policy_tests;
-use crate::options::{
-    AlignOptions, AsrEngineName, BenchmarkOptions, OpensmileOptions, TranscribeOptions, UtrEngine,
-    UtrOverlapStrategy,
-};
 #[cfg(test)]
-use crate::options::{CommandOptions, CommonOptions, MorphotagOptions};
-use crate::params::{CachePolicy, FaParams, MergeAbbrevPolicy, WorTierPolicy};
-use crate::transcribe::TranscribeCachePolicies;
+use crate::options::CommonOptions;
+use crate::options::{
+    AlignOptions, AsrEngineName, BenchmarkOptions, OpensmileOptions, UtrEngine, UtrOverlapStrategy,
+};
+use crate::params::{CachePolicy, FaParams, WorTierPolicy};
 
 // ---------------------------------------------------------------------------
 // Align
@@ -83,60 +81,6 @@ pub fn extract_fa_dispatch_params(
 }
 
 // ---------------------------------------------------------------------------
-// Transcribe
-// ---------------------------------------------------------------------------
-
-/// Extracted parameters for the transcribe dispatch path.
-#[derive(Debug, PartialEq)]
-pub struct TranscribeDispatchParams {
-    pub auto_speakers: bool,
-    /// Per-recording counts replacing the job's one count, when given.
-    pub speaker_roster: Option<crate::options::SpeakerRoster>,
-    pub asr_engine: AsrEngineName,
-    pub speaker_engine: Option<crate::options::SpeakerEngineName>,
-    pub diarize: bool,
-    pub wor_tier: WorTierPolicy,
-    pub batch_size: i32,
-    pub merge_abbrev: MergeAbbrevPolicy,
-    pub cache_policies: TranscribeCachePolicies,
-    /// Operator opt-in to the legacy Stanza constituency-parser
-    /// fallback for utseg when no language-specific `TalkBank` BERT
-    /// utseg model is configured. Surfaced as
-    /// `--utseg-fallback-stanza` on the transcribe / transcribe-s CLI.
-    pub utseg_fallback: crate::params::UtsegFallbackPolicy,
-    /// Per-engine configuration extras drawn from
-    /// `CommonOptions.engine_overrides.extras` (e.g. `qwen_model`,
-    /// `qwen_device`, `funaudio_model`). The transcribe-engine selector
-    /// (`asr_engine` above) only encodes WHICH engine to load; this map
-    /// carries the engine-specific configuration knobs the user passed
-    /// via `--engine-overrides`. Plumbed through the dispatch / V2
-    /// worker boundary so the engine's load function actually sees the
-    /// knob the user requested.
-    pub engine_extras: std::collections::BTreeMap<String, String>,
-}
-
-/// Extract parameters from the selected transcription option family.
-///
-pub fn extract_transcribe_dispatch_params(
-    t: &TranscribeOptions,
-    cache_policies: TranscribeCachePolicies,
-) -> TranscribeDispatchParams {
-    TranscribeDispatchParams {
-        auto_speakers: t.auto_speakers,
-        speaker_roster: t.speaker_roster.clone(),
-        asr_engine: t.effective_asr_engine(),
-        speaker_engine: t.common.engine_overrides.speaker,
-        diarize: t.diarize,
-        wor_tier: t.wor,
-        batch_size: t.batch_size,
-        merge_abbrev: t.merge_abbrev,
-        cache_policies,
-        utseg_fallback: t.utseg_fallback,
-        engine_extras: t.common.engine_overrides.extras.clone(),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Benchmark
 // ---------------------------------------------------------------------------
 
@@ -190,7 +134,6 @@ pub fn extract_opensmile_dispatch_params(o: &OpensmileOptions) -> OpensmileDispa
 mod tests {
     use super::*;
     use crate::options::{AsrEngineName, FaEngineName};
-    use std::collections::BTreeMap;
 
     fn common_default() -> CommonOptions {
         CommonOptions::default()
@@ -336,69 +279,6 @@ mod tests {
     }
 
     // =======================================================================
-    // Transcribe: every TranscribeOptions field is exercised
-    // =======================================================================
-    /// Guards: Transcription extraction carries engine, word output, merge choice, batch size and cache policy.
-    /// Kind: policy
-    /// Not a type: The family type prevents cross-command input and cannot establish equality of the submitted values in the distinct runtime option slots.
-    /// State: Pure concrete option values exercise policy translation. No database, filesystem, host observation or worker execution is used.
-    /// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
-    #[test]
-    fn transcribe_dispatch_reads_all_fields() {
-        let opts = TranscribeOptions {
-            auto_speakers: false,
-            speaker_roster: None,
-            common: common_with_cache_override(),
-            asr_engine: AsrEngineName::WhisperX,
-            diarize: false,
-            wor: true.into(),
-            merge_abbrev: true.into(),
-            batch_size: 32,
-            utseg_fallback: false.into(),
-        };
-        let params = extract_transcribe_dispatch_params(
-            &opts,
-            TranscribeCachePolicies::uniform(CachePolicy::SkipCache),
-        );
-        assert_eq!(params.asr_engine, AsrEngineName::WhisperX);
-        assert!(!params.diarize);
-        assert!(params.wor_tier.should_write());
-        assert!(params.merge_abbrev.should_merge());
-        assert_eq!(params.batch_size, 32);
-        assert_eq!(
-            params.cache_policies,
-            TranscribeCachePolicies::uniform(CachePolicy::SkipCache)
-        );
-    }
-    /// Guards: A common Tencent override supersedes the transcription Rev default.
-    /// Kind: policy
-    /// Not a type: The transcription family admits Rev and Tencent engine values but cannot establish that the explicit common Tencent selection supersedes the command default.
-    /// State: Pure concrete option values exercise policy translation. No database, filesystem, host observation or worker execution is used.
-    /// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
-    #[test]
-    fn transcribe_dispatch_prefers_common_asr_override() {
-        let mut common = common_default();
-        common.engine_overrides.asr = Some(AsrEngineName::HkTencent);
-        let opts = TranscribeOptions {
-            auto_speakers: false,
-            speaker_roster: None,
-            common,
-            asr_engine: AsrEngineName::RevAi,
-            diarize: false,
-            wor: false.into(),
-            merge_abbrev: false.into(),
-            batch_size: 8,
-            utseg_fallback: false.into(),
-        };
-
-        let params = extract_transcribe_dispatch_params(
-            &opts,
-            TranscribeCachePolicies::uniform(CachePolicy::UseCache),
-        );
-        assert_eq!(params.asr_engine, AsrEngineName::HkTencent);
-    }
-
-    // =======================================================================
     // Benchmark: every BenchmarkOptions field is exercised
     // =======================================================================
     /// Guards: Benchmark extraction retains Whisper, word output and the supplied cache policy.
@@ -435,63 +315,6 @@ mod tests {
 
         let params = extract_benchmark_dispatch_params(&opts, CachePolicy::UseCache);
         assert_eq!(params.asr_engine, AsrEngineName::HkAliyun);
-    }
-
-    // =======================================================================
-    // CommonOptions: engine_overrides and mwt are accessible
-    // =======================================================================
-
-    #[test]
-    fn common_options_accessible_from_all_variants() {
-        use crate::options::EngineOverrides;
-        let overrides = EngineOverrides {
-            asr: Some(AsrEngineName::HkTencent),
-            fa: None,
-            translate: None,
-            ..Default::default()
-        };
-        let common = CommonOptions {
-            override_media_cache: true,
-            engine_overrides: overrides.clone(),
-            mwt: BTreeMap::new(),
-            ..Default::default()
-        };
-
-        // Verify common() accessor works for every variant
-        let variants: Vec<CommandOptions> = vec![
-            CommandOptions::Align(AlignOptions {
-                common: common.clone(),
-                fa_engine: FaEngineName::Wave2Vec,
-                utr: Default::default(),
-                pauses: false,
-                boundaries: Default::default(),
-                wor: true.into(),
-                media_dir: None,
-                bullet_repair: false,
-                review_level: Default::default(),
-            }),
-            CommandOptions::Transcribe(TranscribeOptions {
-                auto_speakers: false,
-                speaker_roster: None,
-                common: common.clone(),
-                asr_engine: AsrEngineName::RevAi,
-                diarize: false,
-                wor: false.into(),
-                merge_abbrev: false.into(),
-                batch_size: 8,
-                utseg_fallback: false.into(),
-            }),
-            CommandOptions::Morphotag(MorphotagOptions {
-                common: common.clone(),
-
-                ..Default::default()
-            }),
-        ];
-
-        for v in &variants {
-            assert!(v.common().override_media_cache);
-            assert_eq!(v.common().engine_overrides, overrides);
-        }
     }
 
     #[test]

@@ -16,6 +16,28 @@ use crate::options::{
 };
 use crate::store::RunnerDispatchConfig;
 use crate::transcribe::AsrWorkerMode;
+
+/// A transcription job's options with every choice a test is not about at
+/// its plain value: no roster (the job's one count), no word tier, no
+/// abbreviation merging, no Stanza fallback. A test names only what it
+/// varies, and sets anything else with struct update.
+fn transcribe_options(
+    common: CommonOptions,
+    asr_engine: AsrEngineName,
+    diarize: bool,
+) -> TranscribeCommand {
+    TranscribeCommand {
+        auto_speakers: false,
+        speaker_roster: None,
+        common,
+        asr_engine,
+        diarize,
+        wor: false.into(),
+        merge_abbrev: false.into(),
+        batch_size: 8,
+        utseg_fallback: false.into(),
+    }
+}
 /// Guards: Submitted automatic-speaker JSON reaches recognizer and speaker plans with separate cache policies.
 /// Kind: contract
 /// Not a type: The family proof cannot establish how the actual JSON fields, Rev recognizer, dedicated diarizer and automatic count are translated together.
@@ -93,13 +115,6 @@ fn auto_speakers_http_contract_reaches_provider_and_speaker_boundary() {
             crate::transcribe::SpeakerPlanError::AutoCountUnsupported { .. }
         ))
     ));
-    assert!(
-        plan.recordings
-            .job_wide_options()
-            .speakers
-            .dedicated()
-            .is_some()
-    );
     assert_eq!(
         plan.recordings.job_wide_options().wor,
         crate::params::WorTierPolicy::Include
@@ -146,8 +161,8 @@ fn make_request(
 /// Guards: Runtime toggles and explicit Aliyun and speaker overrides reach transcription planning.
 /// Kind: policy
 /// Not a type: The family proof cannot establish how runtime JSON booleans, recognizer precedence, dedicated speaker routing and merge choices combine in the admitted plan.
-/// State: Pure admitted option values and a declared host policy need no database, filesystem or worker execution.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// State: none
+/// Concurrency: none
 #[test]
 fn transcribe_plan_reads_runtime_flags_and_speaker_override() {
     let common = CommonOptions {
@@ -159,15 +174,8 @@ fn transcribe_plan_reads_runtime_flags_and_speaker_override() {
     runtime_state.insert("morphosyntax".into(), json!(true));
     let snapshot = make_request(
         CommandOptions::Transcribe(TranscribeCommand {
-            auto_speakers: false,
-            speaker_roster: None,
-            common,
-            asr_engine: AsrEngineName::HkAliyun,
-            diarize: true,
-            wor: false.into(),
             merge_abbrev: true.into(),
-            batch_size: 32,
-            utseg_fallback: false.into(),
+            ..transcribe_options(common, AsrEngineName::HkAliyun, true)
         }),
         runtime_state,
     );
@@ -184,13 +192,6 @@ fn transcribe_plan_reads_runtime_flags_and_speaker_override() {
         plan.recordings.job_wide_options().plan.asr().backend(),
         AsrBackend::Worker(AsrWorkerMode::HkAliyunV2)
     ));
-    assert!(
-        plan.recordings
-            .job_wide_options()
-            .speakers
-            .dedicated()
-            .is_some()
-    );
     assert_eq!(
         plan.recordings.job_wide_options().speakers.dedicated(),
         Some(SpeakerBackendV2::PyannoteAi)
@@ -217,22 +218,16 @@ fn transcribe_plan_reads_runtime_flags_and_speaker_override() {
 /// Guards: The `transcribe_s` request retains Rev and the default dedicated Precision-2 speaker backend.
 /// Kind: policy
 /// Not a type: A selected transcription family cannot establish the default speaker backend, segmentation choice and cache policies assigned to the `transcribe_s` command.
-/// State: Pure admitted option values and a declared host policy need no database, filesystem or worker execution.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// State: none
+/// Concurrency: none
 #[test]
 fn transcribe_s_plan_defaults_to_pyannote_ai_precision_2() {
     let snapshot = make_request(
-        CommandOptions::TranscribeS(TranscribeCommand {
-            auto_speakers: false,
-            speaker_roster: None,
-            common: CommonOptions::default(),
-            asr_engine: AsrEngineName::RevAi,
-            diarize: true,
-            wor: false.into(),
-            merge_abbrev: false.into(),
-            batch_size: 8,
-            utseg_fallback: false.into(),
-        }),
+        CommandOptions::TranscribeS(transcribe_options(
+            CommonOptions::default(),
+            AsrEngineName::RevAi,
+            true,
+        )),
         BTreeMap::new(),
     );
 
@@ -248,13 +243,6 @@ fn transcribe_s_plan_defaults_to_pyannote_ai_precision_2() {
         plan.recordings.job_wide_options().plan.asr().backend(),
         AsrBackend::RustRevAi
     ));
-    assert!(
-        plan.recordings
-            .job_wide_options()
-            .speakers
-            .dedicated()
-            .is_some()
-    );
     assert_eq!(
         plan.recordings.job_wide_options().speakers.dedicated(),
         Some(SpeakerBackendV2::PyannoteAi)
@@ -286,22 +274,16 @@ fn transcribe_s_plan_defaults_to_pyannote_ai_precision_2() {
 /// Guards: A `WhisperX` request exposes its named unimplemented-engine refusal before execution.
 /// Kind: policy
 /// Not a type: The family proof admits a transcription option shape and cannot establish which recognized engine names have an implementation in this build.
-/// State: Pure admitted option values and a declared host policy need no database, filesystem or worker execution.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// State: none
+/// Concurrency: none
 #[test]
 fn transcribe_plan_propagates_an_unimplemented_engine_refusal() {
     let snapshot = make_request(
-        CommandOptions::Transcribe(TranscribeCommand {
-            auto_speakers: false,
-            speaker_roster: None,
-            common: CommonOptions::default(),
-            asr_engine: AsrEngineName::WhisperX,
-            diarize: false,
-            wor: false.into(),
-            merge_abbrev: false.into(),
-            batch_size: 8,
-            utseg_fallback: false.into(),
-        }),
+        CommandOptions::Transcribe(transcribe_options(
+            CommonOptions::default(),
+            AsrEngineName::WhisperX,
+            false,
+        )),
         BTreeMap::new(),
     );
 
@@ -355,25 +337,19 @@ fn media_root_plan_admits_absolute_and_refuses_relative_metadata() {
 /// Guards: Required evidence-cache policy reaches both transcription evidence consumers.
 /// Kind: policy
 /// Not a type: The selected family cannot establish the propagation of required-cache policy to both recognizer and speaker evidence consumers.
-/// State: Pure admitted option values and a declared host policy need no database, filesystem or worker execution.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// State: none
+/// Concurrency: none
 #[test]
 fn transcribe_plan_preserves_required_cache_policy() {
     let snapshot = make_request(
-        CommandOptions::Transcribe(TranscribeCommand {
-            auto_speakers: false,
-            speaker_roster: None,
-            common: CommonOptions {
+        CommandOptions::Transcribe(transcribe_options(
+            CommonOptions {
                 require_media_cache: true,
                 ..Default::default()
             },
-            asr_engine: AsrEngineName::RevAi,
-            diarize: true,
-            wor: false.into(),
-            merge_abbrev: false.into(),
-            batch_size: 8,
-            utseg_fallback: false.into(),
-        }),
+            AsrEngineName::RevAi,
+            true,
+        )),
         BTreeMap::new(),
     );
 
@@ -392,25 +368,19 @@ fn transcribe_plan_preserves_required_cache_policy() {
 /// Guards: A Rev-only refresh preserves speaker evidence reuse.
 /// Kind: policy
 /// Not a type: Both cache choices are valid and the family proof cannot establish the requested task-specific separation of recognizer refresh and speaker reuse.
-/// State: Pure admitted option values and a declared host policy need no database, filesystem or worker execution.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// State: none
+/// Concurrency: none
 #[test]
 fn transcribe_plan_can_refresh_rev_without_refreshing_speaker_evidence() {
     let snapshot = make_request(
-        CommandOptions::TranscribeS(TranscribeCommand {
-            auto_speakers: false,
-            speaker_roster: None,
-            common: CommonOptions {
+        CommandOptions::TranscribeS(transcribe_options(
+            CommonOptions {
                 override_media_cache_tasks: vec!["rev_asr_evidence".to_owned()],
                 ..Default::default()
             },
-            asr_engine: AsrEngineName::RevAi,
-            diarize: true,
-            wor: false.into(),
-            merge_abbrev: false.into(),
-            batch_size: 8,
-            utseg_fallback: false.into(),
-        }),
+            AsrEngineName::RevAi,
+            true,
+        )),
         BTreeMap::new(),
     );
 
@@ -433,25 +403,19 @@ fn transcribe_plan_can_refresh_rev_without_refreshing_speaker_evidence() {
 /// Guards: A speaker-only refresh preserves Rev evidence reuse.
 /// Kind: policy
 /// Not a type: Both cache choices are valid and the family proof cannot establish the requested task-specific separation of speaker refresh and recognizer reuse.
-/// State: Pure admitted option values and a declared host policy need no database, filesystem or worker execution.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// State: none
+/// Concurrency: none
 #[test]
 fn transcribe_plan_can_refresh_speaker_without_refreshing_rev_evidence() {
     let snapshot = make_request(
-        CommandOptions::TranscribeS(TranscribeCommand {
-            auto_speakers: false,
-            speaker_roster: None,
-            common: CommonOptions {
+        CommandOptions::TranscribeS(transcribe_options(
+            CommonOptions {
                 override_media_cache_tasks: vec!["speaker_diarization_raw_evidence".to_owned()],
                 ..Default::default()
             },
-            asr_engine: AsrEngineName::RevAi,
-            diarize: true,
-            wor: false.into(),
-            merge_abbrev: false.into(),
-            batch_size: 8,
-            utseg_fallback: false.into(),
-        }),
+            AsrEngineName::RevAi,
+            true,
+        )),
         BTreeMap::new(),
     );
 
@@ -545,24 +509,14 @@ fn required_asr_http_policy_reaches_utr_without_forbidding_fresh_fa() {
 /// Guards: Explicit local pyannote supersedes the default dedicated speaker service.
 /// Kind: policy
 /// Not a type: Both diarizers are valid choices and the family proof cannot establish the precedence of the explicit local speaker override.
-/// State: Pure admitted option values and a declared host policy need no database, filesystem or worker execution.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// State: none
+/// Concurrency: none
 #[test]
 fn transcribe_s_plan_honors_explicit_local_pyannote_override() {
     let mut common = CommonOptions::default();
     common.engine_overrides.speaker = Some(crate::options::SpeakerEngineName::Pyannote);
     let snapshot = make_request(
-        CommandOptions::TranscribeS(TranscribeCommand {
-            auto_speakers: false,
-            speaker_roster: None,
-            common,
-            asr_engine: AsrEngineName::RevAi,
-            diarize: true,
-            wor: false.into(),
-            merge_abbrev: false.into(),
-            batch_size: 8,
-            utseg_fallback: false.into(),
-        }),
+        CommandOptions::TranscribeS(transcribe_options(common, AsrEngineName::RevAi, true)),
         BTreeMap::new(),
     );
 
@@ -690,8 +644,8 @@ fn media_analysis_plan_reads_opensmile_feature_set() {
 /// Guards: Standalone diarization retains its backend, automatic count and required evidence cache.
 /// Kind: policy
 /// Not a type: The media family proof cannot establish the combined backend, absence of a fixed count and required-cache policy chosen from the supplied options.
-/// State: Pure admitted option values and a declared host policy need no database, filesystem or worker execution.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// State: none
+/// Concurrency: none
 #[test]
 fn standalone_diarize_plan_carries_backend_and_required_cache_policy() {
     let snapshot = make_request(

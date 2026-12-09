@@ -679,6 +679,11 @@ mod tests {
     /// written by an earlier version carry it on align (and every other
     /// CHAT-writing command). Loading them must not fail, an align row loses
     /// the key, and a transcribe row keeps it with its meaning.
+    /// Guards: Job rows written by earlier builds with the retired `merge_abbrev` key load: an align row drops the key and a transcribe row keeps its meaning.
+    /// Kind: boundary
+    /// Not a type: The rows are bytes an earlier build wrote to SQLite; only reading real stored rows shows today's types accept them.
+    /// State: A temporary SQLite store in its own directory, written through the store and then edited in SQL to carry the retired key, because the old rows' shape exists only in the database.
+    /// Concurrency: The store and its directory belong to this test alone and are removed when it ends.
     #[tokio::test]
     async fn stored_jobs_written_with_the_retired_merge_abbrev_key_still_load() {
         let (db, _dir) = test_db().await;

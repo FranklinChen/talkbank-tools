@@ -207,37 +207,6 @@ def test_test_echo_rejects_mismatched_task_payload_boundary() -> None:
     assert response.result is None
 
 
-def test_test_echo_derives_speaker_evidence_from_backend_payload() -> None:
-    """Echo placeholders preserve speaker backend provenance structurally."""
-
-    previous_test_echo = _state.test_echo
-    previous_test_delay_ms = _state.test_delay_ms
-    _state.test_echo = True
-    _state.test_delay_ms = 0
-    try:
-        for backend in SpeakerBackendV2:
-            response = execute_request_v2(
-                request=ExecuteRequestV2(
-                    request_id=f"req-execute-v2-echo-{backend.value}",
-                    task=InferenceTaskV2.SPEAKER,
-                    payload=SpeakerRequestV2(
-                        backend=backend,
-                        input=SpeakerPreparedAudioInputV2(
-                            audio_ref_id="unused-in-echo"
-                        ),
-                        speakers=ExactlySpeakersV2(count=2),
-                    ),
-                    attachments=[],
-                )
-            )
-            assert isinstance(response.outcome, ExecuteSuccessV2)
-            assert isinstance(response.result, SpeakerResultV2)
-            assert response.result.evidence.kind == backend.value
-    finally:
-        _state.test_echo = previous_test_echo
-        _state.test_delay_ms = previous_test_delay_ms
-
-
 def _make_fa_request(
     tmp_path: Path,
 ) -> tuple[

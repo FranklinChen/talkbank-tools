@@ -22,9 +22,9 @@ use request::MediaOptions;
 pub(crate) use request::{MediaAnalysisRequest, PlanRequest};
 
 use super::options::{
-    BenchmarkDispatchParams, FaDispatchParams, OpensmileDispatchParams, TranscribeDispatchParams,
+    BenchmarkDispatchParams, FaDispatchParams, OpensmileDispatchParams,
     extract_benchmark_dispatch_params, extract_fa_dispatch_params,
-    extract_opensmile_dispatch_params, extract_transcribe_dispatch_params,
+    extract_opensmile_dispatch_params,
 };
 
 /// Typed plan for forced alignment dispatch.
@@ -317,19 +317,24 @@ impl TranscribeDispatchPlan {
             rev_asr: overrides.policy_for(CacheTaskName::RevAsrEvidence),
             speaker: overrides.policy_for(CacheTaskName::SpeakerDiarizationRawEvidence),
         };
-        let TranscribeDispatchParams {
+        // Every field named, so a field added to the options is a compile
+        // error here until planning decides what it means. `batch_size` is
+        // a Whisper knob the plan does not carry; the recognizer is read
+        // through `effective_asr_engine`, which applies the common override.
+        let &TranscribeCommand {
             auto_speakers,
-            speaker_roster,
-            asr_engine,
-            speaker_engine,
+            ref speaker_roster,
+            ref common,
+            asr_engine: _,
             diarize,
+            wor: wor_tier,
             merge_abbrev,
-            cache_policies,
-            wor_tier,
-            utseg_fallback,
             batch_size: _,
-            engine_extras,
-        } = extract_transcribe_dispatch_params(options, cache_policies);
+            utseg_fallback,
+        } = options;
+        let asr_engine = options.effective_asr_engine();
+        let speaker_engine = common.engine_overrides.speaker;
+        let engine_extras = common.engine_overrides.extras.clone();
         let with_utseg = runtime_flag(context.runtime_state, "utseg", true);
         let with_morphosyntax = runtime_flag(context.runtime_state, "morphosyntax", false);
 
@@ -375,7 +380,7 @@ impl TranscribeDispatchPlan {
             ),
             Some(roster) => {
                 let plans = crate::transcribe::SpeakerPlan::admit_roster(
-                    &roster,
+                    roster,
                     separation,
                     Some(recognizer),
                 )?;

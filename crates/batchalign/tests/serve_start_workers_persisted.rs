@@ -48,6 +48,11 @@ use cli_common::{CliHarness, poll_job_done};
 /// jobs respect that ceiling, with CPU and memory admission allowed to grant less.
 /// Inspect the actual child's arguments so a constrained CI host still detects a
 /// missing forwarded override even when both runs would grant a single worker.
+/// Guards: `serve start --workers 4` forwards the flag to the detached daemon it spawns, and a job that daemon runs uses at most four workers.
+/// Kind: journey
+/// Not a type: The flag crosses a process boundary as command-line text to a child the CLI spawns and detaches; only the running child's own arguments show it arrived.
+/// State: A detached daemon started from the built binary with test-echo workers, its own state directory, server configuration and memory ledger, because the defect lived in how one process starts another.
+/// Concurrency: The daemon binds port 0 and keeps its own state and ledger, so it shares nothing with other test servers; it is stopped before the assertions so a failure leaks no process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_start_workers_propagates_to_submitted_job_num_workers() {
     let python = crate::prerequisite::PythonWorker::require().interpreter();
