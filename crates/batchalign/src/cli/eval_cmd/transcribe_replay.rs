@@ -210,7 +210,7 @@ async fn run_manifests(args: &TranscribeReplayRunArgs) -> Result<(), CliError> {
             // These policies are unreachable in the replay typestate. Keeping
             // them fail-closed protects against a future routing regression.
             cache_policies: TranscribeCachePolicies::uniform(CachePolicy::RequireCache),
-            write_wor: args.wor,
+            wor: args.wor_policy(),
             // Legacy projected evidence was recorded before transcribe merged
             // abbreviations on the recognized words, so it replays with the
             // merge off. A run that should merge is a fresh transcribe.
@@ -324,7 +324,8 @@ struct ReplayRunReceipt<'a> {
     utseg: bool,
     pre_chat_utseg_policy: Option<&'static str>,
     post_chat_utseg_policy: Option<&'static str>,
-    wor: bool,
+    /// Serialized as a bool, as before.
+    wor: crate::params::WorTierPolicy,
     outputs: &'a [ReplayReceipt],
 }
 
@@ -347,7 +348,7 @@ fn write_run_receipt(
         utseg: utseg_execution.pre_chat_policy().is_some(),
         pre_chat_utseg_policy: utseg_execution.pre_chat_policy().map(policy_receipt_name),
         post_chat_utseg_policy: utseg_execution.post_chat_policy().map(policy_receipt_name),
-        wor: args.wor,
+        wor: args.wor_policy(),
         outputs: receipts,
     };
     let mut bytes = serde_json::to_vec_pretty(&receipt)?;

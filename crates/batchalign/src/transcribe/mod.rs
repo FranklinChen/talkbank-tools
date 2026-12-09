@@ -299,7 +299,7 @@ mod tests {
             &talkbank_model::model::NonEmptyVec::try_from(utterances.clone())
                 .expect("fixture has utterances"),
         )
-        .into_transcript(&["eng".to_string()], None, false)
+        .into_transcript(&["eng".to_string()], None)
         .unwrap();
         let ids: Vec<_> = transcript
             .description
@@ -331,7 +331,7 @@ mod tests {
             &talkbank_model::model::NonEmptyVec::try_from(utterances.clone())
                 .expect("fixture has utterances"),
         )
-        .into_transcript(&["eng".to_string()], None, false)
+        .into_transcript(&["eng".to_string()], None)
         .unwrap();
         assert_eq!(transcript.description.participants.len(), 1);
         assert_eq!(transcript.description.participants[0].id, "PAR9");
@@ -686,7 +686,6 @@ mod tests {
             media_name.map(|name| {
                 talkbank_model::model::MediaFilename::parse(name).expect("fixture media name")
             }),
-            false,
         )
         .expect("test: transcript_from_asr_utterances should succeed")
         .description;
@@ -961,7 +960,6 @@ mod tests {
         .into_transcript(
             &[response.lang.to_string()],
             Some(talkbank_model::model::MediaFilename::parse("test").expect("fixture media name")),
-            false,
         )
         .expect("transcript")
         .description;

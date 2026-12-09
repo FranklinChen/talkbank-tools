@@ -283,7 +283,7 @@ flowchart TD
         p4 --> p5[5. Long-turn splitting\nchunk at >300 words]
         p5 --> p6[6. Retokenization\npunctuation-based utterance splitting]
         p6 --> p7[7. Disfluency replacement\nfilled pauses + orthographic from per-language wordlists]
-        p7 --> p8[8. N-gram retrace detection\nwrap repeated n-grams in `&lt;...&gt; [/]`]
+        p7 --> p8["8. N-gram retrace detection\nwrap repeated n-grams in &lt;...&gt; [/]"]
     end
 
     postprocess --> speaker_apply{Dedicated speaker\nsegments present?}
@@ -291,24 +291,54 @@ flowchart TD
     speaker_apply -->|No| abbrev_check{"--merge-abbrev?\ndefault: off"}
     project --> abbrev_check
     abbrev_check -->|Yes| merge_abbrev["merge_abbreviations on the recognized words\nletters of one speaker spelling a known abbreviation\nbecome one word timed by the union of the letters"]
-    abbrev_check -->|No| utseg_check{"with_utseg?\ndefault: true"}
+    abbrev_check -->|No| utseg_check{"utterance segmentation?\ndefault: on (--no-utseg turns it off)"}
     merge_abbrev --> utseg_check
 
-    utseg_check -->|Yes| run_utseg[process_utseg_with_evidence\nBERT-based re-segmentation]
-    utseg_check -->|No| mor_check{"with_morphosyntax?\ndefault: false"}
+    utseg_check -->|"on, language has a model\n(eng, cmn, zho, yue)"| pre_utseg["Pre-CHAT segmentation\nBERT boundary model"]
+    utseg_check -->|"on, other language"| punct["Punctuation-based splitting\n(post-CHAT pass needs --utseg-fallback-stanza,\nelse refused before ASR)"]
+    utseg_check -->|off| build_chat
+    pre_utseg --> build_chat
+    punct --> build_chat
 
-    run_utseg --> build_chat["build_chat → ChatFile AST\nHeaders, participants, %wor tiers"]
-    utseg_check -->|No| build_chat
-    build_chat --> mor_check
+    build_chat["build_chat → ChatFile AST\nheaders, participants, and %wor\nwherever the recognizer timed the words\n(always, whatever --wor says)"]
+    build_chat --> post_check{"post-CHAT pass?\n(segmentation on and a segmenter)"}
+    post_check -->|Yes| post_utseg["Post-CHAT segmentation\neach piece of a split utterance\ntimed from its %wor"]
+    post_check -->|No| mor_check
+    post_utseg --> mor_check{"with_morphosyntax?\ndefault: false"}
     mor_check -->|Yes| run_mor[process_morphosyntax\nPOS + lemma + depparse]
-    mor_check -->|No| output[Serialize → .cha output]
-
-    run_mor --> output
+    mor_check -->|No| wor_check
+    run_mor --> wor_check{"--wor?\ndefault: off"}
+    wor_check -->|Yes| output[Serialize → .cha output\nwith %wor]
+    wor_check -->|No| strip["Remove %wor tiers\nand judge the file again"]
+    strip --> output_nowor[Serialize → .cha output\nwithout %wor]
 
     output --> done([Output .cha file])
+    output_nowor --> done
 ```
 
+With `--lang auto` the language is known only after ASR, so a language with no
+segmenter is refused at the post-CHAT pass rather than before ASR.
+
 ---
+
+## Word timing (`%wor`)
+
+The recognizer times every word it returns, and transcribe keeps those times
+in a `%wor` tier on each utterance for the whole run, whatever `--wor` says.
+Utterance segmentation needs them: when it splits an utterance in two, each
+piece's main-tier bullet is taken from its own words' times.
+
+`--wor` decides only whether the file you receive keeps the `%wor` tiers. The
+default, `--nowor`, removes them when the file is written; the main-tier
+bullets are the same either way.
+
+Builds before 2026-12-09 left `%wor` out from the start when `--wor` was not
+given, so a split utterance had no word times to divide, and its pieces were
+written with no bullet. Builds before 2026-09-16 instead gave the whole
+utterance's span to its last piece, a time nobody measured. On three
+recordings measured on 2026-12-09, 28 of 853 utterances were untimed without
+`--wor` and none with it. Transcripts made without `--wor` by those builds can
+be regenerated without new ASR cost, from the cached recognizer output.
 
 ## Utterance boundary detection
 
@@ -350,7 +380,7 @@ again after CHAT construction. This second pass can refine boundaries using
 the completed main-tier context. Standalone `utseg` remains available for
 re-segmenting an existing CHAT transcript without transcribing media again.
 
-With `--wor`, a post-CHAT split that has complete timing for all partitioned
+A post-CHAT split that has complete timing for all partitioned
 word tiers receives a main-tier timing bullet on every child, derived from
 that child's own word span. If complete child timing is unavailable, no child
 receives a main-tier bullet at all. The parent's bullet measures the whole
@@ -386,7 +416,7 @@ acceptable CHAT segmentation.
 | `--auto-speakers` | off | Let the speaker engine infer the count instead. Accepted wherever the engines the run involves take it: Rev.AI's own diarization, and every dedicated `--speaker-engine` (pyannoteAI, pyannote), whatever the `--asr-engine`. Refused, by name, only with `--asr-engine tencent` and no `--diarization enabled`: Tencent's integrated diarization must be given the count, and it is the run's one speaker engine then. With a dedicated diarizer, Tencent is asked for no separation of its own and the diarizer infers the count. Conflicts with `--num-speakers`. |
 | `--diarization {auto,enabled,disabled}` | `auto` | Dedicated speaker diarization stage (`auto` = disabled) |
 | `--speaker-engine {pyannote-ai,pyannote}` | `pyannote-ai` when enabled | Paid pyannoteAI Precision-2 cloud diarization, or an explicit local engine |
-| `--wor` / `--nowor` | `--nowor` | Include or suppress the `%wor` word-timing tier |
+| `--wor` / `--nowor` | `--nowor` | Whether the written file keeps the `%wor` word-timing tier. It changes nothing else: see [Word timing](#word-timing-wor) |
 | `--merge-abbrev` / `--no-merge-abbrev` | off | Merge single letters the recognizer emitted for an abbreviation (`F B I`) into one word (`FBI`), timed from the first letter's start to the last letter's end. See [Merging spelled-out abbreviations](#merging-spelled-out-abbreviations---merge-abbrev). Transcribe is the only command with this option. |
 | `--utseg-fallback-stanza` | off | Opt in to the legacy Stanza constituency-parser fallback for utterance segmentation when no TalkBank BERT model is configured for `--lang`. Default refuses substitution. See [utseg → Language support](utseg.md#language-support). |
 
@@ -725,7 +755,7 @@ A new `.cha` file per audio input (audio extension replaced: `foo.wav` →
   ours, including the older `Batchalign <version>, ASR Engine <engine>.` form
 - `@Languages`, `@Participants`, `@ID` headers
 - Utterance lines with timing bullets
-- `%wor` tier (if `--wor` is set)
+- `%wor` tiers, only with `--wor` (main-tier bullets are written either way)
 - a `%com` tier for each recognizer token the file could not hold (see
   below), or an `@Comment` where a whole utterance was lost to one
 

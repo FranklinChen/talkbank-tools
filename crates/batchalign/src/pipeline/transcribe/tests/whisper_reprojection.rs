@@ -83,7 +83,7 @@ async fn write_whisper_donor(
         .await
         .expect("capture input");
     let mut opts = test_transcribe_options(Some(SpeakerBackendV2::Pyannote));
-    opts.write_wor = true;
+    opts.wor = crate::params::WorTierPolicy::Include;
     opts.plan = crate::transcribe::types::AdmittedTranscribePlan::admit(
         crate::transcribe::TranscribeAsrPlan::from_request(
             AsrBackend::Worker(crate::transcribe::AsrWorkerMode::LocalWhisperV2),
@@ -853,7 +853,6 @@ async fn captured_whisper_correction_keeps_history_and_refuses_a_same_digest_sub
         &["PAR0".to_owned()],
         &["eng".to_owned()],
         Some(talkbank_model::model::MediaFilename::parse("sample").expect("media name")),
-        true,
     )
     .expect("historical syntax can render");
     assert!(!historic_model.language_invalid.is_empty());

@@ -58,8 +58,7 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
             build_chat::NamedAsrUtterances::with_participant_ids(utterances, &ids)?
         }
     };
-    let transcript =
-        named.into_transcript(&langs, ctx.opts.media_name.clone(), ctx.opts.write_wor)?;
+    let transcript = named.into_transcript(&langs, ctx.opts.media_name.clone())?;
 
     // The gate hands back every token it refused and we emitted anyway.
     // Saying so here is the point: an operator reading this run now learns
@@ -134,7 +133,7 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
         &resolved_lang,
         &asr,
         ctx.opts.speakers.dedicated().is_some(),
-        ctx.opts.write_wor,
+        ctx.opts.wor,
         ctx.state.word_segmenter.as_ref(),
         synthesized_terminators,
         ctx.state.abbreviations,
@@ -170,7 +169,9 @@ pub(super) async fn stage_build_chat<'a, P: TranscribePlan>(
         crate::api::ReleasedCommand::Transcribe,
     );
     let filename = audio_filename(&ctx);
-    ctx.dumper.dump_post_asr_chat(filename, document.as_str());
+    if ctx.dumper.is_enabled() {
+        ctx.dumper.dump_post_asr_chat(filename, document.as_str());
+    }
     Ok(ctx.map_state(|state| match document {
         crate::pipeline::post_validate::ProducedOutput::Admitted(document) => {
             Built::Admitted(ChatReady {

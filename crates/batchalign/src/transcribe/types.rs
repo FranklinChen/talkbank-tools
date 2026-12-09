@@ -1085,10 +1085,11 @@ pub(crate) struct TranscribeOptions<P = TranscribeAsrPlan> {
     pub with_morphosyntax: bool,
     /// Independent inference/replay policy for Rev and speaker evidence.
     pub(crate) cache_policies: TranscribeCachePolicies,
-    /// Whether to generate `%wor` tiers in the transcribe output.
-    ///
-    /// Defaults to `false` (BA2 parity: `--wor` was opt-in for transcribe).
-    pub write_wor: bool,
+    /// Whether the WRITTEN file keeps its `%wor` tiers (`--wor`), and only
+    /// that: the transcript is always built with them, for the stages that
+    /// time split utterances from them. See the transcribe developer page,
+    /// "Word timing: built always, written on request".
+    pub wor: crate::params::WorTierPolicy,
     /// Whether single letters spelling a known abbreviation are merged on
     /// the recognizer's tokens before CHAT is built (`--merge-abbrev`).
     pub merge_abbrev: crate::params::MergeAbbrevPolicy,

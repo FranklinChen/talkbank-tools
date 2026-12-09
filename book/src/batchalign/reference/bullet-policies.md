@@ -47,7 +47,7 @@ and positive out-of-order word intervals remain distinct from invalid duration.
 | `--main-bullets` | `derive` | Whether supplied main bullets, and optionally supplied absences, are immutable. |
 | `--end-overlap-policy` | `preserve-cross-speaker` | Whether utterance end-overlap resolution also acts on physically adjacent different-speaker turns. |
 | `--bullet-repair` | Off | Optional repair before final monotonicity, subject to the same kept-bullet authority. |
-| `--wor` / `--nowor` | `--wor` | Whether to generate the word-timing sidecar; not permission to invent timing or ignore an existing sidecar. |
+| `--wor` / `--nowor` | `--wor` (align; `transcribe` defaults to `--nowor`) | Whether to generate the word-timing sidecar; not permission to invent timing or ignore an existing sidecar. |
 
 The word-gap and three boundary projection options do not change raw FA cache identity.
 They are not interchangeable with `--pauses`, which also affects Whisper input.

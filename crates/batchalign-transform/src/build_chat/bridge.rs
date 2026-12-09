@@ -225,9 +225,8 @@ impl<'a> NamedAsrUtterances<'a> {
         self,
         langs: &[String],
         media_name: Option<talkbank_model::model::MediaFilename>,
-        write_wor: bool,
     ) -> Result<AsrTranscript, TranscriptBuildError> {
-        build_named_asr_transcript(self, langs, media_name, write_wor)
+        build_named_asr_transcript(self, langs, media_name)
     }
 }
 
@@ -252,17 +251,15 @@ pub fn transcript_from_asr_utterances(
     participant_ids: &[String],
     langs: &[String],
     media_name: Option<talkbank_model::model::MediaFilename>,
-    write_wor: bool,
 ) -> Result<AsrTranscript, TranscriptBuildError> {
     NamedAsrUtterances::with_participant_ids(utterances, participant_ids)?
-        .into_transcript(langs, media_name, write_wor)
+        .into_transcript(langs, media_name)
 }
 
 fn build_named_asr_transcript(
     input: NamedAsrUtterances<'_>,
     langs: &[String],
     media_name: Option<talkbank_model::model::MediaFilename>,
-    write_wor: bool,
 ) -> Result<AsrTranscript, TranscriptBuildError> {
     let utterances = input.source;
     if let Some(path) = std::env::var_os("BA3_DUMP_UTTERANCES") {
@@ -341,7 +338,6 @@ fn build_named_asr_transcript(
                 media_type: talkbank_model::model::KnownMediaType::Audio,
             }),
             utterances: utterance_descs,
-            write_wor,
         },
         language_invalid,
     })

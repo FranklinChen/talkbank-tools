@@ -501,7 +501,7 @@ mod tests {
             cache_policies: crate::transcribe::TranscribeCachePolicies::uniform(
                 crate::params::CachePolicy::UseCache,
             ),
-            write_wor: false,
+            wor: crate::params::WorTierPolicy::Omit,
             merge_abbrev: crate::params::MergeAbbrevPolicy::Keep,
             media_name: None,
             engine_extras: std::collections::BTreeMap::new(),

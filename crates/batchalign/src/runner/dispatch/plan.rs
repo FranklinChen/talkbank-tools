@@ -259,7 +259,7 @@ impl TranscribeDispatchPlan {
                 speakers,
                 with_morphosyntax,
                 cache_policies,
-                write_wor: wor_tier.should_write(),
+                wor: wor_tier,
                 merge_abbrev,
                 media_name: None,
                 engine_extras,
@@ -349,7 +349,7 @@ impl BenchmarkDispatchPlan {
                 speakers,
                 with_morphosyntax: false,
                 cache_policies: TranscribeCachePolicies::uniform(cache_policy),
-                write_wor: wor_tier.should_write(),
+                wor: wor_tier,
                 // Benchmark scores what the recognizer produced; the merge
                 // is a transcribe option only.
                 merge_abbrev: crate::params::MergeAbbrevPolicy::Keep,

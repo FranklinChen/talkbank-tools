@@ -563,11 +563,11 @@ fn refuse_rebuild_property_disagreement(
         });
     }
 
-    let (rebuilt_wor, retained_wor) = (has_wor_tier(recomputed), has_wor_tier(retained));
+    let (rebuilt_wor, retained_wor) = (WorPresence::of(recomputed), WorPresence::of(retained));
     if rebuilt_wor != retained_wor {
         return Err(UtsegReplayRefusal::WorDisagreement {
-            recomputed: describe_wor(rebuilt_wor),
-            retained: describe_wor(retained_wor),
+            recomputed: rebuilt_wor.describe().to_owned(),
+            retained: retained_wor.describe().to_owned(),
         });
     }
     Ok(())
@@ -584,15 +584,34 @@ fn media_name(file: &ChatFile) -> Option<&str> {
     })
 }
 
-/// Whether any utterance in a document carries a `%wor` tier.
-fn has_wor_tier(file: &ChatFile) -> bool {
-    file.lines().as_slice().iter().any(|line| match line {
-        Line::Utterance(utterance) => utterance
-            .dependent_tiers
-            .iter()
-            .any(|tier| matches!(tier.tier, DependentTier::Wor(_))),
-        _ => false,
-    })
+/// Whether a document carries `%wor` tiers: an observation of a file, not
+/// the policy a run was given, so a type of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorPresence {
+    /// Some utterance carries a `%wor` tier.
+    Carries,
+    /// No utterance does.
+    Absent,
+}
+
+impl WorPresence {
+    fn of(file: &ChatFile) -> Self {
+        let carries = file.utterances().any(|utterance| {
+            utterance
+                .dependent_tiers
+                .iter()
+                .any(|tier| matches!(tier.tier, DependentTier::Wor(_)))
+        });
+        if carries { Self::Carries } else { Self::Absent }
+    }
+
+    /// How it reads in a refusal.
+    const fn describe(self) -> &'static str {
+        match self {
+            Self::Carries => "carries",
+            Self::Absent => "does not carry",
+        }
+    }
 }
 
 /// How a media name reads in a refusal: quoted, or named as absent.
@@ -601,15 +620,6 @@ fn describe_media(name: Option<&str>) -> String {
         || "no media header".to_owned(),
         |name| format!("\"{name}\""),
     )
-}
-
-/// How a `%wor` presence reads in a refusal.
-fn describe_wor(present: bool) -> String {
-    if present {
-        "carries".to_owned()
-    } else {
-        "does not carry".to_owned()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -854,8 +864,17 @@ fn replay_post_chat(
         HashMap::new();
     integrate_applicable_segmentations(&mut segmentations, &collected, bound.as_slice());
     // The split consumes the admitted input, as the pipeline's does.
-    let chat = apply_utseg_document(admitted_input, &segmentations)?;
+    let mut chat = apply_utseg_document(admitted_input, &segmentations)?;
     let utterances_after = chat.utterances().count();
+    // Transcribe segments a document that carries `%wor` and removes it from
+    // the written file when `--wor` was not given; the input dump is the
+    // former and the retained output the latter. Whether the run removed it
+    // is what the retained file shows, and this pass checks segmentation,
+    // not the tier, so the recomputed document is written the same way.
+    match WorPresence::of(&retained_chat) {
+        WorPresence::Carries => {}
+        WorPresence::Absent => crate::chat_ops::fa::remove_wor_tiers(&mut chat),
+    }
 
     let recomputed = comparison_basis(&chat, "reapplied segmentation")?;
     let (outcome, set_aside) = compare(&recomputed, &retained_chat)?;
@@ -947,16 +966,22 @@ fn replay_pre_asr(args: &UtsegPreAsrReplayArgs) -> Result<UtsegReplayReport, Uts
         .map_err(|unplaced| UtsegReplayRefusal::Rebuild(unplaced.to_string()))?;
 
     let transcript = build_chat::NamedAsrUtterances::numbered(&utterances)
-        .into_transcript(&[lang.to_string()], args.media_name.clone(), args.wor)
+        .into_transcript(&[lang.to_string()], args.media_name.clone())
         .map_err(|error| UtsegReplayRefusal::Rebuild(error.to_string()))?;
     let language_invalid_words = transcript.language_invalid.len();
     // The replay compares documents, and a document cannot say how an
     // utterance ended: a synthesized end and an observed period both print
     // `.`. So the comparison does not cover end provenance, and the
     // synthesized-end report is set aside rather than compared.
-    let built = build_chat::build_chat(transcript.description)
+    let mut built = build_chat::build_chat(transcript.description)
         .map_err(|error| UtsegReplayRefusal::Rebuild(error.to_string()))?
         .into_file();
+    // Transcribe builds with `%wor` and removes it from the written file
+    // unless `--wor` was given; the retained output is that written file.
+    match args.wor_policy() {
+        crate::params::WorTierPolicy::Include => {}
+        crate::params::WorTierPolicy::Omit => crate::chat_ops::fa::remove_wor_tiers(&mut built),
+    }
 
     let recomputed = comparison_basis(&built, "rebuilt transcript")?;
     // Before any line is compared: the two properties the evidence cannot

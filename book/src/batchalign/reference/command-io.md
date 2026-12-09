@@ -129,7 +129,7 @@ that the submitted CHAT was invalid.
 | **Extensions filter** | `["cha"]` | Same |
 | **Output** | `.cha` with `%wor` timing line, word `time` fields populated | Same `.cha` returned to the client, which writes it to the requested output path |
 | **Mutation** | If `OUT_DIR = IN_DIR`: overwrites original `.cha` in place. Media files untouched. | Same |
-| **Key options** | `--utr-engine`, `--utr-strategy`, `--fa-engine`, `--word-gaps`, `--pauses`, `--wor/--nowor`, `--override-media-cache` | All passed through typed command options |
+| **Key options** | `--utr-engine`, `--utr-strategy`, `--fa-engine`, `--word-gaps`, `--pauses`, `--wor/--nowor` (default `--wor`), `--override-media-cache` | All passed through typed command options |
 
 **What changes in the `.cha`:** `%wor` tier added/updated with word-level
 timestamps. Utterance-level bullet times (`\x15start_end\x15`) updated.
@@ -162,7 +162,7 @@ below.
 | **Extensions filter** | `["mp3", "mp4", "wav"]` | Same |
 | **Output** | New `.cha` files (audio extension replaced: `foo.wav` → `foo.cha`) | Same `.cha` files returned to the client, which writes them locally |
 | **Mutation** | **Never mutates input.** Creates new `.cha` files in `OUT_DIR`. Original audio untouched. If `OUT_DIR = IN_DIR`, the new `.cha` appears alongside the audio. | Same |
-| **Key options** | `--asr-engine`, `--diarization`, `--speaker-engine`, `--wor/--nowor`, `--merge-abbrev`, `--lang`, `--num-speakers`, `--batch-size` | Same |
+| **Key options** | `--asr-engine`, `--diarization`, `--speaker-engine`, `--wor/--nowor` (default `--nowor`: the written file omits `%wor`, which the run still uses), `--merge-abbrev`, `--lang`, `--num-speakers`, `--batch-size` | Same |
 
 **Current routing note (Rust CLI):** when `auto_daemon` is enabled (the
 default), `transcribe`-family commands try the local daemon first. Explicit
@@ -387,7 +387,7 @@ matches BA2 behavior without copying BA2's string/document shell.
 | **Extensions filter** | `["mp3", "mp4", "wav"]` | Same |
 | **Output** | New `.cha` files with ASR output + eval metrics | Same files returned to the client, which writes them locally |
 | **Mutation** | **Never mutates input.** Creates new `.cha` files. | Same |
-| **Key options** | `--asr-engine`, `--lang`, `--num-speakers`, `--wor/--nowor` | All passed |
+| **Key options** | `--asr-engine`, `--lang`, `--num-speakers`, `--wor/--nowor` (default `--wor`) | All passed |
 
 **Same I/O pattern as transcribe**: creates new `.cha` files with audio
 extension renamed. Additionally includes evaluation metrics from comparing

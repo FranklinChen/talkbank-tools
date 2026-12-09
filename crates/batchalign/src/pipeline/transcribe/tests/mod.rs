@@ -84,7 +84,7 @@ fn test_transcribe_options_in(
         cache_policies: crate::transcribe::TranscribeCachePolicies::uniform(
             crate::params::CachePolicy::UseCache,
         ),
-        write_wor: false,
+        wor: crate::params::WorTierPolicy::Omit,
         merge_abbrev: crate::params::MergeAbbrevPolicy::Keep,
         media_name: Some(
             talkbank_model::model::MediaFilename::parse("sample").expect("fixture media name"),
@@ -163,6 +163,7 @@ fn assert_same_transcribe_semantics(left: &str, right: &str) {
 
 mod rev_replay;
 mod stages;
+mod word_timing;
 
 /// An optional stage whose OWN output is refused is a shortfall, and the
 /// caller keeps its admitted predecessor; every other failure is still the

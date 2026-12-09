@@ -24,11 +24,6 @@ pub struct TranscriptDescription {
     /// Utterances to include in the transcript; at least one, so a document
     /// of headers alone cannot be described.
     pub utterances: NonEmptyVec<UtteranceDesc>,
-    /// Whether to generate `%wor` tiers when word-level timing is available.
-    ///
-    /// BA2 parity: transcribe omits `%wor` unless explicitly requested via
-    /// `--wor`.
-    pub write_wor: bool,
 }
 
 /// A transcript's languages, primary first, each a parsed CHAT code, and

@@ -1920,6 +1920,14 @@ pub struct UtsegPreAsrReplayArgs {
     pub wor: bool,
 }
 
+impl UtsegPreAsrReplayArgs {
+    /// `--wor` as the policy it means, read here and nowhere else: the flag
+    /// is a bool only because clap parses presence.
+    pub fn wor_policy(&self) -> crate::params::WorTierPolicy {
+        crate::params::WorTierPolicy::from(self.wor)
+    }
+}
+
 /// Arguments for `eval utr-alignment`.
 #[derive(Args, Debug, Clone)]
 pub struct UtrAlignmentEvalArgs {
@@ -2074,6 +2082,14 @@ pub struct TranscribeReplayRunArgs {
     /// Optional directory for the current pipeline's debug evidence.
     #[arg(long)]
     pub debug_dir: Option<std::path::PathBuf>,
+}
+
+impl TranscribeReplayRunArgs {
+    /// `--wor` as the policy it means, read here and nowhere else: the flag
+    /// is a bool only because clap parses presence.
+    pub fn wor_policy(&self) -> crate::params::WorTierPolicy {
+        crate::params::WorTierPolicy::from(self.wor)
+    }
 }
 
 /// Utterance-boundary decision policy for a controlled offline replay.

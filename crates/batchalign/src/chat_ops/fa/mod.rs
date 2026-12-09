@@ -1075,6 +1075,17 @@ pub fn remove_wor_tier(utterance: &mut Utterance) {
         .retain(|t| !matches!(t.tier, DependentTier::Wor(_)));
 }
 
+/// Remove every utterance's `%wor` tier from a document.
+///
+/// Transcription builds with `%wor` so its own stages can use the
+/// recognizer's word times, and calls this when the written file is not to
+/// keep them.
+pub fn remove_wor_tiers(chat_file: &mut ChatFile) {
+    for utterance in chat_file.utterances_mut() {
+        remove_wor_tier(utterance);
+    }
+}
+
 /// Add a `%wor` tier generated from the inline bullets on words.
 ///
 /// If the utterance already has a `%wor` tier, it is replaced **in place**,

@@ -499,7 +499,7 @@ async fn assert_written_window_seam(policy: crate::params::WorTierPolicy) {
         .await
         .expect("fixture recording digest");
     let mut opts = test_transcribe_options(None);
-    opts.write_wor = policy.should_write();
+    opts.wor = policy;
     opts.plan = crate::transcribe::types::AdmittedTranscribePlan::admit(
         crate::transcribe::TranscribeAsrPlan::from_request(
             AsrBackend::Worker(crate::transcribe::AsrWorkerMode::LocalWhisperV2),
@@ -629,6 +629,7 @@ async fn assert_written_window_seam(policy: crate::params::WorTierPolicy) {
     ));
     let output = transcribe_output(
         document,
+        policy,
         shortfalls,
         ctx.evidence,
         asr.identity,

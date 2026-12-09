@@ -61,7 +61,6 @@ pub(super) fn build_utterance_lines(
                     utterance.speaker.as_str(),
                     words,
                     end,
-                    desc.write_wor,
                     comment,
                     &mut sources,
                 );
@@ -244,9 +243,10 @@ fn timed_word(
 
 /// Build a word-level utterance from individual word tokens.
 ///
-/// When `write_wor` is `true` and word-level timing is present, a `%wor`
-/// dependent tier is generated. When `false`, the `%wor` tier is omitted
-/// regardless of timing (BA2 default for transcribe).
+/// When the words carry recognizer timing, a `%wor` dependent tier is always
+/// generated from it: later stages (utterance segmentation above all) need
+/// those times, and whether the written file keeps the tier is decided where
+/// it is written, never here.
 ///
 /// Words marked with `WordKind::Retrace` are grouped into consecutive runs
 /// and wrapped in proper CHAT retrace AST nodes:
@@ -263,7 +263,6 @@ fn build_word_utterance(
     speaker: &str,
     words: &[WordDesc],
     end: &asr_postprocess::UtteranceEnd,
-    write_wor: bool,
     comment: Option<ComTier>,
     sources: &mut UtteranceWordRecorder<'_>,
 ) -> Option<Utterance> {
@@ -314,7 +313,7 @@ fn build_word_utterance(
     }
 
     let mut utterance = Utterance::new(main);
-    if write_wor && span.0.is_some() {
+    if span.0.is_some() {
         let wor_tier = utterance.main.generate_wor_tier();
         utterance
             .edit_tiers()

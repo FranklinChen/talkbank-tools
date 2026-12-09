@@ -34,9 +34,11 @@ pub enum CachePolicy {
     RequireCache,
 }
 
-/// Whether to generate the `%wor` (word-level timing) dependent tier.
+/// Whether the written file carries the `%wor` (word-level timing) tier.
 ///
-/// Replaces the `write_wor: bool` parameter in FA processing.
+/// For transcribe this decides only the written file: the transcript is
+/// always built with `%wor`, which its own stages need. For align it also
+/// decides whether alignment generates the tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "bool", from = "bool")]
 #[derive(Default)]
@@ -49,7 +51,7 @@ pub enum WorTierPolicy {
 }
 
 impl WorTierPolicy {
-    /// Returns `true` when the `%wor` tier should be generated.
+    /// Returns `true` when the written file keeps the `%wor` tier.
     #[must_use]
     pub const fn should_write(&self) -> bool {
         matches!(self, Self::Include)

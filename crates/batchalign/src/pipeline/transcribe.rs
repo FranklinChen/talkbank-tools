@@ -689,7 +689,7 @@ pub(crate) async fn run_whisper_reprojection(
         .map_err(|error| ServerError::Validation(error.to_string()))?,
         with_morphosyntax: false,
         cache_policies: TranscribeCachePolicies::uniform(crate::params::CachePolicy::RequireCache),
-        write_wor: true,
+        wor: crate::params::WorTierPolicy::Include,
         merge_abbrev: crate::params::MergeAbbrevPolicy::Keep,
         media_name,
         engine_extras: Default::default(),
@@ -851,6 +851,7 @@ async fn finish_with_speaker_observation<P: TranscribePlan>(
                     Box::pin(async {
                         Ok(transcribe_output(
                             document,
+                            ctx.opts.wor,
                             shortfalls,
                             ctx.evidence,
                             asr.identity,
@@ -900,6 +901,7 @@ async fn finish_admitted<P: TranscribePlan>(
                 // kept its admitted predecessor.
                 Ok(transcribe_output(
                     ProducedOutput::Admitted(ctx.state.document),
+                    ctx.opts.wor,
                     ctx.state.shortfalls,
                     ctx.evidence,
                     asr,
@@ -912,6 +914,7 @@ async fn finish_admitted<P: TranscribePlan>(
 
 fn transcribe_output(
     document: ProducedOutput,
+    wor: crate::params::WorTierPolicy,
     shortfalls: Vec<Shortfall>,
     evidence: RunEvidence,
     asr: crate::transcribe::types::AsrIdentity,
@@ -926,6 +929,13 @@ fn transcribe_output(
         recognition_reviews,
         window_seams,
     } = evidence;
+    // The transcript was built with `%wor` for the stages above; the written
+    // file keeps it only when the user asked (`--wor`). Removed before the
+    // donor evidence is drawn, so that evidence describes the written file.
+    let document = match wor {
+        crate::params::WorTierPolicy::Include => document,
+        crate::params::WorTierPolicy::Omit => document.without_word_tiers(),
+    };
     let donor = emitted_ancestry.map(|ancestry| {
         Box::new(
             crate::transcribe::donor::TranscribeDonorEvidence::of_output(

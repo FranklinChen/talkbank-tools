@@ -108,7 +108,6 @@ fn a_synthesized_end_is_written_as_a_period_and_reported() {
                 asr_postprocess::SynthesisCause::NoMark,
             )),
         ],
-        write_wor: false,
     };
     let built = build_chat(desc).expect("both utterances have content");
     assert_eq!(
@@ -197,7 +196,6 @@ fn test_build_chat_with_timing() {
             dropped_tokens: Vec::new(),
             seam_ambiguities: Vec::new(),
         }],
-        write_wor: true,
     };
 
     let chat_file = build_chat(desc).unwrap().into_file();
@@ -259,7 +257,6 @@ fn word_utterance_main_bullets_are_derived_from_own_word_hulls() {
                 seam_ambiguities: Vec::new(),
             },
         ],
-        write_wor: true,
     };
 
     let output = (build_chat(desc)
@@ -303,59 +300,11 @@ fn test_build_chat_text_utterance() {
             dropped_tokens: Vec::new(),
             seam_ambiguities: Vec::new(),
         }],
-        write_wor: false,
     };
 
     let chat_file = build_chat(desc).unwrap().into_file();
     let output = chat_file.unvalidated_text().into_unvalidated_string();
     assert!(output.contains("*PAR:\thello world . \u{15}0_1000\u{15}"));
-}
-
-/// Guards: Suppressing the dependent word tier still writes the utterance-level interval computed from timings.
-/// Kind: transcript
-/// Not a type: Even with an explicit tier policy, a typed interval does not prove where the serializer emits it.
-/// State: none
-/// Concurrency: none
-#[test]
-fn test_write_wor_false_suppresses_wor_tier() {
-    let desc = TranscriptDescription {
-        langs: eng(),
-        participants: nonempty![ParticipantDesc {
-            id: "PAR".to_string(),
-            name: None,
-            role: talkbank_model::model::StandardRole::Participant,
-        }],
-        media: Some(TranscriptMedia {
-            name: talkbank_model::model::MediaFilename::parse("test").expect("fixture media name"),
-            media_type: talkbank_model::model::KnownMediaType::Audio,
-        }),
-        utterances: nonempty![UtteranceDesc {
-            speaker: "PAR".into(),
-            body: UtteranceBody::Words {
-                words: vec![
-                    wd("hello", Some(0), Some(500)),
-                    wd("world", Some(500), Some(1000)),
-                ],
-                end: observed("."),
-            },
-            lang: None,
-            dropped_tokens: Vec::new(),
-            seam_ambiguities: Vec::new(),
-        }],
-        write_wor: false,
-    };
-
-    let chat_file = build_chat(desc).unwrap().into_file();
-    let output = chat_file.unvalidated_text().into_unvalidated_string();
-    assert!(
-        !output.contains("%wor:"),
-        "write_wor=false should suppress %wor tier, got: {output}"
-    );
-    // The main tier still has the utterance-level hull.
-    assert!(
-        output.contains("\u{15}0_1000\u{15}"),
-        "the main-tier bullet still spans both words"
-    );
 }
 
 /// Guards: A sparse maximum speaker index produces one written naming choice, and an explicit naming request without that index is refused.
@@ -375,17 +324,11 @@ fn test_numbered_asr_names_require_no_dense_speaker_population() {
     }];
 
     assert!(matches!(
-        transcript_from_asr_utterances(
-            &admitted(&utterances),
-            &[],
-            &["eng".to_string()],
-            None,
-            false
-        ),
+        transcript_from_asr_utterances(&admitted(&utterances), &[], &["eng".to_string()], None),
         Err(TranscriptBuildError::MissingParticipantCode(_))
     ));
     let desc = NamedAsrUtterances::numbered(&admitted(&utterances))
-        .into_transcript(&["eng".to_string()], None, false)
+        .into_transcript(&["eng".to_string()], None)
         .expect("test: transcript_from_asr_utterances should succeed")
         .description;
     assert_eq!(desc.participants.len(), 1);
@@ -530,7 +473,6 @@ fn alphanumeric_token_passes_zho_validation_gate() {
         &["PAR".to_string()],
         &["zho".to_string()],
         None,
-        false,
     );
     assert!(
         result.is_ok(),
@@ -579,7 +521,6 @@ fn build_single_utterance(words: Vec<WordDesc>) -> String {
             dropped_tokens: Vec::new(),
             seam_ambiguities: Vec::new(),
         }],
-        write_wor: false,
     };
     let chat = build_chat(desc).unwrap().into_file();
     chat.unvalidated_text().into_unvalidated_string()
@@ -690,7 +631,6 @@ fn disfluency_and_retrace_end_to_end() {
         &["PAR".to_string()],
         &["eng".to_string()],
         None,
-        false,
     )
     .expect("test: transcript_from_asr_utterances should succeed")
     .description;
@@ -766,7 +706,6 @@ fn run_transcribe_to_description(
         &["PAR1".to_string()],
         &[lang.to_string()],
         None,
-        false,
     )
 }
 
@@ -805,7 +744,6 @@ fn recognizer_ellipses_preserve_timed_words_and_explicit_trailing_off() {
             &["PAR".to_string()],
             &["eng".to_string()],
             Some(talkbank_model::model::MediaFilename::parse("sample").expect("media name")),
-            true,
         )
         .expect("admit prepared words");
         assert!(
@@ -908,7 +846,6 @@ fn hyphenated_recognizer_fragments_keep_lexical_and_sentence_boundaries() {
         &["PAR".to_string()],
         &["eng".to_string()],
         Some(talkbank_model::model::MediaFilename::parse("sample").expect("media name")),
-        true,
     )
     .expect("describe transcript");
     assert!(
@@ -1007,7 +944,6 @@ fn recognizer_sentence_endings_preserve_timed_fragments_and_lexical_apostrophes(
             &["PAR".to_owned()],
             &["eng".to_owned()],
             Some(talkbank_model::model::MediaFilename::parse("sample").expect("fixture media")),
-            true,
         )
         .expect("describe prepared recognition");
         (utterances, transcript)
@@ -1260,7 +1196,6 @@ fn asr_to_chat_roundtrip(
         &["PAR".to_string()],
         &[lang.to_string()],
         None,
-        false,
     )
     .expect("test: transcript_from_asr_utterances should succeed")
     .description;
@@ -1420,7 +1355,6 @@ fn red_reporter_c465e6e8_97c_end_to_end_canary() {
         &["PAR0".to_string(), "PAR1".to_string()],
         &["eng".to_string()],
         Some(talkbank_model::model::MediaFilename::parse("545").expect("fixture media name")),
-        false,
     )
     .expect("test: transcript_from_asr_utterances should succeed")
     .description;
@@ -1441,11 +1375,16 @@ fn red_reporter_c465e6e8_97c_end_to_end_canary() {
         errors.len(),
         errors
     );
-    assert!(
-        !serialized.contains('%'),
-        "a reporter fixture: emitted CHAT must not contain bare `%`; \
-         serialized:\n{serialized}"
-    );
+    // The claim is about words: none may be a bare `%`. The `%wor` tier's
+    // own label is not a word, so each main tier is examined, not the file.
+    for utterance in chat.utterances() {
+        let main = talkbank_model::WriteChat::to_chat_string(&utterance.main);
+        assert!(
+            !main.contains('%'),
+            "a reporter fixture: emitted words must not contain bare `%`; \
+             main tier: {main}\nserialized:\n{serialized}"
+        );
+    }
 }
 
 // ── 2026-04-23 transcribe-pipeline corrections end-to-end ──
@@ -1659,7 +1598,6 @@ fn built_chat_file_exposes_participants_from_headers() {
         &ids,
         &["eng".to_string()],
         Some(talkbank_model::model::MediaFilename::parse("test").expect("fixture media name")),
-        false,
     )
     .expect("test: transcript_from_asr_utterances should succeed")
     .description;
@@ -1821,7 +1759,6 @@ fn generated_bullets_come_only_from_positive_intervals() {
             dropped_tokens: Vec::new(),
             seam_ambiguities: Vec::new(),
         }],
-        write_wor: true,
     };
     let output = (build_chat(desc).expect("build").into_file())
         .unvalidated_text()
@@ -1852,7 +1789,6 @@ fn finalized_chat(mut utterances: Vec<asr_postprocess::Utterance>) -> String {
                 talkbank_model::model::MediaFilename::parse("recording")
                     .expect("fixture media name"),
             ),
-            false,
         )
         .expect("test: transcript")
         .description;
@@ -1997,7 +1933,6 @@ fn an_utterance_with_no_positive_word_has_no_bullet() {
             dropped_tokens: Vec::new(),
             seam_ambiguities: Vec::new(),
         }],
-        write_wor: true,
     };
     let chat_file = build_chat(desc).expect("build").into_file();
     let output = chat_file.unvalidated_text().into_unvalidated_string();
@@ -2038,7 +1973,6 @@ fn tagged_utterances(langs: &[&str], tags: &[Option<&str>]) -> TranscriptDescrip
             .collect::<Vec<_>>()
             .try_into()
             .expect("test: at least one tag"),
-        write_wor: false,
     }
 }
 

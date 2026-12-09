@@ -676,7 +676,6 @@ mod integration_tests {
             speakers,
             &[lang.to_string()],
             Some(talkbank_model::model::MediaFilename::parse("clip").expect("fixture media name")),
-            true,
         )
         .expect("test: transcript_from_asr_utterances should succeed")
         .description;
@@ -717,7 +716,6 @@ mod integration_tests {
                     talkbank_model::model::MediaFilename::parse("clip")
                         .expect("fixture media name"),
                 ),
-                true,
             )
             .expect("test: transcript_from_asr_utterances should succeed")
             .description;

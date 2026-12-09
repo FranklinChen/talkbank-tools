@@ -69,9 +69,11 @@ flowchart LR
     PROJ["Project speakers onto<br/>timed ASR words"]
     PREP["Deterministic ASR cleanup<br/>and prepared chunks"]
     PREUT["Pre-CHAT boundary model<br/>+ selected policy"]
-    CHAT["Build CHAT AST"]
+    CHAT["Build CHAT AST<br/>(always with %wor where timed)"]
     POSTUT["Optional post-CHAT utseg<br/>+ independently selected policy"]
     MOR["Optional morphosyntax"]
+    WOR{"--wor?"}
+    STRIP["Remove %wor tiers,<br/>judge again"]
     OUT["Validated final CHAT"]
     RAWE["Raw Rev causal evidence"]
     SPKE["Raw/derived speaker<br/>causal evidence"]
@@ -87,7 +89,9 @@ flowchart LR
     SPKQ -->|"yes, replay"| TURNS
     SPKQ -->|"no"| PREP
     TURNS --> PROJ
-    ASR --> PREP --> PROJ --> PREUT --> CHAT --> POSTUT --> MOR --> OUT
+    ASR --> PREP --> PROJ --> PREUT --> CHAT --> POSTUT --> MOR --> WOR
+    WOR -->|"yes"| OUT
+    WOR -->|"no (default)"| STRIP --> OUT
     REV -.-> RAWE
     SPK -.-> SPKE
     TURNS -.-> SPKE
@@ -103,6 +107,27 @@ directly to CHAT construction; without morphosyntax, post-CHAT output goes to
 final validation. A replay state carries no Rev or speaker inference
 capability, so reaching either paid boundary requires an explicit exhaustive
 match change.
+
+### Word timing: built always, written on request
+
+The CHAT builder (`build_chat::build_word_utterance`) writes a `%wor` tier on
+every utterance whose words the recognizer timed, and takes no option to do
+otherwise. `--wor` decides only what the written file keeps:
+`TranscribeOptions::wor` is a `WorTierPolicy`, read once, in
+`transcribe_output`, which calls `ProducedOutput::without_word_tiers` for
+`Omit`. That removes every `%wor` tier and judges the document again, so the
+file's findings are those of the file as written, and the donor evidence is
+drawn from that same file.
+
+The order matters because post-CHAT utterance segmentation times each piece of
+a split utterance from that utterance's `%wor` partition, and gives a piece no
+bullet rather than invent one when there is none. Until 2026-12-09 one bool
+(`write_wor`) decided both whether the builder wrote `%wor` and whether the
+file kept it, so a run without `--wor` had no word times when it split, and
+the split pieces came out untimed (measured on three cached recordings: 28 of
+853 utterances untimed without `--wor`, none with it). Do not reintroduce an
+option on the builder: a later stage that needs word times cannot know whether
+it would have been set.
 
 ### Word speaker assignments: explicit best-effort admission
 

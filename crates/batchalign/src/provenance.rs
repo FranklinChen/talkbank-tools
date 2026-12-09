@@ -1375,7 +1375,7 @@ pub(crate) fn transcribe_provenance(
     lang: &crate::api::TranscriptLanguage,
     asr: &AsrIdentity,
     diarize: bool,
-    wor: bool,
+    wor: crate::params::WorTierPolicy,
     word_segmenter: Option<&crate::api::ReportedEngineName>,
     synthesized_terminators: Option<NonZeroUsize>,
     abbreviations: crate::pipeline::transcribe::AbbreviationMerging,
@@ -1389,7 +1389,7 @@ pub(crate) fn transcribe_provenance(
         .field(StampField::Asr, StampFieldValue::from(asr.engine().clone()))
         .field(StampField::Lang, StampFieldValue::from(lang))
         .field_if(StampField::Diarize, diarize)
-        .field_if(StampField::Wor, wor)
+        .field_if(StampField::Wor, wor.should_write())
         .field_if_some(
             StampField::WordSeg,
             word_segmenter.map(StampFieldValue::from),
@@ -1966,7 +1966,7 @@ mod tests {
             &crate::api::TranscriptLanguage::One(LanguageCode3::yue()),
             &qwen,
             false,
-            false,
+            crate::params::WorTierPolicy::Omit,
             None,
             None,
             NOT_REQUESTED,
@@ -1998,7 +1998,7 @@ mod tests {
             &english,
             &asr,
             false,
-            false,
+            crate::params::WorTierPolicy::Omit,
             None,
             NonZeroUsize::new(3),
             NOT_REQUESTED,
@@ -2008,8 +2008,16 @@ mod tests {
             counted.contains("asr_synthesized_terminators=3"),
             "{counted}"
         );
-        let none =
-            transcribe_provenance(&english, &asr, false, false, None, None, NOT_REQUESTED).format();
+        let none = transcribe_provenance(
+            &english,
+            &asr,
+            false,
+            crate::params::WorTierPolicy::Omit,
+            None,
+            None,
+            NOT_REQUESTED,
+        )
+        .format();
         assert!(!none.contains("synthesized_terminators"), "{none}");
     }
 
@@ -2030,15 +2038,23 @@ mod tests {
             &english,
             &asr,
             false,
-            false,
+            crate::params::WorTierPolicy::Omit,
             None,
             None,
             crate::pipeline::transcribe::AbbreviationMerging::Ran,
         )
         .format();
         assert!(ran.contains("merge_abbrev=true"), "{ran}");
-        let not_requested =
-            transcribe_provenance(&english, &asr, false, false, None, None, NOT_REQUESTED).format();
+        let not_requested = transcribe_provenance(
+            &english,
+            &asr,
+            false,
+            crate::params::WorTierPolicy::Omit,
+            None,
+            None,
+            NOT_REQUESTED,
+        )
+        .format();
         assert!(!not_requested.contains("merge_abbrev"), "{not_requested}");
     }
 
@@ -2431,7 +2447,7 @@ mod tests {
             &crate::api::TranscriptLanguage::One(LanguageCode3::zho()),
             &funaudio,
             true,
-            false,
+            crate::params::WorTierPolicy::Omit,
             None,
             None,
             NOT_REQUESTED,
@@ -2477,7 +2493,7 @@ mod tests {
             &crate::api::TranscriptLanguage::One(LanguageCode3::zho()),
             &unreported,
             true,
-            false,
+            crate::params::WorTierPolicy::Omit,
             None,
             None,
             NOT_REQUESTED,

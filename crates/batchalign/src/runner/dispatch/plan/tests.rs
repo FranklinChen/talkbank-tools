@@ -83,7 +83,7 @@ fn auto_speakers_http_contract_reaches_provider_and_speaker_boundary() {
         ))
     ));
     assert!(plan.base_options.speakers.dedicated().is_some());
-    assert!(plan.base_options.write_wor);
+    assert_eq!(plan.base_options.wor, crate::params::WorTierPolicy::Include);
     assert_eq!(
         plan.base_options.cache_policies.rev_asr,
         crate::params::CachePolicy::SkipCache
@@ -566,7 +566,7 @@ fn benchmark_plan_builds_rust_owned_transcribe_options() {
     assert_eq!(plan.base_options.expected_speakers(), Some(NumSpeakers(3)));
     assert!(!plan.base_options.plan.with_utseg());
     assert!(!plan.base_options.with_morphosyntax);
-    assert!(plan.base_options.write_wor);
+    assert_eq!(plan.base_options.wor, crate::params::WorTierPolicy::Include);
     assert_eq!(
         plan.base_options.merge_abbrev,
         crate::params::MergeAbbrevPolicy::Keep

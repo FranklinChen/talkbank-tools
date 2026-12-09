@@ -646,7 +646,7 @@ mod prechat_segmentation_tests {
                 &talkbank_model::model::NonEmptyVec::try_from(utterances.clone())
                     .expect("fixture has utterances"),
             )
-            .into_transcript(&["eng".to_owned()], None, false)
+            .into_transcript(&["eng".to_owned()], None)
             .expect("transcript");
             let built = batchalign_transform::build_chat::build_chat(transcript.description)
                 .expect("CHAT builds")
@@ -761,7 +761,6 @@ mod abbreviation_tests {
             &["PAR".to_string()],
             &["eng".to_string()],
             Some(talkbank_model::model::MediaFilename::parse("clip").expect("fixture media name")),
-            true,
         )
         .expect("the transcript description builds")
         .description;
