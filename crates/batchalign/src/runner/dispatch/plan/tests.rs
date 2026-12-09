@@ -19,8 +19,8 @@ use crate::transcribe::AsrWorkerMode;
 /// Guards: Submitted automatic-speaker JSON reaches recognizer and speaker plans with separate cache policies.
 /// Kind: contract
 /// Not a type: The family proof cannot establish how the actual JSON fields, Rev recognizer, dedicated diarizer and automatic count are translated together.
-/// State: Pure admitted option values and a declared host policy need no database, filesystem or worker execution.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// State: One JSON submission deserialized in memory and a declared host policy; no database, filesystem or worker.
+/// Concurrency: The test owns its submission and plan; no cache, environment variable or worker task is touched.
 #[test]
 fn auto_speakers_http_contract_reaches_provider_and_speaker_boundary() {
     let submission: crate::api::JobSubmission = serde_json::from_value(json!({
@@ -536,8 +536,8 @@ fn transcribe_s_plan_honors_explicit_local_pyannote_override() {
 /// Guards: Benchmark planning admits recognizer-only execution and preserves word-output choices.
 /// Kind: policy
 /// Not a type: The family proof cannot establish the benchmark policy that omits segmentation, morphology and abbreviation merging while retaining the requested recognizer output.
-/// State: Pure admitted option values and a declared host policy need no database, filesystem or worker execution.
-/// Concurrency: Each case owns its request and policy values. There is no shared cache, environment mutation or asynchronous worker task.
+/// State: Benchmark options built in memory and a declared host policy; no database, filesystem or worker.
+/// Concurrency: The test owns its benchmark request and the plan it yields; nothing is shared across tests.
 #[test]
 fn benchmark_plan_builds_rust_owned_transcribe_options() {
     let snapshot = make_request(

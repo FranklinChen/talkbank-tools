@@ -2412,7 +2412,7 @@ mod tests {
     /// Kind: wire
     /// Not a type: An actual provider report can carry arbitrary model identity that both readers must preserve.
     /// State: Typed model identities and both real formatters.
-    /// Concurrency: Pure text generation over immutable evidence.
+    /// Concurrency: One thread renders both lines from one borrowed identity; nothing is shared or mutated.
     #[test]
     fn asr_model_is_recorded_in_provenance_and_warning_text() {
         use crate::types::engines::AsrEngineName;
@@ -2478,7 +2478,7 @@ mod tests {
     /// Kind: wire
     /// Not a type: A service can report a known engine independently of the optional model identity.
     /// State: A typed unreported identity enters both production formatters.
-    /// Concurrency: Pure text generation over immutable evidence.
+    /// Concurrency: One thread renders both lines from an identity with no models; nothing is shared or mutated.
     #[test]
     fn an_unreported_identity_names_no_model_in_either_line() {
         use crate::types::engines::{AsrEngineName, FUNAUDIO_MODEL_OVERRIDE_KEY};

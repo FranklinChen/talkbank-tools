@@ -3248,8 +3248,6 @@ crates/batchalign/src/pipeline/transcribe/tests/mod.rs::transcribe_stage_progres
 crates/batchalign/src/pipeline/transcribe/tests/rev_replay.rs::a_language_pair_is_declared_in_languages_and_provenance	d2df31b42fb22acf
 crates/batchalign/src/provenance.rs::a_long_stamp_is_written_on_one_line_and_reads_back	6a7c253029c546df
 crates/batchalign/src/provenance.rs::an_unparseable_stamp_of_ours_is_a_typed_error	638f9a74bed16215
-crates/batchalign/src/provenance.rs::an_unreported_identity_names_no_model_in_either_line	78c83ea29ff6faf3
-crates/batchalign/src/provenance.rs::asr_model_is_recorded_in_provenance_and_warning_text	41a8e60e2b8678e8
 crates/batchalign/src/provenance.rs::coref_and_translate_provenance_name_the_engines_of_their_results	e281ca0fe6cddcbd
 crates/batchalign/src/provenance.rs::extract_provenance_ignores_comments_that_are_not_our_stamps	fde436bf955a2ddf
 crates/batchalign/src/provenance.rs::field_if_omits_false_values	f38b240cfa7281de
@@ -3362,8 +3360,6 @@ crates/batchalign/src/runner/dispatch/options.rs::transcribe_dispatch_prefers_co
 crates/batchalign/src/runner/dispatch/options.rs::transcribe_dispatch_reads_all_fields	4d84d7aec74370e6
 crates/batchalign/src/runner/dispatch/plan/tests.rs::align_plan_keeps_fa_and_utr_cache_policies_distinct	367350e3fb84d9b6
 crates/batchalign/src/runner/dispatch/plan/tests.rs::an_align_job_with_whisper_utr_plans_one_gpu_worker	6672d3036f287234
-crates/batchalign/src/runner/dispatch/plan/tests.rs::auto_speakers_http_contract_reaches_provider_and_speaker_boundary	fb25019e49f4ae31
-crates/batchalign/src/runner/dispatch/plan/tests.rs::benchmark_plan_builds_rust_owned_transcribe_options	65ddddf7ba67b822
 crates/batchalign/src/runner/dispatch/plan/tests.rs::benchmark_plan_refuses_anything_but_one_language	2abec5bf564f2003
 crates/batchalign/src/runner/dispatch/plan/tests.rs::media_analysis_plan_reads_opensmile_feature_set	f99fd5c44640d577
 crates/batchalign/src/runner/dispatch/plan/tests.rs::media_root_plan_admits_absolute_and_refuses_relative_metadata	c31446a1cfe79d63
