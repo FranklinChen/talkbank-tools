@@ -22,6 +22,8 @@ from batchalign.worker._stanza_loading import (
 )
 
 
+# Reads Stanza's resource catalog, which a fresh machine downloads.
+@pytest.mark.live_models
 def test_load_stanza_models_rejects_language_with_no_packages() -> None:
     """Loading a language Stanza has no packages for must raise a
     typed UnsupportedLanguageError before reaching stanza.Pipeline.
@@ -35,6 +37,8 @@ def test_load_stanza_models_rejects_language_with_no_packages() -> None:
     assert "stanza" in msg or "packages" in msg or "support" in msg
 
 
+# Reads Stanza's resource catalog, which a fresh machine downloads.
+@pytest.mark.live_models
 def test_load_stanza_models_rejects_completely_unknown_code() -> None:
     """Likewise for codes that have no Stanza entry at all (not even
     a stub). Must surface as the typed error.

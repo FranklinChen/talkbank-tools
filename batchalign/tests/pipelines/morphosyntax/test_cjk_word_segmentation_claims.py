@@ -332,6 +332,8 @@ class TestClaim4_Mandarin_Stanza_Segmentation:
             f"(got {len(words)}): {words}"
         )
 
+    # Reads Stanza's resource catalog, which a fresh machine downloads.
+    @pytest.mark.live_models
     def test_language_code_mapping(self) -> None:
         """ISO 639-3 codes for Chinese map to Stanza's 'zh-hans' model."""
         from batchalign.worker._stanza_loading import stanza_code_for

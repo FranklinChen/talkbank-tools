@@ -28,6 +28,9 @@ make batchalign-dev-workflow-test
 make batchalign-develop
 make _batchalign-test-python
 make batchalign-test-worker-integration
+# Real-model tests: CI cannot hold the weights, so this gate is where they run.
+make batchalign-test-live-models
+make batchalign-test-python-live-models
 make batchalign-ipc-schema-check
 # Reuse the exact binary whose currency the preceding target established.
 BATCHALIGN_BIN="$PWD/target/debug/batchalign3" make batchalign-dashboard-schema-check
@@ -36,6 +39,7 @@ BATCHALIGN_BIN="$PWD/target/debug/batchalign3" make batchalign-dashboard-schema-
 # minute), as CI's Rust Integration and Dashboard jobs run them.
 BATCHALIGN_BIN="$PWD/target/debug/batchalign3" make batchalign-server-smoke
 BATCHALIGN_BIN="$PWD/target/debug/batchalign3" make batchalign-dashboard-e2e-real
+BATCHALIGN_BIN="$PWD/target/debug/batchalign3" make batchalign-dashboard-e2e-real-models
 make book-check
 gate_finish
 printf '%s\n' 'Gate passed; matching committed trees may now be pushed.'

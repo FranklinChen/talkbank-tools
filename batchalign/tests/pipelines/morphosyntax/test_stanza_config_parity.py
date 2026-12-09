@@ -19,6 +19,8 @@ live catalog.
 
 from __future__ import annotations
 
+import pytest
+
 
 class TestMwtCapabilityDriven:
     """Verify the capability table's MWT flags match the real Stanza catalog.
@@ -34,6 +36,8 @@ class TestMwtCapabilityDriven:
     worker the same way.
     """
 
+    # Reads Stanza's resource catalog, which a fresh machine downloads.
+    @pytest.mark.live_models
     def test_swedish_is_not_requested_for_mwt(self) -> None:
         """Swedish must not be sent to Stanza with the ``mwt`` processor.
 
@@ -59,6 +63,8 @@ class TestMwtCapabilityDriven:
             "2026-04-15 chunk_106 outage."
         )
 
+    # Reads Stanza's resource catalog, which a fresh machine downloads.
+    @pytest.mark.live_models
     def test_english_is_requested_for_mwt(self) -> None:
         """English MWT is supported by Stanza and required for retokenize.
 

@@ -467,8 +467,9 @@ when you have a reason: a change to worker dispatch, a new language, an
 inference module edit, a pre-release check. Never as part of routine
 edit-compile-test.
 
-This mirrors the Python side, where `uv run pytest` excludes `golden`,
-`slow`, and `integration` markers by default.
+This mirrors the Python side, where `uv run pytest` excludes the `golden`,
+`slow`, `integration`, `cantonese_integration` and `live_models` markers by
+default.
 
 ## Rust test executable topology
 
@@ -504,6 +505,7 @@ flowchart LR
     wf["workflow job, Makefile recipes"] --> check
     reg --> rust["test-targets run rust<br/>Batchalign Rust job"]
     reg --> worker["test-targets run worker<br/>worker integration job"]
+    reg --> gate["make batchalign-test-live-models<br/>local pre-push gate only"]
 ```
 
 Each library, binary and integration target is assigned to the job whose
@@ -517,11 +519,48 @@ with its reason: the feature-gated `ml_golden` suite (entry point
 `make batchalign-test-ml-golden`) and the desktop shell, which needs GTK and
 WebKit. `cargo run -q -p xtask -- test-targets list` prints the table.
 
+### CI never downloads models
+
+The worker job's workers are test-echo, and a CI runner holds no model weights
+and has 16 GB. In December 2026, on the first CI run of `cli_integration_suite`,
+its real-model tests downloaded multi-GB models and the runner died mid-suite;
+the Python coverage job and the dashboard's real-server e2e journey had been
+downloading Stanza on every push for longer. The rule since then is that CI
+never downloads models, and it is enforced in code rather than by convention:
+
+- **The seal.** `scripts/no-model-downloads.sh` runs a command with every model
+  library pointed at an empty directory, the Hugging Face hub offline, outbound
+  HTTP sent to a closed port (loopback stays open) and Cargo offline (it runs
+  `cargo fetch --locked` first). It sets `BATCHALIGN_NO_MODEL_DOWNLOADS=1`, and
+  afterwards fails the run if any file was written into the empty model
+  directories, which would mean some client downloaded past the seal.
+- **Who refuses an unsealed run.** `xtask test-targets run` requires the marker
+  for both CI jobs (`CiJob::required_env`); the Python suite's conftest refuses
+  to start in CI without it; `scripts/frontend_workflow.py` puts the e2e run
+  under the seal itself (`ModelAccess`). The local gate runs the same make
+  targets, so a test that reaches for weights fails on a development machine
+  exactly as on a runner, naming the model it wanted.
+- **Where tests that need weights run: only the local gate.**
+
+| Tests | Held out of CI by | Run by (from `scripts/gate.sh`) | Kept reached by |
+| --- | --- | --- | --- |
+| Rust: `live_models` (`tests/cli_live.rs`) | `#[ignore]` with its reason | `make batchalign-test-live-models` (`--ignored`, one at a time) | the registry's `GateOnly` row, `xtask test-targets check` |
+| Python: `live_models` marker | `pytest.ini`'s default selection | `make batchalign-test-python-live-models` | `check_push_gate_sync.py`, from the marker's `gate-only:` declaration |
+| e2e: `@real-models` tag | the sealed run's `--grep-invert` | `make batchalign-dashboard-e2e-real-models` | `check_push_gate_sync.py`, `GATE_ONLY` |
+
+Each "kept reached by" check fails if the gate line is removed or commented
+out. To ask whether a test needs weights, run it the same way CI does:
+
+```bash
+scripts/no-model-downloads.sh cargo test -p batchalign --test cli_integration_suite
+```
+
 `test-targets check` fails on a test target the table does not name, a row
 naming no target, a file under a `tests/` directory that no target's module
 tree reaches (`crates/batchalign` sets `autotests = false`, so an undeclared
 `tests/foo.rs` is never compiled), and a job its workflow job never reaches
-through `make`. Adding a test binary therefore means adding a row, and the
+through `make`, or a gate-only target `scripts/gate.sh` never reaches. Adding a
+test binary therefore means adding a row, and the
 row decides where it runs. The runner runs every assigned target to the end
 even after a failure and prints a timed summary, so one red binary cannot
 hide another.

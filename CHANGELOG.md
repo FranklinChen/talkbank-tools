@@ -18,6 +18,24 @@ design; this file records how it changed.
   not assign. `make batchalign-test-integration` is gone: `contract_suite`
   runs in the Rust job from the table, and its CI hygiene check moved into
   `make lint`.
+- CI never downloads models. CI's test runs (both Rust jobs, the Python suite,
+  both coverage runs, the dashboard e2e runs) go through
+  `scripts/no-model-downloads.sh`: empty model caches, Hugging Face offline,
+  network closed except loopback, and a failed run if anything was written
+  where models live. The xtask test runner, the Python suite's conftest under
+  CI and the e2e driver each refuse an unsealed run, and the local gate runs
+  the same targets sealed, so it fails where CI would.
+- Tests that need real model weights run only in the local pre-push gate, and
+  a check fails if the gate stops running them: four Rust CLI journeys
+  (Stanza, Whisper ASR, Whisper forced alignment; now the `live_models`
+  target, `#[ignore]`d and run with `--ignored` one at a time), twenty Python
+  tests (the new `live_models` marker) and the dashboard's real-model e2e
+  journey (the `@real-models` tag). The first CI run of the CLI suite died on
+  a 16 GB runner, and the e2e journey and Python coverage had been
+  downloading Stanza on every push.
+- `batchalign3 convert --in-place` is refused before the configuration file is
+  looked for, so a machine without `~/.batchalign.ini` gets the same answer as
+  one with it.
 
 - `align` with the default `wav2vec` engine now reads each non-Latin word
   into the aligner's letters before aligning it, instead of sending every

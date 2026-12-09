@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           python-version: "3.14"
@@ -99,7 +99,7 @@ jobs:
         python-version: ["3.14"]
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
@@ -124,7 +124,7 @@ jobs:
       # No checkout: the job installs the built wheel into a clean tool
       # environment, so there is no lockfile to key a cache on and the
       # working directory is empty on purpose.
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.14"
           enable-cache: false
@@ -151,7 +151,7 @@ jobs:
           node-version: "26"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           python-version: "3.14"
@@ -251,7 +251,7 @@ jobs:
           node-version: "26"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           python-version: "3.14"
@@ -291,7 +291,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
           sudo rm -rf /usr/local/lib/android /usr/share/swift
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           python-version: "3.14"
@@ -330,20 +330,23 @@ jobs:
           uv sync --frozen --group dev --no-install-project
           uv pip install --no-deps dist/*.whl
       - name: Python coverage
-        run: uv run --no-sync pytest --cov=batchalign --cov-report=lcov:lcov-python.info batchalign --disable-pytest-warnings -k 'not test_whisper_fa_pipeline'
+        # CI never downloads models: see scripts/no-model-downloads.sh. The
+        # suite's conftest refuses a CI run without it.
+        run: scripts/no-model-downloads.sh uv run --no-sync pytest --cov=batchalign --cov-report=lcov:lcov-python.info batchalign --disable-pytest-warnings
       # The workspace pass already includes batchalign-pyo3. Running it
       # separately repeats its instrumented tests. The experimental desktop
       # shell is outside CI's supported package set and requires GTK/WebKit;
       # do not accidentally pull it into this headless coverage job.
       - name: Rust workspace coverage
         env:
-          # Instrumented live-model tests share a 16 GB host and its memory
-          # ledger. Concurrent independent daemons can reserve each other's
-          # startup headroom until both time out. Keep this job within one
-          # test's resource budget; tests retain their internal concurrency.
+          # Set when this job ran live-model tests on a 16 GB host: concurrent
+          # daemons reserved each other's startup headroom until both timed
+          # out. Those tests are now #[ignore]d in the `live_models` target
+          # and the run below cannot download models. One thread is kept until
+          # a measured run shows the suite is safe without it.
           RUST_TEST_THREADS: "1"
           PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
-        run: cargo llvm-cov --no-fail-fast --workspace --exclude batchalign-dashboard-desktop --locked --lcov --output-path lcov-rust-workspace.info
+        run: scripts/no-model-downloads.sh cargo llvm-cov --no-fail-fast --workspace --exclude batchalign-dashboard-desktop --locked --lcov --output-path lcov-rust-workspace.info
 
   dashboard-smoke:
     name: Dashboard Smoke
@@ -385,7 +388,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
           sudo rm -rf /usr/local/lib/android /usr/share/swift
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           python-version: "3.14"

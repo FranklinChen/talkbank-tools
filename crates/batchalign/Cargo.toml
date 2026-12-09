@@ -230,6 +230,12 @@ path = "tests/contract_suite.rs"
 name = "cli_integration_suite"
 path = "tests/cli_integration_suite.rs"
 
+# Tests that load real model weights, each #[ignore]d; the local gate runs
+# them with --ignored, CI does not.
+[[test]]
+name = "live_models"
+path = "tests/live_models.rs"
+
 [[test]]
 name = "worker_integration_suite"
 path = "tests/worker_integration_suite.rs"

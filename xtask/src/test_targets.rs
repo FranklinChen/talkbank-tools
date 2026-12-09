@@ -21,8 +21,10 @@
 //! - a [`Split`] of one target between the two jobs by a test-name substring:
 //!   the named job runs the tests whose names contain it and the other job the
 //!   rest, so the halves partition the target and cannot name one job twice;
-//! - an [`Exclusion`], which carries the reason and, for an opt-in suite, the
-//!   make target that does run it.
+//! - an [`Exclusion`], which carries the reason and, for an opt-in or a
+//!   gate-only suite, the make target that does run it. Gate-only targets
+//!   load real model weights: the local pre-push gate runs them on a machine
+//!   that holds the models, and no CI runner can.
 //!
 //! `xtask test-targets check` (run by `make lint`, so in CI and in the gate)
 //! then refuses, against `cargo metadata` and the sources:
@@ -37,7 +39,8 @@
 //!    followed from the workflow's `make` steps through the Makefile's rules
 //!    (prerequisites and recipe calls, never comment lines), so deleting the
 //!    runner line from a recipe cannot leave the table a label;
-//! 5. an opt-in exclusion whose make target does not exist.
+//! 5. an exclusion whose make target does not exist, or a gate-only one that
+//!    `scripts/gate.sh` never reaches.
 //!
 //! ```mermaid
 //! flowchart LR
@@ -128,12 +131,16 @@ impl CiJob {
     }
 
     /// Environment variables the job must provide; the runner refuses to start
-    /// without them rather than letting a test fall back to another
+    /// without them. `BATCHALIGN_NO_MODEL_DOWNLOADS` is set only by
+    /// scripts/no-model-downloads.sh, so a job started without that wrapper,
+    /// whose tests could download models, refuses instead (maintainer ruling,
+    /// 2026-12-09: "GitHub CI shouldn't be downloading models").
+    /// `BATCHALIGN_PYTHON` keeps a worker test from falling back to another
     /// interpreter.
     fn required_env(self) -> &'static [&'static str] {
         match self {
-            Self::Rust => &[],
-            Self::Worker => &["BATCHALIGN_PYTHON"],
+            Self::Rust => &[NO_MODEL_DOWNLOADS_MARKER],
+            Self::Worker => &[NO_MODEL_DOWNLOADS_MARKER, "BATCHALIGN_PYTHON"],
         }
     }
 }
@@ -216,6 +223,15 @@ pub enum Exclusion {
     /// A feature-gated suite needing real model weights or paid credentials.
     /// `make_target` is its entry point and must exist in the Makefile.
     OptIn {
+        make_target: &'static str,
+        reason: &'static str,
+    },
+    /// The target loads real model weights, which a CI runner neither holds
+    /// nor has the memory for, so the local pre-push gate runs it, on a
+    /// machine that holds the models. `make_target` is its entry point and
+    /// must be reached from `scripts/gate.sh`, so it cannot quietly run
+    /// nowhere the way the untested binaries this registry replaced did.
+    GateOnly {
         make_target: &'static str,
         reason: &'static str,
     },
@@ -332,6 +348,17 @@ pub const REGISTRY: &[Entry] = &[
                      behind the ml-golden feature",
         }),
     ),
+    entry(
+        "batchalign",
+        Test,
+        "live_models",
+        Excluded(Exclusion::GateOnly {
+            make_target: "batchalign-test-live-models",
+            reason: "loads Stanza and Whisper weights (Whisper FA peaks near 13 GB), and CI \
+                     never downloads models; each test is #[ignore]d and the gate runs them \
+                     with --ignored, one at a time",
+        }),
+    ),
     entry("xtask", Bin, "xtask", Run(Rust)),
     entry(
         "batchalign-dashboard-desktop",
@@ -443,6 +470,10 @@ fn list() {
                 make_target,
                 reason,
             }) => format!("opt-in, make {make_target} ({reason})"),
+            Assignment::Excluded(Exclusion::GateOnly {
+                make_target,
+                reason,
+            }) => format!("local gate only, make {make_target} ({reason})"),
             Assignment::Excluded(Exclusion::NotOnRunner { reason }) => {
                 format!("not in CI ({reason})")
             }
@@ -720,24 +751,18 @@ fn check_jobs_reach_ci(
             ));
             continue;
         };
-        let mut queue: VecDeque<String> = workflow_job
-            .steps
+        let reached = reached_targets(
+            rules,
+            workflow_job
+                .steps
+                .iter()
+                .filter_map(|step| step.run.as_deref())
+                .flat_map(make_targets_named),
+        );
+        let found = reached
             .iter()
-            .filter_map(|step| step.run.as_deref())
-            .flat_map(make_targets_named)
-            .collect();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut found = false;
-        while let Some(target) = queue.pop_front() {
-            if !seen.insert(target.clone()) {
-                continue;
-            }
-            let Some(rule) = rules.get(&target) else {
-                continue;
-            };
-            found |= rule.recipe.iter().any(|line| runs_job(line, job));
-            queue.extend(rule.reaches());
-        }
+            .filter_map(|target| rules.get(target))
+            .any(|rule| rule.recipe.iter().any(|line| runs_job(line, job)));
         if !found {
             findings.push(format!(
                 "{WORKFLOW} job `{job_id}` never reaches `xtask -- test-targets run {job}` \
@@ -748,6 +773,10 @@ fn check_jobs_reach_ci(
     }
     Ok(())
 }
+
+/// Set by scripts/no-model-downloads.sh, and only there: the run has no model
+/// caches and no network. See [`CiJob::required_env`].
+const NO_MODEL_DOWNLOADS_MARKER: &str = "BATCHALIGN_NO_MODEL_DOWNLOADS";
 
 /// A recipe command that runs `job`'s targets: a `cargo run` of xtask with
 /// `test-targets run <job>`, never an `echo` that merely mentions it.
@@ -761,9 +790,10 @@ fn runs_job(command: &str, job: CiJob) -> bool {
         // make's `@`, `-`, `+`) or after a shell separator, optionally behind
         // `NAME=value` environment assignments. Inside an `echo` argument it
         // is not, so a line that only mentions the runner does not match.
-        // `[^;&|]*` keeps the match inside that one command.
+        // `[^;&|]*` keeps the match inside that one command. A launcher such
+        // as scripts/no-model-downloads.sh may stand before `cargo`.
         Regex::new(
-            r#"(?:^|&&|\|\||[;|])\s*[@+-]*\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*cargo\s+run\b[^;&|]*\bxtask\s+--\s+test-targets\s+run\s+([a-z]+)\b"#,
+            r#"(?:^|&&|\|\||[;|])\s*[@+-]*\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*(?:\S+\.sh\s+)?cargo\s+run\b[^;&|]*\bxtask\s+--\s+test-targets\s+run\s+([a-z]+)\b"#,
         )
         .expect("valid runner pattern")
     });
@@ -774,18 +804,75 @@ fn runs_job(command: &str, job: CiJob) -> bool {
     })
 }
 
-/// Rule 5: an opt-in exclusion names a make target that exists.
-fn check_opt_in_targets_exist(rules: &BTreeMap<String, Rule>, findings: &mut Findings) {
-    for entry in REGISTRY {
-        if let Assignment::Excluded(Exclusion::OptIn { make_target, .. }) = entry.assignment
-            && !rules.contains_key(make_target)
-        {
-            findings.push(format!(
-                "{}: its opt-in entry point `make {make_target}` is not a Makefile target",
-                entry.target
-            ));
+/// The make targets running `roots` runs: the roots and everything their
+/// prerequisites and recipes call, transitively. Names with no rule (a file,
+/// a typo) are kept, so a caller can report them.
+fn reached_targets(
+    rules: &BTreeMap<String, Rule>,
+    roots: impl IntoIterator<Item = String>,
+) -> BTreeSet<String> {
+    let mut queue: VecDeque<String> = roots.into_iter().collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    while let Some(target) = queue.pop_front() {
+        if !seen.insert(target.clone()) {
+            continue;
+        }
+        if let Some(rule) = rules.get(&target) {
+            queue.extend(rule.reaches());
         }
     }
+    seen
+}
+
+/// The local pre-push gate's script; its `make` lines are what the gate runs.
+const GATE_SCRIPT: &str = "scripts/gate.sh";
+
+/// Rule 5: an excluded target's make entry point exists, and a gate-only
+/// one is reached from the gate script.
+fn check_exclusion_entry_points(
+    root: &Path,
+    rules: &BTreeMap<String, Rule>,
+    findings: &mut Findings,
+) -> Result<()> {
+    let gate = std::fs::read_to_string(root.join(GATE_SCRIPT))?;
+    let gate_reaches = reached_targets(rules, script_make_calls(&gate));
+    for entry in REGISTRY {
+        let Assignment::Excluded(exclusion) = entry.assignment else {
+            continue;
+        };
+        match exclusion {
+            Exclusion::OptIn { make_target, .. } | Exclusion::GateOnly { make_target, .. }
+                if !rules.contains_key(make_target) =>
+            {
+                findings.push(format!(
+                    "{}: its entry point `make {make_target}` is not a Makefile target",
+                    entry.target
+                ));
+            }
+            Exclusion::GateOnly { make_target, .. } if !gate_reaches.contains(make_target) => {
+                findings.push(format!(
+                    "{}: gate-only, and {GATE_SCRIPT} never reaches `make {make_target}`, so \
+                     no gate or CI job runs it",
+                    entry.target
+                ));
+            }
+            Exclusion::OptIn { .. }
+            | Exclusion::GateOnly { .. }
+            | Exclusion::NotOnRunner { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// The make targets a shell script calls. A comment calls nothing: a whole
+/// comment line is skipped and a trailing ` # ...` is cut, so commenting out
+/// `make x` stops `x` being reached.
+fn script_make_calls(script: &str) -> impl Iterator<Item = String> + '_ {
+    script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .map(|line| line.split_once(" #").map_or(line, |(code, _)| code))
+        .flat_map(make_targets_named)
 }
 
 /// `make <target>` and `$(MAKE) <target>` references in a command line.
@@ -881,7 +968,7 @@ fn check(root: &Path) -> Result<()> {
     check_registry_matches_metadata(&metadata, &mut findings);
     check_no_orphan_test_sources(root, &metadata, &mut findings);
     check_jobs_reach_ci(root, &rules, &mut findings)?;
-    check_opt_in_targets_exist(&rules, &mut findings);
+    check_exclusion_entry_points(root, &rules, &mut findings)?;
     if findings.is_empty() {
         println!(
             "test-targets: all {} test-bearing targets are assigned and reached",
@@ -989,8 +1076,9 @@ mod tests {
     /// Guards: the Makefile reading that rule 4 walks: variable assignments
     ///   and `.PHONY` are not taken for rules, a target reaches both its
     ///   prerequisites and the `make x` and `$(MAKE) x` calls in its recipe,
-    ///   and only a real `cargo run` of the runner counts as running a job, so
-    ///   a commented-out runner line or an `echo` naming it does not.
+    ///   only a real `cargo run` of the runner counts as running a job, so a
+    ///   commented-out runner line or an `echo` naming it does not, and a
+    ///   commented-out `make` line in the gate script calls nothing.
     /// Kind: policy
     /// Not a type: the Makefile is text another tool interprets; no type in
     ///   xtask constrains what it contains, so the reading is shown on a
@@ -1003,9 +1091,9 @@ mod tests {
             ".PHONY: outer\nFLAGS := -D warnings\nouter: first # why first\n\t@$(MAKE) inner\n\
              inner:\n\t@# cargo run -q -p xtask -- test-targets run worker\n\
              \t@echo \"cargo run -q -p xtask -- test-targets run worker\"\n\
-             \tcargo run -q -p xtask -- test-targets run rust\n\
+             \tscripts/no-model-downloads.sh cargo run -q -p xtask -- test-targets run rust\n\
              envd:\n\tpy=\"$$(uv run python -c 'import x; print(1)')\" && \
-             V=\"$$py\" cargo run -q -p xtask -- test-targets run worker\n",
+             V=\"$$py\" scripts/no-model-downloads.sh cargo run -q -p xtask -- test-targets run worker\n",
         );
         assert!(!rules.contains_key("FLAGS"));
         assert!(!rules.contains_key(".PHONY"));
@@ -1024,6 +1112,13 @@ mod tests {
                 .recipe
                 .iter()
                 .any(|line| runs_job(line, CiJob::Worker))
+        );
+        // The gate script: a commented-out call reaches nothing, and a
+        // trailing comment naming a target does not call it.
+        assert_eq!(
+            script_make_calls("make a\n# make b\n  # make c\nmake d # not make e\n")
+                .collect::<Vec<_>>(),
+            vec!["a", "d"]
         );
     }
 }

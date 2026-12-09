@@ -55,6 +55,8 @@ def italian_lexicon() -> Iterator[ItalianLexicon]:
     yield extract_stanza_lexicon(nlp)
 
 
+# Loads Stanza's real Italian model.
+@pytest.mark.live_models
 def test_extraction_finds_a_real_lexicon(italian_lexicon: ItalianLexicon) -> None:
     """Shape and scale. Measured on stanza 1.13.0: 50,502 forms, 13,248 verbs.
 
@@ -74,6 +76,8 @@ def test_extraction_finds_a_real_lexicon(italian_lexicon: ItalianLexicon) -> Non
     )
 
 
+# Loads Stanza's real Italian model.
+@pytest.mark.live_models
 def test_the_entries_the_rule_leans_on_are_present(
     italian_lexicon: ItalianLexicon,
 ) -> None:
@@ -95,6 +99,8 @@ def test_the_entries_the_rule_leans_on_are_present(
         )
 
 
+# Loads Stanza's real Italian model.
+@pytest.mark.live_models
 def test_ecco_is_not_a_verb_so_its_exemption_is_load_bearing(
     italian_lexicon: ItalianLexicon,
 ) -> None:
@@ -151,6 +157,8 @@ def test_extraction_fails_loudly_rather_than_returning_empty() -> None:
         ("attenzione", ("attenzi", "ne"), MwtExpansion.SUPPRESS),
     ],
 )
+# Loads Stanza's real Italian model.
+@pytest.mark.live_models
 def test_the_rule_against_the_real_lexicon(
     italian_lexicon: ItalianLexicon,
     word: str,

@@ -1,4 +1,4 @@
-.PHONY: gate gate-receipts-test help hooks-check lint lint-cross-linux fmt-check lint-shell lint-actionlint test test-affected batchalign-check batchalign-test-rust batchalign-test-worker-integration batchalign-test-ml-golden batchalign-test-python-golden batchalign-build-pyo3 batchalign-build-wheel batchalign-build-ci-wheel batchalign-python-prepare batchalign-test-python batchalign-typecheck-python batchalign-typecheck-python-source batchalign-stubtest batchalign-ci-python batchalign-runtime-check batchalign-dashboard-api-check batchalign-dashboard-schema-check batchalign-dashboard-build batchalign-dashboard-e2e batchalign-dashboard-e2e-real batchalign-server-smoke batchalign-ci-rust build clean check check-affected lint-affected verify book-check book book-serve smoke ci-local ci-full install-hooks _batchalign-test-python _batchalign-typecheck-python audit-status audit-streak audit-scan audit-flag-staleness audit-prose-references
+.PHONY: gate gate-receipts-test help hooks-check lint lint-cross-linux fmt-check lint-shell lint-actionlint test test-affected batchalign-check batchalign-test-rust batchalign-test-worker-integration batchalign-test-live-models batchalign-test-ml-golden batchalign-test-python-golden batchalign-build-pyo3 batchalign-build-wheel batchalign-build-ci-wheel batchalign-python-prepare batchalign-test-python batchalign-typecheck-python batchalign-typecheck-python-source batchalign-stubtest batchalign-ci-python batchalign-runtime-check batchalign-dashboard-api-check batchalign-dashboard-schema-check batchalign-dashboard-build batchalign-dashboard-e2e batchalign-dashboard-e2e-real batchalign-dashboard-e2e-real-models batchalign-server-smoke batchalign-ci-rust build clean check check-affected lint-affected verify book-check book book-serve smoke ci-local ci-full install-hooks _batchalign-test-python _batchalign-typecheck-python audit-status audit-streak audit-scan audit-flag-staleness audit-prose-references
 
 help:
 	@echo "talkbank-tools task index (batchalign3 workspace)"
@@ -16,6 +16,7 @@ help:
 	@echo "  make batchalign-check              Imported Batchalign compile checks"
 	@echo "  make batchalign-test-rust          Test targets the registry assigns to CI's Rust job"
 	@echo "  make batchalign-test-worker-integration  Test targets needing real Python workers (after batchalign-develop)"
+	@echo "  make batchalign-test-live-models        Tests that load real model weights (local gate only)"
 	@echo "  make batchalign-build-pyo3         Imported standalone PyO3 crate"
 	@echo "  make batchalign-develop            Locked editable Python development install"
 	@echo "  make batchalign-test-python-dev    Focused tests against the development install"
@@ -71,7 +72,7 @@ test:
 test-affected:
 	cargo run -q -p xtask -- affected-rust test
 
-BATCHALIGN_PYTEST_ARGS ?= batchalign --disable-pytest-warnings -k "not test_whisper_fa_pipeline"
+BATCHALIGN_PYTEST_ARGS ?= batchalign --disable-pytest-warnings
 
 # The crate list is explicit rather than `--workspace` so the CI job stays
 # scoped, which means a NEW workspace member is invisible here until it is added
@@ -89,8 +90,11 @@ batchalign-test-rust:
 	@# it left out ran nowhere in CI (cli_integration_suite was red for four
 	@# days in 2026-12 with CI green). `xtask test-targets check`, in `lint`,
 	@# refuses a test target the registry does not assign.
+	@# CI never downloads models: the run goes through
+	@# scripts/no-model-downloads.sh (see its header), and the runner refuses to
+	@# start without it.
 	@echo "==> Test targets assigned to the Rust job (xtask test-targets list)..."
-	cargo run -q -p xtask -- test-targets run rust
+	scripts/no-model-downloads.sh cargo run -q -p xtask -- test-targets run rust
 	@$(MAKE) batchalign-test-doc
 
 # Doctests, which the CI chain did not run. `make test` does (see `test:`), but
@@ -138,6 +142,15 @@ batchalign-test-ml-golden:
 # `--maxfail=1000000` is explicit because the test conftest makes interactive
 # runs stop at the first failure unless a limit is passed; a golden run must
 # report every failure, since each one has to be accounted for.
+# Python tests that load real model weights (pytest.ini's `live_models`
+# marker, which the default selection leaves out). CI never downloads models,
+# so only the local pre-push gate runs these, on a machine holding the
+# models; scripts/check_push_gate_sync.py refuses the marker if the gate stops
+# reaching this recipe. A later `-m` replaces pytest.ini's.
+batchalign-test-python-live-models:
+	@echo "==> Python tests that load real model weights (local gate only)..."
+	uv run --no-sync python -m pytest batchalign -m live_models --disable-pytest-warnings
+
 batchalign-test-python-golden:
 	@echo "==> Python golden suite (real NLP models; pytest -m golden)"
 	uv run --no-sync pytest batchalign/tests -m golden -rfEX --maxfail=1000000
@@ -159,7 +172,18 @@ batchalign-test-worker-integration:
 	@# without BATCHALIGN_PYTHON, so no test can fall back to another
 	@# interpreter.
 	@echo "==> Test targets assigned to the worker job (real test-echo workers)..."
-	worker_test_python="$$(uv run --no-sync python -c 'import batchalign.worker, sys; print(sys.executable)')" && BATCHALIGN_PYTHON="$$worker_test_python" cargo run -q -p xtask -- test-targets run worker
+	@# No model downloads, as in batchalign-test-rust.
+	worker_test_python="$$(uv run --no-sync python -c 'import batchalign.worker, sys; print(sys.executable)')" && BATCHALIGN_PYTHON="$$worker_test_python" scripts/no-model-downloads.sh cargo run -q -p xtask -- test-targets run worker
+
+# Tests that load real model weights (Stanza, Whisper ASR, Whisper FA). CI
+# never downloads models, so no CI job runs them: the local pre-push gate
+# does, on a machine holding the models, one test at a time (Whisper FA peaks
+# near 13 GB). Each is #[ignore]d, so only --ignored runs them. The test-target
+# registry records this (GateOnly) and its check refuses the target if
+# scripts/gate.sh stops reaching it.
+batchalign-test-live-models:
+	@echo "==> Tests that load real model weights (local gate only)..."
+	worker_test_python="$$(uv run --no-sync python -c 'import batchalign.worker, sys; print(sys.executable)')" && BATCHALIGN_PYTHON="$$worker_test_python" cargo test --locked -q -p batchalign --test live_models -- --ignored --test-threads=1
 
 batchalign-build-pyo3:
 	@echo "==> Building imported standalone PyO3 crate..."
@@ -261,10 +285,12 @@ _batchalign-test-python:
 	@$(MAKE) batchalign-stubtest
 	@$(MAKE) batchalign-python-suite
 
-.PHONY: batchalign-python-suite
+.PHONY: batchalign-python-suite batchalign-test-python-live-models
 batchalign-python-suite:
 	@echo "==> Running imported Batchalign Python tests..."
-	uv run --no-sync python -m pytest $(BATCHALIGN_PYTEST_ARGS)
+	@# No model downloads, as for the Rust suites: a test that needs weights
+	@# carries the `integration` or `golden` marker, which pytest.ini deselects.
+	scripts/no-model-downloads.sh uv run --no-sync python -m pytest $(BATCHALIGN_PYTEST_ARGS)
 
 batchalign-test-python: batchalign-python-prepare
 	@$(MAKE) _batchalign-test-python
@@ -368,6 +394,15 @@ batchalign-dashboard-e2e:
 batchalign-dashboard-e2e-real:
 	@echo "==> Running dashboard e2e tests (real server)..."
 	BATCHALIGN_REAL_SERVER_E2E=1 $(MAKE) batchalign-dashboard-e2e
+
+# Only the e2e tests tagged @real-models (the journey that runs morphotag to
+# completion, which needs Stanza's weights), with the machine's model caches.
+# CI never downloads models, so only the local gate runs this; CI and the gate
+# both run batchalign-dashboard-e2e-real, sealed, without those tests.
+# scripts/check_push_gate_sync.py (GATE_ONLY) refuses it if the gate stops
+# reaching it.
+batchalign-dashboard-e2e-real-models:
+	BATCHALIGN_REAL_MODEL_E2E=1 $(MAKE) batchalign-dashboard-e2e-real
 
 batchalign-server-smoke:
 	@echo "==> Server startup smoke (test-echo runtime)..."

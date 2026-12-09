@@ -80,6 +80,51 @@ class UnitChecks(Enum):
     SKIP = "skip"
 
 
+#: The Playwright tag on e2e tests that load real model weights.
+REAL_MODELS_TAG = "@real-models"
+
+
+class ModelAccess(Enum):
+    """Whether the e2e run may load model weights.
+
+    CI never downloads models (maintainer ruling, 2026-12-09). A sealed run
+    goes through scripts/no-model-downloads.sh and leaves out the tests
+    tagged `@real-models`; a real-models run, which only the local gate's
+    `make batchalign-dashboard-e2e-real-models` asks for (with
+    BATCHALIGN_REAL_MODEL_E2E=1), runs only those, with the machine's own
+    model caches. The gate runs both, so it also runs CI's sealed shape.
+    """
+
+    SEALED = "sealed"
+    REAL_MODELS = "real-models"
+
+    @classmethod
+    def from_environment(cls, environment: dict[str, str]) -> ModelAccess:
+        if environment.get("BATCHALIGN_REAL_MODEL_E2E") == "1":
+            return cls.REAL_MODELS
+        return cls.SEALED
+
+    def launcher(self, root: Path) -> tuple[str, ...]:
+        """The command prefix the e2e run starts under."""
+        match self:
+            case ModelAccess.SEALED:
+                return (str(root / "scripts/no-model-downloads.sh"),)
+            case ModelAccess.REAL_MODELS:
+                return ()
+            case unreachable:
+                assert_never(unreachable)
+
+    def test_selection(self) -> tuple[str, ...]:
+        """The Playwright arguments choosing which tests the run holds."""
+        match self:
+            case ModelAccess.SEALED:
+                return ("--grep-invert", REAL_MODELS_TAG)
+            case ModelAccess.REAL_MODELS:
+                return ("--grep", REAL_MODELS_TAG)
+            case unreachable:
+                assert_never(unreachable)
+
+
 @final
 @dataclass(frozen=True, init=False)
 class InstalledNpm:
@@ -118,9 +163,14 @@ class InstalledNpm:
         object.__setattr__(installed, "manifests", before)
         return installed
 
-    def run(self, *arguments: str, environment: dict[str, str] | None = None) -> None:
+    def run(
+        self,
+        *arguments: str,
+        environment: dict[str, str] | None = None,
+        launcher: tuple[str, ...] = (),
+    ) -> None:
         subprocess.run(
-            [self.executable, *arguments],
+            [*launcher, self.executable, *arguments],
             cwd=self.directory,
             env=environment,
             check=True,
@@ -288,7 +338,14 @@ class Frontend[Stage]:
             environment.setdefault(
                 "BATCHALIGN_DASHBOARD_DIR", str(self.state.distribution)
             )
-        e2e.run("test", environment=environment)
+        access = ModelAccess.from_environment(environment)
+        e2e.run(
+            "test",
+            "--",
+            *access.test_selection(),
+            environment=environment,
+            launcher=access.launcher(self.root),
+        )
 
 
 def _frontend[NextStage](root: Path, state: NextStage) -> Frontend[NextStage]:

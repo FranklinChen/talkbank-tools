@@ -10,6 +10,12 @@ from unittest.mock import patch
 import check_push_gate_sync as checker
 from check_push_gate_sync import make_targets, makefile_recipes, reachable
 
+# Test state fixture-world: a temporary directory holding a fixture gate
+# script, Makefile and workflow, which the checker's module paths are patched
+# to for the test; removed when the test ends.
+# Test concurrency fixture-world: none; each test makes its own directory and
+# patches the module only inside its own `with` block.
+
 
 class CoverageEvidenceTests(unittest.TestCase):
     def test_delegated_release_needs_command_and_reached_contract_tests(self):
@@ -39,6 +45,17 @@ class CoverageEvidenceTests(unittest.TestCase):
                 self.assertEqual(not errors, valid)
 
     def test_checker_refuses_ci_target_mentioned_only_in_prose(self):
+        """The whole checker, refusing a CI target the gate only mentions.
+
+        Guards:      a gate whose `make missing` appears only in an echo or a
+                     comment does not count as running it, so `main` exits 1
+                     naming the target, and passes once the gate runs it
+        Kind:        policy
+        Not a type:  the gate script and Makefile are hand-written shell text
+                     the checker reads; no Python type constrains them
+        State:       [fixture-world]
+        Concurrency: [fixture-world]
+        """
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             gate = root / "gate.sh"
@@ -57,6 +74,8 @@ class CoverageEvidenceTests(unittest.TestCase):
                 GATE=gate,
                 MAKEFILE=makefile,
                 WORKFLOWS=workflows,
+                GATE_ONLY={},
+                PYTEST_INI=makefile,
                 EXEMPT={},
                 RAW_VERIFIERS={},
             ):
@@ -95,7 +114,17 @@ class CoverageEvidenceTests(unittest.TestCase):
         )
 
     def test_raw_verifier_step_is_refused(self):
-        """The step that let a stale stub reach main on 2026-10-21."""
+        """The step that let a stale stub reach main on 2026-10-21.
+
+        Guards:      a workflow step running a verifier directly (not through
+                     a make target the gate also runs) makes `main` exit 1
+                     naming it, and passes once the step runs the target
+        Kind:        policy
+        Not a type:  the workflow is YAML shell text written by hand; no
+                     Python type constrains which commands it runs
+        State:       [fixture-world]
+        Concurrency: [fixture-world]
+        """
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             gate = root / "gate.sh"
@@ -115,6 +144,8 @@ class CoverageEvidenceTests(unittest.TestCase):
                 GATE=gate,
                 MAKEFILE=makefile,
                 WORKFLOWS=workflows,
+                GATE_ONLY={},
+                PYTEST_INI=makefile,
                 EXEMPT={},
                 RAW_VERIFIERS={},
             ):
@@ -130,6 +161,17 @@ class CoverageEvidenceTests(unittest.TestCase):
                     self.assertEqual(checker.main(), 0)
 
     def test_stale_raw_verifier_exemption_is_refused(self):
+        """The whole checker, refusing an exemption nothing uses.
+
+        Guards:      a RAW_VERIFIERS entry whose command no workflow runs any
+                     longer makes `main` exit 1 naming it, so the exemption
+                     list cannot keep reasons for steps that are gone
+        Kind:        policy
+        Not a type:  the exemption keys are exact command text matched
+                     against hand-written workflows; no type links the two
+        State:       [fixture-world]
+        Concurrency: [fixture-world]
+        """
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             gate = root / "gate.sh"
@@ -147,6 +189,8 @@ class CoverageEvidenceTests(unittest.TestCase):
                 GATE=gate,
                 MAKEFILE=makefile,
                 WORKFLOWS=workflows,
+                GATE_ONLY={},
+                PYTEST_INI=makefile,
                 EXEMPT={},
                 RAW_VERIFIERS=gone,
             ):
@@ -155,12 +199,31 @@ class CoverageEvidenceTests(unittest.TestCase):
                 self.assertIn("pytest gone", errors.getvalue())
 
     def test_verifiers_are_found_by_the_program_invoked(self):
+        """Which workflow command lines count as checks.
+
+        Guards:      the classifier judges a line by the program it launches,
+                     past `uv run`, `python -m`, `sudo`, env assignments and
+                     the no-model-downloads wrapper, so a wrapped `cargo test`
+                     is still a check the gate must match and a wrapped build
+                     or a URL naming a tool is not
+        Kind:        policy
+        Not a type:  the input is shell text inside workflow YAML, written by
+                     hand; no Python type constrains it, so the reading is
+                     shown on each command shape the workflows use
+        State:       none
+        Concurrency: none
+        """
         for command, verifies in [
             ("uv run --no-sync mypy", True),
             ("uv run --no-sync python -m pytest batchalign", True),
             ("python3 -m unittest scripts/test_x.py", True),
             ("cargo test -p crate", True),
             ("cargo build -p crate", False),
+            # The no-model-downloads wrapper launches its arguments: what it
+            # runs decides, so a wrapped build is not a check and a wrapped
+            # test is one.
+            ("scripts/no-model-downloads.sh cargo build -p crate", False),
+            ("scripts/no-model-downloads.sh uv run --no-sync pytest x", True),
             ("mdbook test", True),
             ("mdbook build", False),
             ("uv run --no-sync batchalign3 ipc-schema --check --output x/", True),
@@ -177,6 +240,41 @@ class CoverageEvidenceTests(unittest.TestCase):
         ]:
             with self.subTest(command=command):
                 self.assertEqual(checker.is_verifier(command), verifies)
+
+    def test_gate_only_marker_must_be_selected_by_a_reached_recipe(self):
+        """The check that a gate-only pytest marker still runs somewhere.
+
+        Guards:      a marker pytest.ini declares `gate-only:` (its tests load
+                     real model weights, which CI never downloads) counts as
+                     run only when a recipe the gate reaches launches
+                     `pytest -m <marker>`; a commented-out line, a recipe the
+                     gate does not reach, or a marker undeclared as gate-only
+                     does not change that
+        Kind:        policy
+        Not a type:  the declaration is pytest.ini text and the selection is
+                     Makefile text, both written by hand; no Python type spans
+                     the two files, so the reading is shown on each shape
+        State:       none
+        Concurrency: none
+        """
+        ini = (
+            "[pytest]\nmarkers =\n"
+            "    live_models: gate-only: loads weights\n"
+            "    golden: real models, not gate-only\n"
+        )
+        recipes = makefile_recipes(
+            "reached:\n\t# uv run --no-sync python -m pytest batchalign -m live_models\n"
+            "elsewhere:\n\tuv run --no-sync python -m pytest batchalign -m live_models\n"
+            "selects:\n\tuv run --no-sync python -m pytest batchalign -m live_models\n"
+        )
+        self.assertEqual(
+            checker.unreached_gate_only_markers(ini, recipes, {"reached"}),
+            ["live_models"],
+        )
+        self.assertEqual(
+            checker.unreached_gate_only_markers(ini, recipes, {"reached", "selects"}),
+            [],
+        )
 
     def test_run_blocks_skip_heredoc_bodies_and_comments(self):
         text = (

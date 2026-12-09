@@ -156,6 +156,23 @@ def _open_history_writer() -> object | None:
     return HistoryWriter(Path(db_path))
 
 
+def _refuse_unsealed_ci_run() -> None:
+    """CI never downloads models (maintainer ruling, 2026-12-09).
+
+    A CI run (``_is_ci``) of this suite must go through
+    scripts/no-model-downloads.sh, which sets BATCHALIGN_NO_MODEL_DOWNLOADS=1
+    and leaves no model cache or network to download through; without it, a
+    test that reaches for weights would download them on the runner. Tests
+    that need weights carry the ``live_models`` marker and run only in the
+    local gate.
+    """
+    if _is_ci() and os.environ.get("BATCHALIGN_NO_MODEL_DOWNLOADS") != "1":
+        raise pytest.UsageError(
+            "CI runs of the batchalign suite must go through "
+            "scripts/no-model-downloads.sh: CI never downloads models"
+        )
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Block parallel golden test execution on machines with insufficient RAM.
 
@@ -168,7 +185,10 @@ def pytest_configure(config: pytest.Config) -> None:
 
     Also opens the history writer when BATCHALIGN_TEST_HISTORY_DB is
     set: see ``pytest_runtest_logreport`` below.
+
+    Also refuses a CI run that is not sealed against model downloads.
     """
+    _refuse_unsealed_ci_run()
     _apply_interactive_pytest_defaults(config)
 
     global _history_writer, _history_commit_sha, _history_should_record

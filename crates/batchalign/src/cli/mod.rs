@@ -365,6 +365,15 @@ pub async fn run_command(cli: args::Cli) -> Result<(), error::CliError> {
             Ok(())
         }
 
+        // An argument contradiction is refused before anything about this host
+        // is consulted (its config file, its inputs, its models), so the
+        // refusal is the same on every machine. It was checked after the
+        // config gate, and a host without ~/.batchalign.ini reported the
+        // missing config instead.
+        Commands::Convert(a) if a.common.in_place => Err(error::CliError::InvalidArgument(
+            "convert always creates a new recording; --in-place is not supported".into(),
+        )),
+
         cmd => {
             // First-run config gate: processing commands require ~/.batchalign.ini.
             // If missing and we're in an interactive terminal, auto-trigger setup
@@ -405,12 +414,6 @@ pub async fn run_command(cli: args::Cli) -> Result<(), error::CliError> {
                     // which carry `CommonOpts` from clap.
                     #[allow(clippy::expect_used)]
                     let c = common.expect("processing command must have CommonOpts");
-                    if matches!(cmd, Commands::Convert(_)) && c.in_place {
-                        return Err(error::CliError::InvalidArgument(
-                            "convert always creates a new recording; --in-place is not supported"
-                                .into(),
-                        ));
-                    }
                     // clap rejects `--file-list` together with positional
                     // paths, so choosing one variant here discards nothing.
                     let source = match c.file_list.as_deref() {

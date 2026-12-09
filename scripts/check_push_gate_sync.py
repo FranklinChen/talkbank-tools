@@ -22,6 +22,7 @@ from typing import NamedTuple
 REPO = Path(__file__).resolve().parents[1]
 GATE = REPO / "scripts" / "gate.sh"
 MAKEFILE = REPO / "Makefile"
+PYTEST_INI = REPO / "pytest.ini"
 WORKFLOWS = REPO / ".github" / "workflows"
 #: The make target that runs CI's Clippy for CI's own target (x86_64 Linux).
 CROSS_LINT = "lint-cross-linux"
@@ -149,17 +150,27 @@ VERIFIER_SUBCOMMANDS = {
 }
 
 
+#: The wrapper every CI test command runs under: no model caches, no network
+#: (see the script's header). A launcher, like `sudo`.
+NO_MODEL_DOWNLOADS = "scripts/no-model-downloads.sh"
+
+
 def launched_words(command: str) -> list[str]:
     """A command line's words from the program it runs onward.
 
     Drops what only launches another program: leading `VAR=value`
-    assignments, `sudo`, `uv run` (with its options) and `python -m`.
+    assignments, the no-model-downloads wrapper, `sudo`, `uv run` (with its
+    options) and `python -m`. The wrapper runs its arguments as a command, so
+    `scripts/no-model-downloads.sh cargo test` is a `cargo test`, never a
+    repository script standing in for one.
     """
     try:
         words = shlex.split(command, comments=True)
     except ValueError:
         return []
     while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0]):
+        words.pop(0)
+    if words and words[0].removeprefix("./") == NO_MODEL_DOWNLOADS:
         words.pop(0)
     if words[:1] == ["sudo"]:
         words.pop(0)
@@ -234,11 +245,12 @@ def is_verifier(command: str) -> bool:
 #: Raw verifier commands a push-triggered workflow may run, by exact text,
 #: each with the reason it is not a make target the gate reaches.
 RAW_VERIFIERS: dict[str, HookExemption] = {
-    "uv run --no-sync pytest --cov=batchalign --cov-report=lcov:lcov-python.info "
-    "batchalign --disable-pytest-warnings -k 'not test_whisper_fa_pipeline'": (
+    "scripts/no-model-downloads.sh uv run --no-sync pytest --cov=batchalign "
+    "--cov-report=lcov:lcov-python.info "
+    "batchalign --disable-pytest-warnings": (
         HookExemption("coverage measurement of the same Python suite")
     ),
-    "cargo llvm-cov --no-fail-fast --workspace --exclude "
+    "scripts/no-model-downloads.sh cargo llvm-cov --no-fail-fast --workspace --exclude "
     "batchalign-dashboard-desktop --locked --lcov --output-path "
     "lcov-rust-workspace.info": HookExemption(
         "coverage measurement of the Rust suites the gate runs"
@@ -424,6 +436,51 @@ def runs_cargo(recipe: Recipe) -> bool:
     )
 
 
+#: Make targets holding tests that only the local gate runs: they load real
+#: model weights, and CI never downloads models (maintainer ruling,
+#: 2026-12-09). No CI job reaches them, so nothing but this check notices if
+#: the gate stops running them. Rust test targets are checked the same way by
+#: `xtask test-targets check` (its GateOnly rows), and pytest markers by
+#: `unreached_gate_only_markers`.
+GATE_ONLY: dict[str, str] = {
+    "batchalign-dashboard-e2e-real-models": (
+        "the dashboard's real-model e2e journey runs morphotag to completion, "
+        "which needs Stanza's weights"
+    ),
+}
+
+#: How pytest.ini declares a marker whose tests only the local gate runs:
+#: `name: gate-only: <why>`.
+GATE_ONLY_MARKER = re.compile(r"\s+([A-Za-z_][A-Za-z0-9_]*):\s*gate-only:")
+
+
+def unreached_gate_only_markers(
+    ini_text: str, recipes: dict[str, Recipe], hook_targets: set[str]
+) -> list[str]:
+    """Each gate-only pytest marker that no recipe the gate reaches selects.
+
+    The default selection in pytest.ini leaves such a marker out, so if the
+    gate stops running `pytest -m <marker>`, its tests run nowhere.
+    """
+    markers = [
+        match.group(1)
+        for line in ini_text.splitlines()
+        if (match := GATE_ONLY_MARKER.match(line))
+    ]
+    selected = {
+        words[index + 1]
+        for target in hook_targets
+        if target in recipes
+        for command in recipes[target].commands
+        if not _is_comment(command)
+        for words in [launched_words(command)]
+        if words[:1] == ["pytest"]
+        for index in range(len(words) - 1)
+        if words[index] == "-m"
+    }
+    return [marker for marker in markers if marker not in selected]
+
+
 def misordered_compile_inputs(gate_text: str, recipes: dict[str, Recipe]) -> list[str]:
     """Each `COMPILE_INPUTS` producer the gate runs late or not at all.
 
@@ -604,6 +661,27 @@ def main() -> int:
             f"Linux, so scripts/gate.sh must run 'make {CROSS_LINT}' too",
             file=sys.stderr,
         )
+        return 1
+
+    # Tests that only the gate runs: if it stops reaching them, they run
+    # nowhere and every check stays green.
+    unreached = [
+        f"make {target}: {reason}"
+        for target, reason in GATE_ONLY.items()
+        if target not in hook_targets
+    ] + [
+        f"pytest -m {marker} (declared gate-only in pytest.ini)"
+        for marker in unreached_gate_only_markers(
+            PYTEST_INI.read_text(encoding="utf-8"), recipes, hook_targets
+        )
+    ]
+    if unreached:
+        print(
+            "tests only the local gate runs, which scripts/gate.sh no longer reaches:",
+            file=sys.stderr,
+        )
+        for line in unreached:
+            print(f"  {line}", file=sys.stderr)
         return 1
 
     covered = ", ".join(sorted(hook_targets))

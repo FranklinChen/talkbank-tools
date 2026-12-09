@@ -16,6 +16,12 @@ const repoRoot = path.resolve(__dirname, "..", "..", "..");
 const frontendRoot = path.resolve(repoRoot, "frontend");
 
 const realE2eEnabled = process.env.BATCHALIGN_REAL_SERVER_E2E === "1";
+// The journey that runs a real morphotag needs Stanza's weights. CI never
+// downloads models, so it is tagged @real-models, which a sealed run
+// (scripts/frontend_workflow.py) leaves out; only the local gate's make
+// batchalign-dashboard-e2e-real-models selects it and sets this flag. The
+// skip keeps a direct `playwright test` from downloading.
+const realModelE2eEnabled = process.env.BATCHALIGN_REAL_MODEL_E2E === "1";
 const dashboardDir =
   process.env.BATCHALIGN_DASHBOARD_DIR ?? path.join(frontendRoot, "dist");
 
@@ -179,8 +185,10 @@ async function startRealServer() {
   const logs = { stdout: "", stderr: "" };
   const child = spawn(binaryPath, args, {
     cwd: repoRoot,
-    // BATCHALIGN_HOME isolates batchalign3's own state; HOME stays real so
-    // model libraries keep their caches and no run downloads a model.
+    // BATCHALIGN_HOME isolates batchalign3's own state. Model caches come
+    // from the environment: empty and offline under
+    // scripts/no-model-downloads.sh, the machine's own in the gate's
+    // real-model run.
     env: {
       ...process.env,
       BATCHALIGN_HOME: homeDir,
@@ -401,10 +409,14 @@ test.describe("real Rust server e2e (React dashboard)", () => {
     await harness?.close();
   });
 
-  test("real-model jobs submit, show progress, surface results, and delete cleanly", async ({
-    page,
-    request,
-  }) => {
+  test(
+    "real-model jobs submit, show progress, surface results, and delete cleanly",
+    { tag: "@real-models" },
+    async ({ page, request }) => {
+    test.skip(
+      !realModelE2eEnabled,
+      "loads Stanza's weights; set BATCHALIGN_REAL_MODEL_E2E=1 (local gate only)"
+    );
     test.setTimeout(720_000);
     const rootResponse = await request.get(`${harness.baseUrl}/`, { maxRedirects: 0 });
     expect(rootResponse.status()).toBe(307);
