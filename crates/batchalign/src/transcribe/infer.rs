@@ -387,6 +387,10 @@ pub struct SpeakerEvidenceRunParams<'a> {
 /// request by accident.
 pub struct ResolvedSpeakerEvidence {
     resolution: SpeakerEvidenceResolution,
+    /// The request that produced `resolution`, kept so its provider turns
+    /// are read back from exactly this request's raw row. Holds keys and a
+    /// path, no audio.
+    request: SpeakerEvidenceRequest,
 }
 
 impl ResolvedSpeakerEvidence {
@@ -408,6 +412,42 @@ impl ResolvedSpeakerEvidence {
 
     pub(crate) fn into_segments(self) -> Vec<SpeakerSegmentV2> {
         self.resolution.into_segments()
+    }
+
+    /// Write the hosted provider's own turns behind this evidence as
+    /// `<stem>_speaker_provider_turns.json` (see
+    /// [`SpeakerEvidenceRequest::provider_turns`]). Does nothing, and reads
+    /// nothing, when `dumper` has no directory; writes nothing for a local
+    /// backend, which has no provider. Shared by transcribe and diarize so
+    /// both write the same file for the same evidence.
+    pub(crate) async fn dump_provider_turns(
+        &self,
+        dumper: &crate::runner::debug_dumper::DebugDumper,
+        cache: &UtteranceCache,
+        evidence_identity: &str,
+    ) -> Result<(), ServerError> {
+        if !dumper.is_enabled() {
+            return Ok(());
+        }
+        let retained = |error: String| {
+            ServerError::Persistence(format!(
+                "could not retain requested speaker provider turns for {evidence_identity}: {error}"
+            ))
+        };
+        match self
+            .request
+            .provider_turns(cache, self.resolution.hosted_job())
+            .await
+            .map_err(|error| retained(error.to_string()))?
+        {
+            super::SpeakerProviderTurnsOutcome::Hosted(turns) => {
+                dumper
+                    .dump_speaker_provider_turns(evidence_identity, &turns)
+                    .map_err(|error| retained(error.to_string()))?;
+            }
+            super::SpeakerProviderTurnsOutcome::NoProvider => {}
+        }
+        Ok(())
     }
 }
 
@@ -434,7 +474,10 @@ pub async fn resolve_speaker_evidence_for_audio(
     let resolution = resolve_speaker_evidence(&request, cache, params.cache_policy, &inference)
         .await
         .map_err(speaker_resolution_error_to_server_error)?;
-    Ok(ResolvedSpeakerEvidence { resolution })
+    Ok(ResolvedSpeakerEvidence {
+        resolution,
+        request,
+    })
 }
 
 fn speaker_resolution_error_to_server_error(error: SpeakerEvidenceResolutionError) -> ServerError {

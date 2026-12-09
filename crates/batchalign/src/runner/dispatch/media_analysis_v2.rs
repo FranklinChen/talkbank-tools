@@ -842,6 +842,10 @@ async fn resolve_diarize_evidence(
     dumper
         .dump_speaker_evidence(&evidence_identity, &resolution.trace())
         .map_err(|error| DispatchFailure::Terminal(error.to_string(), FailureCategory::System))?;
+    resolution
+        .dump_provider_turns(&dumper, cache, &evidence_identity)
+        .await
+        .map_err(|error| DispatchFailure::Terminal(error.to_string(), FailureCategory::System))?;
     match resolution.source() {
         SpeakerEvidenceSource::ReplayedDerived => info!(
             cache_key = %resolution.cache_key(),

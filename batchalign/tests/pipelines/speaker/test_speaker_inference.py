@@ -23,7 +23,6 @@ from batchalign.worker._types_v2 import (
     AtLeastSpeakersV2,
     EstimateSpeakersV2,
     ExactlySpeakersV2,
-    PyannoteAiModelV2,
     SpeakerCountV2,
 )
 
@@ -83,11 +82,11 @@ def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
 
     captured: dict[str, object] = {}
 
-    def fake_pyannote_ai(audio, sample_rate_hz, speakers, model):
+    def fake_pyannote_ai(audio, sample_rate_hz, speakers, provider_keys):
         captured["audio"] = audio.copy()
         captured["sample_rate_hz"] = sample_rate_hz
         captured["speakers"] = speakers
-        captured["model"] = model
+        captured["provider_keys"] = provider_keys
         return CompletedDiarizationJob(
             job_id="job-route-test",
             output={
@@ -105,7 +104,7 @@ def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
         np.asarray([0.1, 0.2], dtype=np.float32),
         16000,
         AtLeastSpeakersV2(count=2),
-        PyannoteAiModelV2.PRECISION_3,
+        {"model": "precision-3", "turnLevelConfidence": True},
     )
 
     assert isinstance(response.evidence, PyannoteAISpeakerEvidence)
@@ -115,7 +114,10 @@ def test_pyannote_ai_routes_cloud_diarization(monkeypatch) -> None:
     )
     assert captured["sample_rate_hz"] == 16000
     assert captured["speakers"] == AtLeastSpeakersV2(count=2)
-    assert captured["model"] is PyannoteAiModelV2.PRECISION_3
+    assert captured["provider_keys"] == {
+        "model": "precision-3",
+        "turnLevelConfidence": True,
+    }
 
 
 class _ItertracksResult:

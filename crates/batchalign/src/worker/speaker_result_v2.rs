@@ -106,6 +106,29 @@ pub fn parse_speaker_result_v2(
     }
 }
 
+/// The key of pyannoteAI's non-overlapping turns, one speaker at a time,
+/// which BA3 projects into speaker tracks. Carries no confidence.
+const PYANNOTE_AI_EXCLUSIVE_TURNS: &str = "exclusiveDiarization";
+/// The key of pyannoteAI's overlapping turns, which carry a per-speaker
+/// confidence when the job asked for `turnLevelConfidence`.
+const PYANNOTE_AI_OVERLAPPING_TURNS: &str = "diarization";
+
+/// Take pyannoteAI's overlapping turns out of a completed job's output, as
+/// the provider wrote them: the provider-turn dump's payload.
+pub(crate) fn take_pyannote_ai_overlapping_turns(
+    output: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, String> {
+    match output.remove(PYANNOTE_AI_OVERLAPPING_TURNS) {
+        Some(serde_json::Value::Array(turns)) => Ok(turns),
+        Some(_) => Err(format!(
+            "pyannoteAI output's `{PYANNOTE_AI_OVERLAPPING_TURNS}` is not an array"
+        )),
+        None => Err(format!(
+            "pyannoteAI output has no `{PYANNOTE_AI_OVERLAPPING_TURNS}` turns"
+        )),
+    }
+}
+
 /// One segment of a pyannoteAI job's output, as the provider wrote it.
 ///
 /// `start` and `end` are POSITIONS in the recording, in seconds: reading them
@@ -136,8 +159,8 @@ pub(crate) fn normalize_speaker_evidence_v2(
                 return Err("pyannoteAI evidence has an empty provider job id".to_owned());
             }
             let raw_segments = output
-                .get("exclusiveDiarization")
-                .or_else(|| output.get("diarization"))
+                .get(PYANNOTE_AI_EXCLUSIVE_TURNS)
+                .or_else(|| output.get(PYANNOTE_AI_OVERLAPPING_TURNS))
                 .and_then(serde_json::Value::as_array)
                 .ok_or_else(|| {
                     "pyannoteAI completed job has no diarization segment array".to_owned()

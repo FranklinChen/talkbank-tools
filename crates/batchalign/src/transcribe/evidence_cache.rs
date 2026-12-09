@@ -11,9 +11,13 @@ use crate::chat_ops::CacheKey;
 use crate::error::ServerError;
 use crate::params::CachePolicy;
 use crate::types::worker_v2::{
-    SpeakerBackendV2, SpeakerCountV2, SpeakerInferenceEvidenceV2, SpeakerSegmentV2,
+    PyannoteAiJobOptionsV2, PyannoteAiModelV2, PyannoteAiTurnConfidenceV2, SpeakerBackendV2,
+    SpeakerCountV2, SpeakerHostCallV2, SpeakerInferenceEvidenceV2, SpeakerProviderJobIdV2,
+    SpeakerSegmentV2,
 };
-use crate::worker::speaker_result_v2::normalize_speaker_evidence_v2;
+use crate::worker::speaker_result_v2::{
+    normalize_speaker_evidence_v2, take_pyannote_ai_overlapping_turns,
+};
 
 mod producer;
 mod trace;
@@ -30,6 +34,9 @@ pub use trace::{SpeakerEvidenceTrace, SpeakerProjectionRevision};
 
 const RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION: u32 = 1;
 const DERIVED_SPEAKER_EVIDENCE_SCHEMA_VERSION: u32 = 1;
+/// Version of the provider-turn dump's own format, read by the
+/// IISRP/MichiganChild merge. Bump it when a field changes meaning.
+const SPEAKER_PROVIDER_TURNS_SCHEMA_VERSION: u32 = 1;
 const SPEAKER_AUDIO_PREPARATION_REVISION: &str = "mono-16khz-f32le-v1";
 const SPEAKER_NORMALIZATION_REVISION: &str = "speaker-evidence-normalizer-v1";
 const LOCAL_PYANNOTE_MODEL_MANIFEST: &str =
@@ -191,6 +198,31 @@ struct DerivedSpeakerEvidenceKeyMaterial<'a> {
     normalization_revision: &'a str,
 }
 
+/// The speaker cache namespace of a hosted job, from exactly what the job
+/// asks pyannoteAI for. Every pair is named, so changing what a model asks
+/// (in [`PyannoteAiModelV2::job_options`]) moves its evidence to another
+/// key instead of serving rows that were asked for something else, and the
+/// options a provider-turn dump records are the ones its row was asked with.
+/// The two pairs in use keep the namespaces their evidence was stored under:
+/// Precision-2 without confidence (every Precision-2 row ever written) and
+/// Precision-3 with it (every Precision-3 row).
+const fn hosted_namespace(options: PyannoteAiJobOptionsV2) -> &'static str {
+    match (options.model(), options.turn_level_confidence()) {
+        (PyannoteAiModelV2::Precision3, PyannoteAiTurnConfidenceV2::Requested) => {
+            "pyannote-ai:precision-3+turn-confidence"
+        }
+        (PyannoteAiModelV2::Precision3, PyannoteAiTurnConfidenceV2::NotRequested) => {
+            "pyannote-ai:precision-3"
+        }
+        (PyannoteAiModelV2::Precision2, PyannoteAiTurnConfidenceV2::NotRequested) => {
+            "pyannote-ai:precision-2"
+        }
+        (PyannoteAiModelV2::Precision2, PyannoteAiTurnConfidenceV2::Requested) => {
+            "pyannote-ai:precision-2+turn-confidence"
+        }
+    }
+}
+
 /// Revision identity for speaker evidence, distinct from an ASR engine's name.
 ///
 /// The private field, whose only production constructor derives it from the
@@ -201,19 +233,11 @@ pub struct SpeakerEvidenceModelRevision(BuildOwnedNamespace);
 
 impl SpeakerEvidenceModelRevision {
     pub(crate) fn for_backend(backend: SpeakerBackendV2) -> Self {
-        Self(match backend {
-            // Precision-2 keeps the namespace its paid evidence was stored
-            // under (and `SpeakerBackendRecord` keeps its backend spelling),
-            // so its keys are the ones already written and that evidence
-            // still answers. Precision-3 asks for more (turn-level
-            // confidence), so its evidence is its own.
-            SpeakerBackendV2::PyannoteAiPrecision3 => {
-                BuildOwnedNamespace::literal("pyannote-ai:precision-3+turn-confidence")
+        Self(match backend.host_call() {
+            SpeakerHostCallV2::PyannoteAi(options) => {
+                BuildOwnedNamespace::literal(hosted_namespace(options))
             }
-            SpeakerBackendV2::PyannoteAiPrecision2 => {
-                BuildOwnedNamespace::literal("pyannote-ai:precision-2")
-            }
-            SpeakerBackendV2::Pyannote => BuildOwnedNamespace::derived(format!(
+            SpeakerHostCallV2::Pyannote => BuildOwnedNamespace::derived(format!(
                 "pyannote-local-graph:{}",
                 blake3::hash(LOCAL_PYANNOTE_MODEL_MANIFEST.as_bytes()).to_hex()
             )),
@@ -439,20 +463,54 @@ impl SpeakerEvidenceRequest {
         &self,
         cache: &UtteranceCache,
     ) -> Result<Option<ValidatedSpeakerEvidence>, SpeakerEvidenceCacheError> {
-        let stored = cache
+        self.stored_raw(cache)
+            .await?
+            .map(|envelope| envelope.admit_for(self))
+            .transpose()
+    }
+
+    /// The provider's own turns, read back from this request's raw row.
+    ///
+    /// Read from the cache rather than carried from the resolution because a
+    /// replay of derived segments never loads the raw row, and the dump must
+    /// read the same for a replay as for a fresh run. `expected_job` is the
+    /// provider job the resolution's own evidence names, when it names one: a
+    /// row from another job (a forced refresh on the same media since) is
+    /// refused rather than dumped beside segments it did not produce. A local
+    /// backend has no provider and therefore no provider turns.
+    pub(crate) async fn provider_turns(
+        &self,
+        cache: &UtteranceCache,
+        expected_job: Option<&SpeakerProviderJobIdV2>,
+    ) -> Result<SpeakerProviderTurnsOutcome, SpeakerEvidenceCacheError> {
+        let options = match self.backend.host_call() {
+            SpeakerHostCallV2::PyannoteAi(options) => options,
+            SpeakerHostCallV2::Pyannote => return Ok(SpeakerProviderTurnsOutcome::NoProvider),
+        };
+        let stored = self.stored_raw(cache).await?.ok_or_else(|| {
+            SpeakerEvidenceCacheError::RawEvidenceNotRetained(self.raw_cache_key.clone())
+        })?;
+        stored
+            .into_provider_turns(self, options, expected_job)
+            .map(SpeakerProviderTurnsOutcome::Hosted)
+    }
+
+    /// This request's raw row, parsed but not yet admitted.
+    async fn stored_raw(
+        &self,
+        cache: &UtteranceCache,
+    ) -> Result<Option<StoredRawSpeakerEvidence>, SpeakerEvidenceCacheError> {
+        cache
             .get(
                 self.raw_cache_key.as_str(),
                 tasks::SPEAKER_DIARIZATION_RAW_EVIDENCE,
                 &self.model_revision,
             )
-            .await?;
-        stored
+            .await?
             .map(|value| {
-                let envelope: StoredRawSpeakerEvidence =
-                    serde_json::from_value(value).map_err(|error| {
-                        SpeakerEvidenceCacheError::InvalidCachedEvidence(error.to_string())
-                    })?;
-                envelope.admit_for(self)
+                serde_json::from_value(value).map_err(|error| {
+                    SpeakerEvidenceCacheError::InvalidCachedEvidence(error.to_string())
+                })
             })
             .transpose()
     }
@@ -674,6 +732,44 @@ pub trait SpeakerEvidenceInference: Sync {
     ) -> Result<SpeakerInferenceReply, ServerError>;
 }
 
+/// What a request's provider-turn lookup found.
+#[derive(Debug)]
+pub enum SpeakerProviderTurnsOutcome {
+    /// The hosted provider's turns for this request.
+    Hosted(SpeakerProviderTurns),
+    /// A local backend: no provider, so nothing to dump.
+    NoProvider,
+}
+
+/// pyannoteAI's overlapping `diarization` turns for one recording, exactly as
+/// the provider returned them, with what ties them to their evidence. The
+/// per-recording dump `<stem>_speaker_provider_turns.json`.
+///
+/// Chosen by the IISRP/MichiganChild merge (option A, 2026-12-09): the merge
+/// joins these turns to utterances itself, because the join rule has not been
+/// measured. BA3 projects speakers from `exclusiveDiarization`, which carries
+/// no confidence; these turns do (0-100 per speaker) when the options say it
+/// was requested. The numbers are the provider's and are not probabilities.
+#[derive(Debug, Serialize)]
+pub struct SpeakerProviderTurns {
+    schema_version: u32,
+    /// The raw speaker evidence row these turns were read from, the same key
+    /// the speaker evidence trace records, so a dump ties to its cache entry.
+    raw_evidence_key: CacheKey,
+    /// What the job asked pyannoteAI for: the model and whether turn-level
+    /// confidence was requested. The row's cache namespace is derived from
+    /// these same options, so they are the ones this row was asked with.
+    /// Flattened, so the file carries `model` and `turn_level_confidence`
+    /// as top-level fields.
+    #[serde(flatten)]
+    options: PyannoteAiJobOptionsV2,
+    provider_job_id: SpeakerProviderJobIdV2,
+    /// The provider's `diarization` array, untouched: kept as JSON values so
+    /// no field the provider sent, confidence included, is dropped or
+    /// reinterpreted on the way to the merge.
+    diarization: Vec<serde_json::Value>,
+}
+
 /// Stable causal origin of the speaker evidence used for one projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeakerEvidenceSource {
@@ -705,6 +801,11 @@ impl SpeakerEvidenceResolution {
 
     pub(crate) fn into_segments(self) -> Vec<SpeakerSegmentV2> {
         self.evidence.into_segments()
+    }
+
+    /// The hosted provider job this run's segments came from, when recorded.
+    pub(crate) fn hosted_job(&self) -> Option<&SpeakerProviderJobIdV2> {
+        self.evidence.producer.hosted_job()
     }
 }
 
@@ -913,6 +1014,15 @@ impl StoredRawSpeakerEvidence {
         &self,
         request: &SpeakerEvidenceRequest,
     ) -> Result<ValidatedSpeakerEvidence, SpeakerEvidenceCacheError> {
+        self.check_identity(request)?;
+        self.normalize_for(request.backend)
+    }
+
+    /// The row is this schema's, and was stored for this request's key.
+    fn check_identity(
+        &self,
+        request: &SpeakerEvidenceRequest,
+    ) -> Result<(), SpeakerEvidenceCacheError> {
         if self.schema_version != RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION {
             return Err(SpeakerEvidenceCacheError::InvalidCachedEvidence(format!(
                 "schema version {} does not match {}",
@@ -924,7 +1034,45 @@ impl StoredRawSpeakerEvidence {
                 "request fingerprint does not match cache key".to_owned(),
             ));
         }
-        self.normalize_for(request.backend)
+        Ok(())
+    }
+
+    /// The hosted provider's overlapping turns from this row, consuming it.
+    /// Admits the row's identity, then requires a hosted producer (a local
+    /// producer under a hosted request's key is refused, as a raw replay
+    /// refuses it) from the job the resolution named, when it named one.
+    fn into_provider_turns(
+        self,
+        request: &SpeakerEvidenceRequest,
+        options: PyannoteAiJobOptionsV2,
+        expected_job: Option<&SpeakerProviderJobIdV2>,
+    ) -> Result<SpeakerProviderTurns, SpeakerEvidenceCacheError> {
+        self.check_identity(request)?;
+        match self.evidence {
+            SpeakerInferenceEvidenceV2::PyannoteAi {
+                job_id, mut output, ..
+            } => {
+                if let Some(expected) = expected_job
+                    && *expected != job_id
+                {
+                    return Err(SpeakerEvidenceCacheError::InvalidCachedEvidence(format!(
+                        "raw speaker evidence now holds provider job {} but this run's segments came from job {}",
+                        job_id.as_str(),
+                        expected.as_str()
+                    )));
+                }
+                let diarization = take_pyannote_ai_overlapping_turns(&mut output)
+                    .map_err(SpeakerEvidenceCacheError::InvalidCachedEvidence)?;
+                Ok(SpeakerProviderTurns {
+                    schema_version: SPEAKER_PROVIDER_TURNS_SCHEMA_VERSION,
+                    raw_evidence_key: request.raw_cache_key.clone(),
+                    options,
+                    provider_job_id: job_id,
+                    diarization,
+                })
+            }
+            SpeakerInferenceEvidenceV2::Pyannote { .. } => Err(backend_refusal(request.backend)),
+        }
     }
 
     fn normalize_for(
@@ -1042,6 +1190,10 @@ pub enum SpeakerEvidenceCacheError {
     InvalidCachedEvidence(String),
     #[error("required speaker evidence is missing for cache key {0}")]
     RequiredEvidenceMissing(CacheKey),
+    #[error(
+        "raw speaker evidence for cache key {0} is not retained, so its provider turns cannot be read"
+    )]
+    RawEvidenceNotRetained(CacheKey),
     #[error("speaker source media changed after speaker evidence preparation: {0}")]
     ProviderMediaDrift(PathBuf),
 }

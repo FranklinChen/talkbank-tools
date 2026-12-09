@@ -824,3 +824,106 @@ async fn zero_duration_segment_allowed_by_worker_protocol_round_trips() {
     assert_eq!(replay.source(), SpeakerEvidenceSource::ReplayedDerived);
     assert_eq!(replay.segments(), &[zero_duration]);
 }
+
+/// Guards: The provider-turn dump's fields are the ones the merge reads (the raw evidence key, the job's options flattened as `model` and `turn_level_confidence`, the provider job id and the stored `diarization` turns); a row from a provider job other than the one the run's segments came from is refused, and so is a request whose raw row is not retained, instead of dumping the wrong turns or none.
+/// Kind: wire
+/// Not a type: The dump is read by the IISRP/MichiganChild merge as JSON, and the turns are provider-shaped JSON kept unparsed on purpose; only reading a stored row shows nothing was dropped or renamed on the way.
+/// State: Private SQLite holds a seeded raw row for one request and only a derived row for another; no worker runs.
+/// Concurrency: Private directory with ordered writes and reads.
+#[tokio::test]
+async fn provider_turns_read_back_the_stored_diarization_turns_unchanged() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let audio = tempdir.path().join("audio.wav");
+    tokio::fs::write(&audio, b"prepared audio")
+        .await
+        .expect("write audio");
+    let cache = UtteranceCache::sqlite(Some(tempdir.path().join("cache")))
+        .await
+        .expect("cache");
+    let request = SpeakerEvidenceRequest::from_audio(
+        &audio,
+        SpeakerBackendV2::PyannoteAiPrecision3,
+        at_least(2),
+        &SpeakerEvidenceModelRevision::for_test("precision-3"),
+    )
+    .await
+    .expect("request");
+    let turn = serde_json::json!({
+        "start": 0.0,
+        "end": 0.75,
+        "speaker": "SPEAKER_00",
+        "confidence": {"SPEAKER_00": 90, "SPEAKER_01": 16},
+    });
+    let SpeakerInferenceEvidenceV2::PyannoteAi { mut output, .. } =
+        raw_evidence(&[segment("SPEAKER_00")])
+    else {
+        panic!("raw_evidence builds hosted evidence");
+    };
+    output.insert("diarization".to_owned(), serde_json::json!([turn]));
+    request
+        .store_unchecked_raw_for_test(
+            &cache,
+            serde_json::json!({
+                "schema_version": RAW_SPEAKER_EVIDENCE_SCHEMA_VERSION,
+                "request_fingerprint": request.raw_cache_key.as_str(),
+                "evidence": SpeakerInferenceEvidenceV2::PyannoteAi {
+                    job_id: SpeakerProviderJobIdV2::from("job-test"),
+                    output,
+                    warning: None,
+                },
+            }),
+        )
+        .await
+        .expect("seed raw evidence");
+
+    let stored_job = SpeakerProviderJobIdV2::from("job-test");
+    let SpeakerProviderTurnsOutcome::Hosted(turns) = request
+        .provider_turns(&cache, Some(&stored_job))
+        .await
+        .expect("provider turns")
+    else {
+        panic!("a hosted backend has provider turns");
+    };
+    assert_eq!(
+        serde_json::to_value(&turns).unwrap(),
+        serde_json::json!({
+            "schema_version": 1,
+            "raw_evidence_key": request.raw_cache_key.as_str(),
+            "model": "precision-3",
+            "turn_level_confidence": "requested",
+            "provider_job_id": "job-test",
+            "diarization": [turn],
+        })
+    );
+    assert!(matches!(
+        request
+            .provider_turns(&cache, Some(&SpeakerProviderJobIdV2::from("job-other")))
+            .await,
+        Err(SpeakerEvidenceCacheError::InvalidCachedEvidence(_))
+    ));
+
+    let derived_only = SpeakerEvidenceRequest::from_audio(
+        &audio,
+        SpeakerBackendV2::PyannoteAiPrecision3,
+        exactly(2),
+        &SpeakerEvidenceModelRevision::for_test("precision-3"),
+    )
+    .await
+    .expect("second request");
+    derived_only
+        .store_unchecked_derived_for_test(
+            &cache,
+            serde_json::json!({
+                "schema_version": DERIVED_SPEAKER_EVIDENCE_SCHEMA_VERSION,
+                "raw_evidence_fingerprint": derived_only.raw_cache_key.as_str(),
+                "normalization_revision": derived_only.normalization_revision.as_str(),
+                "segments": [segment("SPEAKER_00")],
+            }),
+        )
+        .await
+        .expect("seed derived evidence only");
+    assert!(matches!(
+        derived_only.provider_turns(&cache, None).await,
+        Err(SpeakerEvidenceCacheError::RawEvidenceNotRetained(key)) if key == derived_only.raw_cache_key
+    ));
+}

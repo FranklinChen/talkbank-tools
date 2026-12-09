@@ -353,6 +353,8 @@ For a transcribe job on `sample.wav` with `--debug-dir /tmp/debug`:
   sample_rev_evidence.json       # Rev media/request/cache/projection causal record
   sample_speaker_evidence.json   # Speaker request/cache/projection causal record
   sample.turns.json              # Exact normalized dedicated-speaker segments
+  sample_speaker_provider_turns.json
+                                 # pyannoteAI's own `diarization` turns, unjoined
   sample_asr_response.json       # ASR tokens + timestamps as the server received them
   sample_pre_chat_utseg_evidence.json
                                  # Exact words, assignments, model, policy evidence

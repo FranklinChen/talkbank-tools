@@ -8,9 +8,9 @@
 use std::collections::BTreeSet;
 
 use batchalign_types::worker_v2::{
-    AvqiResultV2, OpenSmileResultV2, PyannoteAiModelV2, SpeakerEmbeddingRequestV2,
-    SpeakerEmbeddingResultV2, SpeakerHostCallV2, SpeakerInferenceEvidenceV2, SpeakerInputV2,
-    SpeakerResultV2, SpeakerRuntimeV2, TaskRequestV2, TaskResultV2,
+    AvqiResultV2, OpenSmileResultV2, SpeakerEmbeddingRequestV2, SpeakerEmbeddingResultV2,
+    SpeakerHostCallV2, SpeakerInferenceEvidenceV2, SpeakerInputV2, SpeakerResultV2,
+    SpeakerRuntimeV2, TaskRequestV2, TaskResultV2,
 };
 use numpy::IntoPyArray;
 use pyo3::prelude::*;
@@ -167,13 +167,21 @@ fn run_speaker(
     let audio_array = audio.samples()?.into_pyarray(py);
     let sample_rate_hz = audio.descriptor().sample_rate_hz.0;
     let response = match call {
-        SpeakerHostCallV2::PyannoteAi(model) => runner.call1(
+        // The hosted runner is handed the provider's own request keys, built
+        // in Rust from the backend's job options; the Python client merges
+        // them into the diarize body and decides nothing about them.
+        SpeakerHostCallV2::PyannoteAi(options) => runner.call1(
             py,
             (
                 audio_array,
                 sample_rate_hz,
                 speakers,
-                pyannote_ai_model_for_python(py, model)?,
+                crate::py_json_bridge::serde_to_py(
+                    py,
+                    &options.provider_keys(),
+                    "the pyannoteAI job's provider keys",
+                )
+                .map_err(ExecuteFailure::Runtime)?,
             ),
         )?,
         SpeakerHostCallV2::Pyannote => runner.call1(py, (audio_array, sample_rate_hz, speakers))?,
@@ -186,20 +194,6 @@ fn run_speaker(
 /// An attribute of the Python mirror module, `batchalign.worker._types_v2`.
 fn types_v2_attr<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
     PyModule::import(py, "batchalign.worker._types_v2").and_then(|module| module.getattr(name))
-}
-
-/// The hosted model as the Python mirror's `PyannoteAiModelV2` member, built
-/// from its serde spelling (the provider's own model name), so the two
-/// languages share one name, held to the generated schema.
-fn pyannote_ai_model_for_python(
-    py: Python<'_>,
-    model: PyannoteAiModelV2,
-) -> Result<Bound<'_, PyAny>, ExecuteFailure> {
-    let raw = crate::py_json_bridge::serde_to_py(py, &model, "the pyannoteAI model")
-        .map_err(ExecuteFailure::Runtime)?;
-    types_v2_attr(py, "PyannoteAiModelV2")
-        .and_then(|enum_type| enum_type.call1((raw,)))
-        .map_err(|error| ExecuteFailure::Runtime(error.to_string()))
 }
 
 /// The request's speaker count as the Python mirror's `SpeakerCountV2` model.

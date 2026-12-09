@@ -192,11 +192,10 @@ pub fn generate_ipc_schema() -> BTreeMap<String, BTreeMap<String, Schema>> {
             FaBackendV2,
             FaTextModeV2,
             SpeakerBackendV2,
-            // Not request fields, but they cross the Python boundary (the
-            // host a loaded diarizer names itself, and the hosted runner's
-            // model argument), so their Python mirrors are held to a schema.
+            // Not a request field, but it crosses the Python boundary (the
+            // host a loaded diarizer names itself), so its Python mirror is
+            // held to a schema.
             SpeakerRuntimeV2,
-            PyannoteAiModelV2,
             SpeakerEmbeddingBackendV2,
             PreparedAudioEncodingV2,
             PreparedTextEncodingV2,

@@ -123,4 +123,18 @@ impl SpeakerEvidenceProducer {
             Self::Unrecorded => true,
         }
     }
+
+    /// The hosted provider job this evidence came from, when the evidence
+    /// records one: `None` for a local producer and for a derived row
+    /// written before producers were recorded.
+    pub(super) fn hosted_job(&self) -> Option<&SpeakerProviderJobIdV2> {
+        match self {
+            Self::WorkerReply { model, .. } | Self::RawWithoutInvocation { model } => match model {
+                ObservedSpeakerModel::HostedJob { provider_job_id } => Some(provider_job_id),
+                ObservedSpeakerModel::LocalGraph { .. }
+                | ObservedSpeakerModel::LocalGraphUnreported => None,
+            },
+            Self::Unrecorded => None,
+        }
+    }
 }

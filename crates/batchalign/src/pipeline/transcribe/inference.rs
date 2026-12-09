@@ -180,6 +180,9 @@ pub(super) async fn stage_speaker_diarization<P: TranscribePlan>(
                 ))
             })?;
         ctx.evidence.speaker = Some(trace);
+        resolution
+            .dump_provider_turns(&ctx.dumper, ctx.services.cache, &evidence_identity)
+            .await?;
     }
     let num_segments = resolution.segments().len();
     match resolution.source() {

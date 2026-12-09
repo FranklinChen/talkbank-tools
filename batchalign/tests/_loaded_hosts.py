@@ -202,7 +202,7 @@ def local_diarization(runner: Callable[..., Any]) -> LoadedLocalDiarization:
 
 
 def hosted_diarization(runner: Callable[..., Any]) -> LoadedHostedDiarization:
-    """The pyannoteAI host over ``runner(audio, sr, count, model)``."""
+    """The pyannoteAI host over ``runner(audio, sr, count, provider_keys)``."""
     return LoadedHostedDiarization(runner=runner)
 
 

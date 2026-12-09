@@ -130,9 +130,19 @@ orphan every Precision-2 entry already paid for.
 
 `SpeakerBackend::host_call` is the one place a backend is split into the host
 that runs it and what that host is told. One hosted host, which loads nothing,
-serves both pyannoteAI models and is told a `PyannoteAiModel` (`precision-3`
-or `precision-2`, the provider's own spelling) with each call; the local
-pyannote host is told nothing beyond the audio and the count. So the hosted
+serves both pyannoteAI models and is told the job's options with each call.
+`PyannoteAiModel::job_options` is the only constructor of a
+`PyannoteAiJobOptions` (the model, and whether to ask for turn-level
+confidence: asked on Precision-3, not on Precision-2), so a model cannot be
+paired with a confidence choice it does not call for. The runner receives
+them as the provider's own request keys (`{"model": "precision-3",
+"turnLevelConfidence": true}`, or `{"model": "precision-2"}`), which the
+Python client merges into the diarize body without interpreting. The same
+options derive the speaker cache namespace (one exhaustive match over every
+model and confidence pair) and are recorded in the provider-turn dump, so
+what was asked, where its evidence is keyed and what the dump says it asked
+cannot drift apart. The local pyannote host is told nothing beyond the audio
+and the count. So the hosted
 runner cannot be handed the local engine and the local runner cannot be
 handed a paid model: neither has an argument that could carry one. The host
 a worker loaded is named by a `SpeakerRuntime` (`pyannote_ai` or `pyannote`),
@@ -142,7 +152,7 @@ fixed by its Python class (`LoadedHostedDiarization`,
 ```mermaid
 flowchart LR
     backend["SpeakerBackend\n(wire: engine + model)"] -->|host_call()| call{"SpeakerHostCall"}
-    call -->|"PyannoteAi(model)"| hosted["hosted runner(audio, sr, count, model)"]
+    call -->|"PyannoteAi(options)"| hosted["hosted runner(audio, sr, count,\noptions.provider_keys())"]
     call -->|Pyannote| local["local runner(audio, sr, count)"]
     backend -->|"SpeakerBackendRecord::of"| record["cache key and trace\n(persisted spelling)"]
     backend -->|namespace| cache["speaker evidence cache"]

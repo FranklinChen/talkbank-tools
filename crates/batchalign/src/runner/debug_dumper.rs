@@ -597,6 +597,16 @@ impl DebugDumper {
         self.dump_speaker_artifact(filename, "speaker_projection", evidence)
     }
 
+    /// Retain the hosted provider's own turns, confidence included, as the
+    /// per-recording `<stem>_speaker_provider_turns.json`.
+    pub(crate) fn dump_speaker_provider_turns(
+        &self,
+        filename: &str,
+        turns: &crate::transcribe::SpeakerProviderTurns,
+    ) -> Result<SpeakerEvidenceDumpOutcome, SpeakerEvidenceDumpError> {
+        self.dump_speaker_artifact(filename, "speaker_provider_turns", turns)
+    }
+
     fn dump_speaker_artifact(
         &self,
         filename: &str,

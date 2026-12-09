@@ -92,7 +92,7 @@ from batchalign.worker._types_v2 import (
     PreparedTextRefV2,
     ProtocolErrorCodeV2,
     ProviderMediaInputV2,
-    PyannoteAiModelV2,
+    PyannoteAiProviderKeys,
     SpeakerBackendV2,
     SpeakerCountV2,
     SpeakerPreparedAudioInputV2,
@@ -345,14 +345,14 @@ def _make_speaker_request(
 
 def _speaker_loads(backend: SpeakerBackendV2) -> TaskLoadRegistry:
     """A worker whose speaker load for ``backend`` completed, its runner
-    marking what ran: the hosted runner the model it was told, the local
-    runner its own name."""
+    marking what ran: the hosted runner the provider keys it was handed, the
+    local runner its own name."""
 
     def _pyannote_ai(
         audio: np.ndarray,
         sample_rate_hz: int,
         speakers: SpeakerCountV2,
-        model: PyannoteAiModelV2,
+        provider_keys: PyannoteAiProviderKeys,
     ) -> SpeakerResponse:
         return SpeakerResponse(
             evidence=PyannoteAISpeakerEvidence(
@@ -362,7 +362,7 @@ def _speaker_loads(backend: SpeakerBackendV2) -> TaskLoadRegistry:
                         {
                             "start": 0.0,
                             "end": 1.0,
-                            "speaker": f"{model.value}-{sample_rate_hz}-{speakers.kind}-{audio.shape[0]}",
+                            "speaker": f"{json.dumps(provider_keys, sort_keys=True)}-{sample_rate_hz}-{speakers.kind}-{audio.shape[0]}",
                         }
                     ]
                 },
@@ -582,8 +582,11 @@ def test_routes_forced_alignment_backend_matrix(
 @pytest.mark.parametrize(
     ("backend", "ran"),
     [
-        (SpeakerBackendV2.PYANNOTE_AI_PRECISION_3, "precision-3"),
-        (SpeakerBackendV2.PYANNOTE_AI_PRECISION_2, "precision-2"),
+        (
+            SpeakerBackendV2.PYANNOTE_AI_PRECISION_3,
+            '{"model": "precision-3", "turnLevelConfidence": true}',
+        ),
+        (SpeakerBackendV2.PYANNOTE_AI_PRECISION_2, '{"model": "precision-2"}'),
         (SpeakerBackendV2.PYANNOTE, "local-pyannote"),
     ],
     ids=lambda value: value.value if isinstance(value, SpeakerBackendV2) else "",
@@ -593,7 +596,7 @@ def test_routes_speaker_backend_matrix(
 ) -> None:
     """Speaker backends should route to the matching host runner.
 
-    Guards: Each speaker backend runs on its runtime's loaded host, the hosted host told the provider's name for the requested model and the local host told nothing more, end to end through the native executor.
+    Guards: Each speaker backend runs on its runtime's loaded host, the hosted host handed the provider keys Rust built for the requested model (turn-level confidence asked on Precision-3 and not on Precision-2, whose request must stay what earlier runs sent), and the local host told nothing more, end to end through the native executor.
     Kind: contract
     Not a type: Which loaded host serves a request and what the native executor passes it happen across the Rust and Python boundary at call time; neither type system sees both sides.
     State: [speaker-attachment] Each host's runner is a double that stamps what it was told into its one segment.

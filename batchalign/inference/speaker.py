@@ -32,7 +32,7 @@ from batchalign.worker._types_v2 import (
     AtLeastSpeakersV2,
     EstimateSpeakersV2,
     ExactlySpeakersV2,
-    PyannoteAiModelV2,
+    PyannoteAiProviderKeys,
     SpeakerCountV2,
 )
 
@@ -46,19 +46,20 @@ def infer_pyannote_ai_prepared_audio(
     audio: np.ndarray,
     sample_rate_hz: int,
     speakers: SpeakerCountV2,
-    model: PyannoteAiModelV2,
+    provider_keys: PyannoteAiProviderKeys,
 ) -> SpeakerResponse:
     """Diarize one prepared-audio item on pyannoteAI, a hosted API.
 
     An estimate sends no count, which the CLI defines as auto-detect (ruled
     by the operator, 2026-08-21); an exact count forces that count; a lower
-    bound is sent as pyannoteAI's ``minSpeakers``. ``model`` is the
-    pyannoteAI model to run.
+    bound is sent as pyannoteAI's ``minSpeakers``. ``provider_keys`` say
+    which model to run and whether to ask for turn-level confidence; Rust
+    built them.
     """
 
     from batchalign.inference.pyannote_ai import infer_pyannote_ai
 
-    completed = infer_pyannote_ai(audio, sample_rate_hz, speakers, model)
+    completed = infer_pyannote_ai(audio, sample_rate_hz, speakers, provider_keys)
     if completed.warning:
         L.warning("pyannoteAI warning: %s", completed.warning)
     return SpeakerResponse(

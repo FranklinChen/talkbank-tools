@@ -17,6 +17,7 @@ not CLI commands or document-processing workflows.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from enum import Enum
 from typing import Annotated, Any, Literal, TypeAlias
 
@@ -129,17 +130,14 @@ class SpeakerBackendV2(str, Enum):
                 return SpeakerRuntimeV2.PYANNOTE
 
 
-class PyannoteAiModelV2(str, Enum):
-    """A pyannoteAI model, spelled as the provider's ``model`` parameter.
-
-    The hosted runner's argument: the executor passes the model, never the
-    backend, so the hosted runner cannot be handed the local engine.
-
-    Mirrors ``crates/batchalign-types/src/worker_v2/requests.rs::PyannoteAiModelV2``.
-    """
-
-    PRECISION_3 = "precision-3"
-    PRECISION_2 = "precision-2"
+PyannoteAiProviderKeys: TypeAlias = Mapping[str, object]
+"""The hosted runner's job options: keys of pyannoteAI's diarize request body
+(``model``, and ``turnLevelConfidence`` when asked), built in Rust by
+``PyannoteAiJobOptionsV2::provider_keys`` from the request's backend. The
+client merges them into the body unchanged and decides nothing about them,
+so what a job asks for is chosen in one place, which also derives the cache
+namespace and records the options in the provider-turn dump. Not mirrored
+field by field because Python never reads them."""
 
 
 class SpeakerRuntimeV2(str, Enum):

@@ -15,6 +15,14 @@ design; this file records how it changed.
   Precision-3 evidence is a new cache entry and is paid for again. Precision-3
   traces record the backend as `pyannote_ai_precision_3`, and its turn files
   carry `source` `batchalign3:pyannote_ai:precision-3`.
+- With `--debug-dir`, a pyannoteAI run (transcribe or diarize) also writes
+  `<stem>_speaker_provider_turns.json`: the provider's own `diarization`
+  turns, unjoined, with their per-speaker confidence on Precision-3, plus the
+  model, whether confidence was requested and the raw evidence key. What a
+  job asks pyannoteAI for is now built in Rust and handed to the Python client
+  as request keys it merges unchanged; the cache namespace is derived from
+  the same options. A dump refuses a raw row from a provider job other than
+  the one the run's segments came from.
 - `transcribe --speaker-roster FILE` takes a speaker count for each recording
   from a tab-separated file (`path`, `speakers`), each row saying `exactly N`
   or `at least N`. Every input must have a row and every row must match an

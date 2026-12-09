@@ -25,9 +25,11 @@ from batchalign.worker._types_v2 import (
     AtLeastSpeakersV2,
     EstimateSpeakersV2,
     ExactlySpeakersV2,
-    PyannoteAiModelV2,
     SpeakerCountV2,
 )
+
+# The keys Rust builds for a Precision-3 job (Rust's own test pins them).
+_PRECISION_3_KEYS = {"model": "precision-3", "turnLevelConfidence": True}
 
 
 @dataclass
@@ -102,7 +104,7 @@ def test_client_transitions_through_upload_submit_and_completion_typestates() ->
     progress: list[str] = []
     client = PyannoteAIClient(
         "secret",
-        model=PyannoteAiModelV2.PRECISION_3,
+        provider_keys=_PRECISION_3_KEYS,
         base_url="https://api.example",
         poll_interval_s=0.25,
         urlopen=opener,
@@ -140,14 +142,14 @@ def test_client_transitions_through_upload_submit_and_completion_typestates() ->
     }
 
 
-def _submitted_payload(
-    speakers: SpeakerCountV2,
-    model: PyannoteAiModelV2 = PyannoteAiModelV2.PRECISION_3,
-) -> dict[str, Any]:
+def _submitted_payload(speakers: SpeakerCountV2) -> dict[str, Any]:
     """The JSON body pyannoteAI's diarize endpoint receives for one request."""
     opener = _RecordedOpener([{"jobId": "job-1", "status": "created"}])
     client = PyannoteAIClient(
-        "secret", model=model, base_url="https://api.example", urlopen=opener
+        "secret",
+        provider_keys=_PRECISION_3_KEYS,
+        base_url="https://api.example",
+        urlopen=opener,
     )
     client.submit_diarization(UploadedMedia("media://audio"), speakers)
     return json.loads(opener.requests[0][0].data)
@@ -172,32 +174,6 @@ def test_each_speaker_count_kind_reaches_pyannote_ai_as_its_own_parameter() -> N
     assert count_keys(EstimateSpeakersV2()) == {}
     assert count_keys(ExactlySpeakersV2(count=2)) == {"numSpeakers": 2}
     assert count_keys(AtLeastSpeakersV2(count=3)) == {"minSpeakers": 3}
-
-
-def test_each_pyannote_ai_model_sends_its_own_request_and_precision_2_sends_what_it_always_has() -> (
-    None
-):
-    """Guards: Precision-3 is requested as "precision-3" with turnLevelConfidence, and Precision-2 as exactly the body sent before Precision-3 was selectable (url, model, exclusive, count), so a Precision-2 run asks the provider for what earlier runs asked.
-    Kind: wire
-    Not a type: The model spellings and the confidence flag are pyannoteAI's API; that the Precision-2 body is unchanged is a fact about the bytes earlier builds sent.
-    State: none
-    Concurrency: none
-    """
-
-    two = ExactlySpeakersV2(count=2)
-    assert _submitted_payload(two, PyannoteAiModelV2.PRECISION_3) == {
-        "url": "media://audio",
-        "model": "precision-3",
-        "turnLevelConfidence": True,
-        "exclusive": True,
-        "numSpeakers": 2,
-    }
-    assert _submitted_payload(two, PyannoteAiModelV2.PRECISION_2) == {
-        "url": "media://audio",
-        "model": "precision-2",
-        "exclusive": True,
-        "numSpeakers": 2,
-    }
 
 
 def test_api_key_resolution_prefers_environment_then_compatible_config(
@@ -237,7 +213,7 @@ class _ThrottlingOpener:
 def _client_with(opener: _ThrottlingOpener, sleeps: list[float]) -> PyannoteAIClient:
     return PyannoteAIClient(
         "secret",
-        model=PyannoteAiModelV2.PRECISION_3,
+        provider_keys=_PRECISION_3_KEYS,
         base_url="https://api.example",
         urlopen=opener,
         sleep=sleeps.append,

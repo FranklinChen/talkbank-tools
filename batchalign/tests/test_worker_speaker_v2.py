@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -207,7 +208,7 @@ def test_execute_speaker_request_v2_delivers_each_count_kind_as_itself(
 def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -> None:
     """A pyannoteAI request runs on the hosted diarization host its load built.
 
-    Guards: A pyannoteAI speaker request runs on the hosted runner with the decoded audio, its sample rate, the count and the provider's name for the requested model, and its evidence keeps the provider's job id.
+    Guards: A pyannoteAI speaker request runs on the hosted runner with the decoded audio, its sample rate, the count and the provider keys Rust built for the requested model, and its evidence keeps the provider's job id.
     Kind: contract
     Not a type: The backend selects a host at run time from the loads the worker built; that routing and the decoded attachment are only seen by executing a request.
     State: [speaker-attachment] The hosted runner is a double that records its arguments.
@@ -216,9 +217,9 @@ def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -
 
     called: list[str] = []
 
-    def cloud_runner(audio, sample_rate_hz, speakers, model):
+    def cloud_runner(audio, sample_rate_hz, speakers, provider_keys):
         called.append(
-            f"cloud:{audio.shape[0]}:{sample_rate_hz}:{speakers.count}:{model.value}"
+            f"cloud:{audio.shape[0]}:{sample_rate_hz}:{speakers.count}:{json.dumps(provider_keys, sort_keys=True)}"
         )
         return SpeakerResponse(
             evidence=PyannoteAISpeakerEvidence(
@@ -237,7 +238,7 @@ def test_execute_speaker_request_v2_routes_pyannote_ai_backend(tmp_path: Path) -
     )
 
     assert isinstance(response.outcome, ExecuteSuccessV2)
-    assert called == ["cloud:4:16000:2:precision-2"]
+    assert called == ['cloud:4:16000:2:{"model": "precision-2"}']
     assert response.result is not None
     assert response.result.evidence.kind == "pyannote_ai"
     assert response.result.evidence.job_id == "job-paid-1"

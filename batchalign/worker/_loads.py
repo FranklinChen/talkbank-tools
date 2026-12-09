@@ -42,7 +42,7 @@ from batchalign.worker._types import LoadKey, TaskLoad
 from batchalign.worker._types_v2 import (
     AsrBackendV2,
     FaBackendV2,
-    PyannoteAiModelV2,
+    PyannoteAiProviderKeys,
     SpeakerCountV2,
     SpeakerEmbeddingBackendV2,
     SpeakerRuntimeV2,
@@ -96,11 +96,12 @@ if TYPE_CHECKING:
     timing row per word."""
 
     HostedDiarizationRunner = Callable[
-        [np.ndarray, int, SpeakerCountV2, PyannoteAiModelV2], SpeakerResponse
+        [np.ndarray, int, SpeakerCountV2, PyannoteAiProviderKeys], SpeakerResponse
     ]
     """Prepared audio, its sample rate, how many speakers to find (an
-    estimate, an exact count or a lower bound) and the pyannoteAI model to
-    run, to the provider's diarization evidence."""
+    estimate, an exact count or a lower bound) and the job's provider keys
+    (the model and whether to ask for turn-level confidence, built in Rust),
+    to the provider's diarization evidence."""
 
     LocalDiarizationRunner = Callable[
         [np.ndarray, int, SpeakerCountV2], SpeakerResponse
